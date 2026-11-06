@@ -1,0 +1,466 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <windows.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <ViGEm/Client.h>
+#include "protocol.h"
+
+#pragma comment(lib, "ole32.lib")
+
+namespace sonic::host {
+
+using Microsoft::WRL::ComPtr;
+
+// Shared Memory Layout for OBS Virtual Camera / DirectShow / Media Foundation Virtual Webcam Sink
+struct SharedWebcamFrameBuffer {
+    uint32_t magic;       // 0x5343414D ("SCAM")
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint64_t frame_id;
+    uint64_t timestamp_us;
+    uint8_t  pixels[1280 * 720 * 4]; // Up to 720p BGRA32 shared frame
+};
+
+// ============================================================================
+// Phase 6 (Host): Peripheral Receiver & Virtual Device Injector
+// 1. Gamepads  -> ViGEmBus Kernel Bus (Virtual Xbox 360 Controller + Rumble feedback)
+// 2. Microphone -> WASAPI Low-Latency Audio Render Endpoint (VB-Cable / Virtual Mic)
+// 3. Webcam    -> Named Shared Memory ("Local\\SonicVD_VirtualWebcam") for Virtual Camera
+// 4. Other USB -> USB/IP (`usbip.exe`) dynamic BusID attach/detach over TCP 3240
+// ============================================================================
+class HostPeripheralManager {
+public:
+    using RumbleCallback = std::function<void(const GamepadRumblePacket&)>;
+
+    HostPeripheralManager() = default;
+    ~HostPeripheralManager() { Shutdown(); }
+
+    void SetRumbleCallback(RumbleCallback cb) {
+        rumble_cb_ = std::move(cb);
+    }
+
+    bool Initialize() {
+        InitVigemGamepadBus();
+        InitWasapiVirtualMicSink();
+        InitSharedWebcamSink();
+        return true;
+    }
+
+    // 1. Update Virtual Xbox 360 Controller State via ViGEmBus
+    void OnGamepadPacket(const GamepadStatePacket& pkt) {
+        uint8_t idx = pkt.controller_idx & 0x03;
+        gamepad_packets_++;
+
+        std::lock_guard<std::mutex> lock(vigem_mutex_);
+        if (!vigem_client_ || !fn_target_x360_update_) return;
+
+        // Lazily plug in virtual Xbox 360 controller for this player slot on first packet
+        if (!vigem_targets_[idx] && fn_target_x360_alloc_ && fn_target_add_) {
+            vigem_targets_[idx] = fn_target_x360_alloc_();
+            if (vigem_targets_[idx]) {
+                VIGEM_ERROR err = fn_target_add_(vigem_client_, vigem_targets_[idx]);
+                if (VIGEM_SUCCESS(err)) {
+                    std::printf("[Peripherals] Hot-plugged Virtual Xbox 360 Controller (Slot %u) via ViGEmBus.\n", idx);
+                    if (fn_register_notification_) {
+                        fn_register_notification_(
+                            vigem_client_,
+                            vigem_targets_[idx],
+                            &HostPeripheralManager::OnVigemX360Notification,
+                            this);
+                    }
+                } else {
+                    fn_target_free_(vigem_targets_[idx]);
+                    vigem_targets_[idx] = nullptr;
+                }
+            }
+        }
+
+        if (vigem_targets_[idx]) {
+            XUSB_REPORT report = {};
+            report.wButtons = pkt.buttons;
+            report.bLeftTrigger = pkt.left_trigger;
+            report.bRightTrigger = pkt.right_trigger;
+            report.sThumbLX = pkt.thumb_lx;
+            report.sThumbLY = pkt.thumb_ly;
+            report.sThumbRX = pkt.thumb_rx;
+            report.sThumbRY = pkt.thumb_ry;
+            fn_target_x360_update_(vigem_client_, vigem_targets_[idx], report);
+        }
+    }
+
+    // 2. Push 10ms 48kHz 16-bit PCM Microphone Samples into WASAPI Endpoint
+    void OnMicrophonePacket(const MicrophoneAudioPacket& pkt) {
+        mic_packets_++;
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        if (!audio_client_ || !render_client_) return;
+
+        UINT32 padding = 0;
+        if (FAILED(audio_client_->GetCurrentPadding(&padding))) return;
+
+        UINT32 available = buffer_frame_count_ - padding;
+        UINT32 frames_to_write = std::min<UINT32>(available, pkt.sample_count);
+        if (frames_to_write == 0) return;
+
+        BYTE* data = nullptr;
+        if (SUCCEEDED(render_client_->GetBuffer(frames_to_write, &data)) && data) {
+            if (mix_channels_ == 1 && mix_bits_ == 16) {
+                std::memcpy(data, pkt.pcm_samples, frames_to_write * sizeof(int16_t));
+            } else if (mix_channels_ >= 2 && mix_bits_ == 32) {
+                // Up-mix 16-bit Mono to 32-bit Float Stereo/Multi-channel WASAPI mix format
+                float* dst = reinterpret_cast<float*>(data);
+                for (UINT32 f = 0; f < frames_to_write; ++f) {
+                    float sample = static_cast<float>(pkt.pcm_samples[f]) / 32768.0f;
+                    for (UINT32 c = 0; c < mix_channels_; ++c) {
+                        dst[f * mix_channels_ + c] = sample;
+                    }
+                }
+            } else if (mix_channels_ >= 2 && mix_bits_ == 16) {
+                int16_t* dst = reinterpret_cast<int16_t*>(data);
+                for (UINT32 f = 0; f < frames_to_write; ++f) {
+                    for (UINT32 c = 0; c < mix_channels_; ++c) {
+                        dst[f * mix_channels_ + c] = pkt.pcm_samples[f];
+                    }
+                }
+            }
+            render_client_->ReleaseBuffer(frames_to_write, 0);
+        }
+    }
+
+    // 3. Reassemble Incoming Client Webcam Fragments & Write to Shared Memory Virtual Camera Sink
+    void OnWebcamFragment(const WebcamFragmentHeader& hdr, const uint8_t* payload, size_t payload_len) {
+        if (hdr.total_fragments == 0 || hdr.total_fragments > 512) return;
+
+        std::lock_guard<std::mutex> lock(webcam_mutex_);
+        if (hdr.frame_id != webcam_frame_id_) {
+            webcam_frame_id_ = hdr.frame_id;
+            webcam_received_frags_ = 0;
+            webcam_total_frags_ = hdr.total_fragments;
+            webcam_accum_.resize(static_cast<size_t>(hdr.total_fragments) * MAX_UDP_PAYLOAD_SIZE);
+        }
+
+        if (hdr.fragment_idx < webcam_total_frags_) {
+            size_t offset = static_cast<size_t>(hdr.fragment_idx) * MAX_UDP_PAYLOAD_SIZE;
+            if (offset + payload_len <= webcam_accum_.size()) {
+                std::memcpy(webcam_accum_.data() + offset, payload, payload_len);
+                webcam_received_frags_++;
+            }
+        }
+
+        if (webcam_received_frags_ == webcam_total_frags_ && shared_webcam_view_) {
+            size_t frame_bytes = std::min<size_t>(
+                static_cast<size_t>(hdr.width) * hdr.height * 4,
+                sizeof(shared_webcam_view_->pixels));
+
+            shared_webcam_view_->width = hdr.width;
+            shared_webcam_view_->height = hdr.height;
+            shared_webcam_view_->stride = hdr.width * 4;
+            shared_webcam_view_->timestamp_us = hdr.client_time_us;
+            std::memcpy(shared_webcam_view_->pixels, webcam_accum_.data(), frame_bytes);
+            InterlockedIncrement64(reinterpret_cast< volatile LONG64* >(&shared_webcam_view_->frame_id));
+            webcam_frames_++;
+        }
+    }
+
+    // 4. Generic USB/IP Device Passthrough (Attaches remote USB device exported by Client usbipd)
+    void OnUsbIpControl(const std::string& client_ip, const UsbIpControlPacket& pkt) {
+        char safe_bus_id[33] = {};
+        std::memcpy(safe_bus_id, pkt.bus_id, 32);
+
+        // Validate bus_id contains only digits, dashes, and dots to prevent command injection
+        for (int i = 0; safe_bus_id[i] != '\0'; ++i) {
+            char c = safe_bus_id[i];
+            if (!((c >= '0' && c <= '9') || c == '-' || c == '.')) {
+                std::printf("[Peripherals] Rejected invalid USB/IP BusID.\n");
+                return;
+            }
+        }
+
+        char cmd[256];
+        if (pkt.action == 1) {
+            std::snprintf(cmd, sizeof(cmd), "usbip.exe attach -r %s -b %s", client_ip.c_str(), safe_bus_id);
+        } else {
+            std::snprintf(cmd, sizeof(cmd), "usbip.exe detach -p 00");
+        }
+
+        std::printf("[Peripherals] Executing USB/IP passthrough command: %s\n", cmd);
+        STARTUPINFOA si = { sizeof(si) };
+        PROCESS_INFORMATION pi = {};
+        if (CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        } else {
+            std::printf("[Peripherals] Note: usbip.exe not found in PATH (install usbipd-win / usbip client for raw USB passthrough).\n");
+        }
+    }
+
+    void Shutdown() {
+        // Clean up ViGEmBus targets
+        {
+            std::lock_guard<std::mutex> lock(vigem_mutex_);
+            if (vigem_client_) {
+                for (int i = 0; i < 4; ++i) {
+                    if (vigem_targets_[i]) {
+                        if (fn_target_remove_) fn_target_remove_(vigem_client_, vigem_targets_[i]);
+                        if (fn_target_free_) fn_target_free_(vigem_targets_[i]);
+                        vigem_targets_[i] = nullptr;
+                    }
+                }
+                if (fn_disconnect_) fn_disconnect_(vigem_client_);
+                if (fn_free_) fn_free_(vigem_client_);
+                vigem_client_ = nullptr;
+            }
+            if (vigem_dll_) {
+                FreeLibrary(vigem_dll_);
+                vigem_dll_ = nullptr;
+            }
+        }
+
+        // Clean up WASAPI audio
+        {
+            std::lock_guard<std::mutex> lock(audio_mutex_);
+            if (audio_client_) {
+                audio_client_->Stop();
+                audio_client_.Reset();
+            }
+            render_client_.Reset();
+        }
+
+        // Clean up Shared Memory Webcam Sink
+        {
+            std::lock_guard<std::mutex> lock(webcam_mutex_);
+            if (shared_webcam_view_) {
+                UnmapViewOfFile(shared_webcam_view_);
+                shared_webcam_view_ = nullptr;
+            }
+            if (shared_webcam_map_) {
+                CloseHandle(shared_webcam_map_);
+                shared_webcam_map_ = nullptr;
+            }
+        }
+    }
+
+    uint64_t GetGamepadPackets() const { return gamepad_packets_.load(); }
+    uint64_t GetMicPackets() const { return mic_packets_.load(); }
+    uint64_t GetWebcamFrames() const { return webcam_frames_.load(); }
+
+private:
+    static VOID CALLBACK OnVigemX360Notification(
+        PVIGEM_CLIENT /*Client*/,
+        PVIGEM_TARGET /*Target*/,
+        UCHAR LargeMotor,
+        UCHAR SmallMotor,
+        UCHAR LedNumber,
+        LPVOID UserData) {
+        auto* self = static_cast<HostPeripheralManager*>(UserData);
+        if (self && self->rumble_cb_) {
+            GamepadRumblePacket rumble = {};
+            rumble.controller_idx = 0;
+            rumble.large_motor = LargeMotor;
+            rumble.small_motor = SmallMotor;
+            rumble.led_number = LedNumber;
+            self->rumble_cb_(rumble);
+        }
+    }
+
+    void InitVigemGamepadBus() {
+        vigem_dll_ = LoadLibraryA("ViGEmClient.dll");
+        if (!vigem_dll_) {
+            std::printf("[Peripherals] ViGEmClient.dll not found (place ViGEmClient.dll in PATH & install ViGEmBus for virtual Xbox 360 gamepads).\n");
+            return;
+        }
+
+        fn_alloc_ = reinterpret_cast<decltype(fn_alloc_)>(GetProcAddress(vigem_dll_, "vigem_alloc"));
+        fn_free_ = reinterpret_cast<decltype(fn_free_)>(GetProcAddress(vigem_dll_, "vigem_free"));
+        fn_connect_ = reinterpret_cast<decltype(fn_connect_)>(GetProcAddress(vigem_dll_, "vigem_connect"));
+        fn_disconnect_ = reinterpret_cast<decltype(fn_disconnect_)>(GetProcAddress(vigem_dll_, "vigem_disconnect"));
+        fn_target_x360_alloc_ = reinterpret_cast<decltype(fn_target_x360_alloc_)>(GetProcAddress(vigem_dll_, "vigem_target_x360_alloc"));
+        fn_target_free_ = reinterpret_cast<decltype(fn_target_free_)>(GetProcAddress(vigem_dll_, "vigem_target_free"));
+        fn_target_add_ = reinterpret_cast<decltype(fn_target_add_)>(GetProcAddress(vigem_dll_, "vigem_target_add"));
+        fn_target_remove_ = reinterpret_cast<decltype(fn_target_remove_)>(GetProcAddress(vigem_dll_, "vigem_target_remove"));
+        fn_target_x360_update_ = reinterpret_cast<decltype(fn_target_x360_update_)>(GetProcAddress(vigem_dll_, "vigem_target_x360_update"));
+        fn_register_notification_ = reinterpret_cast<decltype(fn_register_notification_)>(GetProcAddress(vigem_dll_, "vigem_target_x360_register_notification"));
+
+        if (fn_alloc_ && fn_connect_) {
+            vigem_client_ = fn_alloc_();
+            if (vigem_client_ && VIGEM_SUCCESS(fn_connect_(vigem_client_))) {
+                std::printf("[Peripherals] Connected to ViGEmBus Kernel Driver (Virtual Xbox 360 / DualShock 4 ready).\n");
+            } else {
+                std::printf("[Peripherals] ViGEmBus driver not running. Install ViGEmBus_1.22.0 to enable virtual gamepads.\n");
+            }
+        }
+    }
+
+    void InitWasapiVirtualMicSink() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        HRESULT hr = CoCreateInstance(
+            __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(enumerator.GetAddressOf()));
+        if (FAILED(hr)) return;
+
+        // Look for "CABLE Input" (VB-Audio Virtual Cable) first so remote mic routes into Host's virtual microphone;
+        // otherwise fall back to default audio render endpoint.
+        ComPtr<IMMDevice> selected_device;
+        ComPtr<IMMDeviceCollection> collection;
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, collection.GetAddressOf()))) {
+            UINT count = 0;
+            collection->GetCount(&count);
+            for (UINT i = 0; i < count; ++i) {
+                ComPtr<IMMDevice> dev;
+                if (SUCCEEDED(collection->Item(i, dev.GetAddressOf()))) {
+                    ComPtr<IPropertyStore> props;
+                    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, props.GetAddressOf()))) {
+                        PROPVARIANT var_name;
+                        PropVariantInit(&var_name);
+                        if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &var_name)) && var_name.vt == VT_LPWSTR) {
+                            if (std::wcsstr(var_name.pwszVal, L"CABLE Input") != nullptr ||
+                                std::wcsstr(var_name.pwszVal, L"VoiceMeeter") != nullptr) {
+                                selected_device = dev;
+                                std::wprintf(L"[Peripherals] Bound Client Microphone Passthrough to Virtual Audio Cable: %ls\n",
+                                             var_name.pwszVal);
+                            }
+                        }
+                        PropVariantClear(&var_name);
+                    }
+                }
+                if (selected_device) break;
+            }
+        }
+
+        if (!selected_device) {
+            if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eCommunications, selected_device.GetAddressOf()))) {
+                return;
+            }
+            std::printf("[Peripherals] Initialized WASAPI Audio Sink on Default Communications Endpoint (install VB-Cable to expose as Virtual Mic).\n");
+        }
+
+        if (FAILED(selected_device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                             reinterpret_cast<void**>(audio_client_.GetAddressOf())))) {
+            return;
+        }
+
+        WAVEFORMATEX* mix_fmt = nullptr;
+        if ( FAILED(audio_client_->GetMixFormat(&mix_fmt)) || !mix_fmt) return;
+
+        mix_channels_ = mix_fmt->nChannels;
+        mix_bits_ = mix_fmt->wBitsPerSample;
+
+        // Initialize low-latency shared mode with auto-resampling if Host rate != 48000 Hz
+        WAVEFORMATEX target_fmt = *mix_fmt;
+        target_fmt.nSamplesPerSec = MIC_SAMPLE_RATE;
+        target_fmt.nAvgBytesPerSec = target_fmt.nSamplesPerSec * target_fmt.nBlockAlign;
+
+        DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        hr = audio_client_->Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            flags,
+            400000, // 40ms buffer
+            0,
+            &target_fmt,
+            nullptr);
+
+        CoTaskMemFree(mix_fmt);
+        if (FAILED(hr)) return;
+
+        audio_client_->GetBufferSize(&buffer_frame_count_);
+        if (SUCCEEDED(audio_client_->GetService(IID_PPV_ARGS(render_client_.GetAddressOf())))) {
+            audio_client_->Start();
+        }
+    }
+
+    void InitSharedWebcamSink() {
+        shared_webcam_map_ = CreateFileMappingA(
+            INVALID_HANDLE_VALUE,
+            nullptr,
+            PAGE_READWRITE,
+            0,
+            sizeof(SharedWebcamFrameBuffer),
+            "Local\\SonicVD_VirtualWebcam");
+
+        if (shared_webcam_map_) {
+            shared_webcam_view_ = static_cast<SharedWebcamFrameBuffer*>(
+                MapViewOfFile(shared_webcam_map_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedWebcamFrameBuffer)));
+            if (shared_webcam_view_) {
+                shared_webcam_view_->magic = 0x5343414D; // "SCAM"
+                shared_webcam_view_->width = 640;
+                shared_webcam_view_->height = 480;
+                shared_webcam_view_->stride = 640 * 4;
+                shared_webcam_view_->frame_id = 0;
+                std::printf("[Peripherals] Initialized Virtual Webcam Shared Sink ('Local\\SonicVD_VirtualWebcam').\n");
+            }
+        }
+    }
+
+    // ViGEmBus Dynamic Function Pointers
+    std::mutex vigem_mutex_;
+    HMODULE vigem_dll_ = nullptr;
+    PVIGEM_CLIENT vigem_client_ = nullptr;
+    PVIGEM_TARGET vigem_targets_[4] = {};
+
+    typedef PVIGEM_CLIENT(WINAPI* PFN_vigem_alloc)();
+    typedef void(WINAPI* PFN_vigem_free)(PVIGEM_CLIENT);
+    typedef VIGEM_ERROR(WINAPI* PFN_vigem_connect)(PVIGEM_CLIENT);
+    typedef void(WINAPI* PFN_vigem_disconnect)(PVIGEM_CLIENT);
+    typedef PVIGEM_TARGET(WINAPI* PFN_vigem_target_x360_alloc)();
+    typedef void(WINAPI* PFN_vigem_target_free)(PVIGEM_TARGET);
+    typedef VIGEM_ERROR(WINAPI* PFN_vigem_target_add)(PVIGEM_CLIENT, PVIGEM_TARGET);
+    typedef VIGEM_ERROR(WINAPI* PFN_vigem_target_remove)(PVIGEM_CLIENT, PVIGEM_TARGET);
+    typedef VIGEM_ERROR(WINAPI* PFN_vigem_target_x360_update)(PVIGEM_CLIENT, PVIGEM_TARGET, XUSB_REPORT);
+    typedef VIGEM_ERROR(WINAPI* PFN_vigem_target_x360_register_notification)(PVIGEM_CLIENT, PVIGEM_TARGET, PFN_VIGEM_X360_NOTIFICATION, LPVOID);
+
+    PFN_vigem_alloc fn_alloc_ = nullptr;
+    PFN_vigem_free fn_free_ = nullptr;
+    PFN_vigem_connect fn_connect_ = nullptr;
+    PFN_vigem_disconnect fn_disconnect_ = nullptr;
+    PFN_vigem_target_x360_alloc fn_target_x360_alloc_ = nullptr;
+    PFN_vigem_target_free fn_target_free_ = nullptr;
+    PFN_vigem_target_add fn_target_add_ = nullptr;
+    PFN_vigem_target_remove fn_target_remove_ = nullptr;
+    PFN_vigem_target_x360_update fn_target_x360_update_ = nullptr;
+    PFN_vigem_target_x360_register_notification fn_register_notification_ = nullptr;
+    RumbleCallback rumble_cb_;
+
+    // WASAPI Audio Render Sink State
+    std::mutex audio_mutex_;
+    ComPtr<IAudioClient> audio_client_;
+    ComPtr<IAudioRenderClient> render_client_;
+    UINT32 buffer_frame_count_ = 0;
+    UINT32 mix_channels_ = 2;
+    UINT32 mix_bits_ = 32;
+
+    // Shared Memory Webcam Sink State
+    std::mutex webcam_mutex_;
+    HANDLE shared_webcam_map_ = nullptr;
+    SharedWebcamFrameBuffer* shared_webcam_view_ = nullptr;
+    uint16_t webcam_frame_id_ = 0;
+    uint16_t webcam_received_frags_ = 0;
+    uint16_t webcam_total_frags_ = 0;
+    std::vector<uint8_t> webcam_accum_;
+
+    // Telemetry counters
+    std::atomic<uint64_t> gamepad_packets_{0};
+    std::atomic<uint64_t> mic_packets_{0};
+    std::atomic<uint64_t> webcam_frames_{0};
+};
+
+} // namespace sonic::host

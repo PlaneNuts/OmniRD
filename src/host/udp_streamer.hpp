@@ -1,0 +1,398 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "peripheral_receiver.hpp"
+#include "protocol.h"
+#include "time_utils.h"
+
+#pragma comment(lib, "ws2_32.lib")
+
+namespace sonic::host {
+
+// ============================================================================
+// Phase 3, 5 & 6 (Host): Multiplexed UDP Video Sender & Input/Peripheral Receiver
+// ============================================================================
+class HostNetworkEngine {
+public:
+    HostNetworkEngine() = default;
+    ~HostNetworkEngine() { Shutdown(); }
+
+    void SetForceIdrCallback(std::function<void()> cb) {
+        force_idr_cb_ = std::move(cb);
+    }
+
+    void SetPeripheralManager(HostPeripheralManager* mgr) {
+        peripheral_mgr_ = mgr;
+        if (peripheral_mgr_) {
+            peripheral_mgr_->SetRumbleCallback([this](const GamepadRumblePacket& rumble) {
+                SendGamepadRumble(rumble);
+            });
+        }
+    }
+
+    bool Initialize(const std::string& target_client_ip = "127.0.0.1",
+                    uint16_t video_port = DEFAULT_VIDEO_UDP_PORT,
+                    uint16_t input_port = DEFAULT_INPUT_UDP_PORT) {
+        WSADATA wsa_data;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) {
+            std::printf("[Net] WSAStartup failed.\n");
+            return false;
+        }
+
+        // 1. Create UDP Video Transmit Socket
+        video_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (video_sock_ == INVALID_SOCKET) {
+            std::printf("[Net] Failed to create video UDP socket.\n");
+            return false;
+        }
+
+        int send_buf_size = 8 * 1024 * 1024;
+        setsockopt(video_sock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&send_buf_size), sizeof(send_buf_size));
+
+        ZeroMemory(&client_video_addr_, sizeof(client_video_addr_));
+        client_video_addr_.sin_family = AF_INET;
+        client_video_addr_.sin_port = htons(video_port);
+        inet_pton(AF_INET, target_client_ip.c_str(), &client_video_addr_.sin_addr);
+        default_video_port_ = htons(video_port);
+
+        // 2. Create UDP Input / Peripheral Receive Socket
+        input_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (input_sock_ == INVALID_SOCKET) {
+            std::printf("[Net] Failed to create input UDP socket.\n");
+            return false;
+        }
+
+        int recv_buf_size = 4 * 1024 * 1024;
+        setsockopt(input_sock_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&recv_buf_size), sizeof(recv_buf_size));
+
+        DWORD recv_timeout_ms = 50;
+        setsockopt(input_sock_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&recv_timeout_ms), sizeof(recv_timeout_ms));
+
+        sockaddr_in bind_addr = {};
+        bind_addr.sin_family = AF_INET;
+        bind_addr.sin_addr.s_addr = INADDR_ANY;
+        bind_addr.sin_port = htons(input_port);
+
+        if (bind(input_sock_, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) == SOCKET_ERROR) {
+            std::printf("[Net] Warning: could not bind input port %u (error %d).\n", input_port, WSAGetLastError());
+        }
+
+        running_.store(true);
+        input_thread_ = std::thread([this]() { InputReceiveLoop(); });
+
+        std::printf("[Net] Multiplexed UDP Streamer targeting %s:%u | Input & Peripherals listening on UDP :%u\n",
+                    target_client_ip.c_str(), video_port, input_port);
+        return true;
+    }
+
+    void UpdateTopology(const TopologyPacket& topo) {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        topology_ = topo;
+        has_topology_ = true;
+    }
+
+    void BroadcastTopology() {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        if (!has_topology_ || video_sock_ == INVALID_SOCKET) return;
+
+        uint8_t packet[sizeof(VideoPacketHeader) + sizeof(TopologyPacket)];
+        VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
+        hdr->stream_id = STREAM_ID_TOPOLOGY;
+        hdr->flags = FLAG_END_OF_FRAME;
+        hdr->frame_id = 0;
+        hdr->fragment_idx = 0;
+        hdr->total_fragments = 1;
+        hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+
+        std::memcpy(packet + sizeof(VideoPacketHeader), &topology_, sizeof(TopologyPacket));
+        sendto(video_sock_, reinterpret_cast<const char*>(packet), sizeof(packet), 0,
+               reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
+    }
+
+    void SendGamepadRumble(const GamepadRumblePacket& rumble) {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        if (video_sock_ == INVALID_SOCKET) return;
+
+        uint8_t packet[sizeof(VideoPacketHeader) + sizeof(GamepadRumblePacket)];
+        VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
+        hdr->stream_id = STREAM_ID_RUMBLE;
+        hdr->flags = FLAG_END_OF_FRAME;
+        hdr->frame_id = 0;
+        hdr->fragment_idx = 0;
+        hdr->total_fragments = 1;
+        hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+
+        std::memcpy(packet + sizeof(VideoPacketHeader), &rumble, sizeof(GamepadRumblePacket));
+        sendto(video_sock_, reinterpret_cast<const char*>(packet), sizeof(packet), 0,
+               reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
+    }
+
+    // Fragments an encoded NALU bitstream frame into MTU-sized UDP packets + 1 XOR FEC parity packet
+    void SendVideoFrame(uint32_t stream_id, const uint8_t* data, size_t size,
+                        uint64_t frame_id, uint64_t capture_qpc_us, bool is_keyframe) {
+        if (video_sock_ == INVALID_SOCKET || size == 0) return;
+
+        std::lock_guard<std::mutex> lock(send_mutex_);
+
+        if (is_keyframe && has_topology_) {
+            uint8_t topo_pkt[sizeof(VideoPacketHeader) + sizeof(TopologyPacket)];
+            VideoPacketHeader* thdr = reinterpret_cast<VideoPacketHeader*>(topo_pkt);
+            thdr->stream_id = STREAM_ID_TOPOLOGY;
+            thdr->flags = FLAG_END_OF_FRAME;
+            thdr->frame_id = static_cast<uint16_t>(frame_id & 0xFFFF);
+            thdr->fragment_idx = 0;
+            thdr->total_fragments = 1;
+            thdr->capture_qpc_us = capture_qpc_us;
+            std::memcpy(topo_pkt + sizeof(VideoPacketHeader), &topology_, sizeof(TopologyPacket));
+            sendto(video_sock_, reinterpret_cast<const char*>(topo_pkt), sizeof(topo_pkt), 0,
+                   reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
+        }
+
+        uint16_t total_fragments = static_cast<uint16_t>((size + MAX_UDP_PAYLOAD_SIZE - 1) / MAX_UDP_PAYLOAD_SIZE);
+        uint8_t datagram[sizeof(VideoPacketHeader) + MAX_UDP_PAYLOAD_SIZE];
+        uint8_t fec_parity[MAX_UDP_PAYLOAD_SIZE] = {};
+
+        for (uint16_t frag = 0; frag < total_fragments; ++frag) {
+            size_t offset = static_cast<size_t>(frag) * MAX_UDP_PAYLOAD_SIZE;
+            size_t chunk_len = std::min<size_t>(MAX_UDP_PAYLOAD_SIZE, size - offset);
+
+            VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(datagram);
+            hdr->stream_id = static_cast<uint8_t>(stream_id);
+            hdr->flags = (is_keyframe ? FLAG_KEYFRAME : FLAG_NONE) |
+                         ((frag + 1 == total_fragments) ? FLAG_END_OF_FRAME : FLAG_NONE);
+            hdr->frame_id = static_cast<uint16_t>(frame_id & 0xFFFF);
+            hdr->fragment_idx = frag;
+            hdr->total_fragments = total_fragments;
+            hdr->capture_qpc_us = capture_qpc_us;
+
+            std::memcpy(datagram + sizeof(VideoPacketHeader), data + offset, chunk_len);
+
+            for (size_t b = 0; b < chunk_len; ++b) {
+                fec_parity[b] ^= data[offset + b];
+            }
+
+            int sent = sendto(
+                video_sock_,
+                reinterpret_cast<const char*>(datagram),
+                static_cast<int>(sizeof(VideoPacketHeader) + chunk_len),
+                0,
+                reinterpret_cast<const sockaddr*>(&client_video_addr_),
+                sizeof(client_video_addr_));
+
+            if (sent > 0) {
+                packets_sent_.fetch_add(1, std::memory_order_relaxed);
+                bytes_sent_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
+            }
+        }
+
+        if (total_fragments > 1 && total_fragments <= 64) {
+            VideoPacketHeader* fec_hdr = reinterpret_cast<VideoPacketHeader*>(datagram);
+            fec_hdr->stream_id = static_cast<uint8_t>(stream_id);
+            fec_hdr->flags = FLAG_FEC_PARITY | (is_keyframe ? FLAG_KEYFRAME : FLAG_NONE);
+            fec_hdr->frame_id = static_cast<uint16_t>(frame_id & 0xFFFF);
+            fec_hdr->fragment_idx = total_fragments;
+            fec_hdr->total_fragments = total_fragments;
+            fec_hdr->capture_qpc_us = capture_qpc_us;
+
+            std::memcpy(datagram + sizeof(VideoPacketHeader), fec_parity, MAX_UDP_PAYLOAD_SIZE);
+            int sent = sendto(
+                video_sock_,
+                reinterpret_cast<const char*>(datagram),
+                static_cast<int>(sizeof(VideoPacketHeader) + MAX_UDP_PAYLOAD_SIZE),
+                0,
+                reinterpret_cast<const sockaddr*>(&client_video_addr_),
+                sizeof(client_video_addr_));
+            if (sent > 0) {
+                fec_packets_sent_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    void Shutdown() {
+        if (!running_.exchange(false)) return;
+
+        if (input_thread_.joinable()) {
+            input_thread_.join();
+        }
+        if (video_sock_ != INVALID_SOCKET) {
+            closesocket(video_sock_);
+            video_sock_ = INVALID_SOCKET;
+        }
+        if (input_sock_ != INVALID_SOCKET) {
+            closesocket(input_sock_);
+            input_sock_ = INVALID_SOCKET;
+        }
+        WSACleanup();
+    }
+
+    uint64_t GetPacketsSent() const { return packets_sent_.load(); }
+    uint64_t GetFecPacketsSent() const { return fec_packets_sent_.load(); }
+    uint64_t GetBytesSent() const { return bytes_sent_.load(); }
+
+private:
+    void InputReceiveLoop() {
+        uint8_t buf[2048];
+        sockaddr_in sender_addr = {};
+        int sender_len = sizeof(sender_addr);
+
+        while (running_.load(std::memory_order_relaxed)) {
+            sender_len = sizeof(sender_addr);
+            int recvd = recvfrom(
+                input_sock_,
+                reinterpret_cast<char*>(buf),
+                sizeof(buf),
+                0,
+                reinterpret_cast<sockaddr*>(&sender_addr),
+                &sender_len);
+
+            if (recvd < 1) continue;
+
+            uint8_t msg_type = buf[0];
+
+            // Dispatch Phase 6 Peripheral Packets
+            if (msg_type == INPUT_MSG_GAMEPAD_XUSB) {
+                if (recvd >= static_cast<int>(sizeof(GamepadStatePacket)) && peripheral_mgr_) {
+                    peripheral_mgr_->OnGamepadPacket(*reinterpret_cast<const GamepadStatePacket*>(buf));
+                }
+                continue;
+            }
+            if (msg_type == INPUT_MSG_MIC_PCM) {
+                if (recvd >= static_cast<int>(sizeof(MicrophoneAudioPacket)) && peripheral_mgr_) {
+                    peripheral_mgr_->OnMicrophonePacket(*reinterpret_cast<const MicrophoneAudioPacket*>(buf));
+                }
+                continue;
+            }
+            if (msg_type == INPUT_MSG_WEBCAM_FRAGMENT) {
+                if (recvd >= static_cast<int>(sizeof(WebcamFragmentHeader)) && peripheral_mgr_) {
+                    const auto* hdr = reinterpret_cast<const WebcamFragmentHeader*>(buf);
+                    const uint8_t* payload = buf + sizeof(WebcamFragmentHeader);
+                    size_t payload_len = static_cast<size_t>(recvd) - sizeof(WebcamFragmentHeader);
+                    peripheral_mgr_->OnWebcamFragment(*hdr, payload, payload_len);
+                }
+                continue;
+            }
+            if (msg_type == INPUT_MSG_USBIP_ATTACH) {
+                if (recvd >= static_cast<int>(sizeof(UsbIpControlPacket)) && peripheral_mgr_) {
+                    char ip_str[INET_ADDRSTRLEN] = "127.0.0.1";
+                    inet_ntop(AF_INET, &sender_addr.sin_addr, ip_str, sizeof(ip_str));
+                    peripheral_mgr_->OnUsbIpControl(ip_str, *reinterpret_cast<const UsbIpControlPacket*>(buf));
+                }
+                continue;
+            }
+
+            // Standard Mouse / Keyboard / Control Packets
+            if (recvd < static_cast<int>(sizeof(ClientInputPacket))) continue;
+            const auto& pkt = *reinterpret_cast<const ClientInputPacket*>(buf);
+
+            if (pkt.msg_type == INPUT_MSG_CLIENT_HELLO || pkt.msg_type == INPUT_MSG_REQUEST_IDR) {
+                {
+                    std::lock_guard<std::mutex> lock(send_mutex_);
+                    client_video_addr_.sin_addr = sender_addr.sin_addr;
+                    if (pkt.virtual_x > 0 && pkt.virtual_x < 65536) {
+                        client_video_addr_.sin_port = htons(static_cast<uint16_t>(pkt.virtual_x));
+                    } else {
+                        client_video_addr_.sin_port = default_video_port_;
+                    }
+                }
+                BroadcastTopology();
+                if (force_idr_cb_) force_idr_cb_();
+                continue;
+            }
+
+            InjectHostInput(pkt);
+        }
+    }
+
+    static void InjectHostInput(const ClientInputPacket& pkt) {
+        INPUT input = {};
+
+        switch (pkt.msg_type) {
+            case INPUT_MSG_MOUSE_MOVE: {
+                input.type = INPUT_MOUSE;
+                if (pkt.is_relative) {
+                    input.mi.dx = pkt.rel_dx;
+                    input.mi.dy = pkt.rel_dy;
+                    input.mi.dwFlags = MOUSEEVENTF_MOVE;
+                } else {
+                    int vx_left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    int vy_top  = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    int v_width = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+                    int v_height = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+
+                    input.mi.dx = ((pkt.virtual_x - vx_left) * 65535) / v_width;
+                    input.mi.dy = ((pkt.virtual_y - vy_top) * 65535) / v_height;
+                    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                }
+                SendInput(1, &input, sizeof(INPUT));
+                break;
+            }
+            case INPUT_MSG_MOUSE_BUTTON: {
+                input.type = INPUT_MOUSE;
+                bool down = (pkt.button_or_state & 0x80) != 0;
+                uint8_t btn = pkt.button_or_state & 0x7F;
+                if (btn == 1) input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+                else if (btn == 2) input.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+                else if (btn == 3) input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+                if (input.mi.dwFlags != 0) SendInput(1, &input, sizeof(INPUT));
+                break;
+            }
+            case INPUT_MSG_MOUSE_WHEEL: {
+                input.type = INPUT_MOUSE;
+                input.mi.dwFlags = MOUSEEVENTF_WHEEL;
+                input.mi.mouseData = static_cast<DWORD>(pkt.wheel_delta);
+                SendInput(1, &input, sizeof(INPUT));
+                break;
+            }
+            case INPUT_MSG_KEY: {
+                input.type = INPUT_KEYBOARD;
+                input.ki.wVk = static_cast<WORD>(pkt.vk_code);
+                input.ki.wScan = static_cast<WORD>(pkt.scan_code);
+                input.ki.dwFlags = (pkt.button_or_state == 0) ? KEYEVENTF_KEYUP : 0;
+                SendInput(1, &input, sizeof(INPUT));
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    SOCKET video_sock_ = INVALID_SOCKET;
+    SOCKET input_sock_ = INVALID_SOCKET;
+    sockaddr_in client_video_addr_{};
+    uint16_t default_video_port_ = 0;
+
+    std::mutex send_mutex_;
+    TopologyPacket topology_{};
+    bool has_topology_ = false;
+
+    std::atomic<bool> running_{false};
+    std::thread input_thread_;
+    std::function<void()> force_idr_cb_;
+    HostPeripheralManager* peripheral_mgr_ = nullptr;
+
+    std::atomic<uint64_t> packets_sent_{0};
+    std::atomic<uint64_t> fec_packets_sent_{0};
+    std::atomic<uint64_t> bytes_sent_{0};
+};
+
+} // namespace sonic::host

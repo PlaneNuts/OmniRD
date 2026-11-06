@@ -1,0 +1,10 @@
+^C:\USERS\TERRELL\PROJECTS\SONIC_VD\BUILD\CMAKEFILES\C01850E42954BA331DCECB272CE1FBAA\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -SC:/Users/Terrell/Projects/Sonic_VD -BC:/Users/Terrell/Projects/Sonic_VD/build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file C:/Users/Terrell/Projects/Sonic_VD/build/Sonic_VD.slnx
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd
