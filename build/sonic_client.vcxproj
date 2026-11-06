@@ -127,9 +127,11 @@
       <ProxyFileName>%(Filename)_p.c</ProxyFileName>
     </Midl>
     <PostBuildEvent>
-      <Message>Copying SDL3.dll to output directory</Message>
+      <Message>Copying SDL3.dll and README.md to output directory</Message>
       <Command>setlocal
 "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -E copy_if_different C:/Users/Terrell/Projects/Sonic_VD/third_party/sdl3/lib/x64/SDL3.dll C:/Users/Terrell/Projects/Sonic_VD/build/Debug/SDL3.dll
+if %errorlevel% neq 0 goto :cmEnd
+"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -E copy_if_different C:/Users/Terrell/Projects/Sonic_VD/README.md C:/Users/Terrell/Projects/Sonic_VD/build/Debug/README.md
 if %errorlevel% neq 0 goto :cmEnd
 :cmEnd
 endlocal &amp; call :cmErrorLevel %errorlevel% &amp; goto :cmDone
@@ -200,9 +202,11 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
       <ProxyFileName>%(Filename)_p.c</ProxyFileName>
     </Midl>
     <PostBuildEvent>
-      <Message>Copying SDL3.dll to output directory</Message>
+      <Message>Copying SDL3.dll and README.md to output directory</Message>
       <Command>setlocal
 "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -E copy_if_different C:/Users/Terrell/Projects/Sonic_VD/third_party/sdl3/lib/x64/SDL3.dll C:/Users/Terrell/Projects/Sonic_VD/build/Release/SDL3.dll
+if %errorlevel% neq 0 goto :cmEnd
+"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -E copy_if_different C:/Users/Terrell/Projects/Sonic_VD/README.md C:/Users/Terrell/Projects/Sonic_VD/build/Release/README.md
 if %errorlevel% neq 0 goto :cmEnd
 :cmEnd
 endlocal &amp; call :cmErrorLevel %errorlevel% &amp; goto :cmDone
@@ -273,9 +277,11 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
       <ProxyFileName>%(Filename)_p.c</ProxyFileName>
     </Midl>
     <PostBuildEvent>
-      <Message>Copying SDL3.dll to output directory</Message>
+      <Message>Copying SDL3.dll and README.md to output directory</Message>
       <Command>setlocal
 "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -E copy_if_different C:/Users/Terrell/Projects/Sonic_VD/third_party/sdl3/lib/x64/SDL3.dll C:/Users/Terrell/Projects/Sonic_VD/build/MinSizeRel/SDL3.dll
+if %errorlevel% neq 0 goto :cmEnd
+"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -E copy_if_different C:/Users/Terrell/Projects/Sonic_VD/README.md C:/Users/Terrell/Projects/Sonic_VD/build/MinSizeRel/README.md
 if %errorlevel% neq 0 goto :cmEnd
 :cmEnd
 endlocal &amp; call :cmErrorLevel %errorlevel% &amp; goto :cmDone
@@ -345,9 +351,11 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
       <ProxyFileName>%(Filename)_p.c</ProxyFileName>
     </Midl>
     <PostBuildEvent>
-      <Message>Copying SDL3.dll to output directory</Message>
+      <Message>Copying SDL3.dll and README.md to output directory</Message>
       <Command>setlocal
 "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -E copy_if_different C:/Users/Terrell/Projects/Sonic_VD/third_party/sdl3/lib/x64/SDL3.dll C:/Users/Terrell/Projects/Sonic_VD/build/RelWithDebInfo/SDL3.dll
+if %errorlevel% neq 0 goto :cmEnd
+"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -E copy_if_different C:/Users/Terrell/Projects/Sonic_VD/README.md C:/Users/Terrell/Projects/Sonic_VD/build/RelWithDebInfo/README.md
 if %errorlevel% neq 0 goto :cmEnd
 :cmEnd
 endlocal &amp; call :cmErrorLevel %errorlevel% &amp; goto :cmDone

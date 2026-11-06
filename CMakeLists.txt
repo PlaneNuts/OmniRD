@@ -9,6 +9,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # ============================================================================
 add_executable(sonic_host
     src/host/main_host.cpp
+    third_party/vigem/ViGEmClient.cpp
 )
 
 target_include_directories(sonic_host PRIVATE
@@ -59,15 +60,47 @@ target_link_libraries(sonic_client PRIVATE
     user32
 )
 
+# ============================================================================
+# 3. All-In-One GUI Installer Executable (Sonic_VD_Setup.exe)
+# Embeds sonic_host.exe, sonic_client.exe, SDL3.dll, and README.md directly
+# inside a single standalone executable!
+# ============================================================================
+add_executable(Sonic_VD_Setup WIN32
+    src/installer/main_installer.cpp
+    src/installer/installer_resources.rc
+)
+
+add_dependencies(Sonic_VD_Setup sonic_host sonic_client)
+
+set_source_files_properties(src/installer/installer_resources.rc PROPERTIES
+    COMPILE_FLAGS "/I\"${CMAKE_CURRENT_BINARY_DIR}/Release\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/src/installer\""
+)
+
+target_include_directories(Sonic_VD_Setup PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/installer
+)
+
+target_link_libraries(Sonic_VD_Setup PRIVATE
+    comctl32
+    urlmon
+    shell32
+    ole32
+    advapi32
+)
+
 if(MSVC)
     target_compile_options(sonic_host PRIVATE /W4 /MP /EHsc /wd4459)
     target_compile_options(sonic_client PRIVATE /W4 /MP /EHsc /wd4459)
+    target_compile_options(Sonic_VD_Setup PRIVATE /W4 /MP /EHsc /wd4312)
 endif()
 
-# Copy SDL3.dll next to sonic_client.exe after build
+# Copy SDL3.dll and README.md next to executables after build
 add_custom_command(TARGET sonic_client POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/lib/x64/SDL3.dll"
         "$<TARGET_FILE_DIR:sonic_client>/SDL3.dll"
-    COMMENT "Copying SDL3.dll to output directory"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+        "$<TARGET_FILE_DIR:sonic_client>/README.md"
+    COMMENT "Copying SDL3.dll and README.md to output directory"
 )

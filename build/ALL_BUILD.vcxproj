@@ -174,6 +174,10 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
       <CopyToOutputDirectory>Never</CopyToOutputDirectory>
     </ProjectReference>
+    <ProjectReference Include="C:\Users\Terrell\Projects\Sonic_VD\build\Sonic_VD_Setup.vcxproj">
+      <Project>{55F5E996-1CBB-3889-B03E-24D0A45E4669}</Project>
+      <Name>Sonic_VD_Setup</Name>
+    </ProjectReference>
     <ProjectReference Include="C:\Users\Terrell\Projects\Sonic_VD\build\sonic_client.vcxproj">
       <Project>{1947C06B-1874-3220-832E-B2656FA06E98}</Project>
       <Name>sonic_client</Name>

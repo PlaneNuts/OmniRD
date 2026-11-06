@@ -1,0 +1,477 @@
+#include <windows.h>
+#include <commctrl.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <urlmon.h>
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "installer_resources.h"
+
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "urlmon.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+
+// Control IDs
+constexpr int IDC_RADIO_BOTH      = 101;
+constexpr int IDC_RADIO_HOST      = 102;
+constexpr int IDC_RADIO_CLIENT    = 103;
+constexpr int IDC_CHK_VDD         = 104;
+constexpr int IDC_CHK_VIGEM       = 105;
+constexpr int IDC_CHK_VBCABLE     = 106;
+constexpr int IDC_CHK_FIREWALL    = 107;
+constexpr int IDC_CHK_SHORTCUTS   = 108;
+constexpr int IDC_EDIT_HOST_IP    = 109;
+constexpr int IDC_PROGRESS        = 110;
+constexpr int IDC_STATUS_TEXT     = 111;
+constexpr int IDC_BTN_INSTALL     = 112;
+constexpr int IDC_BTN_EXIT        = 113;
+
+constexpr UINT WM_UPDATE_STATUS   = WM_APP + 1;
+constexpr UINT WM_INSTALL_DONE    = WM_APP + 2;
+
+static HWND g_hwnd = nullptr;
+static HWND g_radio_both = nullptr;
+static HWND g_radio_host = nullptr;
+static HWND g_radio_client = nullptr;
+static HWND g_chk_vdd = nullptr;
+static HWND g_chk_vigem = nullptr;
+static HWND g_chk_vbcable = nullptr;
+static HWND g_chk_firewall = nullptr;
+static HWND g_chk_shortcuts = nullptr;
+static HWND g_edit_ip = nullptr;
+static HWND g_progress = nullptr;
+static HWND g_status = nullptr;
+static HWND g_btn_install = nullptr;
+static HFONT g_font_title = nullptr;
+static HFONT g_font_ui = nullptr;
+
+struct InstallOptions {
+    bool install_host = true;
+    bool install_client = true;
+    bool install_vdd = true;
+    bool install_vigem = true;
+    bool install_vbcable = true;
+    bool configure_firewall = true;
+    bool create_shortcuts = true;
+    std::string target_host_ip = "127.0.0.1";
+};
+
+static void PostStatus(int progress_pct, const char* text) {
+    char* copy = _strdup(text);
+    PostMessageA(g_hwnd, WM_UPDATE_STATUS, static_cast<WPARAM>(progress_pct), reinterpret_cast<LPARAM>(copy));
+}
+
+static bool RunCommandHidden(const std::string& cmd_line) {
+    STARTUPINFOA si = { sizeof(si) };
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+
+    std::vector<char> mutable_cmd(cmd_line.begin(), cmd_line.end());
+    mutable_cmd.push_back('\0');
+
+    if (!CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 120000); // Wait up to 2 minutes
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (exit_code == 0);
+}
+
+static std::string GetPayloadDir() {
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, path, MAX_PATH);
+    char* last_slash = std::strrchr(path, '\\');
+    if (last_slash) *last_slash = '\0';
+    return std::string(path);
+}
+
+static bool ExtractEmbeddedOrCopyFile(int resource_id, const std::string& fallback_src, const std::string& dest_path) {
+    HRSRC hRes = FindResourceA(nullptr, MAKEINTRESOURCEA(resource_id), RT_RCDATA);
+    if (hRes) {
+        HGLOBAL hData = LoadResource(nullptr, hRes);
+        DWORD size = SizeofResource(nullptr, hRes);
+        const void* ptr = LockResource(hData);
+        if (ptr && size > 0) {
+            HANDLE hFile = CreateFileA(dest_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                WriteFile(hFile, ptr, size, &written, nullptr);
+                CloseHandle(hFile);
+                return (written == size);
+            }
+        }
+    }
+    return CopyFileA(fallback_src.c_str(), dest_path.c_str(), FALSE) != 0;
+}
+
+static void CreateDesktopShortcut(const std::string& target_exe, const std::string& args,
+                                  const std::string& link_name, const std::string& work_dir) {
+    char desktop_dir[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathA(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, desktop_dir))) {
+        return;
+    }
+
+    std::string lnk_path = std::string(desktop_dir) + "\\" + link_name + ".lnk";
+    std::string ps_cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+        "$ws = New-Object -ComObject WScript.Shell; "
+        "$s = $ws.CreateShortcut('" + lnk_path + "'); "
+        "$s.TargetPath = '" + target_exe + "'; "
+        "$s.Arguments = '" + args + "'; "
+        "$s.WorkingDirectory = '" + work_dir + "'; "
+        "$s.Save()\"";
+    RunCommandHidden(ps_cmd);
+}
+
+static void PerformInstallationThread(InstallOptions opts) {
+    std::string src_dir = GetPayloadDir();
+    std::string install_dir = "C:\\Program Files\\Sonic_VD";
+
+    PostStatus(10, "Creating installation directory C:\\Program Files\\Sonic_VD...");
+    CreateDirectoryA(install_dir.c_str(), nullptr);
+
+    // 1. Extract / Copy Core Binaries
+    if (opts.install_host) {
+        PostStatus(20, "Installing Sonic_VD Host Engine (sonic_host.exe)...");
+        ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_HOST, src_dir + "\\sonic_host.exe", install_dir + "\\sonic_host.exe");
+    }
+
+    if (opts.install_client) {
+        PostStatus(30, "Installing Sonic_VD SDL3 Client (sonic_client.exe & SDL3.dll)...");
+        ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_CLIENT, src_dir + "\\sonic_client.exe", install_dir + "\\sonic_client.exe");
+        ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_SDL3, src_dir + "\\SDL3.dll", install_dir + "\\SDL3.dll");
+    }
+
+    ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_README, src_dir + "\\README.md", install_dir + "\\README.md");
+
+    // 2. Configure Windows Firewall Rules automatically
+    if (opts.configure_firewall) {
+        PostStatus(45, "Configuring Windows Firewall rules for UDP ports 48010 & 48011...");
+        RunCommandHidden("netsh advfirewall firewall delete rule name=\"Sonic_VD Host UDP 48011\"");
+        RunCommandHidden("netsh advfirewall firewall delete rule name=\"Sonic_VD Client UDP 48010\"");
+
+        if (opts.install_host) {
+            RunCommandHidden("netsh advfirewall firewall add rule name=\"Sonic_VD Host UDP 48011\" dir=in action=allow protocol=UDP localport=48011");
+        }
+        if (opts.install_client) {
+            RunCommandHidden("netsh advfirewall firewall add rule name=\"Sonic_VD Client UDP 48010\" dir=in action=allow protocol=UDP localport=48010");
+        }
+    }
+
+    // 3. Provision Parsec Virtual Display Driver (Host)
+    if (opts.install_host && opts.install_vdd) {
+        PostStatus(60, "Downloading & installing Parsec Virtual Display Driver v0.45...");
+        std::string vdd_installer = install_dir + "\\parsec-vdd-0.45.0.0.exe";
+        if (GetFileAttributesA((src_dir + "\\parsec-vdd-0.45.0.0.exe").c_str()) != INVALID_FILE_ATTRIBUTES) {
+            CopyFileA((src_dir + "\\parsec-vdd-0.45.0.0.exe").c_str(), vdd_installer.c_str(), FALSE);
+        } else {
+            URLDownloadToFileA(nullptr, "https://builds.parsec.app/vdd/parsec-vdd-0.45.0.0.exe", vdd_installer.c_str(), 0, nullptr);
+        }
+        if (GetFileAttributesA(vdd_installer.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            RunCommandHidden("\"" + vdd_installer + "\" /S");
+        }
+    }
+
+    // 4. Provision ViGEmBus Virtual Gamepad Driver (Host)
+    if (opts.install_host && opts.install_vigem) {
+        PostStatus(75, "Downloading & installing ViGEmBus Virtual Controller Driver v1.22.0...");
+        std::string vigem_installer = install_dir + "\\ViGEmBus_1.22.0_x64_x86_arm64.exe";
+        if (GetFileAttributesA((src_dir + "\\ViGEmBus_1.22.0_x64_x86_arm64.exe").c_str()) != INVALID_FILE_ATTRIBUTES) {
+            CopyFileA((src_dir + "\\ViGEmBus_1.22.0_x64_x86_arm64.exe").c_str(), vigem_installer.c_str(), FALSE);
+        } else {
+            URLDownloadToFileA(
+                nullptr,
+                "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe",
+                vigem_installer.c_str(),
+                0,
+                nullptr);
+        }
+        if (GetFileAttributesA(vigem_installer.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            RunCommandHidden("\"" + vigem_installer + "\" /exenoui /qn");
+        }
+    }
+
+    // 5. Provision VB-Audio Virtual Cable if not already present (Host)
+    if (opts.install_host && opts.install_vbcable) {
+        PostStatus(85, "Checking Virtual Microphone Audio Driver (VB-Cable)...");
+        std::string vbcable_zip = install_dir + "\\VBCABLE_Driver_Pack43.zip";
+        std::string vbcable_dir = install_dir + "\\vbcable";
+        HRESULT hr = URLDownloadToFileA(
+            nullptr,
+            "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip",
+            vbcable_zip.c_str(),
+            0,
+            nullptr);
+        if (SUCCEEDED(hr)) {
+            CreateDirectoryA(vbcable_dir.c_str(), nullptr);
+            RunCommandHidden("powershell.exe -NoProfile -Command \"Expand-Archive -Path '" + vbcable_zip + "' -DestinationPath '" + vbcable_dir + "' -Force\"");
+            RunCommandHidden("\"" + vbcable_dir + "\\VBCABLE_Setup_x64.exe\" -i -h");
+        }
+    }
+
+    // 6. Create Desktop Shortcuts & Helper Launch Scripts
+    if (opts.create_shortcuts) {
+        PostStatus(95, "Creating Desktop & Start Menu shortcuts...");
+        if (opts.install_host) {
+            CreateDesktopShortcut(install_dir + "\\sonic_host.exe", "", "Sonic_VD Host Server", install_dir);
+        }
+        if (opts.install_client) {
+            std::string client_args = "--host-ip " + opts.target_host_ip + " --monitors 2 --windowed --size 1280 720";
+            CreateDesktopShortcut(install_dir + "\\sonic_client.exe", client_args, "Sonic_VD Client", install_dir);
+        }
+    }
+
+    PostStatus(100, "Installation Complete! Sonic_VD is ready in C:\\Program Files\\Sonic_VD.");
+    PostMessageA(g_hwnd, WM_INSTALL_DONE, 0, 0);
+}
+
+static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+        case WM_CREATE: {
+            g_font_title = CreateFontA(22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+            g_font_ui = CreateFontA(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+
+            HWND lbl_title = CreateWindowExA(0, "STATIC", "Sonic_VD All-In-One Setup Wizard",
+                                             WS_CHILD | WS_VISIBLE, 24, 18, 480, 30, hwnd, nullptr, nullptr, nullptr);
+            SendMessageA(lbl_title, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_title), TRUE);
+
+            HWND lbl_sub = CreateWindowExA(0, "STATIC", "Ultra-Low-Latency Multi-Monitor Remote Desktop & Peripheral Suite",
+                                           WS_CHILD | WS_VISIBLE, 24, 46, 480, 20, hwnd, nullptr, nullptr, nullptr);
+            SendMessageA(lbl_sub, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+
+            // Role Selection Group
+            HWND grp_role = CreateWindowExA(0, "BUTTON", "1. Select Deployment Role",
+                                            WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 24, 76, 490, 98, hwnd, nullptr, nullptr, nullptr);
+            SendMessageA(grp_role, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+
+            g_radio_both = CreateWindowExA(0, "BUTTON", "Full Suite (Install Both Host Server & Client Viewer)",
+                                           WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP,
+                                           40, 100, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_RADIO_BOTH), nullptr, nullptr);
+            g_radio_host = CreateWindowExA(0, "BUTTON", "Host PC Only (Remote PC being streamed + Virtual Drivers)",
+                                           WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
+                                           40, 124, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_RADIO_HOST), nullptr, nullptr);
+            g_radio_client = CreateWindowExA(0, "BUTTON", "Client PC Only (Local PC viewing monitors & sending peripherals)",
+                                             WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
+                                             40, 148, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_RADIO_CLIENT), nullptr, nullptr);
+            SendMessageA(g_radio_both, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageA(g_radio_both, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            SendMessageA(g_radio_host, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            SendMessageA(g_radio_client, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+
+            // Drivers & Components Group
+            HWND grp_drv = CreateWindowExA(0, "BUTTON", "2. Automated Driver & System Provisioning",
+                                           WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 24, 186, 490, 150, hwnd, nullptr, nullptr, nullptr);
+            SendMessageA(grp_drv, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+
+            g_chk_vdd = CreateWindowExA(0, "BUTTON", "Install Parsec Virtual Display Driver v0.45 (Virtual Monitors)",
+                                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                        40, 210, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_VDD), nullptr, nullptr);
+            g_chk_vigem = CreateWindowExA(0, "BUTTON", "Install ViGEmBus Kernel Driver v1.22 (Virtual Xbox 360 Gamepads)",
+                                          WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                          40, 234, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_VIGEM), nullptr, nullptr);
+            g_chk_vbcable = CreateWindowExA(0, "BUTTON", "Install VB-Audio Virtual Cable (Virtual Microphone Passthrough)",
+                                            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                            40, 258, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_VBCABLE), nullptr, nullptr);
+            g_chk_firewall = CreateWindowExA(0, "BUTTON", "Automatically configure Windows Firewall UDP ports (48010 & 48011)",
+                                             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                             40, 282, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_FIREWALL), nullptr, nullptr);
+            g_chk_shortcuts = CreateWindowExA(0, "BUTTON", "Create Desktop Shortcuts for one-click launch",
+                                              WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                              40, 306, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_SHORTCUTS), nullptr, nullptr);
+
+            SendMessageA(g_chk_vdd, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageA(g_chk_vigem, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageA(g_chk_vbcable, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageA(g_chk_firewall, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageA(g_chk_shortcuts, BM_SETCHECK, BST_CHECKED, 0);
+
+            SendMessageA(g_chk_vdd, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            SendMessageA(g_chk_vigem, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            SendMessageA(g_chk_vbcable, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            SendMessageA(g_chk_firewall, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            SendMessageA(g_chk_shortcuts, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+
+            // Default Host IP Box for Client Shortcut
+            HWND lbl_ip = CreateWindowExA(0, "STATIC", "Default Host IP (for Client shortcut):",
+                                          WS_CHILD | WS_VISIBLE, 24, 350, 240, 22, hwnd, nullptr, nullptr, nullptr);
+            SendMessageA(lbl_ip, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+
+            g_edit_ip = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "127.0.0.1",
+                                        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                        265, 348, 249, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_HOST_IP), nullptr, nullptr);
+            SendMessageA(g_edit_ip, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+
+            // Progress Bar & Status
+            g_progress = CreateWindowExA(0, PROGRESS_CLASSA, nullptr,
+                                         WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
+                                         24, 388, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_PROGRESS), nullptr, nullptr);
+            SendMessageA(g_progress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+
+            g_status = CreateWindowExA(0, "STATIC", "Ready to install Sonic_VD.",
+                                       WS_CHILD | WS_VISIBLE, 24, 416, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_STATUS_TEXT), nullptr, nullptr);
+            SendMessageA(g_status, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+
+            // Buttons
+            g_btn_install = CreateWindowExA(0, "BUTTON", "Install Now",
+                                            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                                            294, 448, 110, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_INSTALL), nullptr, nullptr);
+            HWND btn_exit = CreateWindowExA(0, "BUTTON", "Close",
+                                            WS_CHILD | WS_VISIBLE,
+                                            414, 448, 100, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_EXIT), nullptr, nullptr);
+            SendMessageA(g_btn_install, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            SendMessageA(btn_exit, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            return 0;
+        }
+
+        case WM_COMMAND: {
+            int id = LOWORD(wparam);
+            if (id == IDC_RADIO_CLIENT) {
+                EnableWindow(g_chk_vdd, FALSE);
+                EnableWindow(g_chk_vigem, FALSE);
+                EnableWindow(g_chk_vbcable, FALSE);
+            } else if (id == IDC_RADIO_BOTH || id == IDC_RADIO_HOST) {
+                EnableWindow(g_chk_vdd, TRUE);
+                EnableWindow(g_chk_vigem, TRUE);
+                EnableWindow(g_chk_vbcable, TRUE);
+            } else if (id == IDC_BTN_EXIT) {
+                PostQuitMessage(0);
+            } else if (id == IDC_BTN_INSTALL) {
+                EnableWindow(g_btn_install, FALSE);
+
+                InstallOptions opts;
+                bool both = (SendMessageA(g_radio_both, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                bool host_only = (SendMessageA(g_radio_host, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                bool client_only = (SendMessageA(g_radio_client, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+                opts.install_host = both || host_only;
+                opts.install_client = both || client_only;
+                opts.install_vdd = (SendMessageA(g_chk_vdd, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                opts.install_vigem = (SendMessageA(g_chk_vigem, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                opts.install_vbcable = (SendMessageA(g_chk_vbcable, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                opts.configure_firewall = (SendMessageA(g_chk_firewall, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                opts.create_shortcuts = (SendMessageA(g_chk_shortcuts, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+                char ip_buf[128] = "127.0.0.1";
+                GetWindowTextA(g_edit_ip, ip_buf, sizeof(ip_buf));
+                opts.target_host_ip = ip_buf;
+
+                std::thread(PerformInstallationThread, opts).detach();
+            }
+            return 0;
+        }
+
+        case WM_UPDATE_STATUS: {
+            int pct = static_cast<int>(wparam);
+            char* text = reinterpret_cast<char*>(lparam);
+            SendMessageA(g_progress, PBM_SETPOS, pct, 0);
+            if (text) {
+                SetWindowTextA(g_status, text);
+                free(text);
+            }
+            return 0;
+        }
+
+        case WM_INSTALL_DONE: {
+            MessageBoxA(hwnd,
+                        "Sonic_VD has been installed to C:\\Program Files\\Sonic_VD!\n\n"
+                        "Firewall rules and Desktop shortcuts have been configured automatically.",
+                        "Sonic_VD Setup Complete",
+                        MB_OK | MB_ICONINFORMATION);
+            SetWindowTextA(g_btn_install, "Installed");
+            return 0;
+        }
+
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wparam, lparam);
+}
+
+// Check if running as Administrator; if not, relaunch self with UAC "runas" elevation
+static bool EnsureElevated(const char* cmd_args) {
+    BOOL is_admin = FALSE;
+    PSID admin_group = nullptr;
+    SID_IDENTIFIER_AUTHORITY nt_authority = SECURITY_NT_AUTHORITY;
+    if (AllocateAndInitializeSid(&nt_authority, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                 DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &admin_group)) {
+        CheckTokenMembership(nullptr, admin_group, &is_admin);
+        FreeSid(admin_group);
+    }
+    if (is_admin) return true;
+
+    char exe_path[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
+    ShellExecuteA(nullptr, "runas", exe_path, cmd_args, nullptr, SW_SHOWNORMAL);
+    return false;
+}
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
+    // Support unattended silent CLI installation:
+    //   sonic_setup.exe --silent-all
+    //   sonic_setup.exe --silent-host
+    //   sonic_setup.exe --silent-client
+    std::string args = lpCmdLine ? lpCmdLine : "";
+
+    if (!EnsureElevated(args.c_str())) {
+        return 0;
+    }
+
+    if (args.find("--silent") != std::string::npos) {
+        InstallOptions opts;
+        if (args.find("--silent-host") != std::string::npos) {
+            opts.install_host = true;
+            opts.install_client = false;
+        } else if (args.find("--silent-client") != std::string::npos) {
+            opts.install_host = false;
+            opts.install_client = true;
+            opts.install_vdd = false;
+            opts.install_vigem = false;
+            opts.install_vbcable = false;
+        }
+        PerformInstallationThread(opts);
+        return 0;
+    }
+
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES };
+    InitCommonControlsEx(&icc);
+
+    WNDCLASSEXA wc = { sizeof(wc) };
+    wc.lpfnWndProc = InstallerWndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW);
+    wc.lpszClassName = "SonicVDInstallerWnd";
+    RegisterClassExA(&wc);
+
+    g_hwnd = CreateWindowExA(
+        WS_EX_APPWINDOW,
+        wc.lpszClassName,
+        "Sonic_VD All-In-One Installer (Host & Client)",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        CW_USEDEFAULT, CW_USEDEFAULT, 550, 535,
+        nullptr, nullptr, hInstance, nullptr);
+
+    ShowWindow(g_hwnd, nCmdShow);
+    UpdateWindow(g_hwnd);
+
+    MSG msg;
+    while (GetMessageA(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+    return 0;
+}

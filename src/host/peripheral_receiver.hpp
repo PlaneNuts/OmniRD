@@ -30,6 +30,29 @@ namespace sonic::host {
 
 using Microsoft::WRL::ComPtr;
 
+// Undocumented Windows CoreAudio COM interface used by Windows Sound Control Panel
+// to programmatically switch the active Default Recording / Playback Endpoint (like RDP Audio Redirection)
+struct DECLSPEC_UUID("f8679f50-850a-41cf-9c72-430f290290c8") IPolicyConfig;
+static const CLSID CLSID_CPolicyConfigClient =
+    { 0x870af99c, 0x171d, 0x4f9e, { 0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9 } };
+
+MIDL_INTERFACE("f8679f50-850a-41cf-9c72-430f290290c8")
+IPolicyConfig : public IUnknown {
+public:
+    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, WAVEFORMATEX*, WAVEFORMATEX*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, struct DeviceShareMode*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, struct DeviceShareMode*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR wszDeviceId, ERole eRole) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+};
+
 // Shared Memory Layout for OBS Virtual Camera / DirectShow / Media Foundation Virtual Webcam Sink
 struct SharedWebcamFrameBuffer {
     uint32_t magic;       // 0x5343414D ("SCAM")
@@ -72,24 +95,22 @@ public:
         gamepad_packets_++;
 
         std::lock_guard<std::mutex> lock(vigem_mutex_);
-        if (!vigem_client_ || !fn_target_x360_update_) return;
+        if (!vigem_connected_ || !vigem_client_) return;
 
         // Lazily plug in virtual Xbox 360 controller for this player slot on first packet
-        if (!vigem_targets_[idx] && fn_target_x360_alloc_ && fn_target_add_) {
-            vigem_targets_[idx] = fn_target_x360_alloc_();
+        if (!vigem_targets_[idx]) {
+            vigem_targets_[idx] = vigem_target_x360_alloc();
             if (vigem_targets_[idx]) {
-                VIGEM_ERROR err = fn_target_add_(vigem_client_, vigem_targets_[idx]);
+                VIGEM_ERROR err = vigem_target_add(vigem_client_, vigem_targets_[idx]);
                 if (VIGEM_SUCCESS(err)) {
                     std::printf("[Peripherals] Hot-plugged Virtual Xbox 360 Controller (Slot %u) via ViGEmBus.\n", idx);
-                    if (fn_register_notification_) {
-                        fn_register_notification_(
-                            vigem_client_,
-                            vigem_targets_[idx],
-                            &HostPeripheralManager::OnVigemX360Notification,
-                            this);
-                    }
+                    vigem_target_x360_register_notification(
+                        vigem_client_,
+                        vigem_targets_[idx],
+                        &HostPeripheralManager::OnVigemX360Notification,
+                        this);
                 } else {
-                    fn_target_free_(vigem_targets_[idx]);
+                    vigem_target_free(vigem_targets_[idx]);
                     vigem_targets_[idx] = nullptr;
                 }
             }
@@ -104,7 +125,7 @@ public:
             report.sThumbLY = pkt.thumb_ly;
             report.sThumbRX = pkt.thumb_rx;
             report.sThumbRY = pkt.thumb_ry;
-            fn_target_x360_update_(vigem_client_, vigem_targets_[idx], report);
+            vigem_target_x360_update(vigem_client_, vigem_targets_[idx], report);
         }
     }
 
@@ -113,6 +134,15 @@ public:
         mic_packets_++;
         std::lock_guard<std::mutex> lock(audio_mutex_);
         if (!audio_client_ || !render_client_) return;
+
+        // RDP-style Automatic Default Mic Redirection:
+        // On first incoming Client microphone packet, automatically switch the Host's default
+        // Recording Endpoint to "CABLE Output" (and save the original physical mic ID to restore on disconnect).
+        if (!mic_redirected_ && !virtual_mic_capture_id_.empty()) {
+            SwitchHostDefaultMicrophone(virtual_mic_capture_id_);
+            mic_redirected_ = true;
+            std::printf("[Peripherals] RDP-Style Mic Redirection ACTIVE: Automatically switched Host Default Mic to Virtual Mic.\n");
+        }
 
         UINT32 padding = 0;
         if (FAILED(audio_client_->GetCurrentPadding(&padding))) return;
@@ -220,24 +250,26 @@ public:
             if (vigem_client_) {
                 for (int i = 0; i < 4; ++i) {
                     if (vigem_targets_[i]) {
-                        if (fn_target_remove_) fn_target_remove_(vigem_client_, vigem_targets_[i]);
-                        if (fn_target_free_) fn_target_free_(vigem_targets_[i]);
+                        if (vigem_connected_) vigem_target_remove(vigem_client_, vigem_targets_[i]);
+                        vigem_target_free(vigem_targets_[i]);
                         vigem_targets_[i] = nullptr;
                     }
                 }
-                if (fn_disconnect_) fn_disconnect_(vigem_client_);
-                if (fn_free_) fn_free_(vigem_client_);
+                if (vigem_connected_) vigem_disconnect(vigem_client_);
+                vigem_free(vigem_client_);
                 vigem_client_ = nullptr;
-            }
-            if (vigem_dll_) {
-                FreeLibrary(vigem_dll_);
-                vigem_dll_ = nullptr;
+                vigem_connected_ = false;
             }
         }
 
-        // Clean up WASAPI audio
+        // Clean up WASAPI audio & automatically restore Host's original physical Microphone
         {
             std::lock_guard<std::mutex> lock(audio_mutex_);
+            if (mic_redirected_ && !original_mic_capture_id_.empty()) {
+                SwitchHostDefaultMicrophone(original_mic_capture_id_);
+                mic_redirected_ = false;
+                std::printf("[Peripherals] Restored Host Default Microphone back to original physical device.\n");
+            }
             if (audio_client_) {
                 audio_client_->Stop();
                 audio_client_.Reset();
@@ -283,30 +315,13 @@ private:
     }
 
     void InitVigemGamepadBus() {
-        vigem_dll_ = LoadLibraryA("ViGEmClient.dll");
-        if (!vigem_dll_) {
-            std::printf("[Peripherals] ViGEmClient.dll not found (place ViGEmClient.dll in PATH & install ViGEmBus for virtual Xbox 360 gamepads).\n");
-            return;
-        }
-
-        fn_alloc_ = reinterpret_cast<decltype(fn_alloc_)>(GetProcAddress(vigem_dll_, "vigem_alloc"));
-        fn_free_ = reinterpret_cast<decltype(fn_free_)>(GetProcAddress(vigem_dll_, "vigem_free"));
-        fn_connect_ = reinterpret_cast<decltype(fn_connect_)>(GetProcAddress(vigem_dll_, "vigem_connect"));
-        fn_disconnect_ = reinterpret_cast<decltype(fn_disconnect_)>(GetProcAddress(vigem_dll_, "vigem_disconnect"));
-        fn_target_x360_alloc_ = reinterpret_cast<decltype(fn_target_x360_alloc_)>(GetProcAddress(vigem_dll_, "vigem_target_x360_alloc"));
-        fn_target_free_ = reinterpret_cast<decltype(fn_target_free_)>(GetProcAddress(vigem_dll_, "vigem_target_free"));
-        fn_target_add_ = reinterpret_cast<decltype(fn_target_add_)>(GetProcAddress(vigem_dll_, "vigem_target_add"));
-        fn_target_remove_ = reinterpret_cast<decltype(fn_target_remove_)>(GetProcAddress(vigem_dll_, "vigem_target_remove"));
-        fn_target_x360_update_ = reinterpret_cast<decltype(fn_target_x360_update_)>(GetProcAddress(vigem_dll_, "vigem_target_x360_update"));
-        fn_register_notification_ = reinterpret_cast<decltype(fn_register_notification_)>(GetProcAddress(vigem_dll_, "vigem_target_x360_register_notification"));
-
-        if (fn_alloc_ && fn_connect_) {
-            vigem_client_ = fn_alloc_();
-            if (vigem_client_ && VIGEM_SUCCESS(fn_connect_(vigem_client_))) {
-                std::printf("[Peripherals] Connected to ViGEmBus Kernel Driver (Virtual Xbox 360 / DualShock 4 ready).\n");
-            } else {
-                std::printf("[Peripherals] ViGEmBus driver not running. Install ViGEmBus_1.22.0 to enable virtual gamepads.\n");
-            }
+        vigem_client_ = vigem_alloc();
+        if (vigem_client_ && VIGEM_SUCCESS(vigem_connect(vigem_client_))) {
+            vigem_connected_ = true;
+            std::printf("[Peripherals] Connected to ViGEmBus Kernel Driver (Virtual Xbox 360 / DualShock 4 ready).\n");
+        } else {
+            vigem_connected_ = false;
+            std::printf("[Peripherals] ViGEmBus driver not running (Host installer will provision ViGEmBus automatically).\n");
         }
     }
 
@@ -346,6 +361,10 @@ private:
                 if (selected_device) break;
             }
         }
+
+        // Discover "CABLE Output" (Recording/Capture endpoint) and save the user's current physical Default Mic
+        // so we can automatically switch on connect and restore on disconnect (just like Windows RDP)
+        DiscoverCaptureMicEndpoints(enumerator.Get());
 
         if (!selected_device) {
             if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eCommunications, selected_device.GetAddressOf()))) {
@@ -388,6 +407,74 @@ private:
         }
     }
 
+    void DiscoverCaptureMicEndpoints(IMMDeviceEnumerator* enumerator) {
+        if (!enumerator) return;
+
+        // 1. Save current default physical Capture (Recording) endpoint ID
+        ComPtr<IMMDevice> current_default_mic;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, current_default_mic.GetAddressOf())) &&
+            current_default_mic) {
+            LPWSTR id_str = nullptr;
+            if (SUCCEEDED(current_default_mic->GetId(&id_str)) && id_str) {
+                original_mic_capture_id_ = id_str;
+                CoTaskMemFree(id_str);
+            }
+        }
+
+        // 2. Find "CABLE Output" Capture endpoint ID (search all states: ACTIVE, UNPLUGGED, DISABLED)
+        ComPtr<IMMDeviceCollection> capture_devs;
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATEMASK_ALL, capture_devs.GetAddressOf()))) {
+            UINT count = 0;
+            capture_devs->GetCount(&count);
+            for (UINT i = 0; i < count; ++i) {
+                ComPtr<IMMDevice> dev;
+                if (SUCCEEDED(capture_devs->Item(i, dev.GetAddressOf()))) {
+                    ComPtr<IPropertyStore> props;
+                    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, props.GetAddressOf()))) {
+                        PROPVARIANT var_name;
+                        PropVariantInit(&var_name);
+                        if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &var_name)) && var_name.vt == VT_LPWSTR) {
+                            if (std::wcsstr(var_name.pwszVal, L"CABLE Output") != nullptr ||
+                                std::wcsstr(var_name.pwszVal, L"VB-Audio") != nullptr ||
+                                std::wcsstr(var_name.pwszVal, L"VoiceMeeter") != nullptr) {
+                                LPWSTR id_str = nullptr;
+                                if (SUCCEEDED(dev->GetId(&id_str)) && id_str) {
+                                    virtual_mic_capture_id_ = id_str;
+                                    // Ensure endpoint visibility is enabled in PolicyConfig if disabled
+                                    ComPtr<IPolicyConfig> pc;
+                                    if (SUCCEEDED(CoCreateInstance(CLSID_CPolicyConfigClient, nullptr, CLSCTX_ALL,
+                                                                   __uuidof(IPolicyConfig), reinterpret_cast<void**>(pc.GetAddressOf()))) && pc) {
+                                        pc->SetEndpointVisibility(id_str, 1);
+                                    }
+                                    CoTaskMemFree(id_str);
+                                }
+                            }
+                        }
+                        PropVariantClear(&var_name);
+                    }
+                }
+                if (!virtual_mic_capture_id_.empty()) break;
+            }
+        }
+    }
+
+    static void SwitchHostDefaultMicrophone(const std::wstring& device_id) {
+        if (device_id.empty()) return;
+        ComPtr<IPolicyConfig> policy_config;
+        HRESULT hr = CoCreateInstance(
+            CLSID_CPolicyConfigClient,
+            nullptr,
+            CLSCTX_ALL,
+            __uuidof(IPolicyConfig),
+            reinterpret_cast<void**>(policy_config.GetAddressOf()));
+
+        if (SUCCEEDED(hr) && policy_config) {
+            policy_config->SetDefaultEndpoint(device_id.c_str(), eConsole);
+            policy_config->SetDefaultEndpoint(device_id.c_str(), eMultimedia);
+            policy_config->SetDefaultEndpoint(device_id.c_str(), eCommunications);
+        }
+    }
+
     void InitSharedWebcamSink() {
         shared_webcam_map_ = CreateFileMappingA(
             INVALID_HANDLE_VALUE,
@@ -411,42 +498,23 @@ private:
         }
     }
 
-    // ViGEmBus Dynamic Function Pointers
+    // ViGEmBus Statically Linked State
     std::mutex vigem_mutex_;
-    HMODULE vigem_dll_ = nullptr;
     PVIGEM_CLIENT vigem_client_ = nullptr;
+    bool vigem_connected_ = false;
     PVIGEM_TARGET vigem_targets_[4] = {};
-
-    typedef PVIGEM_CLIENT(WINAPI* PFN_vigem_alloc)();
-    typedef void(WINAPI* PFN_vigem_free)(PVIGEM_CLIENT);
-    typedef VIGEM_ERROR(WINAPI* PFN_vigem_connect)(PVIGEM_CLIENT);
-    typedef void(WINAPI* PFN_vigem_disconnect)(PVIGEM_CLIENT);
-    typedef PVIGEM_TARGET(WINAPI* PFN_vigem_target_x360_alloc)();
-    typedef void(WINAPI* PFN_vigem_target_free)(PVIGEM_TARGET);
-    typedef VIGEM_ERROR(WINAPI* PFN_vigem_target_add)(PVIGEM_CLIENT, PVIGEM_TARGET);
-    typedef VIGEM_ERROR(WINAPI* PFN_vigem_target_remove)(PVIGEM_CLIENT, PVIGEM_TARGET);
-    typedef VIGEM_ERROR(WINAPI* PFN_vigem_target_x360_update)(PVIGEM_CLIENT, PVIGEM_TARGET, XUSB_REPORT);
-    typedef VIGEM_ERROR(WINAPI* PFN_vigem_target_x360_register_notification)(PVIGEM_CLIENT, PVIGEM_TARGET, PFN_VIGEM_X360_NOTIFICATION, LPVOID);
-
-    PFN_vigem_alloc fn_alloc_ = nullptr;
-    PFN_vigem_free fn_free_ = nullptr;
-    PFN_vigem_connect fn_connect_ = nullptr;
-    PFN_vigem_disconnect fn_disconnect_ = nullptr;
-    PFN_vigem_target_x360_alloc fn_target_x360_alloc_ = nullptr;
-    PFN_vigem_target_free fn_target_free_ = nullptr;
-    PFN_vigem_target_add fn_target_add_ = nullptr;
-    PFN_vigem_target_remove fn_target_remove_ = nullptr;
-    PFN_vigem_target_x360_update fn_target_x360_update_ = nullptr;
-    PFN_vigem_target_x360_register_notification fn_register_notification_ = nullptr;
     RumbleCallback rumble_cb_;
 
-    // WASAPI Audio Render Sink State
+    // WASAPI Audio Render Sink & Automatic RDP-Style Endpoint Switcher State
     std::mutex audio_mutex_;
     ComPtr<IAudioClient> audio_client_;
     ComPtr<IAudioRenderClient> render_client_;
     UINT32 buffer_frame_count_ = 0;
     UINT32 mix_channels_ = 2;
     UINT32 mix_bits_ = 32;
+    bool mic_redirected_ = false;
+    std::wstring original_mic_capture_id_;
+    std::wstring virtual_mic_capture_id_;
 
     // Shared Memory Webcam Sink State
     std::mutex webcam_mutex_;

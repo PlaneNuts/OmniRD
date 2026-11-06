@@ -48,44 +48,28 @@ This produces:
 
 ---
 
-## End-User Deployment Guide
+## One-Click All-In-One Installer (`dist\Sonic_VD_Setup.exe`)
 
-### 1. Host PC Setup (The Remote Machine Being Streamed)
-1. **Virtual Display Driver (Optional — Needed only if Host has < 2 physical monitors)**:
-   - Install [Parsec Virtual Display Driver v0.45](https://builds.parsec.app/vdd/parsec-vdd-0.45.0.0.exe) (`parsec-vdd-0.45.0.0.exe /S`).
-   - When `sonic_host.exe` starts, if fewer than 2 physical monitors are plugged in, it automatically hot-plugs a virtual 1080p@60Hz monitor and keeps its heartbeat alive.
-2. **Virtual Gamepad Driver (For Controller Passthrough)**:
-   - Install [ViGEmBus Driver v1.22.0](https://github.com/nefarius/ViGEmBus/releases) on the Host PC and place `ViGEmClient.dll` next to `sonic_host.exe` (or in `C:\Windows\System32`).
-3. **Virtual Microphone Driver (For Microphone Passthrough)**:
-   - Install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) on the Host PC.
-   - `sonic_host.exe` automatically detects `CABLE Input (VB-Audio Virtual Cable)` and routes your Client microphone into it. Set **CABLE Output** as your default Microphone in Windows Sound Settings / Discord / Zoom / games on the Host.
-4. **Firewall Rules (Run once as Administrator on Host)**:
-   ```powershell
-   New-NetFirewallRule -DisplayName "Sonic_VD Host Input UDP" -Direction Inbound -Protocol UDP -LocalPort 48011 -Action Allow
-   ```
-5. **Run the Host**:
-   ```powershell
-   .\build\Release\sonic_host.exe --client-ip <CLIENT_IP_ADDRESS> --port 48010 --input-port 48011 --bitrate 20
-   ```
-   *(Note: Even if `--client-ip` is omitted, as soon as `sonic_client.exe` connects and sends its `CLIENT_HELLO` handshake to UDP port `48011`, the Host automatically locks onto the Client's IP address and pushes an immediate IDR keyframe + monitor topology).*
+Instead of manually copying files, installing virtual drivers, or opening firewall ports, **Sonic_VD** compiles a single-file, self-contained Windows Setup Wizard: **`dist\Sonic_VD_Setup.exe`**.
 
----
+### What `Sonic_VD_Setup.exe` Does Automatically:
+1. **Role Selection**: Choose **Full Suite (Host & Client)**, **Host PC Only**, or **Client PC Only** (or run unattended via `--silent-all`, `--silent-host`, or `--silent-client`).
+2. **Embedded Binary Extraction**: Extracts `sonic_host.exe` (with `ViGEmClient` statically linked inside), `sonic_client.exe`, and `SDL3.dll` directly into `C:\Program Files\Sonic_VD`.
+3. **Automated Driver Provisioning (Host)**: Downloads and silently installs **Parsec Virtual Display Driver v0.45**, **ViGEmBus v1.22.0**, and **VB-Audio Virtual Cable** in the background.
+4. **Automatic Firewall Configuration**: Adds inbound UDP rules for ports `48010` and `48011`.
+5. **Desktop Shortcuts**: Creates one-click **Sonic_VD Host Server** and **Sonic_VD Client** shortcuts on the Desktop.
+6. **RDP-Style Zero-Config Microphone Redirection**:
+   - **You never have to touch Windows Sound Settings on either PC.**
+   - On the **Client PC**, keep your normal headset/microphone selected as usual.
+   - On the **Host PC**, the moment the Client connects and streams mic audio, `sonic_host.exe` uses the Windows `IPolicyConfig` CoreAudio COM interface to **automatically switch the Host's active Default Recording Microphone** (`eConsole`, `eMultimedia`, and `eCommunications`) to the virtual microphone.
+   - The moment you disconnect, `sonic_host.exe` **automatically restores the Host PC's original physical microphone**.
 
-### 2. Client PC Setup (The Local Machine You Sit At)
-1. **Copy Files**:
-   - Copy `sonic_client.exe` and `SDL3.dll` from `build\Release\` to any folder on the Client PC.
-2. **Firewall Rules (Run once as Administrator on Client)**:
-   ```powershell
-   New-NetFirewallRule -DisplayName "Sonic_VD Client Video UDP" -Direction Inbound -Protocol UDP -LocalPort 48010 -Action Allow
-   ```
-3. **Run the Client**:
-   ```powershell
-   # Connect to Host (spawns 2 synchronized windows, streams Gamepad + Microphone automatically)
-   .\sonic_client.exe --host-ip <HOST_IP_ADDRESS> --monitors 2 --size 1280 720 --windowed
-
-   # Enable Webcam Passthrough and attach a raw USB device (e.g. BusID 1-4)
-   .\sonic_client.exe --host-ip <HOST_IP_ADDRESS> --webcam --usbip-bus 1-4
-   ```
+### Rebuilding the All-In-One Installer
+Run [`build_installer.ps1`](file:///c:/Users/Terrell/Projects/Sonic_VD/build_installer.ps1) in PowerShell:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build_installer.ps1
+```
+This compiles all targets and outputs the standalone **`dist\Sonic_VD_Setup.exe`**.
 
 ### 3. Client Runtime Hotkeys
 | Hotkey | Action |

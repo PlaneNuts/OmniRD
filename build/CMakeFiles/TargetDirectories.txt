@@ -1,4 +1,5 @@
 C:/Users/Terrell/Projects/Sonic_VD/build/CMakeFiles/sonic_host.dir
 C:/Users/Terrell/Projects/Sonic_VD/build/CMakeFiles/sonic_client.dir
+C:/Users/Terrell/Projects/Sonic_VD/build/CMakeFiles/Sonic_VD_Setup.dir
 C:/Users/Terrell/Projects/Sonic_VD/build/CMakeFiles/ALL_BUILD.dir
 C:/Users/Terrell/Projects/Sonic_VD/build/CMakeFiles/ZERO_CHECK.dir

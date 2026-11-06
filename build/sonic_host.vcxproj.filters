@@ -4,6 +4,9 @@
     <ClCompile Include="C:\Users\Terrell\Projects\Sonic_VD\src\host\main_host.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="C:\Users\Terrell\Projects\Sonic_VD\third_party\vigem\ViGEmClient.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <CustomBuild Include="C:\Users\Terrell\Projects\Sonic_VD\CMakeLists.txt" />
