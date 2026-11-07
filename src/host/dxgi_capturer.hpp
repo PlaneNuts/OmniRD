@@ -10,6 +10,10 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_5.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mftransform.h>
+#include <mferror.h>
 #include <wrl/client.h>
 
 // Windows.Graphics.Capture (C++/WinRT & Interop) for sandbox/multi-session compatibility
@@ -124,11 +128,20 @@ public:
             return true;
         }
 
+        std::printf("[Stream %u] Falling back to Win32 Desktop GDI BitBlt -> D3D11 Texture (VM / Basic Display Mode)...\n",
+                    info_.stream_id);
+        if (InitGdiFallback()) {
+            use_gdi_ = true;
+            return true;
+        }
+
         return false;
     }
 
     void RunCaptureLoop(std::atomic<bool>& running_flag) {
-        if (use_wgc_) {
+        if (use_gdi_) {
+            RunGdiLoop(running_flag);
+        } else if (use_wgc_) {
             RunWgcLoop(running_flag);
         } else {
             RunDxgiLoop(running_flag);
@@ -298,6 +311,70 @@ private:
         }
     }
 
+    bool InitGdiFallback() {
+        UINT w = static_cast<UINT>(std::max<LONG>(640, info_.desktop_coords.right - info_.desktop_coords.left));
+        UINT h = static_cast<UINT>(std::max<LONG>(480, info_.desktop_coords.bottom - info_.desktop_coords.top));
+        if (!AllocateTargetTexture(w, h)) return false;
+
+        std::lock_guard<std::mutex> lock(console_mutex_);
+        std::wprintf(L"[Stream %u] Initialized VM-Compatible Desktop Capturer on %ls (%ux%u)\n",
+                     info_.stream_id, info_.device_name.c_str(), w, h);
+        return true;
+    }
+
+    void RunGdiLoop(std::atomic<bool>& running_flag) {
+        last_capture_us_ = QpcClock::NowMicroseconds();
+        UINT w = tex_desc_.Width;
+        UINT h = tex_desc_.Height;
+
+        HDC hdc_screen = GetDC(nullptr);
+        HDC hdc_mem = CreateCompatibleDC(hdc_screen);
+
+        BITMAPINFO bmi = {};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = static_cast<LONG>(w);
+        bmi.bmiHeader.biHeight = -static_cast<LONG>(h); // Top-down DIB
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* dib_pixels = nullptr;
+        HBITMAP hbm = CreateDIBSection(hdc_screen, &bmi, DIB_RGB_COLORS, &dib_pixels, nullptr, 0);
+        HGDIOBJ old_obj = SelectObject(hdc_mem, hbm);
+
+        while (running_flag.load(std::memory_order_relaxed)) {
+            int64_t start_us = QpcClock::NowMicroseconds();
+            BitBlt(hdc_mem, 0, 0, static_cast<int>(w), static_cast<int>(h),
+                   hdc_screen, info_.desktop_coords.left, info_.desktop_coords.top, SRCCOPY);
+
+            if (dib_pixels) {
+                d3d_context_->UpdateSubresource(target_texture_.Get(), 0, nullptr, dib_pixels, w * 4, 0);
+                uint64_t count = ++frame_counter_;
+                if (frame_callback_) {
+                    frame_callback_(
+                        info_.stream_id,
+                        d3d_device_.Get(),
+                        d3d_context_.Get(),
+                        target_texture_.Get(),
+                        w,
+                        h,
+                        count,
+                        static_cast<uint64_t>(start_us));
+                }
+            }
+
+            int64_t elapsed_us = QpcClock::NowMicroseconds() - start_us;
+            if (elapsed_us < 16666) {
+                std::this_thread::sleep_for(std::chrono::microseconds(16666 - elapsed_us));
+            }
+        }
+
+        SelectObject(hdc_mem, old_obj);
+        DeleteObject(hbm);
+        DeleteDC(hdc_mem);
+        ReleaseDC(nullptr, hdc_screen);
+    }
+
     void StopWgc() {
         try {
             wgc_frame_arrived_revoker_.revoke();
@@ -415,6 +492,7 @@ private:
 
     DisplayTargetInfo info_;
     bool use_wgc_ = false;
+    bool use_gdi_ = false;
     ComPtr<ID3D11Device> d3d_device_;
     ComPtr<ID3D11DeviceContext> d3d_context_;
     ComPtr<IDXGIOutputDuplication> duplication_;
@@ -435,7 +513,8 @@ private:
 };
 
 // Helper: Enumerate all active Desktop Outputs across DXGI Adapters
-inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs() {
+// Supports both Physical NVIDIA/AMD/Intel GPUs and Virtual Machine (Hyper-V / VMware / VirtualBox / WARP) adapters!
+inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_primary_gpu_name = nullptr) {
     std::vector<DisplayTargetInfo> targets;
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf())))) {
@@ -443,29 +522,70 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs() {
     }
 
     uint32_t stream_counter = 0;
-    ComPtr<IDXGIAdapter1> adapter;
-    for (UINT adapter_idx = 0; factory->EnumAdapters1(adapter_idx, adapter.ReleaseAndGetAddressOf()) != DXGI_ERROR_NOT_FOUND; ++adapter_idx) {
-        DXGI_ADAPTER_DESC1 adapter_desc = {};
-        adapter->GetDesc1(&adapter_desc);
 
-        if (adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+    // Pass 0 = Hardware GPUs first; Pass 1 = Software / VM Basic Render adapters if Pass 0 found 0 outputs
+    for (int pass = 0; pass < 2 && targets.empty(); ++pass) {
+        ComPtr<IDXGIAdapter1> adapter;
+        for (UINT adapter_idx = 0; factory->EnumAdapters1(adapter_idx, adapter.ReleaseAndGetAddressOf()) != DXGI_ERROR_NOT_FOUND; ++adapter_idx) {
+            DXGI_ADAPTER_DESC1 adapter_desc = {};
+            adapter->GetDesc1(&adapter_desc);
 
-        ComPtr<IDXGIOutput> output;
-        for (UINT output_idx = 0; adapter->EnumOutputs(output_idx, output.ReleaseAndGetAddressOf()) != DXGI_ERROR_NOT_FOUND; ++output_idx) {
-            DXGI_OUTPUT_DESC out_desc = {};
-            output->GetDesc(&out_desc);
-            if (!out_desc.AttachedToDesktop) continue;
+            bool is_software = (adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+            if (pass == 0 && is_software) continue;
+            if (pass == 1 && !is_software) continue;
 
-            DisplayTargetInfo info{};
-            info.stream_id = stream_counter++;
-            info.adapter_index = adapter_idx;
-            info.output_index = output_idx;
-            info.device_name = out_desc.DeviceName;
-            info.desktop_coords = out_desc.DesktopCoordinates;
-            info.hmonitor = out_desc.Monitor;
-            targets.push_back(info);
+            ComPtr<IDXGIOutput> output;
+            for (UINT output_idx = 0; adapter->EnumOutputs(output_idx, output.ReleaseAndGetAddressOf()) != DXGI_ERROR_NOT_FOUND; ++output_idx) {
+                DXGI_OUTPUT_DESC out_desc = {};
+                output->GetDesc(&out_desc);
+                if (!out_desc.AttachedToDesktop) continue;
+
+                if (out_primary_gpu_name && out_primary_gpu_name->empty()) {
+                    char gpu_buf[128] = {};
+                    WideCharToMultiByte(CP_UTF8, 0, adapter_desc.Description, -1, gpu_buf, sizeof(gpu_buf), nullptr, nullptr);
+                    *out_primary_gpu_name = gpu_buf;
+                }
+
+                DisplayTargetInfo info{};
+                info.stream_id = stream_counter++;
+                info.adapter_index = adapter_idx;
+                info.output_index = output_idx;
+                info.device_name = out_desc.DeviceName;
+                info.desktop_coords = out_desc.DesktopCoordinates;
+                info.hmonitor = out_desc.Monitor;
+                targets.push_back(info);
+            }
         }
     }
+
+    // Ultimate VM Fallback: If EnumOutputs returned 0 on the VM's display driver,
+    // enumerate active Win32 HMONITORs via EnumDisplayMonitors and bind to Adapter 0!
+    if (targets.empty()) {
+        if (out_primary_gpu_name && out_primary_gpu_name->empty()) {
+            *out_primary_gpu_name = "Virtual Machine Display Adapter";
+        }
+        EnumDisplayMonitors(
+            nullptr,
+            nullptr,
+            [](HMONITOR hmon, HDC, LPRECT, LPARAM lparam) -> BOOL {
+                auto* list = reinterpret_cast<std::vector<DisplayTargetInfo>*>(lparam);
+                MONITORINFOEXW mi = {};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(hmon, &mi)) {
+                    DisplayTargetInfo info{};
+                    info.stream_id = static_cast<uint32_t>(list->size());
+                    info.adapter_index = 0;
+                    info.output_index = static_cast<uint32_t>(list->size());
+                    info.device_name = mi.szDevice;
+                    info.desktop_coords = mi.rcMonitor;
+                    info.hmonitor = hmon;
+                    list->push_back(info);
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&targets));
+    }
+
     return targets;
 }
 

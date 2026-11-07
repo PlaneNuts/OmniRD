@@ -1,7 +1,10 @@
 #include "installer_resources.h"
 
+1 ICON "sonic_vd.ico"
+
 IDR_PAYLOAD_HOST   RCDATA "sonic_host.exe"
 IDR_PAYLOAD_CLIENT RCDATA "sonic_client.exe"
 IDR_PAYLOAD_SDL3   RCDATA "SDL3.dll"
 IDR_PAYLOAD_README RCDATA "README.md"
+IDR_PAYLOAD_ICON   RCDATA "sonic_vd.ico"
 

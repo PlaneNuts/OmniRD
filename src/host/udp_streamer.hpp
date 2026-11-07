@@ -97,12 +97,51 @@ public:
             std::printf("[Net] Warning: could not bind input port %u (error %d).\n", input_port, WSAGetLastError());
         }
 
+        // 3. Create UDP LAN Discovery & Beacon Socket (Port 48012)
+        disc_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (disc_sock_ != INVALID_SOCKET) {
+            BOOL broadcast_opt = TRUE;
+            setsockopt(disc_sock_, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&broadcast_opt), sizeof(broadcast_opt));
+            setsockopt(disc_sock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&broadcast_opt), sizeof(broadcast_opt));
+
+            DWORD recv_timeout = 100;
+            setsockopt(disc_sock_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&recv_timeout), sizeof(recv_timeout));
+
+            sockaddr_in disc_bind = {};
+            disc_bind.sin_family = AF_INET;
+            disc_bind.sin_addr.s_addr = INADDR_ANY;
+            disc_bind.sin_port = htons(DEFAULT_DISCOVERY_UDP_PORT);
+            bind(disc_sock_, reinterpret_cast<const sockaddr*>(&disc_bind), sizeof(disc_bind));
+        }
+
         running_.store(true);
         input_thread_ = std::thread([this]() { InputReceiveLoop(); });
+        disc_thread_  = std::thread([this]() { DiscoveryBeaconLoop(); });
 
         std::printf("[Net] Multiplexed UDP Streamer targeting %s:%u | Input & Peripherals listening on UDP :%u\n",
                     target_client_ip.c_str(), video_port, input_port);
         return true;
+    }
+
+    void SetBeaconDetails(const std::string& hostname, const std::string& host_ip,
+                          const std::string& access_code, const std::string& gpu_name,
+                          uint8_t active_monitors, uint16_t input_port, uint16_t video_port) {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        std::memcpy(beacon_.magic, "SNDC", 4);
+        beacon_.is_probe = 0;
+        beacon_.active_monitors = active_monitors;
+        beacon_.host_input_port = input_port;
+        beacon_.default_video_port = video_port;
+        strncpy_s(beacon_.hostname, sizeof(beacon_.hostname), hostname.c_str(), _TRUNCATE);
+        strncpy_s(beacon_.host_ip, sizeof(beacon_.host_ip), host_ip.c_str(), _TRUNCATE);
+        strncpy_s(beacon_.access_code, sizeof(beacon_.access_code), access_code.c_str(), _TRUNCATE);
+        strncpy_s(beacon_.gpu_name, sizeof(beacon_.gpu_name), gpu_name.c_str(), _TRUNCATE);
+        has_beacon_ = true;
+    }
+
+    std::string GetConnectedClientIp() {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        return connected_client_ip_;
     }
 
     void UpdateTopology(const TopologyPacket& topo) {
@@ -234,6 +273,9 @@ public:
         if (input_thread_.joinable()) {
             input_thread_.join();
         }
+        if (disc_thread_.joinable()) {
+            disc_thread_.join();
+        }
         if (video_sock_ != INVALID_SOCKET) {
             closesocket(video_sock_);
             video_sock_ = INVALID_SOCKET;
@@ -241,6 +283,10 @@ public:
         if (input_sock_ != INVALID_SOCKET) {
             closesocket(input_sock_);
             input_sock_ = INVALID_SOCKET;
+        }
+        if (disc_sock_ != INVALID_SOCKET) {
+            closesocket(disc_sock_);
+            disc_sock_ = INVALID_SOCKET;
         }
         WSACleanup();
     }
@@ -308,6 +354,10 @@ private:
                 {
                     std::lock_guard<std::mutex> lock(send_mutex_);
                     client_video_addr_.sin_addr = sender_addr.sin_addr;
+                    char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
+                    inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
+                    connected_client_ip_ = ip_buf;
+
                     if (pkt.virtual_x > 0 && pkt.virtual_x < 65536) {
                         client_video_addr_.sin_port = htons(static_cast<uint16_t>(pkt.virtual_x));
                     } else {
@@ -376,17 +426,60 @@ private:
         }
     }
 
+    void DiscoveryBeaconLoop() {
+        auto last_bcast = std::chrono::steady_clock::now();
+        sockaddr_in bcast_addr = {};
+        bcast_addr.sin_family = AF_INET;
+        bcast_addr.sin_port = htons(DEFAULT_DISCOVERY_UDP_PORT);
+        bcast_addr.sin_addr.s_addr = INADDR_BROADCAST;
+
+        while (running_.load(std::memory_order_relaxed)) {
+            if (disc_sock_ != INVALID_SOCKET) {
+                HostDiscoveryBeacon incoming = {};
+                sockaddr_in sender = {};
+                int sender_len = sizeof(sender);
+                int r = recvfrom(disc_sock_, reinterpret_cast<char*>(&incoming), sizeof(incoming),
+                                 0, reinterpret_cast<sockaddr*>(&sender), &sender_len);
+                if (r >= static_cast<int>(sizeof(HostDiscoveryBeacon)) &&
+                    std::memcmp(incoming.magic, "SNDC", 4) == 0 && incoming.is_probe == 1) {
+                    std::lock_guard<std::mutex> lock(send_mutex_);
+                    if (has_beacon_) {
+                        sendto(disc_sock_, reinterpret_cast<const char*>(&beacon_), sizeof(beacon_),
+                               0, reinterpret_cast<const sockaddr*>(&sender), sender_len);
+                    }
+                }
+
+                auto now = std::chrono::steady_clock::now();
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_bcast).count() >= 1000) {
+                    std::lock_guard<std::mutex> lock(send_mutex_);
+                    if (has_beacon_) {
+                        sendto(disc_sock_, reinterpret_cast<const char*>(&beacon_), sizeof(beacon_),
+                               0, reinterpret_cast<const sockaddr*>(&bcast_addr), sizeof(bcast_addr));
+                    }
+                    last_bcast = now;
+                }
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        }
+    }
+
     SOCKET video_sock_ = INVALID_SOCKET;
     SOCKET input_sock_ = INVALID_SOCKET;
+    SOCKET disc_sock_  = INVALID_SOCKET;
     sockaddr_in client_video_addr_{};
     uint16_t default_video_port_ = 0;
 
     std::mutex send_mutex_;
     TopologyPacket topology_{};
     bool has_topology_ = false;
+    HostDiscoveryBeacon beacon_{};
+    bool has_beacon_ = false;
+    std::string connected_client_ip_;
 
     std::atomic<bool> running_{false};
     std::thread input_thread_;
+    std::thread disc_thread_;
     std::function<void()> force_idr_cb_;
     HostPeripheralManager* peripheral_mgr_ = nullptr;
 

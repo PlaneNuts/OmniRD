@@ -1,3 +1,16 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <commctrl.h>
+#include <iphlpapi.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -5,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -19,19 +33,153 @@
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "iphlpapi.lib")
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using namespace std::chrono_literals;
 using namespace sonic;
 using namespace sonic::host;
 
 static std::atomic<bool> g_running{true};
+static HWND g_host_hwnd = nullptr;
+static HWND g_lbl_status = nullptr;
+static HWND g_lbl_stats = nullptr;
+
+// Helper to determine the Host PC's primary LAN IPv4 address
+static std::string GetLocalLanIp() {
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s == INVALID_SOCKET) return "127.0.0.1";
+
+    sockaddr_in remote = {};
+    remote.sin_family = AF_INET;
+    remote.sin_port = htons(53);
+    inet_pton(AF_INET, "8.8.8.8", &remote.sin_addr);
+
+    std::string ip = "127.0.0.1";
+    if (connect(s, reinterpret_cast<const sockaddr*>(&remote), sizeof(remote)) == 0) {
+        sockaddr_in local = {};
+        int len = sizeof(local);
+        if (getsockname(s, reinterpret_cast<sockaddr*>(&local), &len) == 0) {
+            char buf[INET_ADDRSTRLEN] = {};
+            if (inet_ntop(AF_INET, &local.sin_addr, buf, sizeof(buf))) {
+                ip = buf;
+            }
+        }
+    }
+    closesocket(s);
+    return ip;
+}
+
+static std::string GetHostComputerName() {
+    char buf[64] = "SONIC-HOST";
+    DWORD sz = sizeof(buf);
+    GetComputerNameA(buf, &sz);
+    return std::string(buf);
+}
+
+static std::string GenerateAccessCode() {
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<int> dist(100000, 999999);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%06d", dist(gen));
+    return std::string(buf);
+}
 
 static BOOL WINAPI ConsoleCtrlHandler(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
         g_running.store(false);
+        if (g_host_hwnd) PostMessageA(g_host_hwnd, WM_CLOSE, 0, 0);
         return TRUE;
     }
     return FALSE;
+}
+
+struct HostDashboardInfo {
+    std::string hostname;
+    std::string lan_ip;
+    std::string access_code;
+    std::string gpu_name;
+    uint16_t input_port = DEFAULT_INPUT_UDP_PORT;
+    size_t monitor_count = 0;
+};
+
+static HostDashboardInfo g_dash_info;
+static HFONT g_font_header = nullptr;
+static HFONT g_font_code = nullptr;
+static HFONT g_font_body = nullptr;
+
+static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+        case WM_CREATE: {
+            g_font_header = CreateFontA(22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+            g_font_code   = CreateFontA(28, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Consolas");
+            g_font_body   = CreateFontA(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+
+            HWND title = CreateWindowExA(0, "STATIC", "Sonic_VD Host Server — Ready for Connections",
+                                         WS_CHILD | WS_VISIBLE, 22, 16, 460, 28, hwnd, nullptr, nullptr, nullptr);
+            SendMessageA(title, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_header), TRUE);
+
+            HWND grp_conn = CreateWindowExA(0, "BUTTON", "Host Connection Details (Share with Client or Auto-Discover on LAN)",
+                                            WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 20, 52, 470, 155, hwnd, nullptr, nullptr, nullptr);
+            SendMessageA(grp_conn, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+
+            std::string line1 = "Host Computer Name:   " + g_dash_info.hostname;
+            std::string line2 = "Host LAN IP Address:  " + g_dash_info.lan_ip + "  (Port " + std::to_string(g_dash_info.input_port) + ")";
+            std::string line3 = "Display & Encoder:    " + std::to_string(g_dash_info.monitor_count) + " Display(s) on " + g_dash_info.gpu_name;
+
+            HWND l1 = CreateWindowExA(0, "STATIC", line1.c_str(), WS_CHILD | WS_VISIBLE, 36, 78, 435, 20, hwnd, nullptr, nullptr, nullptr);
+            HWND l2 = CreateWindowExA(0, "STATIC", line2.c_str(), WS_CHILD | WS_VISIBLE, 36, 102, 435, 20, hwnd, nullptr, nullptr, nullptr);
+            HWND l3 = CreateWindowExA(0, "STATIC", line3.c_str(), WS_CHILD | WS_VISIBLE, 36, 126, 435, 20, hwnd, nullptr, nullptr, nullptr);
+            SendMessageA(l1, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            SendMessageA(l2, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            SendMessageA(l3, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+
+            HWND lbl_pin_title = CreateWindowExA(0, "STATIC", "Session Access PIN:", WS_CHILD | WS_VISIBLE, 36, 162, 150, 24, hwnd, nullptr, nullptr, nullptr);
+            SendMessageA(lbl_pin_title, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+
+            HWND lbl_pin = CreateWindowExA(0, "STATIC", g_dash_info.access_code.c_str(), WS_CHILD | WS_VISIBLE, 195, 155, 200, 34, hwnd, nullptr, nullptr, nullptr);
+            SendMessageA(lbl_pin, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_code), TRUE);
+
+            // Live Telemetry Group
+            HWND grp_stat = CreateWindowExA(0, "BUTTON", "Live Streaming & Peripheral Status",
+                                            WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 20, 218, 470, 96, hwnd, nullptr, nullptr, nullptr);
+            SendMessageA(grp_stat, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+
+            g_lbl_status = CreateWindowExA(0, "STATIC", "Status: Listening for Client on UDP :48011 (Broadcasting LAN Beacon on :48012)...",
+                                           WS_CHILD | WS_VISIBLE, 36, 244, 440, 22, hwnd, nullptr, nullptr, nullptr);
+            g_lbl_stats  = CreateWindowExA(0, "STATIC", "Frames Encoded: 0  |  Network Sent: 0.00 MB  |  Peripherals Active: Ready",
+                                           WS_CHILD | WS_VISIBLE, 36, 272, 440, 22, hwnd, nullptr, nullptr, nullptr);
+            SendMessageA(g_lbl_status, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            SendMessageA(g_lbl_stats, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+
+            HWND btn_stop = CreateWindowExA(0, "BUTTON", "Stop Host Server",
+                                            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                                            350, 326, 140, 32, hwnd, reinterpret_cast<HMENU>(1001), nullptr, nullptr);
+            SendMessageA(btn_stop, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wparam) == 1001) {
+                g_running.store(false);
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        case WM_CLOSE:
+            g_running.store(false);
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            g_running.store(false);
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wparam, lparam);
 }
 
 int main(int argc, char* argv[]) {
@@ -42,7 +190,8 @@ int main(int argc, char* argv[]) {
     uint16_t video_port = DEFAULT_VIDEO_UDP_PORT;
     uint16_t input_port = DEFAULT_INPUT_UDP_PORT;
     uint32_t bitrate_mbps = 15;
-    int duration_seconds = 0; // 0 = run until Ctrl+C
+    int duration_seconds = 0;
+    bool show_gui = true;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -56,6 +205,9 @@ int main(int argc, char* argv[]) {
             bitrate_mbps = static_cast<uint32_t>(std::stoi(argv[++i]));
         } else if (arg == "--duration" && i + 1 < argc) {
             duration_seconds = std::stoi(argv[++i]);
+            show_gui = false; // Automated CLI test mode
+        } else if (arg == "--headless") {
+            show_gui = false;
         }
     }
 
@@ -63,10 +215,11 @@ int main(int argc, char* argv[]) {
     std::printf("  Sonic_VD Host: Multi-Monitor Zero-Copy DXGI/WGC -> NVENC -> UDP   \n");
     std::printf("====================================================================\n");
 
-    // 1. Enumerate Displays & Hot-Plug Parsec VDD if fewer than 2 monitors are active
+    // 1. Enumerate Displays (Supports Physical GPUs + VM Software/Basic Display Adapters)
     ParsecVddManager vdd_manager;
-    auto outputs = EnumerateActiveOutputs();
-    std::printf("[Host] Detected %zu active desktop display(s).\n", outputs.size());
+    std::string gpu_name;
+    auto outputs = EnumerateActiveOutputs(&gpu_name);
+    std::printf("[Host] Detected %zu active desktop display(s) on '%s'.\n", outputs.size(), gpu_name.c_str());
 
     if (outputs.size() < 2) {
         std::printf("[Host] Fewer than 2 displays found. Attempting to hot-plug virtual display via Parsec VDD...\n");
@@ -75,23 +228,23 @@ int main(int argc, char* argv[]) {
             for (int i = 0; i < needed; ++i) {
                 vdd_manager.AddVirtualDisplay(1920, 1080, 60);
             }
-            outputs = EnumerateActiveOutputs();
+            outputs = EnumerateActiveOutputs(&gpu_name);
             std::printf("[Host] Re-enumerated %zu active desktop display(s).\n", outputs.size());
         }
     }
 
     if (outputs.empty()) {
-        std::printf("[Error] No active DXGI outputs found.\n");
+        std::printf("[Error] No active display outputs found.\n");
         return 1;
     }
 
-    size_t num_streams = std::min<size_t>(outputs.size(), 2);
+    size_t num_streams = std::min<size_t>(outputs.size(), 4);
 
-    // 2. Initialize Peripheral Manager (ViGEmBus Gamepads, WASAPI Mic Sink, Shared Webcam, USB/IP)
+    // 2. Initialize Peripheral Manager (ViGEmBus Gamepads, RDP-Style WASAPI Mic Sink, Shared Webcam, USB/IP)
     HostPeripheralManager peripheral_mgr;
     peripheral_mgr.Initialize();
 
-    // 3. Initialize Multiplexed UDP Network Engine
+    // 3. Initialize Multiplexed UDP Network Engine & LAN Discovery Beacon
     HostNetworkEngine net_engine;
     net_engine.SetPeripheralManager(&peripheral_mgr);
     if (!net_engine.Initialize(client_ip, video_port, input_port)) {
@@ -99,7 +252,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // 3. Initialize Per-Monitor Capturers & Hardware NVENC Encoders
+    // 4. Initialize Per-Monitor Capturers & Hardware NVENC (or VM Media Foundation Fallback) Encoders
     std::vector<std::unique_ptr<DxgiDisplayCapturer>> capturers;
     std::vector<std::unique_ptr<NvencD3D11Encoder>> encoders;
     TopologyPacket topo = {};
@@ -148,7 +301,6 @@ int main(int argc, char* argv[]) {
             encoders.push_back(std::move(enc));
         }
 
-        // Populate topology descriptor for this monitor
         const auto& info = cap->GetInfo();
         MonitorDescriptor& md = topo.monitors[topo.num_monitors++];
         md.stream_id = static_cast<uint8_t>(sid);
@@ -165,6 +317,22 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    g_dash_info.hostname = GetHostComputerName();
+    g_dash_info.lan_ip = GetLocalLanIp();
+    g_dash_info.access_code = GenerateAccessCode();
+    g_dash_info.gpu_name = gpu_name;
+    g_dash_info.input_port = input_port;
+    g_dash_info.monitor_count = capturers.size();
+
+    net_engine.SetBeaconDetails(
+        g_dash_info.hostname,
+        g_dash_info.lan_ip,
+        g_dash_info.access_code,
+        g_dash_info.gpu_name,
+        static_cast<uint8_t>(capturers.size()),
+        input_port,
+        video_port);
+
     net_engine.UpdateTopology(topo);
     net_engine.SetForceIdrCallback([&encoders]() {
         for (auto& enc : encoders) {
@@ -173,10 +341,15 @@ int main(int argc, char* argv[]) {
     });
     net_engine.BroadcastTopology();
 
-    // 4. Spawn Concurrent High-Priority Capture + NVENC Threads
-    std::vector<std::thread> capture_threads;
-    std::printf("\n[Run] Streaming %zu monitor(s) concurrently. Press Ctrl+C to stop.\n\n", capturers.size());
+    std::printf("\n====================================================================\n");
+    std::printf("  HOST CONNECTION DETAILS (Ready for Client):\n");
+    std::printf("  -> Host Name   : %s\n", g_dash_info.hostname.c_str());
+    std::printf("  -> Host LAN IP : %s:%u\n", g_dash_info.lan_ip.c_str(), input_port);
+    std::printf("  -> Access PIN  : %s\n", g_dash_info.access_code.c_str());
+    std::printf("====================================================================\n\n");
 
+    // 5. Spawn Concurrent High-Priority Capture + Encode Threads
+    std::vector<std::thread> capture_threads;
     for (auto& cap : capturers) {
         capture_threads.emplace_back([&cap]() {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -184,15 +357,66 @@ int main(int argc, char* argv[]) {
         });
     }
 
-    auto start_time = std::chrono::steady_clock::now();
-    while (g_running.load(std::memory_order_relaxed)) {
-        std::this_thread::sleep_for(100ms);
-        if (duration_seconds > 0) {
-            auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-                std::chrono::steady_clock::now() - start_time).count();
-            if (elapsed >= duration_seconds) {
-                g_running.store(false);
-                break;
+    if (show_gui) {
+        INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
+        InitCommonControlsEx(&icc);
+
+        WNDCLASSEXA wc = { sizeof(wc) };
+        wc.lpfnWndProc = HostDashboardWndProc;
+        wc.hInstance = GetModuleHandleA(nullptr);
+        wc.hIcon = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(1));
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW);
+        wc.lpszClassName = "SonicVDHostDashboard";
+        RegisterClassExA(&wc);
+
+        g_host_hwnd = CreateWindowExA(
+            WS_EX_APPWINDOW,
+            wc.lpszClassName,
+            "Sonic_VD Host Server Dashboard",
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            CW_USEDEFAULT, CW_USEDEFAULT, 525, 410,
+            nullptr, nullptr, wc.hInstance, nullptr);
+
+        ShowWindow(g_host_hwnd, SW_SHOW);
+        UpdateWindow(g_host_hwnd);
+        SetTimer(g_host_hwnd, 1, 500, nullptr);
+
+        MSG msg;
+        while (g_running.load(std::memory_order_relaxed) && GetMessageA(&msg, nullptr, 0, 0) > 0) {
+            if (msg.message == WM_TIMER && g_host_hwnd) {
+                std::string client_conn = net_engine.GetConnectedClientIp();
+                if (!client_conn.empty()) {
+                    std::string st = "Status: Connected & Streaming to Client at " + client_conn;
+                    SetWindowTextA(g_lbl_status, st.c_str());
+                }
+                uint64_t total_enc = 0;
+                for (auto& e : encoders) {
+                    if (e) total_enc += e->GetEncodedFrames();
+                }
+                char stat_buf[256];
+                std::snprintf(stat_buf, sizeof(stat_buf),
+                              "Frames Encoded: %llu  |  Sent: %.2f MB  |  Mic Pkts: %llu  |  Gamepad Pkts: %llu",
+                              static_cast<unsigned long long>(total_enc),
+                              static_cast<double>(net_engine.GetBytesSent()) / (1024.0 * 1024.0),
+                              static_cast<unsigned long long>(peripheral_mgr.GetMicPackets()),
+                              static_cast<unsigned long long>(peripheral_mgr.GetGamepadPackets()));
+                SetWindowTextA(g_lbl_stats, stat_buf);
+            }
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+    } else {
+        auto start_time = std::chrono::steady_clock::now();
+        while (g_running.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(100ms);
+            if (duration_seconds > 0) {
+                auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - start_time).count();
+                if (elapsed >= duration_seconds) {
+                    g_running.store(false);
+                    break;
+                }
             }
         }
     }
@@ -208,7 +432,7 @@ int main(int argc, char* argv[]) {
         double enc_mb = (i < encoders.size() && encoders[i])
             ? static_cast<double>(encoders[i]->GetTotalBytes()) / (1024.0 * 1024.0)
             : 0.0;
-        std::printf("  -> Stream %zu: Captured=%llu frames | NVENC Encoded=%llu frames (%.2f MB)\n",
+        std::printf("  -> Stream %zu: Captured=%llu frames | Encoded=%llu frames (%.2f MB)\n",
                     i,
                     static_cast<unsigned long long>(capturers[i]->GetFrameCount()),
                     static_cast<unsigned long long>(enc_frames),

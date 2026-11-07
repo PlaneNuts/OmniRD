@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "connection_dialog.hpp"
 #include "hw_decoder.hpp"
 #include "input_mapper.hpp"
 #include "peripheral_passthrough.hpp"
@@ -72,18 +73,20 @@ int main(int argc, char* argv[]) {
     uint16_t video_port = DEFAULT_VIDEO_UDP_PORT;
     uint16_t input_port = DEFAULT_INPUT_UDP_PORT;
     int num_windows = 2;
-    int win_width = 960;
-    int win_height = 540;
-    bool borderless = true;
+    int win_width = 1280;
+    int win_height = 720;
+    bool borderless = false;
     bool enable_webcam = false;
     bool enable_mic = true;
     std::string usbip_bus_id;
     int duration_seconds = 0;
+    bool show_launcher_gui = true;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--host-ip" && i + 1 < argc) {
             host_ip = argv[++i];
+            show_launcher_gui = false;
         } else if (arg == "--port" && i + 1 < argc) {
             video_port = static_cast<uint16_t>(std::stoi(argv[++i]));
         } else if (arg == "--input-port" && i + 1 < argc) {
@@ -92,6 +95,8 @@ int main(int argc, char* argv[]) {
             num_windows = std::clamp(std::stoi(argv[++i]), 1, 4);
         } else if (arg == "--windowed") {
             borderless = false;
+        } else if (arg == "--borderless") {
+            borderless = true;
         } else if (arg == "--webcam") {
             enable_webcam = true;
         } else if (arg == "--no-mic") {
@@ -103,7 +108,35 @@ int main(int argc, char* argv[]) {
             win_height = std::stoi(argv[++i]);
         } else if (arg == "--duration" && i + 1 < argc) {
             duration_seconds = std::stoi(argv[++i]);
+            show_launcher_gui = false;
+        } else if (arg == "--connect") {
+            show_launcher_gui = false;
         }
+    }
+
+    if (show_launcher_gui) {
+        ClientConnectionConfig cfg;
+        cfg.host_ip = host_ip;
+        cfg.video_port = video_port;
+        cfg.input_port = input_port;
+        cfg.num_monitors = num_windows;
+        cfg.win_width = win_width;
+        cfg.win_height = win_height;
+        cfg.borderless = borderless;
+        cfg.enable_mic = enable_mic;
+        cfg.enable_webcam = enable_webcam;
+
+        if (!ClientLauncherDialog::Show(cfg)) {
+            return 0; // User clicked Cancel
+        }
+
+        host_ip = cfg.host_ip;
+        num_windows = cfg.num_monitors;
+        win_width = cfg.win_width;
+        win_height = cfg.win_height;
+        borderless = cfg.borderless;
+        enable_mic = cfg.enable_mic;
+        enable_webcam = cfg.enable_webcam;
     }
 
     std::printf("====================================================================\n");
@@ -146,6 +179,11 @@ int main(int argc, char* argv[]) {
         }
         // Disable VSync for immediate ultra-low-latency frame presentation
         SDL_SetRenderVSync(state->renderer, 0);
+
+        // Immediately clear to dark cyber-slate background so windows never show uninitialized white/black buffers while waiting for Host
+        SDL_SetRenderDrawColor(state->renderer, 18, 24, 38, 255);
+        SDL_RenderClear(state->renderer);
+        SDL_RenderPresent(state->renderer);
 
         StreamRenderState* state_ptr = state.get();
         auto dec = std::make_unique<MfH264Decoder>(static_cast<uint32_t>(i));
@@ -375,6 +413,14 @@ int main(int argc, char* argv[]) {
                 int64_t now_us = QpcClock::NowMicroseconds();
                 double e2e_latency_ms = static_cast<double>(now_us - static_cast<int64_t>(s->capture_qpc_us)) / 1000.0;
 
+                if (s->rendered_count == 1) {
+                    char conn_title[128];
+                    std::snprintf(conn_title, sizeof(conn_title),
+                                  "Sonic_VD Monitor %u — Connected to %s (%ux%u)",
+                                  s->stream_id, host_ip.c_str(), s->frame_width, s->frame_height);
+                    SDL_SetWindowTitle(s->window, conn_title);
+                }
+
                 if (s->rendered_count <= 5 || s->rendered_count % 30 == 0) {
                     std::printf("[Client Window %u | %ux%u] Rendered Frame #%05llu | End-to-End Glass Latency: %6.2f ms\n",
                                 s->stream_id,
@@ -386,12 +432,21 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // If no frames arrived yet, periodically re-send CLIENT_HELLO every 1s
+        // If no frames arrived yet, periodically re-send CLIENT_HELLO every 1s and update window title
         auto now = std::chrono::steady_clock::now();
         if (streams[0]->rendered_count == 0 &&
             std::chrono::duration_cast<std::chrono::milliseconds>(now - last_hello_time).count() >= 1000) {
             net_engine.SendControlMessage(INPUT_MSG_CLIENT_HELLO);
             last_hello_time = now;
+            for (size_t i = 0; i < streams.size(); ++i) {
+                char wait_title[128];
+                std::snprintf(wait_title, sizeof(wait_title),
+                              "Sonic_VD Monitor %zu — Waiting for Host (%s:%u)...", i, host_ip.c_str(), input_port);
+                SDL_SetWindowTitle(streams[i]->window, wait_title);
+                SDL_SetRenderDrawColor(streams[i]->renderer, 18, 24, 38, 255);
+                SDL_RenderClear(streams[i]->renderer);
+                SDL_RenderPresent(streams[i]->renderer);
+            }
         }
 
         if (duration_seconds > 0 &&

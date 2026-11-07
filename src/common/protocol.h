@@ -5,8 +5,9 @@
 namespace sonic {
 
 // Default network ports
-constexpr uint16_t DEFAULT_VIDEO_UDP_PORT = 48010;
-constexpr uint16_t DEFAULT_INPUT_UDP_PORT = 48011;
+constexpr uint16_t DEFAULT_VIDEO_UDP_PORT     = 48010;
+constexpr uint16_t DEFAULT_INPUT_UDP_PORT     = 48011;
+constexpr uint16_t DEFAULT_DISCOVERY_UDP_PORT = 48012; // LAN Host Broadcast & Auto-Discovery Port
 
 // Maximum payload per UDP datagram (stays safely below 1500 Ethernet MTU & VPNs)
 constexpr size_t MAX_UDP_PAYLOAD_SIZE = 1360;
@@ -54,6 +55,19 @@ struct TopologyPacket {
     MonitorDescriptor monitors[4];
 };
 
+// LAN Host Discovery Beacon Packet (Broadcast on UDP 48012 every 1s & in reply to Client Discovery Probes)
+struct HostDiscoveryBeacon {
+    uint8_t  magic[4];              // "SNDC" (Sonic Discovery)
+    uint8_t  is_probe;              // 1 = Client searching for Hosts, 0 = Host announcing itself
+    uint8_t  active_monitors;       // Current physical/virtual monitors on Host
+    uint16_t host_input_port;       // Default 48011
+    uint16_t default_video_port;    // Default 48010
+    char     hostname[64];          // Computer Name (e.g. "GAMING-RIG" or "WIN11-VM")
+    char     host_ip[32];           // Primary LAN IPv4 address
+    char     access_code[16];       // 6-Digit Session PIN / Connection Code
+    char     gpu_name[64];          // Adapter description (e.g. "NVIDIA GeForce RTX 4070" or "VM Virtual Display")
+};
+
 enum InputMessageType : uint8_t {
     INPUT_MSG_MOUSE_MOVE      = 1,
     INPUT_MSG_MOUSE_BUTTON    = 2,
@@ -70,13 +84,13 @@ enum InputMessageType : uint8_t {
 // Cross-Monitor Synchronized Input & Control Packet (Client -> Host)
 struct ClientInputPacket {
     uint8_t  msg_type;        // InputMessageType
-    uint8_t  stream_id;       // Active client window stream index
+    uint8_t  stream_id;       // Active client window stream index (or requested_monitors on CLIENT_HELLO)
     uint8_t  button_or_state; // Mouse button index or key state (1 = down, 0 = up)
     uint8_t  is_relative;     // 1 = relative delta mode, 0 = absolute virtual desktop mode
     int16_t  rel_dx;          // Relative motion X delta
     int16_t  rel_dy;          // Relative motion Y delta
-    int32_t  virtual_x;       // Mapped Windows virtual desktop X coordinate
-    int32_t  virtual_y;       // Mapped Windows virtual desktop Y coordinate
+    int32_t  virtual_x;       // Mapped Windows virtual desktop X coordinate (or client video port on CLIENT_HELLO)
+    int32_t  virtual_y;       // Mapped Windows virtual desktop Y coordinate (or access_code PIN on CLIENT_HELLO)
     int16_t  wheel_delta;     // Vertical scroll delta
     uint32_t vk_code;         // Win32 Virtual-Key code (for keyboard events)
     uint32_t scan_code;       // Hardware scan code

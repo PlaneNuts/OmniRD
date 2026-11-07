@@ -124,12 +124,14 @@ static void CreateDesktopShortcut(const std::string& target_exe, const std::stri
     }
 
     std::string lnk_path = std::string(desktop_dir) + "\\" + link_name + ".lnk";
+    std::string icon_path = work_dir + "\\sonic_vd.ico";
     std::string ps_cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
         "$ws = New-Object -ComObject WScript.Shell; "
         "$s = $ws.CreateShortcut('" + lnk_path + "'); "
         "$s.TargetPath = '" + target_exe + "'; "
         "$s.Arguments = '" + args + "'; "
         "$s.WorkingDirectory = '" + work_dir + "'; "
+        "$s.IconLocation = '" + icon_path + ",0'; "
         "$s.Save()\"";
     RunCommandHidden(ps_cmd);
 }
@@ -154,12 +156,14 @@ static void PerformInstallationThread(InstallOptions opts) {
     }
 
     ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_README, src_dir + "\\README.md", install_dir + "\\README.md");
+    ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_ICON, src_dir + "\\sonic_vd.ico", install_dir + "\\sonic_vd.ico");
 
     // 2. Configure Windows Firewall Rules automatically
     if (opts.configure_firewall) {
-        PostStatus(45, "Configuring Windows Firewall rules for UDP ports 48010 & 48011...");
+        PostStatus(45, "Configuring Windows Firewall rules for UDP ports 48010, 48011, & 48012...");
         RunCommandHidden("netsh advfirewall firewall delete rule name=\"Sonic_VD Host UDP 48011\"");
         RunCommandHidden("netsh advfirewall firewall delete rule name=\"Sonic_VD Client UDP 48010\"");
+        RunCommandHidden("netsh advfirewall firewall delete rule name=\"Sonic_VD LAN Discovery UDP 48012\"");
 
         if (opts.install_host) {
             RunCommandHidden("netsh advfirewall firewall add rule name=\"Sonic_VD Host UDP 48011\" dir=in action=allow protocol=UDP localport=48011");
@@ -167,6 +171,7 @@ static void PerformInstallationThread(InstallOptions opts) {
         if (opts.install_client) {
             RunCommandHidden("netsh advfirewall firewall add rule name=\"Sonic_VD Client UDP 48010\" dir=in action=allow protocol=UDP localport=48010");
         }
+        RunCommandHidden("netsh advfirewall firewall add rule name=\"Sonic_VD LAN Discovery UDP 48012\" dir=in action=allow protocol=UDP localport=48012");
     }
 
     // 3. Provision Parsec Virtual Display Driver (Host)
@@ -227,8 +232,8 @@ static void PerformInstallationThread(InstallOptions opts) {
             CreateDesktopShortcut(install_dir + "\\sonic_host.exe", "", "Sonic_VD Host Server", install_dir);
         }
         if (opts.install_client) {
-            std::string client_args = "--host-ip " + opts.target_host_ip + " --monitors 2 --windowed --size 1280 720";
-            CreateDesktopShortcut(install_dir + "\\sonic_client.exe", client_args, "Sonic_VD Client", install_dir);
+            // Launch Sonic_VD Client with no CLI overrides so the Interactive Connection & LAN Discovery Dialog opens!
+            CreateDesktopShortcut(install_dir + "\\sonic_client.exe", "", "Sonic_VD Client", install_dir);
         }
     }
 
@@ -452,6 +457,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     WNDCLASSEXA wc = { sizeof(wc) };
     wc.lpfnWndProc = InstallerWndProc;
     wc.hInstance = hInstance;
+    wc.hIcon = LoadIconA(hInstance, MAKEINTRESOURCEA(1));
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW);
     wc.lpszClassName = "SonicVDInstallerWnd";

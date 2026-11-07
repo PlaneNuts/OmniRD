@@ -9,6 +9,13 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mftransform.h>
+#include <mferror.h>
+#include <wrl/client.h>
+
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -18,7 +25,13 @@
 
 #include "nvEncodeAPI.h"
 
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "strmiids.lib")
+
 namespace sonic::host {
+
+using Microsoft::WRL::ComPtr;
 
 // Callback fired when NVENC produces an encoded H.264 bitstream packet
 using EncodedPacketCallback = std::function<void(
@@ -54,13 +67,32 @@ public:
     bool Initialize(ID3D11Device* d3d_device, ID3D11Texture2D* shared_gpu_texture,
                     uint32_t width, uint32_t height, uint32_t fps = 60, uint32_t bitrate_bps = 15'000'000) {
         d3d_device_ = d3d_device;
+        d3d_device_->GetImmediateContext(d3d_context_.GetAddressOf());
+        shared_gpu_texture_ = shared_gpu_texture;
         width_ = width;
         height_ = height;
 
+        if (TryInitNvenc(fps, bitrate_bps)) {
+            use_mf_fallback_ = false;
+            initialized_ = true;
+            return true;
+        }
+
+        std::printf("[Encoder %u] NVENC unavailable on this GPU/VM. Falling back to Windows Media Foundation H.264 Encoder...\n",
+                    stream_id_);
+        if (InitMfSoftwareFallback(fps, bitrate_bps)) {
+            use_mf_fallback_ = true;
+            initialized_ = true;
+            return true;
+        }
+
+        return false;
+    }
+
+    bool TryInitNvenc(uint32_t fps, uint32_t bitrate_bps) {
         // 1. Dynamically load nvEncodeAPI64.dll from System32
         nvenc_dll_ = LoadLibraryA("nvEncodeAPI64.dll");
         if (!nvenc_dll_) {
-            std::printf("[NVENC %u] Failed to load nvEncodeAPI64.dll\n", stream_id_);
             return false;
         }
 
@@ -162,7 +194,7 @@ public:
         NV_ENC_REGISTER_RESOURCE reg_res = {};
         reg_res.version = NV_ENC_REGISTER_RESOURCE_VER;
         reg_res.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
-        reg_res.resourceToRegister = shared_gpu_texture;
+        reg_res.resourceToRegister = shared_gpu_texture_;
         reg_res.width = width_;
         reg_res.height = height_;
         reg_res.pitch = 0;
@@ -186,7 +218,6 @@ public:
         }
         bitstream_buffer_ = create_bs.bitstreamBuffer;
 
-        initialized_ = true;
         std::printf("[NVENC %u] Initialized H.264 Hardware Encoder (%ux%u @ %u fps, %u Mbps, P1/ULL, Intra-Refresh ON)\n",
                     stream_id_, width_, height_, fps, bitrate_bps / 1'000'000);
         return true;
@@ -194,6 +225,9 @@ public:
 
     bool EncodeFrame(uint64_t frame_id, uint64_t capture_qpc_us) {
         if (!initialized_) return false;
+        if (use_mf_fallback_) {
+            return EncodeFrameMf(frame_id, capture_qpc_us);
+        }
 
         // 1. Map the registered D3D11 texture for NVENC hardware access
         NV_ENC_MAP_INPUT_RESOURCE map_res = {};
@@ -279,19 +313,199 @@ public:
             FreeLibrary(nvenc_dll_);
             nvenc_dll_ = nullptr;
         }
+        if (mf_encoder_) {
+            mf_encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            mf_encoder_.Reset();
+            MFShutdown();
+        }
+        staging_texture_.Reset();
+        d3d_context_.Reset();
     }
 
     uint64_t GetEncodedFrames() const { return encoded_frames_; }
     uint64_t GetTotalBytes() const { return total_bytes_; }
 
 private:
+    bool InitMfSoftwareFallback(uint32_t fps, uint32_t bitrate_bps) {
+        if (FAILED(MFStartup(MF_VERSION))) return false;
+
+        // Allocate CPU-readable staging texture for VM fallback
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = width_;
+        desc.Height = height_;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(d3d_device_->CreateTexture2D(&desc, nullptr, staging_texture_.GetAddressOf()))) {
+            return false;
+        }
+
+        MFT_REGISTER_TYPE_INFO in_info = { MFMediaType_Video, MFVideoFormat_NV12 };
+        MFT_REGISTER_TYPE_INFO out_info = { MFMediaType_Video, MFVideoFormat_H264 };
+
+        IMFActivate** activates = nullptr;
+        UINT32 count = 0;
+        HRESULT hr = MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            &in_info, &out_info, &activates, &count);
+
+        if (FAILED(hr) || count == 0) return false;
+        hr = activates[0]->ActivateObject(IID_PPV_ARGS(mf_encoder_.GetAddressOf()));
+        for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+        CoTaskMemFree(activates);
+        if (FAILED(hr) || !mf_encoder_) return false;
+
+        ComPtr<IMFAttributes> attrs;
+        if (SUCCEEDED(mf_encoder_->GetAttributes(attrs.GetAddressOf())) && attrs) {
+            UINT32 is_async = 0;
+            if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &is_async)) && is_async) {
+                attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+            }
+            attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+        }
+
+        // Configure Output Type (H.264)
+        ComPtr<IMFMediaType> out_type;
+        MFCreateMediaType(out_type.GetAddressOf());
+        out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_bps);
+        MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, width_, height_);
+        MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps, 1);
+        out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 77); // eAVEncH264VProfile_Main
+        if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) return false;
+
+        // Configure Input Type (NV12)
+        ComPtr<IMFMediaType> in_type;
+        MFCreateMediaType(in_type.GetAddressOf());
+        in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, width_, height_);
+        MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, fps, 1);
+        in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        if (FAILED(mf_encoder_->SetInputType(0, in_type.Get(), 0))) return false;
+
+        mf_encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        mf_encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+        nv12_buf_.resize(static_cast<size_t>(width_) * height_ * 3 / 2);
+        std::printf("[Encoder %u] Initialized VM-Compatible Media Foundation H.264 Encoder (%ux%u @ %u fps)\n",
+                    stream_id_, width_, height_, fps);
+        return true;
+    }
+
+    bool EncodeFrameMf(uint64_t frame_id, uint64_t capture_qpc_us) {
+        if (!mf_encoder_ || !staging_texture_ || !d3d_context_) return false;
+
+        d3d_context_->CopyResource(staging_texture_.Get(), shared_gpu_texture_);
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (FAILED(d3d_context_->Map(staging_texture_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+            return false;
+        }
+
+        // Fast BGRA32 -> NV12 conversion for VM software encoder fallback
+        const uint8_t* src_bgra = static_cast<const uint8_t*>(mapped.pData);
+        uint8_t* y_plane = nv12_buf_.data();
+        uint8_t* uv_plane = y_plane + static_cast<size_t>(width_) * height_;
+
+        for (uint32_t y = 0; y < height_; ++y) {
+            const uint8_t* row = src_bgra + static_cast<size_t>(y) * mapped.RowPitch;
+            uint8_t* y_row = y_plane + static_cast<size_t>(y) * width_;
+            uint8_t* uv_row = uv_plane + static_cast<size_t>(y / 2) * width_;
+
+            for (uint32_t x = 0; x < width_; x += 2) {
+                uint8_t b0 = row[x * 4 + 0], g0 = row[x * 4 + 1], r0 = row[x * 4 + 2];
+                uint8_t b1 = row[(x + 1) * 4 + 0], g1 = row[(x + 1) * 4 + 1], r1 = row[(x + 1) * 4 + 2];
+
+                y_row[x]     = static_cast<uint8_t>(((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16);
+                y_row[x + 1] = static_cast<uint8_t>(((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16);
+
+                if ((y & 1) == 0) {
+                    uv_row[x]     = static_cast<uint8_t>(((-38 * r0 - 74 * g0 + 112 * b0 + 128) >> 8) + 128);
+                    uv_row[x + 1] = static_cast<uint8_t>(((112 * r0 - 94 * g0 - 18 * b0 + 128) >> 8) + 128);
+                }
+            }
+        }
+        d3d_context_->Unmap(staging_texture_.Get(), 0);
+
+        ComPtr<IMFMediaBuffer> in_buf;
+        MFCreateMemoryBuffer(static_cast<DWORD>(nv12_buf_.size()), in_buf.GetAddressOf());
+        BYTE* dst = nullptr;
+        if (SUCCEEDED(in_buf->Lock(&dst, nullptr, nullptr))) {
+            std::memcpy(dst, nv12_buf_.data(), nv12_buf_.size());
+            in_buf->Unlock();
+            in_buf->SetCurrentLength(static_cast<DWORD>(nv12_buf_.size()));
+        }
+
+        ComPtr<IMFSample> sample;
+        MFCreateSample(sample.GetAddressOf());
+        sample->AddBuffer(in_buf.Get());
+        sample->SetSampleTime(static_cast<LONGLONG>(capture_qpc_us * 10));
+        sample->SetSampleDuration(166666);
+
+        mf_encoder_->ProcessInput(0, sample.Get(), 0);
+
+        // Drain encoded H.264 output packets
+        while (true) {
+            MFT_OUTPUT_STREAM_INFO sinfo = {};
+            mf_encoder_->GetOutputStreamInfo(0, &sinfo);
+
+            ComPtr<IMFSample> out_sample;
+            ComPtr<IMFMediaBuffer> out_buf;
+            bool alloc = !(sinfo.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES));
+            if (alloc) {
+                MFCreateMemoryBuffer(std::max<DWORD>(sinfo.cbSize, 256 * 1024), out_buf.GetAddressOf());
+                MFCreateSample(out_sample.GetAddressOf());
+                out_sample->AddBuffer(out_buf.Get());
+            }
+
+            MFT_OUTPUT_DATA_BUFFER out_data = {};
+            out_data.pSample = out_sample.Get();
+            DWORD status = 0;
+            HRESULT hr = mf_encoder_->ProcessOutput(0, 1, &out_data, &status);
+            if (out_data.pEvents) out_data.pEvents->Release();
+            if (FAILED(hr)) break;
+
+            if (out_data.pSample) {
+                ComPtr<IMFMediaBuffer> b;
+                if (SUCCEEDED(out_data.pSample->ConvertToContiguousBuffer(b.GetAddressOf()))) {
+                    BYTE* ptr = nullptr;
+                    DWORD len = 0;
+                    if (SUCCEEDED(b->Lock(&ptr, nullptr, &len)) && len > 0) {
+                        UINT32 clean_pt = 0;
+                        out_data.pSample->GetUINT32(MFSampleExtension_CleanPoint, &clean_pt);
+                        encoded_frames_++;
+                        total_bytes_ += len;
+                        if (packet_callback_) {
+                            packet_callback_(stream_id_, ptr, len, frame_id, capture_qpc_us, clean_pt != 0);
+                        }
+                        b->Unlock();
+                    }
+                }
+                if (!alloc) out_data.pSample->Release();
+            }
+        }
+        return true;
+    }
+
     uint32_t stream_id_ = 0;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     bool initialized_ = false;
     bool force_idr_ = false;
+    bool use_mf_fallback_ = false;
 
     ID3D11Device* d3d_device_ = nullptr;
+    ID3D11Texture2D* shared_gpu_texture_ = nullptr;
+    ComPtr<ID3D11DeviceContext> d3d_context_;
+    ComPtr<ID3D11Texture2D> staging_texture_;
+    ComPtr<IMFTransform> mf_encoder_;
+    std::vector<uint8_t> nv12_buf_;
     HMODULE nvenc_dll_ = nullptr;
     NV_ENCODE_API_FUNCTION_LIST fn_{};
     void* encoder_ = nullptr;

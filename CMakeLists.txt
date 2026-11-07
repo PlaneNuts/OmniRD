@@ -15,6 +15,11 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_executable(sonic_host
     src/host/main_host.cpp
     third_party/vigem/ViGEmClient.cpp
+    assets/app_icon.rc
+)
+
+set_source_files_properties(assets/app_icon.rc PROPERTIES
+    COMPILE_FLAGS "/I\"${CMAKE_CURRENT_SOURCE_DIR}/assets\""
 )
 
 target_include_directories(sonic_host PRIVATE
@@ -47,6 +52,7 @@ find_package(SDL3 REQUIRED CONFIG PATHS "${CMAKE_CURRENT_SOURCE_DIR}/third_party
 
 add_executable(sonic_client
     src/client/main_client.cpp
+    assets/app_icon.rc
 )
 
 target_include_directories(sonic_client PRIVATE
@@ -78,7 +84,7 @@ add_executable(Sonic_VD_Setup WIN32
 add_dependencies(Sonic_VD_Setup sonic_host sonic_client)
 
 set_source_files_properties(src/installer/installer_resources.rc PROPERTIES
-    COMPILE_FLAGS "/I\"${CMAKE_CURRENT_BINARY_DIR}/Release\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/src/installer\""
+    COMPILE_FLAGS "/I\"${CMAKE_CURRENT_BINARY_DIR}/Release\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/src/installer\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/assets\""
 )
 
 target_include_directories(Sonic_VD_Setup PRIVATE
@@ -94,12 +100,12 @@ target_link_libraries(Sonic_VD_Setup PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(sonic_host PRIVATE /W4 /MP /EHsc /wd4459 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
-    target_compile_options(sonic_client PRIVATE /W4 /MP /EHsc /wd4459 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
+    target_compile_options(sonic_host PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
+    target_compile_options(sonic_client PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
     target_compile_options(Sonic_VD_Setup PRIVATE /W4 /MP /EHsc /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
 endif()
 
-# Copy SDL3.dll and README.md next to executables after build
+# Copy SDL3.dll, README.md, and sonic_vd.ico next to executables after build
 add_custom_command(TARGET sonic_client POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/lib/x64/SDL3.dll"
@@ -107,5 +113,8 @@ add_custom_command(TARGET sonic_client POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
         "$<TARGET_FILE_DIR:sonic_client>/README.md"
-    COMMENT "Copying SDL3.dll and README.md to output directory"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/sonic_vd.ico"
+        "$<TARGET_FILE_DIR:sonic_client>/sonic_vd.ico"
+    COMMENT "Copying SDL3.dll, README.md, and sonic_vd.ico to output directory"
 )
