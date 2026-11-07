@@ -117,6 +117,145 @@ static HFONT g_font_header = nullptr;
 static HFONT g_font_code = nullptr;
 static HFONT g_font_body = nullptr;
 
+static sonic::host::HostNetworkEngine* g_net_engine_ptr = nullptr;
+
+struct HostStreamPipeline {
+    std::mutex pipeline_mutex;
+    std::vector<std::unique_ptr<DxgiDisplayCapturer>> capturers;
+    std::vector<std::unique_ptr<NvencD3D11Encoder>> encoders;
+    std::vector<std::thread> capture_threads;
+    TopologyPacket topo = {};
+    sonic::host::HostNetworkEngine* net_engine = nullptr;
+    uint32_t bitrate_mbps = 15;
+    std::string gpu_name;
+
+    void Initialize(sonic::host::HostNetworkEngine* engine, uint32_t bitrate, const std::string& gpu) {
+        net_engine = engine;
+        bitrate_mbps = bitrate;
+        gpu_name = gpu;
+        std::memcpy(topo.magic, "SNVD", 4);
+    }
+
+    void EnsureStreams(size_t target_count) {
+        std::lock_guard<std::mutex> lock(pipeline_mutex);
+        target_count = std::clamp<size_t>(target_count, 1, 4);
+        if (target_count <= capturers.size()) return;
+
+        std::printf("[Pipeline] Client requested %zu monitor(s); currently running %zu. Provisioning displays...\n",
+                    target_count, capturers.size());
+
+        int cur_count = static_cast<int>(capturers.size());
+        if (target_count > cur_count) {
+            ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count), cur_count);
+            std::this_thread::sleep_for(800ms);
+        }
+
+        auto outputs = EnumerateActiveOutputs(&gpu_name);
+        size_t available = std::min<size_t>(outputs.size(), 4);
+        if (available <= capturers.size()) return;
+
+        for (size_t i = capturers.size(); i < available && capturers.size() < target_count; ++i) {
+            auto cap = std::make_unique<DxgiDisplayCapturer>(outputs[i]);
+            if (!cap->Initialize()) continue;
+
+            uint32_t sid = static_cast<uint32_t>(capturers.size());
+            auto enc = std::make_unique<NvencD3D11Encoder>(sid);
+
+            if (enc->Initialize(
+                    cap->GetDevice(),
+                    cap->GetTargetTexture(),
+                    cap->GetWidth(),
+                    cap->GetHeight(),
+                    60,
+                    bitrate_mbps * 1'000'000)) {
+
+                NvencD3D11Encoder* enc_ptr = enc.get();
+                enc->SetPacketCallback([this](
+                    uint32_t stream_id,
+                    const uint8_t* data,
+                    size_t size,
+                    uint64_t frame_id,
+                    uint64_t capture_qpc_us,
+                    bool is_keyframe) {
+                    if (net_engine) {
+                        net_engine->SendVideoFrame(stream_id, data, size, frame_id, capture_qpc_us, is_keyframe);
+                    }
+                });
+
+                cap->SetFrameCallback([enc_ptr](
+                    uint32_t, ID3D11Device*, ID3D11DeviceContext*, ID3D11Texture2D*,
+                    uint32_t, uint32_t, uint64_t frame_id, uint64_t capture_qpc_us) {
+                    enc_ptr->EncodeFrame(frame_id, capture_qpc_us);
+                });
+
+                encoders.push_back(std::move(enc));
+            } else {
+                continue;
+            }
+
+            const auto& info = cap->GetInfo();
+            MonitorDescriptor& md = topo.monitors[topo.num_monitors++];
+            md.stream_id = static_cast<uint8_t>(sid);
+            md.desktop_left = info.desktop_coords.left;
+            md.desktop_top = info.desktop_coords.top;
+            md.width = static_cast<int32_t>(cap->GetWidth());
+            md.height = static_cast<int32_t>(cap->GetHeight());
+
+            DxgiDisplayCapturer* cap_ptr = cap.get();
+            capture_threads.emplace_back([cap_ptr]() {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                cap_ptr->RunCaptureLoop(g_running);
+            });
+
+            capturers.push_back(std::move(cap));
+            std::printf("[Pipeline] Dynamically streaming monitor %u (%dx%d at %d,%d) to Client!\n",
+                        sid, md.width, md.height, md.desktop_left, md.desktop_top);
+        }
+
+        if (net_engine) {
+            net_engine->UpdateTopology(topo);
+            net_engine->BroadcastTopology();
+            for (auto& enc : encoders) {
+                if (enc) enc->ForceIdr();
+            }
+        }
+    }
+
+    size_t GetActiveStreamsCount() {
+        std::lock_guard<std::mutex> lock(pipeline_mutex);
+        return capturers.size();
+    }
+
+    uint64_t GetTotalEncodedFrames() {
+        std::lock_guard<std::mutex> lock(pipeline_mutex);
+        uint64_t total = 0;
+        for (auto& e : encoders) {
+            if (e) total += e->GetEncodedFrames();
+        }
+        return total;
+    }
+
+    void ForceIdrAll() {
+        std::lock_guard<std::mutex> lock(pipeline_mutex);
+        for (auto& enc : encoders) {
+            if (enc) enc->ForceIdr();
+        }
+    }
+
+    void StopAll() {
+        std::lock_guard<std::mutex> lock(pipeline_mutex);
+        g_running.store(false);
+        for (auto& t : capture_threads) {
+            if (t.joinable()) t.join();
+        }
+        capture_threads.clear();
+        encoders.clear();
+        capturers.clear();
+    }
+};
+
+static HostStreamPipeline* g_pipeline_ptr = nullptr;
+
 static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
         case WM_CREATE: {
@@ -171,11 +310,11 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             SendMessageA(g_chk_startup, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
             SendMessageA(g_chk_startup, BM_SETCHECK, HostStartupManager::IsStartupEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
 
-            // Virtual Display Hot-Plug Button
-            HWND btn_add_vdd = CreateWindowExA(0, "BUTTON", "+ Add Virtual Display",
-                                               WS_CHILD | WS_VISIBLE,
-                                               350, 324, 140, 26, hwnd, reinterpret_cast<HMENU>(1003), nullptr, nullptr);
-            SendMessageA(btn_add_vdd, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            // Disconnect & Unlock Local Console Button
+            HWND btn_disconnect = CreateWindowExA(0, "BUTTON", "Disconnect & Lock",
+                                                  WS_CHILD | WS_VISIBLE,
+                                                  350, 324, 140, 26, hwnd, reinterpret_cast<HMENU>(1003), nullptr, nullptr);
+            SendMessage(btn_disconnect, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
 
             // Toggleable Debug Console (CMD) Checkbox (No Taskbar Icon)
             g_chk_console = CreateWindowExA(0, "BUTTON", "Show Debug Console Window (CMD Output)",
@@ -204,11 +343,13 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                 bool show = (SendMessageA(g_chk_console, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 DebugConsole::SetVisible(show);
             } else if (LOWORD(wparam) == 1003) {
-                // Hot-plug another Virtual Display
-                ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(g_dash_info.monitor_count + 1), static_cast<int>(g_dash_info.monitor_count));
-                g_dash_info.monitor_count++;
-                std::string st = "Status: Virtual display hot-plug requested (" + std::to_string(g_dash_info.monitor_count) + " total displays).";
-                SetWindowTextA(g_lbl_status, st.c_str());
+                // Disconnect remote client and immediately lock local console for local user sign-in
+                if (g_net_engine_ptr) {
+                    g_net_engine_ptr->DisconnectCurrentClient("Session disconnected from Host Server Dashboard");
+                }
+                HostSessionManager::SetLocalLockScreenCurtain(false, "");
+                LockWorkStation();
+                SetWindowTextA(g_lbl_status, "Status: Client disconnected; workstation locked for local sign-in.");
             } else if (LOWORD(wparam) == 1004) {
                 bool enable = (SendMessageA(g_chk_startup, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 char exe_path[MAX_PATH] = {};
@@ -272,125 +413,58 @@ int main(int argc, char* argv[]) {
     std::printf("  Sonic_VD Host: Multi-Monitor Zero-Copy DXGI/WGC -> NVENC -> UDP   \n");
     std::printf("====================================================================\n");
 
-    // 1. Enumerate Displays (Supports Physical GPUs + VM Software/Basic Display Adapters)
-    std::string gpu_name;
-    auto outputs = EnumerateActiveOutputs(&gpu_name);
-    std::printf("[Host] Detected %zu active desktop display(s) on '%s'.\n", outputs.size(), gpu_name.c_str());
-
-    if (outputs.size() < 2) {
-        std::printf("[Host] Fewer than 2 displays found. Attempting to hot-plug virtual display via Parsec VDD...\n");
-        ParsecVddManager::Instance().EnsureDisplays(2, static_cast<int>(outputs.size()));
-        outputs = EnumerateActiveOutputs(&gpu_name);
-        std::printf("[Host] Re-enumerated %zu active desktop display(s).\n", outputs.size());
-    }
-
-    if (outputs.empty()) {
-        std::printf("[Error] No active display outputs found.\n");
-        return 1;
-    }
-
-    size_t num_streams = std::min<size_t>(outputs.size(), 4);
-
-    // 2. Initialize Peripheral Manager (ViGEmBus Gamepads, RDP-Style WASAPI Mic Sink, Shared Webcam, USB/IP)
+    // 1. Initialize Peripheral Manager (ViGEmBus Gamepads, RDP-Style WASAPI Mic Sink, Shared Webcam, USB/IP)
     HostPeripheralManager peripheral_mgr;
     peripheral_mgr.Initialize();
 
-    // 3. Initialize Multiplexed UDP Network Engine & LAN Discovery Beacon
+    // 2. Initialize Multiplexed UDP Network Engine & LAN Discovery Beacon
     HostNetworkEngine net_engine;
+    g_net_engine_ptr = &net_engine;
     net_engine.SetPeripheralManager(&peripheral_mgr);
     if (!net_engine.Initialize(client_ip, video_port, input_port)) {
         std::printf("[Error] Failed to initialize UDP Network Engine.\n");
         return 1;
     }
 
-    // 4. Initialize Per-Monitor Capturers & Hardware NVENC (or VM Media Foundation Fallback) Encoders
-    std::vector<std::unique_ptr<DxgiDisplayCapturer>> capturers;
-    std::vector<std::unique_ptr<NvencD3D11Encoder>> encoders;
-    TopologyPacket topo = {};
-    std::memcpy(topo.magic, "SNVD", 4);
+    // 3. Initialize Dynamic Stream Capture & Hardware NVENC Pipeline
+    std::string gpu_name;
+    EnumerateActiveOutputs(&gpu_name);
 
-    for (size_t i = 0; i < num_streams; ++i) {
-        auto cap = std::make_unique<DxgiDisplayCapturer>(outputs[i]);
-        if (!cap->Initialize()) {
-            continue;
-        }
+    HostStreamPipeline pipeline;
+    g_pipeline_ptr = &pipeline;
+    pipeline.Initialize(&net_engine, bitrate_mbps, gpu_name);
 
-        uint32_t sid = static_cast<uint32_t>(capturers.size());
-        auto enc = std::make_unique<NvencD3D11Encoder>(sid);
+    // Pre-seed stream 0 (and any existing physical displays)
+    pipeline.EnsureStreams(1);
 
-        if (enc->Initialize(
-                cap->GetDevice(),
-                cap->GetTargetTexture(),
-                cap->GetWidth(),
-                cap->GetHeight(),
-                60,
-                bitrate_mbps * 1'000'000)) {
-
-            NvencD3D11Encoder* enc_ptr = enc.get();
-            enc->SetPacketCallback([&net_engine](
-                uint32_t stream_id,
-                const uint8_t* data,
-                size_t size,
-                uint64_t frame_id,
-                uint64_t capture_qpc_us,
-                bool is_keyframe) {
-                net_engine.SendVideoFrame(stream_id, data, size, frame_id, capture_qpc_us, is_keyframe);
-            });
-
-            cap->SetFrameCallback([enc_ptr](
-                uint32_t /*stream_id*/,
-                ID3D11Device* /*device*/,
-                ID3D11DeviceContext* /*context*/,
-                ID3D11Texture2D* /*gpu_texture*/,
-                uint32_t /*width*/,
-                uint32_t /*height*/,
-                uint64_t frame_id,
-                uint64_t capture_qpc_us) {
-                enc_ptr->EncodeFrame(frame_id, capture_qpc_us);
-            });
-
-            encoders.push_back(std::move(enc));
-        }
-
-        const auto& info = cap->GetInfo();
-        MonitorDescriptor& md = topo.monitors[topo.num_monitors++];
-        md.stream_id = static_cast<uint8_t>(sid);
-        md.desktop_left = info.desktop_coords.left;
-        md.desktop_top = info.desktop_coords.top;
-        md.width = static_cast<int32_t>(cap->GetWidth());
-        md.height = static_cast<int32_t>(cap->GetHeight());
-
-        capturers.push_back(std::move(cap));
-    }
-
-    if (capturers.empty()) {
-        std::printf("[Error] Failed to initialize any display capturers.\n");
+    if (pipeline.GetActiveStreamsCount() == 0) {
+        std::printf("[Error] Failed to initialize display capturer.\n");
         return 1;
     }
+
+    net_engine.SetMonitorsRequestedCallback([&pipeline](uint8_t count) {
+        pipeline.EnsureStreams(count);
+    });
+
+    net_engine.SetForceIdrCallback([&pipeline]() {
+        pipeline.ForceIdrAll();
+    });
 
     g_dash_info.hostname = GetHostComputerName();
     g_dash_info.lan_ip = GetLocalLanIp();
     g_dash_info.access_code = GenerateAccessCode();
     g_dash_info.gpu_name = gpu_name;
     g_dash_info.input_port = input_port;
-    g_dash_info.monitor_count = capturers.size();
+    g_dash_info.monitor_count = pipeline.GetActiveStreamsCount();
 
     net_engine.SetBeaconDetails(
         g_dash_info.hostname,
         g_dash_info.lan_ip,
         g_dash_info.access_code,
         g_dash_info.gpu_name,
-        static_cast<uint8_t>(capturers.size()),
+        static_cast<uint8_t>(pipeline.GetActiveStreamsCount()),
         input_port,
         video_port);
-
-    net_engine.UpdateTopology(topo);
-    net_engine.SetForceIdrCallback([&encoders]() {
-        for (auto& enc : encoders) {
-            if (enc) enc->ForceIdr();
-        }
-    });
-    net_engine.BroadcastTopology();
 
     std::printf("\n====================================================================\n");
     std::printf("  HOST CONNECTION DETAILS (Ready for Client):\n");
@@ -398,15 +472,6 @@ int main(int argc, char* argv[]) {
     std::printf("  -> Host LAN IP : %s:%u\n", g_dash_info.lan_ip.c_str(), input_port);
     std::printf("  -> Access PIN  : %s\n", g_dash_info.access_code.c_str());
     std::printf("====================================================================\n\n");
-
-    // 5. Spawn Concurrent High-Priority Capture + Encode Threads
-    std::vector<std::thread> capture_threads;
-    for (auto& cap : capturers) {
-        capture_threads.emplace_back([&cap]() {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-            cap->RunCaptureLoop(g_running);
-        });
-    }
 
     if (show_gui) {
         INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
@@ -441,10 +506,8 @@ int main(int argc, char* argv[]) {
                     std::string st = "Status: Connected & Streaming to Client at " + client_conn;
                     SetWindowTextA(g_lbl_status, st.c_str());
                 }
-                uint64_t total_enc = 0;
-                for (auto& e : encoders) {
-                    if (e) total_enc += e->GetEncodedFrames();
-                }
+                uint64_t total_enc = pipeline.GetTotalEncodedFrames();
+                g_dash_info.monitor_count = pipeline.GetActiveStreamsCount();
                 char stat_buf[256];
                 std::snprintf(stat_buf, sizeof(stat_buf),
                               "Frames Encoded: %llu  |  Sent: %.2f MB  |  Mic Pkts: %llu  |  Gamepad Pkts: %llu",
@@ -472,23 +535,10 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    for (auto& t : capture_threads) {
-        if (t.joinable()) t.join();
-    }
+    pipeline.StopAll();
 
     std::printf("\n====================================================================\n");
     std::printf("[Summary] Host Pipeline Clean Shutdown:\n");
-    for (size_t i = 0; i < capturers.size(); ++i) {
-        uint64_t enc_frames = (i < encoders.size() && encoders[i]) ? encoders[i]->GetEncodedFrames() : 0;
-        double enc_mb = (i < encoders.size() && encoders[i])
-            ? static_cast<double>(encoders[i]->GetTotalBytes()) / (1024.0 * 1024.0)
-            : 0.0;
-        std::printf("  -> Stream %zu: Captured=%llu frames | Encoded=%llu frames (%.2f MB)\n",
-                    i,
-                    static_cast<unsigned long long>(capturers[i]->GetFrameCount()),
-                    static_cast<unsigned long long>(enc_frames),
-                    enc_mb);
-    }
     std::printf("  -> Network: Sent %llu UDP data packets + %llu FEC parity packets (%.2f MB total)\n",
                 static_cast<unsigned long long>(net_engine.GetPacketsSent()),
                 static_cast<unsigned long long>(net_engine.GetFecPacketsSent()),

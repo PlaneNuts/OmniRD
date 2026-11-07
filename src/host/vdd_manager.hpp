@@ -55,6 +55,28 @@ public:
         parsec_vdd::DeviceStatus status = parsec_vdd::QueryDeviceStatus(
             &parsec_vdd::VDD_CLASS_GUID, parsec_vdd::VDD_HARDWARE_ID);
 
+        // If driver device node not found or not ready, check if nefconw is available in .\vdd\ to auto-provision
+        if (status != parsec_vdd::DEVICE_OK) {
+            char exe_path[MAX_PATH] = {};
+            GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
+            char* last_slash = std::strrchr(exe_path, '\\');
+            if (last_slash) *last_slash = '\0';
+            std::string dir(exe_path);
+
+            std::string nefcon = dir + "\\vdd\\nefconw.exe";
+            std::string inf = dir + "\\vdd\\driver\\mm.inf";
+
+            if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES &&
+                GetFileAttributesA(inf.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                std::printf("[VDD] Auto-provisioning Parsec VDD device node via nefconw...\n");
+                RunSilentCommand("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\Parsec\\VDA --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"");
+                RunSilentCommand("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\Parsec\\VDA");
+                RunSilentCommand("\"" + nefcon + "\" --install-driver --inf-path \"" + inf + "\"");
+                std::this_thread::sleep_for(1200ms);
+                status = parsec_vdd::QueryDeviceStatus(&parsec_vdd::VDD_CLASS_GUID, parsec_vdd::VDD_HARDWARE_ID);
+            }
+        }
+
         if (status != parsec_vdd::DEVICE_OK) {
             std::printf("[VDD] Parsec VDD not ready (status=%d). Continuing with physical displays only.\n", status);
             return false;
@@ -112,6 +134,26 @@ public:
     }
 
 private:
+    static bool RunSilentCommand(const std::string& cmd_line) {
+        STARTUPINFOA si = { sizeof(si) };
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi = {};
+
+        std::vector<char> mutable_cmd(cmd_line.begin(), cmd_line.end());
+        mutable_cmd.push_back('\0');
+
+        if (!CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            return false;
+        }
+        WaitForSingleObject(pi.hProcess, 15000);
+        DWORD exit_code = 1;
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return (exit_code == 0);
+    }
+
     static void ExtendDesktopToNewDisplays(int width, int height, int hz) {
         DISPLAY_DEVICEA dd = {};
         dd.cb = sizeof(dd);

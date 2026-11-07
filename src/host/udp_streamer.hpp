@@ -44,6 +44,20 @@ public:
         force_idr_cb_ = std::move(cb);
     }
 
+    void SetMonitorsRequestedCallback(std::function<void(uint8_t)> cb) {
+        monitors_req_cb_ = std::move(cb);
+    }
+
+    void DisconnectCurrentClient(const char* reason = "Session taken over by local host console") {
+        std::printf("[Host] Disconnecting client: %s\n", reason);
+        {
+            std::lock_guard<std::mutex> lock(send_mutex_);
+            connected_client_ip_.clear();
+            is_rdp_session_active_.store(false);
+        }
+        HostSessionManager::SetLocalLockScreenCurtain(false, "");
+    }
+
     void SetPeripheralManager(HostPeripheralManager* mgr) {
         peripheral_mgr_ = mgr;
         if (peripheral_mgr_) {
@@ -118,6 +132,9 @@ public:
         }
 
         running_.store(true);
+        HostSessionManager::SetDisconnectCallback([this]() {
+            DisconnectCurrentClient();
+        });
         input_thread_ = std::thread([this]() { InputReceiveLoop(); });
         disc_thread_  = std::thread([this]() { DiscoveryBeaconLoop(); });
 
@@ -514,11 +531,10 @@ private:
             const auto& pkt = *reinterpret_cast<const ClientInputPacket*>(buf);
 
             if (pkt.msg_type == INPUT_MSG_CLIENT_HELLO || pkt.msg_type == INPUT_MSG_REQUEST_IDR) {
-                // If client requested 2 or more monitors, dynamically ensure virtual displays exist on host
+                // If client requested 2 or more monitors, dynamically notify host capture pipeline to provision & stream them
                 uint8_t req_monitors = pkt.stream_id;
-                if (req_monitors >= 2) {
-                    int cur_monitors = has_topology_ ? static_cast<int>(topology_.num_monitors) : 1;
-                    ParsecVddManager::Instance().EnsureDisplays(req_monitors, cur_monitors);
+                if (req_monitors >= 2 && monitors_req_cb_) {
+                    monitors_req_cb_(req_monitors);
                 }
 
                 {
@@ -664,6 +680,7 @@ private:
     std::thread input_thread_;
     std::thread disc_thread_;
     std::function<void()> force_idr_cb_;
+    std::function<void(uint8_t)> monitors_req_cb_;
     HostPeripheralManager* peripheral_mgr_ = nullptr;
 
     std::atomic<bool> is_rdp_session_active_{false};

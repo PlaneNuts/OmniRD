@@ -136,6 +136,28 @@ public:
     }
 
     // Shows or hides the local Host Lock Screen Curtain (invisible to remote capture via WDA_EXCLUDEFROMCAPTURE)
+    static void SetDisconnectCallback(std::function<void()> cb) {
+        std::lock_guard<std::mutex> lock(s_mutex_);
+        s_disconnect_cb_ = cb;
+    }
+
+    static void TriggerLocalTakeover() {
+        if (s_curtain_hwnd_) {
+            ShowWindow(s_curtain_hwnd_, SW_HIDE);
+        }
+        s_curtain_visible_.store(false);
+
+        std::function<void()> cb;
+        {
+            std::lock_guard<std::mutex> lock(s_mutex_);
+            cb = s_disconnect_cb_;
+        }
+        if (cb) cb();
+
+        LockWorkStation();
+        std::printf("[Host] Local physical user initiated console takeover; remote session disconnected and workstation locked.\n");
+    }
+
     static void SetLocalLockScreenCurtain(bool active, const std::string& remote_username = "") {
         {
             std::lock_guard<std::mutex> lock(s_mutex_);
@@ -280,11 +302,11 @@ private:
         int vw = std::max(1920, GetSystemMetrics(SM_CXVIRTUALSCREEN));
         int vh = std::max(1080, GetSystemMetrics(SM_CYVIRTUALSCREEN));
 
-        // WS_EX_TRANSPARENT + WS_EX_LAYERED allows all SendInput remote mouse/keyboard events to pass
-        // straight through to the desktop underneath, while WDA_EXCLUDEFROMCAPTURE hides this window
+        // WS_EX_LAYERED allows alpha blending, while WDA_EXCLUDEFROMCAPTURE hides this window
         // from DXGI/WGC/GDI screen capture so ONLY the local physical monitor/VM console sees it!
+        // We omit WS_EX_TRANSPARENT so the physical monitor user can click the button to take over session.
         s_curtain_hwnd_ = CreateWindowExA(
-            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
             wc.lpszClassName,
             "Sonic_VD Local Console Lock Screen",
             WS_POPUP,
@@ -339,6 +361,29 @@ private:
                 return 0;
             }
 
+            case WM_KEYDOWN: {
+                if (wparam == VK_SPACE || wparam == VK_RETURN || wparam == VK_ESCAPE) {
+                    TriggerLocalTakeover();
+                }
+                return 0;
+            }
+
+            case WM_LBUTTONDOWN: {
+                int mouse_x = LOWORD(lparam);
+                int mouse_y = HIWORD(lparam);
+                RECT rc;
+                GetClientRect(hwnd, &rc);
+                int btn_w = 360;
+                int btn_h = 50;
+                int btn_x = (rc.right - rc.left - btn_w) / 2;
+                int btn_y = rc.top + 490;
+                if (mouse_x >= btn_x && mouse_x <= btn_x + btn_w &&
+                    mouse_y >= btn_y && mouse_y <= btn_y + btn_h) {
+                    TriggerLocalTakeover();
+                }
+                return 0;
+            }
+
             case WM_PAINT: {
                 PAINTSTRUCT ps;
                 HDC hdc = BeginPaint(hwnd, &ps);
@@ -385,6 +430,27 @@ private:
                 DrawTextA(hdc, "Local console display is hidden for privacy while the Sonic_VD remote session is connected.",
                           -1, &rc_hint, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
+                // Unlock & Take Over Local Session Button
+                int btn_w = 360;
+                int btn_h = 50;
+                int btn_x = (rc.right - rc.left - btn_w) / 2;
+                int btn_y = rc.top + 490;
+                RECT rc_btn = { btn_x, btn_y, btn_x + btn_w, btn_y + btn_h };
+                HBRUSH btn_brush = CreateSolidBrush(RGB(14, 116, 144));
+                FillRect(hdc, &rc_btn, btn_brush);
+                DeleteObject(btn_brush);
+                FrameRect(hdc, &rc_btn, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+
+                SelectObject(hdc, s_font_sub_);
+                SetTextColor(hdc, RGB(255, 255, 255));
+                DrawTextA(hdc, "Unlock & Take Over Local Session", -1, &rc_btn, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+                // Instruction hint below button
+                SetTextColor(hdc, RGB(148, 163, 184));
+                RECT rc_hint2 = { rc.left, btn_y + 58, rc.right, btn_y + 85 };
+                DrawTextA(hdc, "Click button or press Space / Enter to sign in locally on this PC",
+                          -1, &rc_hint2, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
                 EndPaint(hwnd, &ps);
                 return 0;
             }
@@ -400,6 +466,7 @@ private:
     static inline HFONT s_font_sub_ = nullptr;
     static inline std::mutex s_mutex_;
     static inline std::string s_active_user_;
+    static inline std::function<void()> s_disconnect_cb_;
 };
 
 } // namespace sonic::host

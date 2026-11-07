@@ -718,8 +718,8 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Request an immediate IDR keyframe now that decoders are ready
-        net_engine.SendControlMessage(INPUT_MSG_REQUEST_IDR);
+        // Request an immediate IDR keyframe now that decoders are ready, passing requested monitors
+        net_engine.SendControlMessage(INPUT_MSG_REQUEST_IDR, static_cast<uint8_t>(num_windows));
 
         // 4. Initialize Phase 6 Peripheral Passthrough (Gamepad, Microphone, Webcam, USB/IP)
         ClientPeripheralPassThrough peripherals(net_engine);
