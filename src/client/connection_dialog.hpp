@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "debug_console.hpp"
 #include "protocol.h"
 
 #pragma comment(lib, "comctl32.lib")
@@ -38,6 +39,7 @@ struct ClientConnectionConfig {
     bool        borderless = false;
     bool        enable_mic = true;
     bool        enable_webcam = false;
+    bool        show_debug_console = false;
 };
 
 class ClientLauncherDialog {
@@ -81,9 +83,9 @@ public:
         HWND hwnd = CreateWindowExA(
             WS_EX_APPWINDOW,
             wc.lpszClassName,
-            "Sonic_VD Client — Connect to Remote Host",
+            "Sonic_VD Client - Connect to Remote Host",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-            CW_USEDEFAULT, CW_USEDEFAULT, 570, 520,
+            CW_USEDEFAULT, CW_USEDEFAULT, 570, 545,
             nullptr, nullptr, wc.hInstance, nullptr);
 
         ShowWindow(hwnd, SW_SHOW);
@@ -119,6 +121,7 @@ private:
     static constexpr int IDC_CHK_WEBCAM  = 309;
     static constexpr int IDC_BTN_CONNECT = 310;
     static constexpr int IDC_BTN_CANCEL  = 311;
+    static constexpr int IDC_CHK_CONSOLE = 312;
 
     static void SendDiscoveryProbe() {
         if (s_disc_sock_ == INVALID_SOCKET) return;
@@ -189,7 +192,7 @@ private:
                                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
 
                 HWND title = CreateWindowExA(0, "STATIC", "Sonic_VD High-Speed Remote Desktop Client",
-                                             WS_CHILD | WS_VISIBLE, 22, 16, 500, 28, hwnd, nullptr, nullptr, nullptr);
+                                             WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 22, 16, 500, 28, hwnd, nullptr, nullptr, nullptr);
                 SendMessageA(title, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_title_), TRUE);
 
                 // 1. Discovered Hosts on LAN
@@ -212,12 +215,12 @@ private:
                                                   WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 20, 200, 515, 86, hwnd, nullptr, nullptr, nullptr);
                 SendMessageA(grp_target, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
 
-                HWND lbl_ip = CreateWindowExA(0, "STATIC", "Host IP Address:", WS_CHILD | WS_VISIBLE, 36, 232, 115, 22, hwnd, nullptr, nullptr, nullptr);
+                HWND lbl_ip = CreateWindowExA(0, "STATIC", "Host IP Address:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 232, 115, 22, hwnd, nullptr, nullptr, nullptr);
                 s_edit_ip_ = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.host_ip.c_str(),
                                              WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
                                              152, 230, 155, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_IP), nullptr, nullptr);
 
-                HWND lbl_pin = CreateWindowExA(0, "STATIC", "Access PIN:", WS_CHILD | WS_VISIBLE, 325, 232, 80, 22, hwnd, nullptr, nullptr, nullptr);
+                HWND lbl_pin = CreateWindowExA(0, "STATIC", "Access PIN:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 325, 232, 80, 22, hwnd, nullptr, nullptr, nullptr);
                 s_edit_pin_ = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
                                               WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
                                               408, 230, 110, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_PIN), nullptr, nullptr);
@@ -228,11 +231,11 @@ private:
                 SendMessageA(s_edit_pin_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
 
                 // 3. Display & Peripheral Options
-                HWND grp_disp = CreateWindowExA(0, "BUTTON", "3. Display & Peripheral Passthrough Options",
-                                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 20, 296, 515, 128, hwnd, nullptr, nullptr, nullptr);
+                HWND grp_disp = CreateWindowExA(0, "BUTTON", "3. Display && Peripheral Passthrough Options",
+                                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 20, 296, 515, 154, hwnd, nullptr, nullptr, nullptr);
                 SendMessageA(grp_disp, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
 
-                HWND lbl_mons = CreateWindowExA(0, "STATIC", "Monitors to Open:", WS_CHILD | WS_VISIBLE, 36, 326, 125, 22, hwnd, nullptr, nullptr, nullptr);
+                HWND lbl_mons = CreateWindowExA(0, "STATIC", "Monitors to Open:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 326, 125, 22, hwnd, nullptr, nullptr, nullptr);
                 s_cmb_mons_ = CreateWindowExA(0, "COMBOBOX", nullptr,
                                               WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
                                               162, 322, 125, 120, hwnd, reinterpret_cast<HMENU>(IDC_CMB_MONS), nullptr, nullptr);
@@ -242,7 +245,7 @@ private:
                 SendMessageA(s_cmb_mons_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("4 Monitors"));
                 SendMessageA(s_cmb_mons_, CB_SETCURSEL, std::clamp(s_config_.num_monitors - 1, 0, 3), 0);
 
-                HWND lbl_res = CreateWindowExA(0, "STATIC", "Window Size:", WS_CHILD | WS_VISIBLE, 305, 326, 95, 22, hwnd, nullptr, nullptr, nullptr);
+                HWND lbl_res = CreateWindowExA(0, "STATIC", "Window Size:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 305, 326, 95, 22, hwnd, nullptr, nullptr, nullptr);
                 s_cmb_res_ = CreateWindowExA(0, "COMBOBOX", nullptr,
                                              WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
                                              400, 322, 120, 120, hwnd, reinterpret_cast<HMENU>(IDC_CMB_RES), nullptr, nullptr);
@@ -252,19 +255,23 @@ private:
                 SendMessageA(s_cmb_res_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("960 x 540"));
                 SendMessageA(s_cmb_res_, CB_SETCURSEL, 0, 0);
 
-                s_chk_border_ = CreateWindowExA(0, "BUTTON", "Borderless Windows",
-                                                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                                36, 362, 155, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_BORDER), nullptr, nullptr);
-                s_chk_mic_    = CreateWindowExA(0, "BUTTON", "Pass Through Microphone (Auto-Redirect)",
-                                                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                                200, 362, 310, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_MIC), nullptr, nullptr);
-                s_chk_webcam_ = CreateWindowExA(0, "BUTTON", "Pass Through Local Webcam + Gamepads",
-                                                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                                36, 390, 340, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_WEBCAM), nullptr, nullptr);
+                s_chk_border_  = CreateWindowExA(0, "BUTTON", "Borderless Windows",
+                                                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                                 36, 360, 155, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_BORDER), nullptr, nullptr);
+                s_chk_mic_     = CreateWindowExA(0, "BUTTON", "Pass Through Microphone (Auto-Redirect)",
+                                                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                                 200, 360, 310, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_MIC), nullptr, nullptr);
+                s_chk_webcam_  = CreateWindowExA(0, "BUTTON", "Pass Through Local Webcam + Gamepads",
+                                                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                                 36, 388, 340, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_WEBCAM), nullptr, nullptr);
+                s_chk_console_ = CreateWindowExA(0, "BUTTON", "Show Debug Console Window (CMD Output, or F12 in session)",
+                                                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                                 36, 416, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_CONSOLE), nullptr, nullptr);
 
                 SendMessageA(s_chk_border_, BM_SETCHECK, s_config_.borderless ? BST_CHECKED : BST_UNCHECKED, 0);
                 SendMessageA(s_chk_mic_, BM_SETCHECK, s_config_.enable_mic ? BST_CHECKED : BST_UNCHECKED, 0);
                 SendMessageA(s_chk_webcam_, BM_SETCHECK, s_config_.enable_webcam ? BST_CHECKED : BST_UNCHECKED, 0);
+                SendMessageA(s_chk_console_, BM_SETCHECK, s_config_.show_debug_console ? BST_CHECKED : BST_UNCHECKED, 0);
 
                 SendMessageA(lbl_mons, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 SendMessageA(s_cmb_mons_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
@@ -273,14 +280,15 @@ private:
                 SendMessageA(s_chk_border_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 SendMessageA(s_chk_mic_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 SendMessageA(s_chk_webcam_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+                SendMessageA(s_chk_console_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
 
                 // Connect / Cancel Buttons
                 HWND btn_connect = CreateWindowExA(0, "BUTTON", "Connect to Host",
                                                    WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                                                   295, 436, 130, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CONNECT), nullptr, nullptr);
+                                                   295, 460, 130, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CONNECT), nullptr, nullptr);
                 HWND btn_cancel  = CreateWindowExA(0, "BUTTON", "Cancel",
                                                    WS_CHILD | WS_VISIBLE,
-                                                   435, 436, 100, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CANCEL), nullptr, nullptr);
+                                                   435, 460, 100, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CANCEL), nullptr, nullptr);
                 SendMessageA(btn_connect, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 SendMessageA(btn_cancel, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 return 0;
@@ -303,6 +311,10 @@ private:
                             SendMessageA(s_cmb_mons_, CB_SETCURSEL, s_hosts_[sel].active_monitors - 1, 0);
                         }
                     }
+                } else if (id == IDC_CHK_CONSOLE) {
+                    bool show = (SendMessageA(s_chk_console_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s_config_.show_debug_console = show;
+                    DebugConsole::SetVisible(show);
                 } else if (id == IDC_BTN_SCAN) {
                     s_hosts_.clear();
                     SendMessageA(s_list_hosts_, LB_RESETCONTENT, 0, 0);
@@ -331,6 +343,7 @@ private:
                     s_config_.borderless = (SendMessageA(s_chk_border_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     s_config_.enable_mic = (SendMessageA(s_chk_mic_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     s_config_.enable_webcam = (SendMessageA(s_chk_webcam_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s_config_.show_debug_console = (SendMessageA(s_chk_console_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     s_config_.accepted = true;
                     DestroyWindow(hwnd);
                 }
@@ -360,6 +373,7 @@ private:
     static inline HWND s_chk_border_ = nullptr;
     static inline HWND s_chk_mic_ = nullptr;
     static inline HWND s_chk_webcam_ = nullptr;
+    static inline HWND s_chk_console_ = nullptr;
     static inline HFONT s_font_title_ = nullptr;
     static inline HFONT s_font_ui_ = nullptr;
 };

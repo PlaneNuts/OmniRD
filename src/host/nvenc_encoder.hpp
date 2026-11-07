@@ -13,6 +13,8 @@
 #include <mfidl.h>
 #include <mftransform.h>
 #include <mferror.h>
+#include <codecapi.h>
+#include <strmif.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -368,16 +370,38 @@ private:
             attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
         }
 
-        // Configure Output Type (H.264)
+        // Configure ICodecAPI for strict Ultra-Low-Latency, 0 B-Frames, and frequent IDR Keyframes (GOP=30)
+        if (SUCCEEDED(mf_encoder_.As(&mf_codec_api_)) && mf_codec_api_) {
+            VARIANT v_low_lat = {};
+            v_low_lat.vt = VT_BOOL;
+            v_low_lat.boolVal = VARIANT_TRUE;
+            mf_codec_api_->SetValue(&CODECAPI_AVLowLatencyMode, &v_low_lat);
+
+            VARIANT v_bframes = {};
+            v_bframes.vt = VT_UI4;
+            v_bframes.ulVal = 0;
+            mf_codec_api_->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bframes);
+
+            VARIANT v_gop = {};
+            v_gop.vt = VT_UI4;
+            v_gop.ulVal = 30;
+            mf_codec_api_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
+        }
+
+        // Cap VM software bitrate to 5 Mbps so keyframes fit in compact UDP bursts without packet loss
+        uint32_t vm_bitrate = std::min<uint32_t>(bitrate_bps, 5'000'000);
+
+        // Configure Output Type (H.264 Baseline Profile for 0 B-frame delay)
         ComPtr<IMFMediaType> out_type;
         MFCreateMediaType(out_type.GetAddressOf());
         out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-        out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_bps);
+        out_type->SetUINT32(MF_MT_AVG_BITRATE, vm_bitrate);
         MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, width_, height_);
         MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps, 1);
         out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 77); // eAVEncH264VProfile_Main
+        out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 66); // eAVEncH264VProfile_Base
+        out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, 30);
         if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) return false;
 
         // Configure Input Type (NV12)
@@ -390,6 +414,16 @@ private:
         in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         if (FAILED(mf_encoder_->SetInputType(0, in_type.Get(), 0))) return false;
 
+        // Extract SPS/PPS sequence header if exposed by MFT output media type
+        ComPtr<IMFMediaType> cur_out;
+        if (SUCCEEDED(mf_encoder_->GetOutputCurrentType(0, cur_out.GetAddressOf())) && cur_out) {
+            UINT32 seq_len = 0;
+            if (SUCCEEDED(cur_out->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &seq_len)) && seq_len > 0) {
+                sps_pps_header_.resize(seq_len);
+                cur_out->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, sps_pps_header_.data(), seq_len, &seq_len);
+            }
+        }
+
         mf_encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         mf_encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
@@ -397,6 +431,88 @@ private:
         std::printf("[Encoder %u] Initialized VM-Compatible Media Foundation H.264 Encoder (%ux%u @ %u fps)\n",
                     stream_id_, width_, height_, fps);
         return true;
+    }
+
+    void DrainMfOutput(uint64_t frame_id, uint64_t capture_qpc_us) {
+        while (true) {
+            MFT_OUTPUT_STREAM_INFO sinfo = {};
+            mf_encoder_->GetOutputStreamInfo(0, &sinfo);
+
+            ComPtr<IMFSample> out_sample;
+            ComPtr<IMFMediaBuffer> out_buf;
+            bool alloc = !(sinfo.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES));
+            if (alloc) {
+                MFCreateMemoryBuffer(std::max<DWORD>(sinfo.cbSize, 256 * 1024), out_buf.GetAddressOf());
+                MFCreateSample(out_sample.GetAddressOf());
+                out_sample->AddBuffer(out_buf.Get());
+            }
+
+            MFT_OUTPUT_DATA_BUFFER out_data = {};
+            out_data.pSample = out_sample.Get();
+            DWORD status = 0;
+            HRESULT hr = mf_encoder_->ProcessOutput(0, 1, &out_data, &status);
+            if (out_data.pEvents) out_data.pEvents->Release();
+            if (FAILED(hr)) break;
+
+            if (out_data.pSample) {
+                ComPtr<IMFMediaBuffer> b;
+                if (SUCCEEDED(out_data.pSample->ConvertToContiguousBuffer(b.GetAddressOf()))) {
+                    BYTE* ptr = nullptr;
+                    DWORD len = 0;
+                    if (SUCCEEDED(b->Lock(&ptr, nullptr, &len)) && len > 0) {
+                        UINT32 clean_pt = 0;
+                        out_data.pSample->GetUINT32(MFSampleExtension_CleanPoint, &clean_pt);
+                        bool is_idr = (clean_pt != 0) || (encoded_frames_ == 0);
+
+                        // Capture SPS/PPS from first keyframe if MFT didn't provide MF_MT_MPEG_SEQUENCE_HEADER
+                        if (sps_pps_header_.empty() && len > 8) {
+                            for (DWORD i = 0; i + 4 < len; ++i) {
+                                if (ptr[i] == 0 && ptr[i + 1] == 0 && ptr[i + 2] == 0 && ptr[i + 3] == 1) {
+                                    uint8_t nal_type = ptr[i + 4] & 0x1F;
+                                    if (nal_type == 5 && i > 0) { // Found IDR slice; everything before it is SPS/PPS
+                                        sps_pps_header_.assign(ptr, ptr + i);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        encoded_frames_++;
+                        if (is_idr && !sps_pps_header_.empty()) {
+                            // Check if this keyframe already starts with SPS (NAL type 7)
+                            bool has_sps = false;
+                            for (DWORD i = 0; i + 4 < std::min<DWORD>(len, 64); ++i) {
+                                if (ptr[i] == 0 && ptr[i + 1] == 0 && ptr[i + 2] == 0 && ptr[i + 3] == 1 &&
+                                    (ptr[i + 4] & 0x1F) == 7) {
+                                    has_sps = true;
+                                    break;
+                                }
+                            }
+                            if (!has_sps) {
+                                std::vector<uint8_t> combined;
+                                combined.reserve(sps_pps_header_.size() + len);
+                                combined.insert(combined.end(), sps_pps_header_.begin(), sps_pps_header_.end());
+                                combined.insert(combined.end(), ptr, ptr + len);
+                                total_bytes_ += combined.size();
+                                if (packet_callback_) {
+                                    packet_callback_(stream_id_, combined.data(), combined.size(), frame_id, capture_qpc_us, true);
+                                }
+                                b->Unlock();
+                                if (!alloc) out_data.pSample->Release();
+                                continue;
+                            }
+                        }
+
+                        total_bytes_ += len;
+                        if (packet_callback_) {
+                            packet_callback_(stream_id_, ptr, len, frame_id, capture_qpc_us, is_idr);
+                        }
+                        b->Unlock();
+                    }
+                }
+                if (!alloc) out_data.pSample->Release();
+            }
+        }
     }
 
     bool EncodeFrameMf(uint64_t frame_id, uint64_t capture_qpc_us) {
@@ -433,6 +549,17 @@ private:
         }
         d3d_context_->Unmap(staging_texture_.Get(), 0);
 
+        // Honor ForceIdr() or periodic 30-frame IDR sync so Client decoder always stays in sync
+        if (frame_id == 1 || force_idr_ || (frame_id % 30 == 0)) {
+            force_idr_ = false;
+            if (mf_codec_api_) {
+                VARIANT v_idr = {};
+                v_idr.vt = VT_UI4;
+                v_idr.ulVal = 1;
+                mf_codec_api_->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_idr);
+            }
+        }
+
         ComPtr<IMFMediaBuffer> in_buf;
         MFCreateMemoryBuffer(static_cast<DWORD>(nv12_buf_.size()), in_buf.GetAddressOf());
         BYTE* dst = nullptr;
@@ -448,48 +575,12 @@ private:
         sample->SetSampleTime(static_cast<LONGLONG>(capture_qpc_us * 10));
         sample->SetSampleDuration(166666);
 
-        mf_encoder_->ProcessInput(0, sample.Get(), 0);
-
-        // Drain encoded H.264 output packets
-        while (true) {
-            MFT_OUTPUT_STREAM_INFO sinfo = {};
-            mf_encoder_->GetOutputStreamInfo(0, &sinfo);
-
-            ComPtr<IMFSample> out_sample;
-            ComPtr<IMFMediaBuffer> out_buf;
-            bool alloc = !(sinfo.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES));
-            if (alloc) {
-                MFCreateMemoryBuffer(std::max<DWORD>(sinfo.cbSize, 256 * 1024), out_buf.GetAddressOf());
-                MFCreateSample(out_sample.GetAddressOf());
-                out_sample->AddBuffer(out_buf.Get());
-            }
-
-            MFT_OUTPUT_DATA_BUFFER out_data = {};
-            out_data.pSample = out_sample.Get();
-            DWORD status = 0;
-            HRESULT hr = mf_encoder_->ProcessOutput(0, 1, &out_data, &status);
-            if (out_data.pEvents) out_data.pEvents->Release();
-            if (FAILED(hr)) break;
-
-            if (out_data.pSample) {
-                ComPtr<IMFMediaBuffer> b;
-                if (SUCCEEDED(out_data.pSample->ConvertToContiguousBuffer(b.GetAddressOf()))) {
-                    BYTE* ptr = nullptr;
-                    DWORD len = 0;
-                    if (SUCCEEDED(b->Lock(&ptr, nullptr, &len)) && len > 0) {
-                        UINT32 clean_pt = 0;
-                        out_data.pSample->GetUINT32(MFSampleExtension_CleanPoint, &clean_pt);
-                        encoded_frames_++;
-                        total_bytes_ += len;
-                        if (packet_callback_) {
-                            packet_callback_(stream_id_, ptr, len, frame_id, capture_qpc_us, clean_pt != 0);
-                        }
-                        b->Unlock();
-                    }
-                }
-                if (!alloc) out_data.pSample->Release();
-            }
+        HRESULT hr_in = mf_encoder_->ProcessInput(0, sample.Get(), 0);
+        if (hr_in == MF_E_NOTACCEPTING) {
+            DrainMfOutput(frame_id, capture_qpc_us);
+            mf_encoder_->ProcessInput(0, sample.Get(), 0);
         }
+        DrainMfOutput(frame_id, capture_qpc_us);
         return true;
     }
 
@@ -505,7 +596,9 @@ private:
     ComPtr<ID3D11DeviceContext> d3d_context_;
     ComPtr<ID3D11Texture2D> staging_texture_;
     ComPtr<IMFTransform> mf_encoder_;
+    ComPtr<ICodecAPI> mf_codec_api_;
     std::vector<uint8_t> nv12_buf_;
+    std::vector<uint8_t> sps_pps_header_;
     HMODULE nvenc_dll_ = nullptr;
     NV_ENCODE_API_FUNCTION_LIST fn_{};
     void* encoder_ = nullptr;

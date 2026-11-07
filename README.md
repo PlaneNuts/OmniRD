@@ -53,12 +53,13 @@ This produces:
 Instead of manually copying files, installing virtual drivers, or opening firewall ports, **Sonic_VD** compiles a single-file, self-contained Windows Setup Wizard: **`dist\Sonic_VD_Setup.exe`**.
 
 ### What `Sonic_VD_Setup.exe` Does Automatically:
-1. **Role Selection**: Choose **Full Suite (Host & Client)**, **Host PC Only**, or **Client PC Only** (or run unattended via `--silent-all`, `--silent-host`, or `--silent-client`).
-2. **Embedded Binary Extraction**: Extracts `sonic_host.exe` (with `ViGEmClient` statically linked inside), `sonic_client.exe`, and `SDL3.dll` directly into `C:\Program Files\Sonic_VD`.
+1. **Role Selection & Custom Installation Directory**: Choose **Full Suite (Host & Client)**, **Host PC Only**, or **Client PC Only**, and choose any custom installation folder via the editable path box or **Browse...** folder picker (or run unattended via `--silent-all [--install-dir "D:\Sonic_VD"]`).
+2. **Embedded Binary Extraction**: Extracts `sonic_host.exe` (with `ViGEmClient` and MSVC runtime statically linked inside), `sonic_client.exe`, `SDL3.dll`, and `sonic_vd.ico` directly into your chosen installation directory.
 3. **Automated Driver Provisioning (Host)**: Downloads and silently installs **Parsec Virtual Display Driver v0.45**, **ViGEmBus v1.22.0**, and **VB-Audio Virtual Cable** in the background.
-4. **Automatic Firewall Configuration**: Adds inbound UDP rules for ports `48010` and `48011`.
-5. **Desktop Shortcuts**: Creates one-click **Sonic_VD Host Server** and **Sonic_VD Client** shortcuts on the Desktop.
-6. **RDP-Style Zero-Config Microphone Redirection**:
+4. **Automatic Firewall Configuration**: Adds inbound UDP rules for ports `48010`, `48011`, and `48012` (LAN Auto-Discovery).
+5. **Desktop Shortcuts**: Creates one-click **Sonic_VD Host Server** and **Sonic_VD Client** shortcuts with the custom high-speed Sonic icon on the Desktop.
+6. **Toggleable Debug Console (No CMD Taskbar Icon)**: Both Host and Client run as pure Windows GUI applications with the CMD debug output hidden by default and no extra taskbar icon. Check **Show Debug Console Window (CMD Output)** in the Host Dashboard or Client Connection Dialog (or press `F12` in session) anytime you want to inspect live capture/encode/network logs.
+7. **RDP-Style Zero-Config Microphone Redirection**:
    - **You never have to touch Windows Sound Settings on either PC.**
    - On the **Client PC**, keep your normal headset/microphone selected as usual.
    - On the **Host PC**, the moment the Client connects and streams mic audio, `sonic_host.exe` uses the Windows `IPolicyConfig` CoreAudio COM interface to **automatically switch the Host's active Default Recording Microphone** (`eConsole`, `eMultimedia`, and `eCommunications`) to the virtual microphone.
@@ -71,11 +72,20 @@ powershell -ExecutionPolicy Bypass -File .\build_installer.ps1
 ```
 This compiles all targets and outputs the standalone **`dist\Sonic_VD_Setup.exe`**.
 
-### 3. Client Runtime Hotkeys
+### 3. Client Top Control Bar, Borderless Move/Resize & Hotkeys
+Hovering near the top-center of any Client monitor window expands the **Floating Session Control Bar**:
+- **`[:: DRAG TO MOVE ::]`**: Drag this handle (or hold **`Alt + Left-Drag`** anywhere in the window) to move the window across monitors—even when borderless.
+- **8-Way Borderless Resizing & Smart-Sizing**: Drag any edge or corner of a borderless window to resize it; the remote desktop stream automatically smart-sizes its displayed resolution to fit the window smoothly while mapping mouse clicks 1:1.
+- **`[ BORDER (F11) ]`**: Toggle between Borderless and Windowed titlebar mode on the fly.
+- **`[ CMD (F12) ]`**: Show or hide the live Client Debug Console window (with no taskbar icon).
+- **`[ DISCONNECT ]`**: Cleanly disconnect from the Host and return to the Client Connection & LAN Discovery Dialog.
+
 | Hotkey | Action |
 | :--- | :--- |
 | **`F8`** | Toggle **Relative Mouse Lock Mode** (locks cursor for FPS games / 3D apps and maps deltas across monitors) |
 | **`F9`** | Request immediate **IDR Keyframe** & Topology refresh from Host |
 | **`F10`** | Toggle **Live Webcam Passthrough** on/off |
-| **`ESC`** | Cleanly disconnect and close all Client monitor windows |
+| **`F11`** | Toggle **Borderless / Windowed Mode** across all monitor windows |
+| **`F12`** | Toggle **Client Debug Console (CMD)** window on/off |
+| **`Alt + Drag`** | Move window from anywhere (works in both Borderless and Windowed modes) |
 

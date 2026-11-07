@@ -215,6 +215,10 @@ private:
 
             StreamReassembler& s = streams[hdr->stream_id];
             if (s.total_fragments == 0 || s.current_frame_id != hdr->frame_id) {
+                if (s.total_fragments > 0 && !s.delivered) {
+                    // Previous frame missed >1 UDP fragment; immediately request an IDR keyframe from Host
+                    SendControlMessage(INPUT_MSG_REQUEST_IDR);
+                }
                 s.Reset(hdr->frame_id, hdr->total_fragments, hdr->capture_qpc_us);
             }
 

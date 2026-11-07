@@ -33,6 +33,8 @@ constexpr int IDC_PROGRESS        = 110;
 constexpr int IDC_STATUS_TEXT     = 111;
 constexpr int IDC_BTN_INSTALL     = 112;
 constexpr int IDC_BTN_EXIT        = 113;
+constexpr int IDC_EDIT_INSTALL_DIR = 114;
+constexpr int IDC_BTN_BROWSE_DIR  = 115;
 
 constexpr UINT WM_UPDATE_STATUS   = WM_APP + 1;
 constexpr UINT WM_INSTALL_DONE    = WM_APP + 2;
@@ -46,12 +48,15 @@ static HWND g_chk_vigem = nullptr;
 static HWND g_chk_vbcable = nullptr;
 static HWND g_chk_firewall = nullptr;
 static HWND g_chk_shortcuts = nullptr;
+static HWND g_edit_dir = nullptr;
+static HWND g_btn_browse = nullptr;
 static HWND g_edit_ip = nullptr;
 static HWND g_progress = nullptr;
 static HWND g_status = nullptr;
 static HWND g_btn_install = nullptr;
 static HFONT g_font_title = nullptr;
 static HFONT g_font_ui = nullptr;
+static std::string g_installed_dir = "C:\\Program Files\\Sonic_VD";
 
 struct InstallOptions {
     bool install_host = true;
@@ -61,6 +66,7 @@ struct InstallOptions {
     bool install_vbcable = true;
     bool configure_firewall = true;
     bool create_shortcuts = true;
+    std::string install_dir = "C:\\Program Files\\Sonic_VD";
     std::string target_host_ip = "127.0.0.1";
 };
 
@@ -138,9 +144,18 @@ static void CreateDesktopShortcut(const std::string& target_exe, const std::stri
 
 static void PerformInstallationThread(InstallOptions opts) {
     std::string src_dir = GetPayloadDir();
-    std::string install_dir = "C:\\Program Files\\Sonic_VD";
+    std::string install_dir = opts.install_dir;
+    while (!install_dir.empty() && (install_dir.back() == '\\' || install_dir.back() == '/')) {
+        install_dir.pop_back();
+    }
+    if (install_dir.empty()) {
+        install_dir = "C:\\Program Files\\Sonic_VD";
+    }
+    g_installed_dir = install_dir;
 
-    PostStatus(10, "Creating installation directory C:\\Program Files\\Sonic_VD...");
+    std::string create_msg = "Creating installation directory " + install_dir + "...";
+    PostStatus(10, create_msg.c_str());
+    SHCreateDirectoryExA(nullptr, install_dir.c_str(), nullptr);
     CreateDirectoryA(install_dir.c_str(), nullptr);
 
     // 1. Extract / Copy Core Binaries
@@ -237,7 +252,8 @@ static void PerformInstallationThread(InstallOptions opts) {
         }
     }
 
-    PostStatus(100, "Installation Complete! Sonic_VD is ready in C:\\Program Files\\Sonic_VD.");
+    std::string done_msg = "Installation Complete! Sonic_VD is ready in " + install_dir + ".";
+    PostStatus(100, done_msg.c_str());
     PostMessageA(g_hwnd, WM_INSTALL_DONE, 0, 0);
 }
 
@@ -309,33 +325,48 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             SendMessageA(g_chk_firewall, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
             SendMessageA(g_chk_shortcuts, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
+            // Installation Directory Group
+            HWND grp_dir = CreateWindowExA(0, "BUTTON", "3. Installation Directory",
+                                           WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 24, 346, 490, 64, hwnd, nullptr, nullptr, nullptr);
+            SendMessageA(grp_dir, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+
+            g_edit_dir = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "C:\\Program Files\\Sonic_VD",
+                                         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                         40, 372, 368, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_INSTALL_DIR), nullptr, nullptr);
+            SendMessageA(g_edit_dir, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+
+            g_btn_browse = CreateWindowExA(0, "BUTTON", "Browse...",
+                                           WS_CHILD | WS_VISIBLE,
+                                           416, 371, 82, 26, hwnd, reinterpret_cast<HMENU>(IDC_BTN_BROWSE_DIR), nullptr, nullptr);
+            SendMessageA(g_btn_browse, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+
             // Default Host IP Box for Client Shortcut
             HWND lbl_ip = CreateWindowExA(0, "STATIC", "Default Host IP (for Client shortcut):",
-                                          WS_CHILD | WS_VISIBLE, 24, 350, 240, 22, hwnd, nullptr, nullptr, nullptr);
+                                          WS_CHILD | WS_VISIBLE, 24, 422, 240, 22, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(lbl_ip, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
             g_edit_ip = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "127.0.0.1",
                                         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                        265, 348, 249, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_HOST_IP), nullptr, nullptr);
+                                        265, 420, 249, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_HOST_IP), nullptr, nullptr);
             SendMessageA(g_edit_ip, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
             // Progress Bar & Status
             g_progress = CreateWindowExA(0, PROGRESS_CLASSA, nullptr,
                                          WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-                                         24, 388, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_PROGRESS), nullptr, nullptr);
+                                         24, 456, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_PROGRESS), nullptr, nullptr);
             SendMessageA(g_progress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
             g_status = CreateWindowExA(0, "STATIC", "Ready to install Sonic_VD.",
-                                       WS_CHILD | WS_VISIBLE, 24, 416, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_STATUS_TEXT), nullptr, nullptr);
+                                       WS_CHILD | WS_VISIBLE, 24, 484, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_STATUS_TEXT), nullptr, nullptr);
             SendMessageA(g_status, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
             // Buttons
             g_btn_install = CreateWindowExA(0, "BUTTON", "Install Now",
                                             WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                                            294, 448, 110, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_INSTALL), nullptr, nullptr);
+                                            294, 514, 110, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_INSTALL), nullptr, nullptr);
             HWND btn_exit = CreateWindowExA(0, "BUTTON", "Close",
                                             WS_CHILD | WS_VISIBLE,
-                                            414, 448, 100, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_EXIT), nullptr, nullptr);
+                                            414, 514, 100, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_EXIT), nullptr, nullptr);
             SendMessageA(g_btn_install, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
             SendMessageA(btn_exit, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
             return 0;
@@ -351,10 +382,36 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 EnableWindow(g_chk_vdd, TRUE);
                 EnableWindow(g_chk_vigem, TRUE);
                 EnableWindow(g_chk_vbcable, TRUE);
+            } else if (id == IDC_BTN_BROWSE_DIR) {
+                CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                BROWSEINFOA bi = {};
+                bi.hwndOwner = hwnd;
+                bi.lpszTitle = "Select destination folder for Sonic_VD installation:";
+                bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
+                LPITEMIDLIST pidl = SHBrowseForFolderA(&bi);
+                if (pidl) {
+                    char selected_path[MAX_PATH] = {};
+                    if (SHGetPathFromIDListA(pidl, selected_path)) {
+                        std::string folder = selected_path;
+                        while (!folder.empty() && (folder.back() == '\\' || folder.back() == '/')) {
+                            folder.pop_back();
+                        }
+                        // Append \Sonic_VD unless user already selected a folder named Sonic_VD
+                        const std::string suffix = "\\Sonic_VD";
+                        if (folder.size() < suffix.size() ||
+                            _stricmp(folder.c_str() + folder.size() - suffix.size(), suffix.c_str()) != 0) {
+                            folder += "\\Sonic_VD";
+                        }
+                        SetWindowTextA(g_edit_dir, folder.c_str());
+                    }
+                    CoTaskMemFree(pidl);
+                }
             } else if (id == IDC_BTN_EXIT) {
                 PostQuitMessage(0);
             } else if (id == IDC_BTN_INSTALL) {
                 EnableWindow(g_btn_install, FALSE);
+                EnableWindow(g_edit_dir, FALSE);
+                EnableWindow(g_btn_browse, FALSE);
 
                 InstallOptions opts;
                 bool both = (SendMessageA(g_radio_both, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -368,6 +425,10 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 opts.install_vbcable = (SendMessageA(g_chk_vbcable, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 opts.configure_firewall = (SendMessageA(g_chk_firewall, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 opts.create_shortcuts = (SendMessageA(g_chk_shortcuts, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+                char dir_buf[MAX_PATH] = "C:\\Program Files\\Sonic_VD";
+                GetWindowTextA(g_edit_dir, dir_buf, sizeof(dir_buf));
+                opts.install_dir = dir_buf;
 
                 char ip_buf[128] = "127.0.0.1";
                 GetWindowTextA(g_edit_ip, ip_buf, sizeof(ip_buf));
@@ -390,9 +451,10 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         }
 
         case WM_INSTALL_DONE: {
+            std::string msg_text = "Sonic_VD has been installed to " + g_installed_dir + "!\n\n"
+                                   "Firewall rules and Desktop shortcuts have been configured automatically.";
             MessageBoxA(hwnd,
-                        "Sonic_VD has been installed to C:\\Program Files\\Sonic_VD!\n\n"
-                        "Firewall rules and Desktop shortcuts have been configured automatically.",
+                        msg_text.c_str(),
                         "Sonic_VD Setup Complete",
                         MB_OK | MB_ICONINFORMATION);
             SetWindowTextA(g_btn_install, "Installed");
@@ -426,9 +488,9 @@ static bool EnsureElevated(const char* cmd_args) {
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     // Support unattended silent CLI installation:
-    //   sonic_setup.exe --silent-all
-    //   sonic_setup.exe --silent-host
-    //   sonic_setup.exe --silent-client
+    //   sonic_setup.exe --silent-all [--install-dir "D:\Sonic_VD"]
+    //   sonic_setup.exe --silent-host [--install-dir "D:\Sonic_VD"]
+    //   sonic_setup.exe --silent-client [--install-dir "D:\Sonic_VD"]
     std::string args = lpCmdLine ? lpCmdLine : "";
 
     if (!EnsureElevated(args.c_str())) {
@@ -446,6 +508,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             opts.install_vdd = false;
             opts.install_vigem = false;
             opts.install_vbcable = false;
+        }
+        size_t dir_pos = args.find("--install-dir");
+        if (dir_pos != std::string::npos) {
+            size_t val_start = args.find_first_not_of(' ', dir_pos + 13);
+            if (val_start != std::string::npos) {
+                if (args[val_start] == '"') {
+                    size_t val_end = args.find('"', val_start + 1);
+                    if (val_end != std::string::npos) {
+                        opts.install_dir = args.substr(val_start + 1, val_end - val_start - 1);
+                    }
+                } else {
+                    size_t val_end = args.find(' ', val_start);
+                    opts.install_dir = args.substr(val_start, val_end - val_start);
+                }
+            }
         }
         PerformInstallationThread(opts);
         return 0;
@@ -468,7 +545,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         wc.lpszClassName,
         "Sonic_VD All-In-One Installer (Host & Client)",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 550, 535,
+        CW_USEDEFAULT, CW_USEDEFAULT, 550, 600,
         nullptr, nullptr, hInstance, nullptr);
 
     ShowWindow(g_hwnd, nCmdShow);

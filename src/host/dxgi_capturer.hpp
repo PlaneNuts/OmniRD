@@ -222,14 +222,13 @@ private:
         }
 
         std::lock_guard<std::mutex> lock(console_mutex_);
-        std::wprintf(L"[Stream %u] Initialized DXGI Duplication on %ls (%ux%u @ %u/%u Hz) -> GPU Texture %p\n",
-                     info_.stream_id,
-                     info_.device_name.c_str(),
-                     tex_desc_.Width,
-                     tex_desc_.Height,
-                     dupl_desc.ModeDesc.RefreshRate.Numerator,
-                     dupl_desc.ModeDesc.RefreshRate.Denominator,
-                     static_cast<void*>(target_texture_.Get()));
+        std::printf("[Stream %u] Initialized DXGI Duplication (%ux%u @ %u/%u Hz) -> GPU Texture %p\n",
+                    info_.stream_id,
+                    tex_desc_.Width,
+                    tex_desc_.Height,
+                    dupl_desc.ModeDesc.RefreshRate.Numerator,
+                    dupl_desc.ModeDesc.RefreshRate.Denominator,
+                    static_cast<void*>(target_texture_.Get()));
         return true;
     }
 
@@ -298,12 +297,11 @@ private:
             wgc_session_.StartCapture();
 
             std::lock_guard<std::mutex> lock(console_mutex_);
-            std::wprintf(L"[Stream %u] Initialized Zero-Copy WGC on %ls (%ux%u) -> GPU Texture %p\n",
-                         info_.stream_id,
-                         info_.device_name.c_str(),
-                         tex_desc_.Width,
-                         tex_desc_.Height,
-                         static_cast<void*>(target_texture_.Get()));
+            std::printf("[Stream %u] Initialized Zero-Copy WGC (%ux%u) -> GPU Texture %p\n",
+                        info_.stream_id,
+                        tex_desc_.Width,
+                        tex_desc_.Height,
+                        static_cast<void*>(target_texture_.Get()));
             return true;
         } catch (const winrt::hresult_error& ex) {
             std::printf("[Stream %u] WGC Exception: 0x%08X\n", info_.stream_id, static_cast<uint32_t>(ex.code()));
@@ -317,15 +315,15 @@ private:
         if (!AllocateTargetTexture(w, h)) return false;
 
         std::lock_guard<std::mutex> lock(console_mutex_);
-        std::wprintf(L"[Stream %u] Initialized VM-Compatible Desktop Capturer on %ls (%ux%u)\n",
-                     info_.stream_id, info_.device_name.c_str(), w, h);
+        std::printf("[Stream %u] Initialized VM-Compatible Desktop Capturer (%ux%u)\n",
+                    info_.stream_id, w, h);
         return true;
     }
 
-    void RunGdiLoop(std::atomic<bool>& running_flag) {
-        last_capture_us_ = QpcClock::NowMicroseconds();
+    void CaptureDesktopViaGdiToTexture() {
         UINT w = tex_desc_.Width;
         UINT h = tex_desc_.Height;
+        if (w == 0 || h == 0) return;
 
         HDC hdc_screen = GetDC(nullptr);
         HDC hdc_mem = CreateCompatibleDC(hdc_screen);
@@ -342,25 +340,47 @@ private:
         HBITMAP hbm = CreateDIBSection(hdc_screen, &bmi, DIB_RGB_COLORS, &dib_pixels, nullptr, 0);
         HGDIOBJ old_obj = SelectObject(hdc_mem, hbm);
 
+        BitBlt(hdc_mem, 0, 0, static_cast<int>(w), static_cast<int>(h),
+               hdc_screen, info_.desktop_coords.left, info_.desktop_coords.top, SRCCOPY | CAPTUREBLT);
+
+        // Draw live mouse cursor onto captured frame
+        CURSORINFO ci = { sizeof(ci) };
+        if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)) {
+            int cx = ci.ptScreenPos.x - info_.desktop_coords.left;
+            int cy = ci.ptScreenPos.y - info_.desktop_coords.top;
+            DrawIconEx(hdc_mem, cx, cy, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+        }
+
+        if (dib_pixels) {
+            d3d_context_->UpdateSubresource(target_texture_.Get(), 0, nullptr, dib_pixels, w * 4, 0);
+        }
+
+        SelectObject(hdc_mem, old_obj);
+        DeleteObject(hbm);
+        DeleteDC(hdc_mem);
+        ReleaseDC(nullptr, hdc_screen);
+    }
+
+    void RunGdiLoop(std::atomic<bool>& running_flag) {
+        last_capture_us_ = QpcClock::NowMicroseconds();
+        UINT w = tex_desc_.Width;
+        UINT h = tex_desc_.Height;
+
         while (running_flag.load(std::memory_order_relaxed)) {
             int64_t start_us = QpcClock::NowMicroseconds();
-            BitBlt(hdc_mem, 0, 0, static_cast<int>(w), static_cast<int>(h),
-                   hdc_screen, info_.desktop_coords.left, info_.desktop_coords.top, SRCCOPY);
+            CaptureDesktopViaGdiToTexture();
 
-            if (dib_pixels) {
-                d3d_context_->UpdateSubresource(target_texture_.Get(), 0, nullptr, dib_pixels, w * 4, 0);
-                uint64_t count = ++frame_counter_;
-                if (frame_callback_) {
-                    frame_callback_(
-                        info_.stream_id,
-                        d3d_device_.Get(),
-                        d3d_context_.Get(),
-                        target_texture_.Get(),
-                        w,
-                        h,
-                        count,
-                        static_cast<uint64_t>(start_us));
-                }
+            uint64_t count = ++frame_counter_;
+            if (frame_callback_) {
+                frame_callback_(
+                    info_.stream_id,
+                    d3d_device_.Get(),
+                    d3d_context_.Get(),
+                    target_texture_.Get(),
+                    w,
+                    h,
+                    count,
+                    static_cast<uint64_t>(start_us));
             }
 
             int64_t elapsed_us = QpcClock::NowMicroseconds() - start_us;
@@ -368,11 +388,6 @@ private:
                 std::this_thread::sleep_for(std::chrono::microseconds(16666 - elapsed_us));
             }
         }
-
-        SelectObject(hdc_mem, old_obj);
-        DeleteObject(hbm);
-        DeleteDC(hdc_mem);
-        ReleaseDC(nullptr, hdc_screen);
     }
 
     void StopWgc() {
@@ -424,11 +439,10 @@ private:
 
         if (count <= 5 || count % 30 == 0) {
             std::lock_guard<std::mutex> lock(console_mutex_);
-            std::wprintf(
-                L"[Stream %u | %ls | %ux%u] Frame #%05llu | QPC: %lld us | "
-                L"Capture Delta: %6.2f ms | DWM Delta: %6.2f ms | DirtyBytes: %u | GPU Tex: %p\n",
+            std::printf(
+                "[Stream %u | %ux%u] Frame #%05llu | QPC: %lld us | "
+                "Capture Delta: %6.2f ms | DWM Delta: %6.2f ms | DirtyBytes: %u | GPU Tex: %p\n",
                 info_.stream_id,
-                info_.device_name.c_str(),
                 tex_desc_.Width,
                 tex_desc_.Height,
                 static_cast<unsigned long long>(count),
@@ -456,9 +470,28 @@ private:
             DXGI_OUTDUPL_FRAME_INFO frame_info = {};
             ComPtr<IDXGIResource> desktop_resource;
 
-            HRESULT hr = duplication_->AcquireNextFrame(16, &frame_info, desktop_resource.GetAddressOf());
+            HRESULT hr = duplication_->AcquireNextFrame(33, &frame_info, desktop_resource.GetAddressOf());
 
             if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+                // Keep sending lightweight refresh frames (~15 FPS when static) and refresh via GDI
+                // so the Client always converges to the latest screen state even on VM software adapters
+                if (frame_callback_) {
+                    int64_t now_us = QpcClock::NowMicroseconds();
+                    if (now_us - last_capture_us_ >= 66'000) {
+                        last_capture_us_ = now_us;
+                        CaptureDesktopViaGdiToTexture();
+                        uint64_t count = ++frame_counter_;
+                        frame_callback_(
+                            info_.stream_id,
+                            d3d_device_.Get(),
+                            d3d_context_.Get(),
+                            target_texture_.Get(),
+                            tex_desc_.Width,
+                            tex_desc_.Height,
+                            count,
+                            static_cast<uint64_t>(now_us));
+                    }
+                }
                 continue;
             }
 
@@ -476,7 +509,7 @@ private:
                 continue;
             }
 
-            if (frame_info.LastPresentTime.QuadPart > 0) {
+            if (desktop_resource) {
                 ComPtr<ID3D11Texture2D> acquired_texture;
                 if (SUCCEEDED(desktop_resource.As(&acquired_texture))) {
                     OnGpuTextureAcquired(

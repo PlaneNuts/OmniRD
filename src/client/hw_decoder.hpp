@@ -167,7 +167,14 @@ public:
         DrainOutputFrames(capture_qpc_us);
 
         if (hr == MF_E_NOTACCEPTING) {
-            decoder_->ProcessInput(0, in_sample.Get(), 0);
+            hr = decoder_->ProcessInput(0, in_sample.Get(), 0);
+            if (hr == MF_E_NOTACCEPTING) {
+                // DPB wedged after a lost reference frame; flush MFT so it immediately accepts the next IDR keyframe
+                decoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+                decoder_->ProcessInput(0, in_sample.Get(), 0);
+            }
             DrainOutputFrames(capture_qpc_us);
         }
 

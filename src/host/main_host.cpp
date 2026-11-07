@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "debug_console.hpp"
 #include "dxgi_capturer.hpp"
 #include "nvenc_encoder.hpp"
 #include "protocol.h"
@@ -46,6 +47,7 @@ static std::atomic<bool> g_running{true};
 static HWND g_host_hwnd = nullptr;
 static HWND g_lbl_status = nullptr;
 static HWND g_lbl_stats = nullptr;
+static HWND g_chk_console = nullptr;
 
 // Helper to determine the Host PC's primary LAN IPv4 address
 static std::string GetLocalLanIp() {
@@ -121,8 +123,8 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             g_font_body   = CreateFontA(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
 
-            HWND title = CreateWindowExA(0, "STATIC", "Sonic_VD Host Server — Ready for Connections",
-                                         WS_CHILD | WS_VISIBLE, 22, 16, 460, 28, hwnd, nullptr, nullptr, nullptr);
+            HWND title = CreateWindowExA(0, "STATIC", "Sonic_VD Host Server - Ready for Connections",
+                                         WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 22, 16, 460, 28, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(title, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_header), TRUE);
 
             HWND grp_conn = CreateWindowExA(0, "BUTTON", "Host Connection Details (Share with Client or Auto-Discover on LAN)",
@@ -133,30 +135,43 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             std::string line2 = "Host LAN IP Address:  " + g_dash_info.lan_ip + "  (Port " + std::to_string(g_dash_info.input_port) + ")";
             std::string line3 = "Display & Encoder:    " + std::to_string(g_dash_info.monitor_count) + " Display(s) on " + g_dash_info.gpu_name;
 
-            HWND l1 = CreateWindowExA(0, "STATIC", line1.c_str(), WS_CHILD | WS_VISIBLE, 36, 78, 435, 20, hwnd, nullptr, nullptr, nullptr);
-            HWND l2 = CreateWindowExA(0, "STATIC", line2.c_str(), WS_CHILD | WS_VISIBLE, 36, 102, 435, 20, hwnd, nullptr, nullptr, nullptr);
-            HWND l3 = CreateWindowExA(0, "STATIC", line3.c_str(), WS_CHILD | WS_VISIBLE, 36, 126, 435, 20, hwnd, nullptr, nullptr, nullptr);
+            HWND l1 = CreateWindowExA(0, "STATIC", line1.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 78, 435, 20, hwnd, nullptr, nullptr, nullptr);
+            HWND l2 = CreateWindowExA(0, "STATIC", line2.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 102, 435, 20, hwnd, nullptr, nullptr, nullptr);
+            HWND l3 = CreateWindowExA(0, "STATIC", line3.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 126, 435, 20, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(l1, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
             SendMessageA(l2, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
             SendMessageA(l3, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
 
-            HWND lbl_pin_title = CreateWindowExA(0, "STATIC", "Session Access PIN:", WS_CHILD | WS_VISIBLE, 36, 162, 150, 24, hwnd, nullptr, nullptr, nullptr);
+            HWND lbl_pin_title = CreateWindowExA(0, "STATIC", "Session Access PIN:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 162, 150, 24, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(lbl_pin_title, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
 
-            HWND lbl_pin = CreateWindowExA(0, "STATIC", g_dash_info.access_code.c_str(), WS_CHILD | WS_VISIBLE, 195, 155, 200, 34, hwnd, nullptr, nullptr, nullptr);
+            HWND lbl_pin = CreateWindowExA(0, "STATIC", g_dash_info.access_code.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 195, 155, 200, 34, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(lbl_pin, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_code), TRUE);
 
             // Live Telemetry Group
-            HWND grp_stat = CreateWindowExA(0, "BUTTON", "Live Streaming & Peripheral Status",
+            HWND grp_stat = CreateWindowExA(0, "BUTTON", "Live Streaming && Peripheral Status",
                                             WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 20, 218, 470, 96, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(grp_stat, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
 
             g_lbl_status = CreateWindowExA(0, "STATIC", "Status: Listening for Client on UDP :48011 (Broadcasting LAN Beacon on :48012)...",
-                                           WS_CHILD | WS_VISIBLE, 36, 244, 440, 22, hwnd, nullptr, nullptr, nullptr);
+                                           WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 244, 440, 22, hwnd, nullptr, nullptr, nullptr);
             g_lbl_stats  = CreateWindowExA(0, "STATIC", "Frames Encoded: 0  |  Network Sent: 0.00 MB  |  Peripherals Active: Ready",
-                                           WS_CHILD | WS_VISIBLE, 36, 272, 440, 22, hwnd, nullptr, nullptr, nullptr);
+                                           WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 272, 440, 22, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(g_lbl_status, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
             SendMessageA(g_lbl_stats, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+
+            // Toggleable Debug Console (CMD) Checkbox (No Taskbar Icon)
+            g_chk_console = CreateWindowExA(0, "BUTTON", "Show Debug Console Window (CMD Output)",
+                                            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                            22, 330, 310, 24, hwnd, reinterpret_cast<HMENU>(1002), nullptr, nullptr);
+            SendMessageA(g_chk_console, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            SendMessageA(g_chk_console, BM_SETCHECK, DebugConsole::IsVisible() ? BST_CHECKED : BST_UNCHECKED, 0);
+
+            DebugConsole::SetCloseCallback([](bool visible) {
+                if (g_chk_console) {
+                    SendMessageA(g_chk_console, BM_SETCHECK, visible ? BST_CHECKED : BST_UNCHECKED, 0);
+                }
+            });
 
             HWND btn_stop = CreateWindowExA(0, "BUTTON", "Stop Host Server",
                                             WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
@@ -168,6 +183,9 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             if (LOWORD(wparam) == 1001) {
                 g_running.store(false);
                 DestroyWindow(hwnd);
+            } else if (LOWORD(wparam) == 1002) {
+                bool show = (SendMessageA(g_chk_console, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                DebugConsole::SetVisible(show);
             }
             return 0;
         case WM_CLOSE:
@@ -192,6 +210,7 @@ int main(int argc, char* argv[]) {
     uint32_t bitrate_mbps = 15;
     int duration_seconds = 0;
     bool show_gui = true;
+    bool start_console_visible = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -208,7 +227,15 @@ int main(int argc, char* argv[]) {
             show_gui = false; // Automated CLI test mode
         } else if (arg == "--headless") {
             show_gui = false;
+        } else if (arg == "--show-console") {
+            start_console_visible = true;
         }
+    }
+
+    if (show_gui) {
+        DebugConsole::Initialize("Sonic_VD Host Server - Debug Console (CMD)", start_console_visible);
+    } else {
+        AttachConsole(ATTACH_PARENT_PROCESS);
     }
 
     std::printf("====================================================================\n");

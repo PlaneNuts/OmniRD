@@ -242,6 +242,11 @@ public:
                 packets_sent_.fetch_add(1, std::memory_order_relaxed);
                 bytes_sent_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
             }
+
+            // Micro-pace large UDP bursts (>12 fragments) so VM virtual NIC queues do not drop packets
+            if (total_fragments > 12 && (frag % 12 == 11)) {
+                SwitchToThread();
+            }
         }
 
         if (total_fragments > 1 && total_fragments <= 64) {

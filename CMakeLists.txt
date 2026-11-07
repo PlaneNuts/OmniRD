@@ -103,6 +103,11 @@ if(MSVC)
     target_compile_options(sonic_host PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
     target_compile_options(sonic_client PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
     target_compile_options(Sonic_VD_Setup PRIVATE /W4 /MP /EHsc /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
+
+    # Build Host and Client as Windows GUI Subsystem (/SUBSYSTEM:WINDOWS) so Windows
+    # does not automatically spawn a CMD / Windows Terminal window or taskbar icon on launch.
+    target_link_options(sonic_host PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
+    target_link_options(sonic_client PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
 endif()
 
 # Copy SDL3.dll, README.md, and sonic_vd.ico next to executables after build
