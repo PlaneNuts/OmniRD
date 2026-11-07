@@ -16,6 +16,7 @@ constexpr size_t MAX_UDP_PAYLOAD_SIZE = 1360;
 constexpr uint8_t STREAM_ID_WEBCAM      = 200; // Client -> Host Webcam Video Feed
 constexpr uint8_t STREAM_ID_MIC_AUDIO   = 201; // Client -> Host Microphone PCM Audio
 constexpr uint8_t STREAM_ID_HOST_AUDIO  = 202; // Host -> Client System Audio (Loopback)
+constexpr uint8_t STREAM_ID_CURSOR      = 250; // Host -> Client Mouse Cursor Shape Update
 constexpr uint8_t STREAM_ID_AUTH_RESULT = 252; // Host -> Client Windows Logon / RDP Auth Result
 constexpr uint8_t STREAM_ID_RUMBLE      = 253; // Host -> Client Gamepad Force-Feedback Rumble
 constexpr uint8_t STREAM_ID_CONTROL     = 254;
@@ -112,6 +113,29 @@ struct SessionAuthResponsePacket {
     uint8_t  active_monitors;   // Number of monitors active on Host
     uint8_t  reserved;
     char     message[160];      // Human-readable status or error message
+};
+
+enum RemoteCursorType : uint8_t {
+    CURSOR_TYPE_ARROW       = 0,  // Standard arrow (IDC_ARROW)
+    CURSOR_TYPE_IBEAM       = 1,  // Text editing I-beam (IDC_IBEAM)
+    CURSOR_TYPE_WAIT        = 2,  // Busy / Wait (IDC_WAIT)
+    CURSOR_TYPE_CROSS       = 3,  // Precision crosshair (IDC_CROSS)
+    CURSOR_TYPE_SIZENWSE    = 4,  // Diagonal resize \ (IDC_SIZENWSE - top-left / bottom-right)
+    CURSOR_TYPE_SIZENESW    = 5,  // Diagonal resize / (IDC_SIZENESW - top-right / bottom-left)
+    CURSOR_TYPE_SIZEWE      = 6,  // Horizontal resize <-> (IDC_SIZEWE - left / right borders)
+    CURSOR_TYPE_SIZENS      = 7,  // Vertical resize ^v (IDC_SIZENS - top / bottom borders)
+    CURSOR_TYPE_SIZEALL     = 8,  // 4-way move (IDC_SIZEALL)
+    CURSOR_TYPE_NO          = 9,  // Slashed circle / not allowed (IDC_NO)
+    CURSOR_TYPE_HAND        = 10, // Pointing hand (IDC_HAND - browser links & clickable UI)
+    CURSOR_TYPE_APPSTARTING = 11, // Arrow with hourglass (IDC_APPSTARTING)
+    CURSOR_TYPE_HIDDEN      = 12, // Cursor invisible / hidden
+};
+
+struct CursorShapePacket {
+    uint8_t cursor_type; // RemoteCursorType
+    uint8_t is_visible;  // 1 = visible, 0 = hidden
+    int16_t hotspot_x;
+    int16_t hotspot_y;
 };
 
 struct ResolutionChangePacket {

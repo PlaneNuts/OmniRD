@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "debug_console.hpp"
+#include "desktop_utils.hpp"
 #include "dxgi_capturer.hpp"
 #include "nvenc_encoder.hpp"
 #include "protocol.h"
@@ -203,6 +204,8 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
 
 int main(int argc, char* argv[]) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    EnableProcessPrivilege(SE_DEBUG_NAME);
+    EnableProcessPrivilege(SE_TCB_NAME);
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
 
     std::string client_ip = "127.0.0.1";

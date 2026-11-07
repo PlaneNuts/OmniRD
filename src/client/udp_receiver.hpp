@@ -92,6 +92,11 @@ public:
         auth_cb_ = std::move(cb);
     }
 
+    using CursorShapeCallback = std::function<void(const CursorShapePacket&)>;
+    void SetCursorCallback(CursorShapeCallback cb) {
+        cursor_cb_ = std::move(cb);
+    }
+
     bool Initialize(const std::string& host_ip = "127.0.0.1",
                     uint16_t listen_video_port = DEFAULT_VIDEO_UDP_PORT,
                     uint16_t host_input_port = DEFAULT_INPUT_UDP_PORT) {
@@ -243,6 +248,16 @@ private:
                 continue;
             }
 
+            // Handle Host -> Client Dynamic Cursor Shape Packet
+            if (hdr->stream_id == STREAM_ID_CURSOR) {
+                if (payload_len >= sizeof(CursorShapePacket) && cursor_cb_) {
+                    CursorShapePacket cur = {};
+                    std::memcpy(&cur, payload, sizeof(CursorShapePacket));
+                    cursor_cb_(cur);
+                }
+                continue;
+            }
+
             if (hdr->stream_id >= 4 || hdr->total_fragments == 0 || hdr->total_fragments > 512) {
                 continue;
             }
@@ -334,6 +349,7 @@ private:
     TopologyUpdateCallback topo_cb_;
     RumbleUpdateCallback rumble_cb_;
     AuthResultCallback auth_cb_;
+    CursorShapeCallback cursor_cb_;
 };
 
 } // namespace sonic::client

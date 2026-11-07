@@ -25,6 +25,7 @@
 #include "protocol.h"
 #include "session_auth.hpp"
 #include "time_utils.h"
+#include "desktop_utils.hpp"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -291,9 +292,44 @@ public:
                reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
     }
 
+    void SendCursorShape(RemoteCursorType type, bool is_visible) {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        if (video_sock_ == INVALID_SOCKET) return;
+
+        uint8_t packet[sizeof(VideoPacketHeader) + sizeof(CursorShapePacket)];
+        VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
+        hdr->stream_id = STREAM_ID_CURSOR;
+        hdr->flags = FLAG_END_OF_FRAME;
+        hdr->frame_id = 0;
+        hdr->fragment_idx = 0;
+        hdr->total_fragments = 1;
+        hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+
+        CursorShapePacket cursor_pkt = {};
+        cursor_pkt.cursor_type = static_cast<uint8_t>(type);
+        cursor_pkt.is_visible = is_visible ? 1 : 0;
+
+        std::memcpy(packet + sizeof(VideoPacketHeader), &cursor_pkt, sizeof(CursorShapePacket));
+        sendto(video_sock_, reinterpret_cast<const char*>(packet), sizeof(packet), 0,
+               reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
+    }
+
+    void CheckAndSendCursorUpdate(bool force = false) {
+        bool visible = true;
+        RemoteCursorType cur = cursor_tracker_.QueryCurrentCursor(visible);
+        if (force || cur != last_cursor_type_ || visible != last_cursor_visible_) {
+            last_cursor_type_ = cur;
+            last_cursor_visible_ = visible;
+            SendCursorShape(cur, visible);
+        }
+    }
+
     void Shutdown() {
         if (!running_.exchange(false)) return;
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
+        if (is_rdp_session_active_.exchange(false)) {
+            LockWorkStation();
+        }
 
         if (input_thread_.joinable()) {
             input_thread_.join();
@@ -325,8 +361,26 @@ private:
         uint8_t buf[2048];
         sockaddr_in sender_addr = {};
         int sender_len = sizeof(sender_addr);
+        auto last_cursor_poll = std::chrono::steady_clock::now();
+        auto last_client_activity = std::chrono::steady_clock::now();
 
         while (running_.load(std::memory_order_relaxed)) {
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_cursor_poll).count() >= 100) {
+                last_cursor_poll = now;
+                CheckAndSendCursorUpdate();
+            }
+
+            // Inactivity watchdog: if client drops without clean disconnect, securely lock workstation
+            if (is_rdp_session_active_.load() &&
+                std::chrono::duration_cast<std::chrono::seconds>(now - last_client_activity).count() >= 20) {
+                if (is_rdp_session_active_.exchange(false)) {
+                    HostSessionManager::SetLocalLockScreenCurtain(false, "");
+                    LockWorkStation();
+                    std::printf("[Host] Remote client inactive/disconnected; Windows workstation locked securely.\n");
+                }
+            }
+
             sender_len = sizeof(sender_addr);
             int recvd = recvfrom(
                 input_sock_,
@@ -338,6 +392,7 @@ private:
 
             if (recvd < 1) continue;
 
+            last_client_activity = std::chrono::steady_clock::now();
             uint8_t msg_type = buf[0];
 
             // Dispatch Session Authentication & Mode Request (Mirror vs RDP-Style Windows User Logon)
@@ -374,8 +429,22 @@ private:
                                 connected_client_ip_ = std::string(ip_buf) + " (RDP User: " + req.username + ")";
                             }
                             std::printf("[Auth] %s\n", auth_msg.c_str());
+
+                            // Check active console user: if different, lock active session to allow user logon switch
+                            char console_user[256] = {};
+                            DWORD cuser_len = sizeof(console_user);
+                            if (GetUserNameA(console_user, &cuser_len)) {
+                                if (_stricmp(console_user, req.username) != 0) {
+                                    std::printf("[Auth] Switching user from '%s' to '%s' - locking active user session.\n",
+                                                console_user, req.username);
+                                    LockWorkStation();
+                                }
+                            }
+
+                            is_rdp_session_active_.store(true);
                             HostSessionManager::SetLocalLockScreenCurtain(true, req.username);
                             BroadcastTopology();
+                            CheckAndSendCursorUpdate(true);
                             if (force_idr_cb_) force_idr_cb_();
                         } else {
                             std::printf("[Auth] Rejected remote logon from %s: %s\n", req.username, auth_msg.c_str());
@@ -386,6 +455,7 @@ private:
                         HostSessionManager::SetLocalLockScreenCurtain(false, "");
                         SendAuthResult(resp);
                         BroadcastTopology();
+                        CheckAndSendCursorUpdate(true);
                         if (force_idr_cb_) force_idr_cb_();
                     }
                 }
@@ -402,9 +472,13 @@ private:
                 continue;
             }
 
-            // Dispatch Clean Client Disconnect (Unlock local RDP Lock Screen Curtain)
+            // Dispatch Clean Client Disconnect (Unlock local RDP Lock Screen Curtain & Lock Workstation)
             if (msg_type == INPUT_MSG_CLIENT_DISCONNECT) {
                 HostSessionManager::SetLocalLockScreenCurtain(false, "");
+                if (is_rdp_session_active_.exchange(false)) {
+                    LockWorkStation();
+                    std::printf("[Host] Remote user disconnected; Windows workstation locked securely.\n");
+                }
                 {
                     std::lock_guard<std::mutex> lock(send_mutex_);
                     connected_client_ip_.clear();
@@ -463,15 +537,20 @@ private:
                     }
                 }
                 BroadcastTopology();
+                CheckAndSendCursorUpdate(true);
                 if (force_idr_cb_) force_idr_cb_();
                 continue;
             }
 
             InjectHostInput(pkt);
+            if (pkt.msg_type == INPUT_MSG_MOUSE_MOVE || pkt.msg_type == INPUT_MSG_MOUSE_BUTTON) {
+                CheckAndSendCursorUpdate();
+            }
         }
     }
 
     static void InjectHostInput(const ClientInputPacket& pkt) {
+        SwitchThreadToInputDesktop();
         INPUT input = {};
 
         switch (pkt.msg_type) {
@@ -580,6 +659,11 @@ private:
     std::thread disc_thread_;
     std::function<void()> force_idr_cb_;
     HostPeripheralManager* peripheral_mgr_ = nullptr;
+
+    std::atomic<bool> is_rdp_session_active_{false};
+    HostCursorTracker cursor_tracker_;
+    RemoteCursorType last_cursor_type_ = CURSOR_TYPE_ARROW;
+    bool last_cursor_visible_ = true;
 
     std::atomic<uint64_t> packets_sent_{0};
     std::atomic<uint64_t> fec_packets_sent_{0};

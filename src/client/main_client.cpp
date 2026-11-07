@@ -47,7 +47,16 @@ struct StreamRenderState {
     float mouse_y = 500.0f;
     bool relative_mouse_mode = false;
 
-    // Developer FPS & Latency HUD metrics
+    // Movable & Resizable Developer FPS / Latency HUD metrics
+    float hud_x = 16.0f;
+    float hud_y = 48.0f;
+    float hud_w = 600.0f;
+    float hud_h = 74.0f;
+    bool hud_dragging = false;
+    bool hud_resizing = false;
+    float hud_drag_offset_x = 0.0f;
+    float hud_drag_offset_y = 0.0f;
+
     double current_fps = 0.0;
     double current_latency_ms = 0.0;
     double current_bitrate_mbps = 0.0;
@@ -67,6 +76,31 @@ struct StreamRenderState {
     std::vector<uint8_t> y_data;
     std::vector<uint8_t> uv_data;
 };
+
+// Translates Host cursor types into local SDL3 system cursors for dynamic synchronization
+static SDL_Cursor* GetSdlCursorForRemoteType(uint8_t type) {
+    static SDL_Cursor* s_cursors[16] = {};
+    static bool s_initialized = false;
+    if (!s_initialized) {
+        s_initialized = true;
+        s_cursors[CURSOR_TYPE_ARROW]       = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+        s_cursors[CURSOR_TYPE_IBEAM]       = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_TEXT);
+        s_cursors[CURSOR_TYPE_WAIT]        = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_WAIT);
+        s_cursors[CURSOR_TYPE_CROSS]       = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_CROSSHAIR);
+        s_cursors[CURSOR_TYPE_SIZENWSE]    = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NWSE_RESIZE);
+        s_cursors[CURSOR_TYPE_SIZENESW]    = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NESW_RESIZE);
+        s_cursors[CURSOR_TYPE_SIZEWE]      = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_EW_RESIZE);
+        s_cursors[CURSOR_TYPE_SIZENS]      = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NS_RESIZE);
+        s_cursors[CURSOR_TYPE_SIZEALL]     = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_MOVE);
+        s_cursors[CURSOR_TYPE_NO]          = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NOT_ALLOWED);
+        s_cursors[CURSOR_TYPE_HAND]        = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+        s_cursors[CURSOR_TYPE_APPSTARTING] = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_PROGRESS);
+    }
+    if (type < 12 && s_cursors[type]) {
+        return s_cursors[type];
+    }
+    return s_cursors[CURSOR_TYPE_ARROW];
+}
 
 static constexpr float kToolbarWidth  = 640.0f;
 static constexpr float kToolbarHeight = 30.0f;
@@ -183,7 +217,11 @@ static void ToggleStreamFullscreen(StreamRenderState* s, bool global_borderless,
             SetWindowPos(hwnd, HWND_NOTOPMOST, s->saved_x, s->saved_y, s->saved_w, s->saved_h,
                          SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         }
-        SDL_SetWindowHitTest(s->window, BorderlessWindowHitTest, s);
+        if (global_borderless) {
+            SDL_SetWindowHitTest(s->window, BorderlessWindowHitTest, s);
+        } else {
+            SDL_SetWindowHitTest(s->window, nullptr, nullptr);
+        }
         std::printf("[Client] Window %u Full-Screen Borderless OFF (restored %dx%d)\n",
                     s->stream_id, s->saved_w, s->saved_h);
     }
@@ -220,14 +258,36 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip,
     }
 
     // Draw Developer FPS & Latency Overlay HUD (toggled via F7 or Top Bar "STATS (F7)")
+    // Fully movable and resizable so it never blocks desktop interaction
     if (show_fps_hud) {
         SDL_SetRenderDrawBlendMode(s->renderer, SDL_BLENDMODE_BLEND);
-        SDL_FRect hud_bg = { 12.0f, 38.0f, 455.0f, 64.0f };
-        SDL_SetRenderDrawColor(s->renderer, 10, 15, 28, 215);
+        float hw = std::max(s->hud_w, 580.0f);
+        float hh = std::max(s->hud_h, 76.0f);
+        SDL_FRect hud_bg = { s->hud_x, s->hud_y, hw, hh };
+
+        // Background box
+        SDL_SetRenderDrawColor(s->renderer, 10, 15, 28, 235);
         SDL_RenderFillRect(s->renderer, &hud_bg);
 
+        // Header drag-bar
+        SDL_FRect header_bg = { s->hud_x, s->hud_y, hw, 18.0f };
+        SDL_SetRenderDrawColor(s->renderer, 24, 34, 56, 245);
+        SDL_RenderFillRect(s->renderer, &header_bg);
+
+        // Header title & close button
+        SDL_SetRenderDrawColor(s->renderer, 148, 163, 184, 255);
+        SDL_RenderDebugText(s->renderer, s->hud_x + 8.0f, s->hud_y + 3.0f, "::: STATS HUD (DRAG TO MOVE) :::");
+        SDL_SetRenderDrawColor(s->renderer, 248, 113, 113, 255);
+        SDL_RenderDebugText(s->renderer, s->hud_x + hw - 22.0f, s->hud_y + 3.0f, "[X]");
+
+        // Outer border
         SDL_SetRenderDrawColor(s->renderer, 56, 189, 248, 220);
         SDL_RenderRect(s->renderer, &hud_bg);
+
+        // Resize grip handle at bottom-right corner
+        SDL_FRect resize_grip = { s->hud_x + hw - 14.0f, s->hud_y + hh - 14.0f, 12.0f, 12.0f };
+        SDL_SetRenderDrawColor(s->renderer, 56, 189, 248, 200);
+        SDL_RenderRect(s->renderer, &resize_grip);
 
         char line1[160];
         char line2[160];
@@ -247,11 +307,11 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip,
                       static_cast<unsigned long long>(s->fec_recovered));
 
         SDL_SetRenderDrawColor(s->renderer, 110, 231, 183, 255);
-        SDL_RenderDebugText(s->renderer, 22.0f, 46.0f, line1);
+        SDL_RenderDebugText(s->renderer, s->hud_x + 10.0f, s->hud_y + 22.0f, line1);
         SDL_SetRenderDrawColor(s->renderer, 226, 232, 240, 255);
-        SDL_RenderDebugText(s->renderer, 22.0f, 64.0f, line2);
+        SDL_RenderDebugText(s->renderer, s->hud_x + 10.0f, s->hud_y + 38.0f, line2);
         SDL_SetRenderDrawColor(s->renderer, 148, 163, 184, 255);
-        SDL_RenderDebugText(s->renderer, 22.0f, 82.0f, line3);
+        SDL_RenderDebugText(s->renderer, s->hud_x + 10.0f, s->hud_y + 54.0f, line3);
     }
 
     // Draw Top-Center Floating Session Control Bar
@@ -465,6 +525,12 @@ int main(int argc, char* argv[]) {
         CrossMonitorInputMapper input_mapper;
         ClientNetworkEngine net_engine;
         std::atomic<uint32_t> actual_host_monitors{0};
+        std::atomic<uint8_t> g_remote_cursor_type{0};
+
+        net_engine.SetCursorCallback([&g_remote_cursor_type](const CursorShapePacket& pkt) {
+            g_remote_cursor_type.store(pkt.cursor_type);
+            SDL_SetCursor(GetSdlCursorForRemoteType(pkt.cursor_type));
+        });
 
         net_engine.SetTopologyCallback([&input_mapper, &actual_host_monitors](const TopologyPacket& topo) {
             input_mapper.UpdateTopology(topo);
@@ -588,7 +654,11 @@ int main(int argc, char* argv[]) {
             }
 
             // Enable custom hit-testing for borderless window moving & 8-way edge/corner resizing
-            SDL_SetWindowHitTest(state->window, BorderlessWindowHitTest, state.get());
+            if (borderless) {
+                SDL_SetWindowHitTest(state->window, BorderlessWindowHitTest, state.get());
+            } else {
+                SDL_SetWindowHitTest(state->window, nullptr, nullptr);
+            }
             SDL_SetWindowMinimumSize(state->window, 480, 270);
 
             // Position side-by-side cleanly on the client screen
@@ -682,7 +752,11 @@ int main(int argc, char* argv[]) {
             for (auto& s : streams) {
                 if (!s->is_fullscreen) {
                     SDL_SetWindowBordered(s->window, !borderless);
-                    SDL_SetWindowHitTest(s->window, BorderlessWindowHitTest, s.get());
+                    if (borderless) {
+                        SDL_SetWindowHitTest(s->window, BorderlessWindowHitTest, s.get());
+                    } else {
+                        SDL_SetWindowHitTest(s->window, nullptr, nullptr);
+                    }
                 }
             }
             std::printf("[Client] Window Borderless Mode: %s\n", borderless ? "ON" : "OFF");
@@ -803,12 +877,63 @@ int main(int argc, char* argv[]) {
 
                     case SDL_EVENT_MOUSE_MOTION: {
                         int stream_idx = find_stream_by_window_id(ev.motion.windowID);
-                        bool was_in_bar = (streams[stream_idx]->mouse_y <= 40.0f);
-                        streams[stream_idx]->mouse_x = ev.motion.x;
-                        streams[stream_idx]->mouse_y = ev.motion.y;
-                        bool now_in_bar = (streams[stream_idx]->mouse_y <= 40.0f);
+                        auto* st = streams[stream_idx].get();
+                        bool was_in_bar = (st->mouse_y <= 40.0f);
+                        st->mouse_x = ev.motion.x;
+                        st->mouse_y = ev.motion.y;
+                        bool now_in_bar = (st->mouse_y <= 40.0f);
                         if (was_in_bar != now_in_bar || now_in_bar) {
                             force_ui_present = true;
+                        }
+
+                        int cur_w = 1280, cur_h = 720;
+                        SDL_GetWindowSize(st->window, &cur_w, &cur_h);
+
+                        // Handle Movable / Resizable Developer Stats HUD
+                        if (st->hud_dragging) {
+                            st->hud_x = std::clamp(ev.motion.x - st->hud_drag_offset_x, 0.0f, static_cast<float>(cur_w) - 120.0f);
+                            st->hud_y = std::clamp(ev.motion.y - st->hud_drag_offset_y, 0.0f, static_cast<float>(cur_h) - 40.0f);
+                            force_ui_present = true;
+                            break;
+                        }
+                        if (st->hud_resizing) {
+                            st->hud_w = std::clamp(ev.motion.x - st->hud_x, 480.0f, static_cast<float>(cur_w) - st->hud_x);
+                            st->hud_h = std::clamp(ev.motion.y - st->hud_y, 74.0f, static_cast<float>(cur_h) - st->hud_y);
+                            force_ui_present = true;
+                            break;
+                        }
+
+                        // Update dynamic cursor feedback based on window borders and remote cursor state
+                        if (!relative_mouse_mode) {
+                            float hw = std::max(st->hud_w, 580.0f);
+                            float hh = std::max(st->hud_h, 76.0f);
+
+                            if (show_fps_hud && ev.motion.x >= st->hud_x + hw - 16.0f && ev.motion.x <= st->hud_x + hw &&
+                                ev.motion.y >= st->hud_y + hh - 16.0f && ev.motion.y <= st->hud_y + hh) {
+                                SDL_SetCursor(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZENWSE));
+                            } else if (show_fps_hud && ev.motion.x >= st->hud_x && ev.motion.x <= st->hud_x + hw &&
+                                       ev.motion.y >= st->hud_y && ev.motion.y <= st->hud_y + 18.0f) {
+                                SDL_SetCursor(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZEALL));
+                            } else if (borderless && !st->is_fullscreen) {
+                                constexpr float kEdge = 8.0f;
+                                constexpr float kCorner = 18.0f;
+                                float x = ev.motion.x, y = ev.motion.y;
+                                float w = static_cast<float>(cur_w), h = static_cast<float>(cur_h);
+
+                                if ((x < kCorner && y < kCorner) || (x >= w - kCorner && y >= h - kCorner)) {
+                                    SDL_SetCursor(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZENWSE));
+                                } else if ((x >= w - kCorner && y < kCorner) || (x < kCorner && y >= h - kCorner)) {
+                                    SDL_SetCursor(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZENESW));
+                                } else if (x < kEdge || x >= w - kEdge) {
+                                    SDL_SetCursor(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZEWE));
+                                } else if (y < kEdge || y >= h - kEdge) {
+                                    SDL_SetCursor(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZENS));
+                                } else {
+                                    SDL_SetCursor(GetSdlCursorForRemoteType(g_remote_cursor_type.load()));
+                                }
+                            } else {
+                                SDL_SetCursor(GetSdlCursorForRemoteType(g_remote_cursor_type.load()));
+                            }
                         }
 
                         ClientInputPacket pkt = {};
@@ -825,10 +950,8 @@ int main(int argc, char* argv[]) {
                         } else {
                             pkt.is_relative = 0;
                             pkt.stream_id = static_cast<uint8_t>(stream_idx);
-                            int win_w = 1, win_h = 1;
-                            SDL_GetWindowSize(streams[stream_idx]->window, &win_w, &win_h);
                             input_mapper.MapWindowPosToHostVirtual(
-                                pkt.stream_id, ev.motion.x, ev.motion.y, win_w, win_h,
+                                pkt.stream_id, ev.motion.x, ev.motion.y, cur_w, cur_h,
                                 pkt.virtual_x, pkt.virtual_y);
                         }
                         net_engine.SendInputPacket(pkt);
@@ -838,11 +961,48 @@ int main(int argc, char* argv[]) {
                     case SDL_EVENT_MOUSE_BUTTON_DOWN:
                     case SDL_EVENT_MOUSE_BUTTON_UP: {
                         int stream_idx = find_stream_by_window_id(ev.button.windowID);
+                        auto* st = streams[stream_idx].get();
                         bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+
+                        // If Developer HUD is active, intercept clicks for drag, resize, and close
+                        if (show_fps_hud && !relative_mouse_mode) {
+                            float hw = std::max(st->hud_w, 580.0f);
+                            float hh = std::max(st->hud_h, 76.0f);
+                            bool in_hud = (ev.button.x >= st->hud_x && ev.button.x <= st->hud_x + hw &&
+                                           ev.button.y >= st->hud_y && ev.button.y <= st->hud_y + hh);
+
+                            if (down) {
+                                if (in_hud) {
+                                    // Clicked [X] to dismiss HUD
+                                    if (ev.button.x >= st->hud_x + hw - 26.0f && ev.button.y <= st->hud_y + 20.0f) {
+                                        show_fps_hud = false;
+                                        force_ui_present = true;
+                                        break;
+                                    }
+                                    // Clicked bottom-right resize grip
+                                    if (ev.button.x >= st->hud_x + hw - 16.0f && ev.button.y >= st->hud_y + hh - 16.0f) {
+                                        st->hud_resizing = true;
+                                        break;
+                                    }
+                                    // Clicked header / body to drag HUD
+                                    st->hud_dragging = true;
+                                    st->hud_drag_offset_x = ev.button.x - st->hud_x;
+                                    st->hud_drag_offset_y = ev.button.y - st->hud_y;
+                                    break;
+                                }
+                            } else {
+                                if (st->hud_dragging || st->hud_resizing) {
+                                    st->hud_dragging = false;
+                                    st->hud_resizing = false;
+                                    force_ui_present = true;
+                                    break;
+                                }
+                            }
+                        }
 
                         // Check if user clicked a button on the Top-Center Session Control Bar
                         int cur_w = 1280, cur_h = 720;
-                        SDL_GetWindowSize(streams[stream_idx]->window, &cur_w, &cur_h);
+                        SDL_GetWindowSize(st->window, &cur_w, &cur_h);
                         float bar_x = (static_cast<float>(cur_w) - kToolbarWidth) * 0.5f;
                         if (!relative_mouse_mode && ev.button.y >= 0.0f && ev.button.y <= kToolbarHeight &&
                             ev.button.x >= bar_x && ev.button.x <= bar_x + kToolbarWidth) {

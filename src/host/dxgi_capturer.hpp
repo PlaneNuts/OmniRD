@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "time_utils.h"
+#include "desktop_utils.hpp"
 
 #pragma comment(lib, "windowsapp.lib")
 
@@ -325,6 +326,9 @@ private:
         UINT h = tex_desc_.Height;
         if (w == 0 || h == 0) return;
 
+        // Ensure capture thread is attached to the active input desktop (Default or UAC Secure Desktop)
+        SwitchThreadToInputDesktop();
+
         HDC hdc_screen = GetDC(nullptr);
         HDC hdc_mem = CreateCompatibleDC(hdc_screen);
 
@@ -489,10 +493,28 @@ private:
             }
 
             if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
-                std::printf("[Stream %u] DXGI Access Lost (0x%08X). Reinitializing duplication...\n",
-                            info_.stream_id, hr);
-                std::this_thread::sleep_for(100ms);
-                InitDxgiDuplication();
+                // When UAC elevation prompt appears, Windows switches to the Secure Desktop (Winlogon)
+                // and revokes DXGI output duplication on the Default desktop.
+                SwitchThreadToInputDesktop();
+                if (!InitDxgiDuplication()) {
+                    // Fall back to capturing the live Secure Desktop (UAC prompt) via GDI
+                    // so the remote client sees and can interact with the UAC prompt
+                    CaptureDesktopViaGdiToTexture();
+                    uint64_t count = ++frame_counter_;
+                    int64_t now_us = QpcClock::NowMicroseconds();
+                    if (frame_callback_) {
+                        frame_callback_(
+                            info_.stream_id,
+                            d3d_device_.Get(),
+                            d3d_context_.Get(),
+                            target_texture_.Get(),
+                            tex_desc_.Width,
+                            tex_desc_.Height,
+                            count,
+                            static_cast<uint64_t>(now_us));
+                    }
+                    std::this_thread::sleep_for(33ms);
+                }
                 continue;
             }
 
