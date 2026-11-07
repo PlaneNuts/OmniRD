@@ -136,15 +136,65 @@ static void CreateDesktopShortcut(const std::string& target_exe, const std::stri
 
     std::string lnk_path = std::string(desktop_dir) + "\\" + link_name + ".lnk";
     std::string icon_path = work_dir + "\\sonic_vd.ico";
-    std::string ps_cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
-        "$ws = New-Object -ComObject WScript.Shell; "
-        "$s = $ws.CreateShortcut('" + lnk_path + "'); "
-        "$s.TargetPath = '" + target_exe + "'; "
-        "$s.Arguments = '" + args + "'; "
-        "$s.WorkingDirectory = '" + work_dir + "'; "
-        "$s.IconLocation = '" + icon_path + ",0'; "
-        "$s.Save()\"";
-    RunCommandHidden(ps_cmd);
+
+    CoInitialize(nullptr);
+    IShellLinkA* psl = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkA, reinterpret_cast<void**>(&psl)))) {
+        psl->SetPath(target_exe.c_str());
+        psl->SetArguments(args.c_str());
+        psl->SetWorkingDirectory(work_dir.c_str());
+        psl->SetIconLocation(icon_path.c_str(), 0);
+
+        IPersistFile* ppf = nullptr;
+        if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&ppf)))) {
+            WCHAR wsz[MAX_PATH] = {};
+            MultiByteToWideChar(CP_ACP, 0, lnk_path.c_str(), -1, wsz, MAX_PATH);
+            ppf->Save(wsz, TRUE);
+            ppf->Release();
+        }
+        psl->Release();
+    }
+}
+
+static void RegisterWindowsUninstaller(const std::string& install_dir) {
+    // 1. Create clean uninstall.bat in install_dir
+    std::string uninst_bat = install_dir + "\\uninstall.bat";
+    FILE* f = fopen(uninst_bat.c_str(), "w");
+    if (f) {
+        fputs(
+            "@echo off\r\n"
+            "echo Uninstalling Sonic_VD...\r\n"
+            "taskkill.exe /F /IM sonic_host.exe /IM sonic_client.exe /T >nul 2>&1\r\n"
+            "schtasks.exe /delete /tn \"Sonic_VD_Host_Boot\" /f >nul 2>&1\r\n"
+            "reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"Sonic_VD_Host\" /f >nul 2>&1\r\n"
+            "reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sonic_VD\" /f >nul 2>&1\r\n"
+            "netsh advfirewall firewall delete rule name=\"Sonic_VD Host UDP 48011\" >nul 2>&1\r\n"
+            "netsh advfirewall firewall delete rule name=\"Sonic_VD Client UDP 48010\" >nul 2>&1\r\n"
+            "netsh advfirewall firewall delete rule name=\"Sonic_VD LAN Discovery UDP 48012\" >nul 2>&1\r\n"
+            "del /f /q \"%PUBLIC%\\Desktop\\Sonic_VD*.lnk\" >nul 2>&1\r\n"
+            "del /f /q \"%USERPROFILE%\\Desktop\\Sonic_VD*.lnk\" >nul 2>&1\r\n"
+            "echo Sonic_VD has been uninstalled.\r\n"
+            "pause\r\n", f);
+        std::fclose(f);
+    }
+
+    // 2. Register in Windows Add/Remove Programs (HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Sonic_VD)
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE,
+                        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sonic_VD",
+                        0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+        const char* name = "Sonic_VD Ultra-Low-Latency Remote Desktop";
+        const char* ver = SONIC_VD_VERSION_STR;
+        const char* pub = "Sonic_VD Project";
+        std::string uninst_cmd = "\"" + uninst_bat + "\"";
+
+        RegSetValueExA(hKey, "DisplayName", 0, REG_SZ, reinterpret_cast<const BYTE*>(name), static_cast<DWORD>(strlen(name) + 1));
+        RegSetValueExA(hKey, "DisplayVersion", 0, REG_SZ, reinterpret_cast<const BYTE*>(ver), static_cast<DWORD>(strlen(ver) + 1));
+        RegSetValueExA(hKey, "Publisher", 0, REG_SZ, reinterpret_cast<const BYTE*>(pub), static_cast<DWORD>(strlen(pub) + 1));
+        RegSetValueExA(hKey, "InstallLocation", 0, REG_SZ, reinterpret_cast<const BYTE*>(install_dir.c_str()), static_cast<DWORD>(install_dir.length() + 1));
+        RegSetValueExA(hKey, "UninstallString", 0, REG_SZ, reinterpret_cast<const BYTE*>(uninst_cmd.c_str()), static_cast<DWORD>(uninst_cmd.length() + 1));
+        CloseHandle(hKey);
+    }
 }
 
 static void PerformInstallationThread(InstallOptions opts) {
@@ -157,6 +207,11 @@ static void PerformInstallationThread(InstallOptions opts) {
         install_dir = "C:\\Program Files\\Sonic_VD";
     }
     g_installed_dir = install_dir;
+
+    // 0. Clean up previous versions (terminate running processes so binaries are not locked)
+    PostStatus(5, "Closing any active Sonic_VD processes from previous versions...");
+    RunCommandHidden("taskkill.exe /F /IM sonic_host.exe /IM sonic_client.exe /T");
+    Sleep(500);
 
     std::string create_msg = "Creating installation directory " + install_dir + "...";
     PostStatus(10, create_msg.c_str());
@@ -203,8 +258,7 @@ static void PerformInstallationThread(InstallOptions opts) {
 
         bool zip_extracted = ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_VDD_ZIP, src_dir + "\\parsec-vdd-driver.zip", vdd_zip);
         if (zip_extracted && GetFileAttributesA(vdd_zip.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            std::string expand_cmd = "powershell.exe -NoProfile -Command \"Expand-Archive -Path '" + vdd_zip + "' -DestinationPath '" + vdd_dir + "' -Force\"";
-            RunCommandHidden(expand_cmd);
+            RunCommandHidden("tar.exe -xf \"" + vdd_zip + "\" -C \"" + vdd_dir + "\"");
             DeleteFileA(vdd_zip.c_str());
         }
 
@@ -257,7 +311,8 @@ static void PerformInstallationThread(InstallOptions opts) {
             nullptr);
         if (SUCCEEDED(hr)) {
             CreateDirectoryA(vbcable_dir.c_str(), nullptr);
-            RunCommandHidden("powershell.exe -NoProfile -Command \"Expand-Archive -Path '" + vbcable_zip + "' -DestinationPath '" + vbcable_dir + "' -Force\"");
+            RunCommandHidden("tar.exe -xf \"" + vbcable_zip + "\" -C \"" + vbcable_dir + "\"");
+            DeleteFileA(vbcable_zip.c_str());
             RunCommandHidden("\"" + vbcable_dir + "\\VBCABLE_Setup_x64.exe\" -i -h");
         }
     }
@@ -275,10 +330,12 @@ static void PerformInstallationThread(InstallOptions opts) {
             CreateDesktopShortcut(install_dir + "\\sonic_host.exe", "", "Sonic_VD Host Server", install_dir);
         }
         if (opts.install_client) {
-            // Launch Sonic_VD Client with no CLI overrides so the Interactive Connection & LAN Discovery Dialog opens!
             CreateDesktopShortcut(install_dir + "\\sonic_client.exe", "", "Sonic_VD Client", install_dir);
         }
     }
+
+    // 8. Register Windows Add/Remove Programs uninstaller
+    RegisterWindowsUninstaller(install_dir);
 
     std::string done_msg = "Installation Complete! Sonic_VD is ready in " + install_dir + ".";
     PostStatus(100, done_msg.c_str());

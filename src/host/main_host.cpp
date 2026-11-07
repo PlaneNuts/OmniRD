@@ -343,13 +343,13 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                 bool show = (SendMessageA(g_chk_console, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 DebugConsole::SetVisible(show);
             } else if (LOWORD(wparam) == 1003) {
-                // Disconnect remote client and immediately lock local console for local user sign-in
+                // Disconnect remote client locally from Host Server Dashboard.
+                // The local user remains right here on their desktop - DO NOT call LockWorkStation()!
                 if (g_net_engine_ptr) {
-                    g_net_engine_ptr->DisconnectCurrentClient("Session disconnected from Host Server Dashboard");
+                    g_net_engine_ptr->DisconnectCurrentClient("Session disconnected locally from Host Server Dashboard");
                 }
                 HostSessionManager::SetLocalLockScreenCurtain(false, "");
-                LockWorkStation();
-                SetWindowTextA(g_lbl_status, "Status: Client disconnected; workstation locked for local sign-in.");
+                SetWindowTextA(g_lbl_status, "Status: Remote client disconnected. Local console active.");
             } else if (LOWORD(wparam) == 1004) {
                 bool enable = (SendMessageA(g_chk_startup, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 char exe_path[MAX_PATH] = {};
@@ -413,6 +413,9 @@ int main(int argc, char* argv[]) {
     std::printf("  Sonic_VD Host: Multi-Monitor Zero-Copy DXGI/WGC -> NVENC -> UDP   \n");
     std::printf("====================================================================\n");
 
+    // Attach thread to active input desktop (handles Winlogon lock screen at boot)
+    SwitchThreadToInputDesktop();
+
     // 1. Initialize Peripheral Manager (ViGEmBus Gamepads, RDP-Style WASAPI Mic Sink, Shared Webcam, USB/IP)
     HostPeripheralManager peripheral_mgr;
     peripheral_mgr.Initialize();
@@ -434,12 +437,12 @@ int main(int argc, char* argv[]) {
     g_pipeline_ptr = &pipeline;
     pipeline.Initialize(&net_engine, bitrate_mbps, gpu_name);
 
-    // Pre-seed stream 0 (and any existing physical displays)
+    // Pre-seed stream 0 if active display available
     pipeline.EnsureStreams(1);
 
     if (pipeline.GetActiveStreamsCount() == 0) {
-        std::printf("[Error] Failed to initialize display capturer.\n");
-        return 1;
+        std::printf("[Host] No active display captured yet at startup; keeping network & LAN discovery beacon active on UDP :%u/:%u\n",
+                    input_port, DEFAULT_DISCOVERY_UDP_PORT);
     }
 
     net_engine.SetMonitorsRequestedCallback([&pipeline](uint8_t count) {

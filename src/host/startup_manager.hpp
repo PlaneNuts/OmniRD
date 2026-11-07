@@ -41,8 +41,8 @@ public:
             std::string quoted_exe = "\"" + exe_path + "\"";
 
             // 1. Create a high-priority boot startup task running as SYSTEM at system boot before user login
-            std::string task_cmd = "schtasks.exe /create /tn \"Sonic_VD_Host_Boot\" /tr \"" + quoted_exe +
-                                   "\" /sc ONSTART /ru \"SYSTEM\" /rl HIGHEST /f";
+            std::string task_cmd = "schtasks.exe /create /tn \"Sonic_VD_Host_Boot\" /tr \"\\\"" + exe_path +
+                                   "\\\" --headless\" /sc ONSTART /ru \"SYSTEM\" /rl HIGHEST /f";
             RunSilentCommand(task_cmd);
 
             // 2. Also register in HKLM Run for user session fallback
