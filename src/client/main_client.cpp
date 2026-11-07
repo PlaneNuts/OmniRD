@@ -59,6 +59,7 @@ struct StreamRenderState {
     float mouse_x = 0.0f;
     float mouse_y = 500.0f;
     bool relative_mouse_mode = false;
+    bool input_locked = false;
 
     // Movable & Resizable Developer FPS / Latency HUD metrics
     float hud_x = 16.0f;
@@ -115,7 +116,7 @@ static SDL_Cursor* GetSdlCursorForRemoteType(uint8_t type) {
     return s_cursors[CURSOR_TYPE_ARROW];
 }
 
-static constexpr float kToolbarWidth  = 640.0f;
+static constexpr float kToolbarWidth  = 750.0f;
 static constexpr float kToolbarHeight = 30.0f;
 
 // SDL3 Hit-Test Callback enabling:
@@ -344,47 +345,58 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip,
         SDL_SetRenderDrawColor(s->renderer, 15, 20, 32, 242);
         SDL_RenderFillRect(s->renderer, &bg);
 
-        // 1. Drag Grip Zone (0..148)
-        SDL_FRect grip_rect = { bar_x + 3.0f, 3.0f, 145.0f, 24.0f };
+        // 1. Drag Grip Zone (0..138)
+        SDL_FRect grip_rect = { bar_x + 3.0f, 3.0f, 135.0f, 24.0f };
         SDL_SetRenderDrawColor(s->renderer, 35, 50, 78, 255);
         SDL_RenderFillRect(s->renderer, &grip_rect);
         SDL_SetRenderDrawColor(s->renderer, 120, 210, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 11.0f, 11.0f, ":: DRAG WINDOW ::");
+        SDL_RenderDebugText(s->renderer, bar_x + 8.0f, 11.0f, ":: DRAG WINDOW ::");
 
-        // 2. Full Screen Toggle Button (152..256)
-        SDL_FRect fs_rect = { bar_x + 152.0f, 3.0f, 104.0f, 24.0f };
+        // 2. Full Screen Toggle Button (142..240)
+        SDL_FRect fs_rect = { bar_x + 142.0f, 3.0f, 98.0f, 24.0f };
         SDL_SetRenderDrawColor(s->renderer, s->is_fullscreen ? 28 : 45, s->is_fullscreen ? 115 : 62, 105, 255);
         SDL_RenderFillRect(s->renderer, &fs_rect);
         SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 162.0f, 11.0f, s->is_fullscreen ? "EXIT FULL" : "FULLSCREEN");
+        SDL_RenderDebugText(s->renderer, bar_x + 150.0f, 11.0f, s->is_fullscreen ? "EXIT FULL" : "FULLSCREEN");
 
-        // 3. Borderless / Windowed Toggle Button (260..364)
-        SDL_FRect bdr_rect = { bar_x + 260.0f, 3.0f, 104.0f, 24.0f };
+        // 3. Borderless / Windowed Toggle Button (244..340)
+        SDL_FRect bdr_rect = { bar_x + 244.0f, 3.0f, 96.0f, 24.0f };
         SDL_SetRenderDrawColor(s->renderer, 45, 62, 92, 255);
         SDL_RenderFillRect(s->renderer, &bdr_rect);
         SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 266.0f, 11.0f, "BORDER (F11)");
+        SDL_RenderDebugText(s->renderer, bar_x + 250.0f, 11.0f, "BORDER (F11)");
 
-        // 4. Developer FPS & Latency HUD Toggle Button (368..452)
-        SDL_FRect fps_rect = { bar_x + 368.0f, 3.0f, 84.0f, 24.0f };
+        // 4. Developer FPS & Latency HUD Toggle Button (344..424)
+        SDL_FRect fps_rect = { bar_x + 344.0f, 3.0f, 80.0f, 24.0f };
         SDL_SetRenderDrawColor(s->renderer, show_fps_hud ? 35 : 45, show_fps_hud ? 110 : 62, 92, 255);
         SDL_RenderFillRect(s->renderer, &fps_rect);
         SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 374.0f, 11.0f, "STATS (F7)");
+        SDL_RenderDebugText(s->renderer, bar_x + 350.0f, 11.0f, "STATS (F7)");
 
-        // 5. Debug Console (CMD) Toggle Button (456..534)
-        SDL_FRect cmd_rect = { bar_x + 456.0f, 3.0f, 78.0f, 24.0f };
+        // 5. Input Lock / Unlock Toggle Button (428..538)
+        SDL_FRect lock_rect = { bar_x + 428.0f, 3.0f, 110.0f, 24.0f };
+        if (s->input_locked) {
+            SDL_SetRenderDrawColor(s->renderer, 185, 28, 28, 255); // Crimson Red when input is locked
+        } else {
+            SDL_SetRenderDrawColor(s->renderer, 13, 148, 136, 255); // Teal when input is active
+        }
+        SDL_RenderFillRect(s->renderer, &lock_rect);
+        SDL_SetRenderDrawColor(s->renderer, 255, 255, 255, 255);
+        SDL_RenderDebugText(s->renderer, bar_x + 434.0f, 11.0f, s->input_locked ? "INPUT: LOCKED" : "INPUT: ACTIVE");
+
+        // 6. Debug Console (CMD) Toggle Button (542..618)
+        SDL_FRect cmd_rect = { bar_x + 542.0f, 3.0f, 76.0f, 24.0f };
         SDL_SetRenderDrawColor(s->renderer, DebugConsole::IsVisible() ? 35 : 45, DebugConsole::IsVisible() ? 110 : 62, 92, 255);
         SDL_RenderFillRect(s->renderer, &cmd_rect);
         SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 462.0f, 11.0f, "CMD (F12)");
+        SDL_RenderDebugText(s->renderer, bar_x + 548.0f, 11.0f, "CMD (F12)");
 
-        // 6. Disconnect Button (538..637)
-        SDL_FRect disc_rect = { bar_x + 538.0f, 3.0f, 99.0f, 24.0f };
+        // 7. Disconnect Button (622..722)
+        SDL_FRect disc_rect = { bar_x + 622.0f, 3.0f, 96.0f, 24.0f };
         SDL_SetRenderDrawColor(s->renderer, 185, 38, 48, 255);
         SDL_RenderFillRect(s->renderer, &disc_rect);
         SDL_SetRenderDrawColor(s->renderer, 255, 255, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 548.0f, 11.0f, "DISCONNECT");
+        SDL_RenderDebugText(s->renderer, bar_x + 630.0f, 11.0f, "DISCONNECT");
     } else if (!s->relative_mouse_mode) {
         // Subtle compact top-center tab handle when mouse is away from top bar
         float pill_w = 130.0f;
@@ -399,23 +411,79 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip,
 static uint32_t SdlKeycodeToWin32Vk(SDL_Keycode key) {
     if (key >= SDLK_A && key <= SDLK_Z) return static_cast<uint32_t>('A' + (key - SDLK_A));
     if (key >= SDLK_0 && key <= SDLK_9) return static_cast<uint32_t>('0' + (key - SDLK_0));
+    if (key >= SDLK_F1 && key <= SDLK_F12) return static_cast<uint32_t>(VK_F1 + (key - SDLK_F1));
+    if (key >= SDLK_KP_1 && key <= SDLK_KP_9) return static_cast<uint32_t>(VK_NUMPAD1 + (key - SDLK_KP_1));
+
     switch (key) {
-        case SDLK_RETURN:    return VK_RETURN;
-        case SDLK_ESCAPE:    return VK_ESCAPE;
-        case SDLK_BACKSPACE: return VK_BACK;
-        case SDLK_TAB:       return VK_TAB;
-        case SDLK_SPACE:     return VK_SPACE;
-        case SDLK_LEFT:      return VK_LEFT;
-        case SDLK_RIGHT:     return VK_RIGHT;
-        case SDLK_UP:        return VK_UP;
-        case SDLK_DOWN:      return VK_DOWN;
-        case SDLK_LSHIFT:    return VK_LSHIFT;
-        case SDLK_RSHIFT:    return VK_RSHIFT;
-        case SDLK_LCTRL:     return VK_LCONTROL;
-        case SDLK_RCTRL:     return VK_RCONTROL;
-        case SDLK_LALT:      return VK_LMENU;
-        case SDLK_RALT:      return VK_RMENU;
-        default:             return 0;
+        // Standard Control & Editing Keys
+        case SDLK_RETURN:       return VK_RETURN;
+        case SDLK_ESCAPE:       return VK_ESCAPE;
+        case SDLK_BACKSPACE:    return VK_BACK;
+        case SDLK_TAB:          return VK_TAB;
+        case SDLK_SPACE:        return VK_SPACE;
+        case SDLK_LEFT:         return VK_LEFT;
+        case SDLK_RIGHT:        return VK_RIGHT;
+        case SDLK_UP:           return VK_UP;
+        case SDLK_DOWN:         return VK_DOWN;
+        case SDLK_LSHIFT:       return VK_LSHIFT;
+        case SDLK_RSHIFT:       return VK_RSHIFT;
+        case SDLK_LCTRL:        return VK_LCONTROL;
+        case SDLK_RCTRL:        return VK_RCONTROL;
+        case SDLK_LALT:         return VK_LMENU;
+        case SDLK_RALT:         return VK_RMENU;
+        case SDLK_LGUI:         return VK_LWIN;
+        case SDLK_RGUI:         return VK_RWIN;
+        case SDLK_MENU:
+        case SDLK_APPLICATION:  return VK_APPS;
+        case SDLK_INSERT:       return VK_INSERT;
+        case SDLK_DELETE:       return VK_DELETE;
+        case SDLK_HOME:         return VK_HOME;
+        case SDLK_END:          return VK_END;
+        case SDLK_PAGEUP:       return VK_PRIOR;
+        case SDLK_PAGEDOWN:     return VK_NEXT;
+        case SDLK_CAPSLOCK:     return VK_CAPITAL;
+        case SDLK_SCROLLLOCK:   return VK_SCROLL;
+        case SDLK_NUMLOCKCLEAR: return VK_NUMLOCK;
+        case SDLK_PRINTSCREEN:  return VK_SNAPSHOT;
+        case SDLK_PAUSE:        return VK_PAUSE;
+
+        // Punctuation & Special Symbols (Standard US & International OEM Keys)
+        case SDLK_SEMICOLON:    return VK_OEM_1;      // ; and :
+        case SDLK_EQUALS:
+        case SDLK_PLUS:         return VK_OEM_PLUS;   // = and +
+        case SDLK_COMMA:
+        case SDLK_LESS:         return VK_OEM_COMMA;  // , and <
+        case SDLK_MINUS:
+        case SDLK_UNDERSCORE:   return VK_OEM_MINUS;  // - and _
+        case SDLK_PERIOD:
+        case SDLK_GREATER:      return VK_OEM_PERIOD; // . and >
+        case SDLK_SLASH:
+        case SDLK_QUESTION:     return VK_OEM_2;      // / and ?
+        case SDLK_GRAVE:        return VK_OEM_3;      // ` and ~
+        case SDLK_LEFTBRACKET:  return VK_OEM_4;      // [ and {
+        case SDLK_BACKSLASH:    return VK_OEM_5;      // \ and |
+        case SDLK_RIGHTBRACKET: return VK_OEM_6;      // ] and }
+        case SDLK_APOSTROPHE:   return VK_OEM_7;      // ' and "
+
+        // Keypad Keys
+        case SDLK_KP_0:         return VK_NUMPAD0;
+        case SDLK_KP_PERIOD:    return VK_DECIMAL;
+        case SDLK_KP_DIVIDE:    return VK_DIVIDE;
+        case SDLK_KP_MULTIPLY:  return VK_MULTIPLY;
+        case SDLK_KP_MINUS:     return VK_SUBTRACT;
+        case SDLK_KP_PLUS:      return VK_ADD;
+        case SDLK_KP_ENTER:     return VK_RETURN;
+        case SDLK_KP_EQUALS:    return VK_OEM_PLUS;
+
+        default: {
+            if (key > 0 && key < 128) {
+                SHORT vk_scan = VkKeyScanA(static_cast<char>(key));
+                if (vk_scan != -1) {
+                    return static_cast<uint32_t>(LOBYTE(vk_scan));
+                }
+            }
+            return 0;
+        }
     }
 }
 
@@ -869,16 +937,18 @@ int main(int argc, char* argv[]) {
                             break;
                         }
 
-                        uint32_t vk = SdlKeycodeToWin32Vk(ev.key.key);
-                        if (vk != 0) {
-                            ClientInputPacket pkt = {};
-                            pkt.msg_type = INPUT_MSG_KEY;
-                            pkt.stream_id = static_cast<uint8_t>(win_idx);
-                            pkt.button_or_state = is_down ? 1 : 0;
-                            pkt.vk_code = vk;
-                            pkt.scan_code = static_cast<uint32_t>(ev.key.scancode);
-                            pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
-                            net_engine.SendInputPacket(pkt);
+                        if (!streams[win_idx]->input_locked) {
+                            uint32_t vk = SdlKeycodeToWin32Vk(ev.key.key);
+                            if (vk != 0) {
+                                ClientInputPacket pkt = {};
+                                pkt.msg_type = INPUT_MSG_KEY;
+                                pkt.stream_id = static_cast<uint8_t>(win_idx);
+                                pkt.button_or_state = is_down ? 1 : 0;
+                                pkt.vk_code = vk;
+                                pkt.scan_code = static_cast<uint32_t>(ev.key.scancode);
+                                pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+                                net_engine.SendInputPacket(pkt);
+                            }
                         }
                         break;
                     }
@@ -944,25 +1014,52 @@ int main(int argc, char* argv[]) {
                             }
                         }
 
-                        ClientInputPacket pkt = {};
-                        pkt.msg_type = INPUT_MSG_MOUSE_MOVE;
-                        pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+                        // Seamless cross-window mouse dragging: If user is dragging across windows or moving
+                        // outside window bounds, check which client window the physical mouse is hovering over
+                        // so window-to-window drag seamlessly crosses into the 2nd display!
+                        int target_stream_idx = stream_idx;
+                        float mapped_x = ev.motion.x;
+                        float mapped_y = ev.motion.y;
+                        int mapped_w = cur_w;
+                        int mapped_h = cur_h;
 
-                        if (relative_mouse_mode) {
-                            pkt.is_relative = 1;
-                            input_mapper.AccumulateRelativeDelta(
-                                ev.motion.xrel, ev.motion.yrel,
-                                pkt.rel_dx, pkt.rel_dy,
-                                pkt.virtual_x, pkt.virtual_y,
-                                pkt.stream_id);
-                        } else {
-                            pkt.is_relative = 0;
-                            pkt.stream_id = static_cast<uint8_t>(stream_idx);
-                            input_mapper.MapWindowPosToHostVirtual(
-                                pkt.stream_id, ev.motion.x, ev.motion.y, cur_w, cur_h,
-                                pkt.virtual_x, pkt.virtual_y);
+                        float gx = 0.0f, gy = 0.0f;
+                        SDL_GetGlobalMouseState(&gx, &gy);
+                        for (size_t wi = 0; wi < streams.size(); ++wi) {
+                            int wx = 0, wy = 0, ww = 0, wh = 0;
+                            SDL_GetWindowPosition(streams[wi]->window, &wx, &wy);
+                            SDL_GetWindowSize(streams[wi]->window, &ww, &wh);
+                            if (gx >= wx && gx < wx + ww && gy >= wy && gy < wy + wh) {
+                                target_stream_idx = static_cast<int>(wi);
+                                mapped_x = gx - wx;
+                                mapped_y = gy - wy;
+                                mapped_w = ww;
+                                mapped_h = wh;
+                                break;
+                            }
                         }
-                        net_engine.SendInputPacket(pkt);
+
+                        if (!st->input_locked && !streams[target_stream_idx]->input_locked) {
+                            ClientInputPacket pkt = {};
+                            pkt.msg_type = INPUT_MSG_MOUSE_MOVE;
+                            pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+
+                            if (relative_mouse_mode) {
+                                pkt.is_relative = 1;
+                                input_mapper.AccumulateRelativeDelta(
+                                    ev.motion.xrel, ev.motion.yrel,
+                                    pkt.rel_dx, pkt.rel_dy,
+                                    pkt.virtual_x, pkt.virtual_y,
+                                    pkt.stream_id);
+                            } else {
+                                pkt.is_relative = 0;
+                                pkt.stream_id = static_cast<uint8_t>(target_stream_idx);
+                                input_mapper.MapWindowPosToHostVirtual(
+                                    pkt.stream_id, mapped_x, mapped_y, mapped_w, mapped_h,
+                                    pkt.virtual_x, pkt.virtual_y, true);
+                            }
+                            net_engine.SendInputPacket(pkt);
+                        }
                         break;
                     }
 
@@ -1016,19 +1113,24 @@ int main(int argc, char* argv[]) {
                             ev.button.x >= bar_x && ev.button.x <= bar_x + kToolbarWidth) {
                             if (down && ev.button.button == SDL_BUTTON_LEFT) {
                                 float rel_x = ev.button.x - bar_x;
-                                if (rel_x >= 152.0f && rel_x <= 256.0f) {
+                                if (rel_x >= 142.0f && rel_x <= 240.0f) {
                                     ToggleStreamFullscreen(streams[stream_idx].get(), borderless, net_engine);
                                     force_ui_present = true;
-                                } else if (rel_x >= 260.0f && rel_x <= 364.0f) {
+                                } else if (rel_x >= 244.0f && rel_x <= 340.0f) {
                                     toggle_borderless_all();
                                     force_ui_present = true;
-                                } else if (rel_x >= 368.0f && rel_x <= 452.0f) {
+                                } else if (rel_x >= 344.0f && rel_x <= 424.0f) {
                                     show_fps_hud = !show_fps_hud;
                                     force_ui_present = true;
-                                } else if (rel_x >= 456.0f && rel_x <= 534.0f) {
+                                } else if (rel_x >= 428.0f && rel_x <= 538.0f) {
+                                    st->input_locked = !st->input_locked;
+                                    std::printf("[Client] Stream %d Input Locked: %s\n",
+                                                stream_idx, st->input_locked ? "YES (LOCKED)" : "NO (ACTIVE)");
+                                    force_ui_present = true;
+                                } else if (rel_x >= 542.0f && rel_x <= 618.0f) {
                                     DebugConsole::SetVisible(!DebugConsole::IsVisible());
                                     force_ui_present = true;
-                                } else if (rel_x >= 538.0f && rel_x <= 637.0f) {
+                                } else if (rel_x >= 622.0f && rel_x <= 722.0f) {
                                     std::printf("[Client] Disconnecting from Host %s...\n", host_ip.c_str());
                                     net_engine.SendDisconnect();
                                     disconnect_to_launcher = true;
@@ -1038,22 +1140,40 @@ int main(int argc, char* argv[]) {
                             break; // Do not forward toolbar clicks to remote Host
                         }
 
-                        ClientInputPacket pkt = {};
-                        pkt.msg_type = INPUT_MSG_MOUSE_BUTTON;
-                        pkt.stream_id = static_cast<uint8_t>(stream_idx);
-                        pkt.button_or_state = static_cast<uint8_t>((down ? 0x80 : 0x00) | (ev.button.button & 0x7F));
-                        pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
-                        net_engine.SendInputPacket(pkt);
+                        if (!st->input_locked) {
+                            int target_stream_idx = stream_idx;
+                            float gx = 0.0f, gy = 0.0f;
+                            SDL_GetGlobalMouseState(&gx, &gy);
+                            for (size_t wi = 0; wi < streams.size(); ++wi) {
+                                int wx = 0, wy = 0, ww = 0, wh = 0;
+                                SDL_GetWindowPosition(streams[wi]->window, &wx, &wy);
+                                SDL_GetWindowSize(streams[wi]->window, &ww, &wh);
+                                if (gx >= wx && gx < wx + ww && gy >= wy && gy < wy + wh) {
+                                    target_stream_idx = static_cast<int>(wi);
+                                    break;
+                                }
+                            }
+
+                            ClientInputPacket pkt = {};
+                            pkt.msg_type = INPUT_MSG_MOUSE_BUTTON;
+                            pkt.stream_id = static_cast<uint8_t>(target_stream_idx);
+                            pkt.button_or_state = static_cast<uint8_t>((down ? 0x80 : 0x00) | (ev.button.button & 0x7F));
+                            pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+                            net_engine.SendInputPacket(pkt);
+                        }
                         break;
                     }
 
                     case SDL_EVENT_MOUSE_WHEEL: {
-                        ClientInputPacket pkt = {};
-                        pkt.msg_type = INPUT_MSG_MOUSE_WHEEL;
-                        pkt.stream_id = static_cast<uint8_t>(find_stream_by_window_id(ev.wheel.windowID));
-                        pkt.wheel_delta = static_cast<int16_t>(ev.wheel.y * 120.0f);
-                        pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
-                        net_engine.SendInputPacket(pkt);
+                        int s_idx = find_stream_by_window_id(ev.wheel.windowID);
+                        if (!streams[s_idx]->input_locked) {
+                            ClientInputPacket pkt = {};
+                            pkt.msg_type = INPUT_MSG_MOUSE_WHEEL;
+                            pkt.stream_id = static_cast<uint8_t>(s_idx);
+                            pkt.wheel_delta = static_cast<int16_t>(ev.wheel.y * 120.0f);
+                            pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+                            net_engine.SendInputPacket(pkt);
+                        }
                         break;
                     }
 

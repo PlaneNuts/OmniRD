@@ -54,39 +54,43 @@ public:
     }
 
     bool Initialize() {
-        parsec_vdd::DeviceStatus status = parsec_vdd::QueryDeviceStatus(
-            &parsec_vdd::VDD_CLASS_GUID, parsec_vdd::VDD_HARDWARE_ID);
-
-        // If driver device node not found or not ready, check if nefconw is available in .\vdd\ to auto-provision
-        if (status != parsec_vdd::DEVICE_OK) {
-            char exe_path[MAX_PATH] = {};
-            GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
-            char* last_slash = std::strrchr(exe_path, '\\');
-            if (last_slash) *last_slash = '\0';
-            std::string dir(exe_path);
-
-            std::string nefcon = dir + "\\vdd\\nefconw.exe";
-            std::string inf = dir + "\\vdd\\driver\\mm.inf";
-
-            if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES &&
-                GetFileAttributesA(inf.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                std::printf("[VDD] Auto-provisioning Parsec VDD device node via nefconw...\n");
-                RunSilentCommand("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\Parsec\\VDA --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"");
-                RunSilentCommand("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\Parsec\\VDA");
-                RunSilentCommand("\"" + nefcon + "\" --install-driver --inf-path \"" + inf + "\"");
-                std::this_thread::sleep_for(1200ms);
-                status = parsec_vdd::QueryDeviceStatus(&parsec_vdd::VDD_CLASS_GUID, parsec_vdd::VDD_HARDWARE_ID);
-            }
+        // 1. Try opening device handle directly first
+        vdd_handle_ = parsec_vdd::OpenDeviceHandle(&parsec_vdd::VDD_ADAPTER_GUID);
+        if (vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE) {
+            int version = parsec_vdd::VddVersion(vdd_handle_);
+            std::printf("[VDD] Connected to Parsec VDD (v0.%d)\n", version);
+            running_.store(true);
+            heartbeat_thread_ = std::thread([this]() {
+                while (running_.load(std::memory_order_relaxed)) {
+                    parsec_vdd::VddUpdate(vdd_handle_);
+                    std::this_thread::sleep_for(80ms);
+                }
+            });
+            return true;
         }
 
-        if (status != parsec_vdd::DEVICE_OK) {
-            std::printf("[VDD] Parsec VDD not ready (status=%d). Continuing with physical displays only.\n", status);
-            return false;
+        // 2. If handle could not be opened, check if nefconw is available in .\vdd\ to auto-provision
+        char exe_path[MAX_PATH] = {};
+        GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
+        char* last_slash = std::strrchr(exe_path, '\\');
+        if (last_slash) *last_slash = '\0';
+        std::string dir(exe_path);
+
+        std::string nefcon = dir + "\\vdd\\nefconw.exe";
+        std::string inf = dir + "\\vdd\\driver\\mm.inf";
+
+        if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesA(inf.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::printf("[VDD] Auto-provisioning Parsec VDD device node via nefconw...\n");
+            RunSilentCommand("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\Parsec\\VDA --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"");
+            RunSilentCommand("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\Parsec\\VDA");
+            RunSilentCommand("\"" + nefcon + "\" --install-driver --inf-path \"" + inf + "\"");
+            std::this_thread::sleep_for(1200ms);
         }
 
         vdd_handle_ = parsec_vdd::OpenDeviceHandle(&parsec_vdd::VDD_ADAPTER_GUID);
         if (!vdd_handle_ || vdd_handle_ == INVALID_HANDLE_VALUE) {
-            std::printf("[VDD] Failed to open Parsec VDD device handle.\n");
+            std::printf("[VDD] Parsec VDD handle unavailable (error %lu). Continuing with physical displays only.\n", GetLastError());
             return false;
         }
 
@@ -177,10 +181,9 @@ public:
             }
 
             bool is_attached = (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
-            bool is_candidate = is_attached ||
-                                (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0 ||
-                                std::strstr(dd.DeviceString, "Parsec") != nullptr ||
-                                std::strstr(dd.DeviceString, "Indirect") != nullptr;
+            // Every non-primary, non-mirroring display adapter/endpoint (whether physical or virtual)
+            // is eligible to be attached and arranged in Extended Desktop mode!
+            bool is_candidate = true;
 
             if (is_candidate) {
                 DEVMODEA dm = {};

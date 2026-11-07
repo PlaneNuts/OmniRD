@@ -469,6 +469,27 @@ private:
         if (gdi_hdc_mem_ && gdi_dib_pixels_) {
             BitBlt(gdi_hdc_mem_, 0, 0, static_cast<int>(w), static_cast<int>(h),
                    hdc_screen, src_x, src_y, SRCCOPY | CAPTUREBLT);
+
+            // Draw the live Host Mouse Cursor directly onto the captured frame so the remote client
+            // and mirror session always see the host cursor in real-time!
+            CURSORINFO ci = { sizeof(ci) };
+            if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)) {
+                int cur_x = ci.ptScreenPos.x - src_x;
+                int cur_y = ci.ptScreenPos.y - src_y;
+                if (cur_x >= -64 && cur_x < static_cast<int>(w) + 64 &&
+                    cur_y >= -64 && cur_y < static_cast<int>(h) + 64) {
+                    ICONINFO ii = {};
+                    if (GetIconInfo(ci.hCursor, &ii)) {
+                        DrawIconEx(gdi_hdc_mem_,
+                                   cur_x - static_cast<int>(ii.xHotspot),
+                                   cur_y - static_cast<int>(ii.yHotspot),
+                                   ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL | DI_DEFAULTSIZE);
+                        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                    }
+                }
+            }
+
             d3d_context_->UpdateSubresource(target_texture_.Get(), 0, nullptr, gdi_dib_pixels_, w * 4, 0);
         }
 

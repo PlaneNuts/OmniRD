@@ -659,8 +659,18 @@ private:
             case INPUT_MSG_KEY: {
                 input.type = INPUT_KEYBOARD;
                 input.ki.wVk = static_cast<WORD>(pkt.vk_code);
-                input.ki.wScan = static_cast<WORD>(pkt.scan_code);
+                input.ki.wScan = static_cast<WORD>(MapVirtualKeyA(pkt.vk_code, MAPVK_VK_TO_VSC));
                 input.ki.dwFlags = (pkt.button_or_state == 0) ? KEYEVENTF_KEYUP : 0;
+                if (pkt.vk_code == VK_LEFT || pkt.vk_code == VK_RIGHT ||
+                    pkt.vk_code == VK_UP || pkt.vk_code == VK_DOWN ||
+                    pkt.vk_code == VK_HOME || pkt.vk_code == VK_END ||
+                    pkt.vk_code == VK_PRIOR || pkt.vk_code == VK_NEXT ||
+                    pkt.vk_code == VK_INSERT || pkt.vk_code == VK_DELETE ||
+                    pkt.vk_code == VK_DIVIDE || pkt.vk_code == VK_RCONTROL ||
+                    pkt.vk_code == VK_RMENU || pkt.vk_code == VK_LWIN ||
+                    pkt.vk_code == VK_RWIN || pkt.vk_code == VK_APPS) {
+                    input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+                }
                 SendInput(1, &input, sizeof(INPUT));
                 break;
             }
