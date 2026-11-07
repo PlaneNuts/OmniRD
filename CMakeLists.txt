@@ -4,6 +4,11 @@ project(Sonic_VD LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Statically link the MSVC C/C++ Runtime (/MT and /MTd) into all executables
+# so they run out-of-the-box on fresh Windows VMs without needing VCRUNTIME140_1.dll
+# or MSVCP140.dll installed.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 # ============================================================================
 # 1. Host Executable (sonic_host)
 # ============================================================================
@@ -89,9 +94,9 @@ target_link_libraries(Sonic_VD_Setup PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(sonic_host PRIVATE /W4 /MP /EHsc /wd4459)
-    target_compile_options(sonic_client PRIVATE /W4 /MP /EHsc /wd4459)
-    target_compile_options(Sonic_VD_Setup PRIVATE /W4 /MP /EHsc /wd4312)
+    target_compile_options(sonic_host PRIVATE /W4 /MP /EHsc /wd4459 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
+    target_compile_options(sonic_client PRIVATE /W4 /MP /EHsc /wd4459 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
+    target_compile_options(Sonic_VD_Setup PRIVATE /W4 /MP /EHsc /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
 endif()
 
 # Copy SDL3.dll and README.md next to executables after build
