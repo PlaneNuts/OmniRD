@@ -23,6 +23,7 @@
 
 #include "peripheral_receiver.hpp"
 #include "protocol.h"
+#include "session_auth.hpp"
 #include "time_utils.h"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -272,8 +273,27 @@ public:
         }
     }
 
+    void SendAuthResult(const SessionAuthResponsePacket& resp) {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        if (video_sock_ == INVALID_SOCKET) return;
+
+        uint8_t packet[sizeof(VideoPacketHeader) + sizeof(SessionAuthResponsePacket)];
+        VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
+        hdr->stream_id = STREAM_ID_AUTH_RESULT;
+        hdr->flags = FLAG_END_OF_FRAME;
+        hdr->frame_id = 0;
+        hdr->fragment_idx = 0;
+        hdr->total_fragments = 1;
+        hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+
+        std::memcpy(packet + sizeof(VideoPacketHeader), &resp, sizeof(SessionAuthResponsePacket));
+        sendto(video_sock_, reinterpret_cast<const char*>(packet), sizeof(packet), 0,
+               reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
+    }
+
     void Shutdown() {
         if (!running_.exchange(false)) return;
+        HostSessionManager::SetLocalLockScreenCurtain(false, "");
 
         if (input_thread_.joinable()) {
             input_thread_.join();
@@ -319,6 +339,79 @@ private:
             if (recvd < 1) continue;
 
             uint8_t msg_type = buf[0];
+
+            // Dispatch Session Authentication & Mode Request (Mirror vs RDP-Style Windows User Logon)
+            if (msg_type == INPUT_MSG_AUTH_LOGON) {
+                if (recvd >= static_cast<int>(sizeof(SessionAuthRequestPacket))) {
+                    const auto& req = *reinterpret_cast<const SessionAuthRequestPacket*>(buf);
+                    {
+                        std::lock_guard<std::mutex> lock(send_mutex_);
+                        client_video_addr_.sin_addr = sender_addr.sin_addr;
+                        if (req.client_video_port > 0) {
+                            client_video_addr_.sin_port = htons(req.client_video_port);
+                        } else {
+                            client_video_addr_.sin_port = default_video_port_;
+                        }
+                    }
+
+                    SessionAuthResponsePacket resp = {};
+                    resp.session_mode = req.session_mode;
+                    resp.active_monitors = has_topology_ ? topology_.num_monitors : 1;
+
+                    if (req.session_mode == SESSION_MODE_RDP_LOGON) {
+                        std::string auth_msg;
+                        resp.status = HostSessionManager::AuthenticateWindowsUser(
+                            req.username, req.domain, req.password, auth_msg);
+                        strncpy_s(resp.message, sizeof(resp.message), auth_msg.c_str(), _TRUNCATE);
+
+                        SendAuthResult(resp);
+
+                        if (resp.status == AUTH_STATUS_OK) {
+                            char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
+                            inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
+                            {
+                                std::lock_guard<std::mutex> lock(send_mutex_);
+                                connected_client_ip_ = std::string(ip_buf) + " (RDP User: " + req.username + ")";
+                            }
+                            std::printf("[Auth] %s\n", auth_msg.c_str());
+                            HostSessionManager::SetLocalLockScreenCurtain(true, req.username);
+                            BroadcastTopology();
+                            if (force_idr_cb_) force_idr_cb_();
+                        } else {
+                            std::printf("[Auth] Rejected remote logon from %s: %s\n", req.username, auth_msg.c_str());
+                        }
+                    } else {
+                        resp.status = AUTH_STATUS_OK;
+                        strncpy_s(resp.message, sizeof(resp.message), "Direct Mirror Session Connected.", _TRUNCATE);
+                        HostSessionManager::SetLocalLockScreenCurtain(false, "");
+                        SendAuthResult(resp);
+                        BroadcastTopology();
+                        if (force_idr_cb_) force_idr_cb_();
+                    }
+                }
+                continue;
+            }
+
+            // Dispatch Dynamic Host Native Resolution Matching Request
+            if (msg_type == INPUT_MSG_SET_RESOLUTION) {
+                if (recvd >= static_cast<int>(sizeof(ResolutionChangePacket))) {
+                    const auto& res_pkt = *reinterpret_cast<const ResolutionChangePacket*>(buf);
+                    HostSessionManager::TryMatchClientResolution(res_pkt.width, res_pkt.height);
+                    if (force_idr_cb_) force_idr_cb_();
+                }
+                continue;
+            }
+
+            // Dispatch Clean Client Disconnect (Unlock local RDP Lock Screen Curtain)
+            if (msg_type == INPUT_MSG_CLIENT_DISCONNECT) {
+                HostSessionManager::SetLocalLockScreenCurtain(false, "");
+                {
+                    std::lock_guard<std::mutex> lock(send_mutex_);
+                    connected_client_ip_.clear();
+                }
+                std::printf("[Host] Client disconnected cleanly; local display unlocked.\n");
+                continue;
+            }
 
             // Dispatch Phase 6 Peripheral Packets
             if (msg_type == INPUT_MSG_GAMEPAD_XUSB) {

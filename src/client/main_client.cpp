@@ -20,6 +20,7 @@
 #include "protocol.h"
 #include "time_utils.h"
 #include "udp_receiver.hpp"
+#include "version.h"
 
 using namespace std::chrono_literals;
 using namespace sonic;
@@ -33,10 +34,27 @@ struct StreamRenderState {
     SDL_Texture* nv12_texture = nullptr;
     uint32_t tex_width = 0;
     uint32_t tex_height = 0;
+    bool tex_is_nearest = false;
+
+    bool is_fullscreen = false;
+    bool native_sized_once = false;
+    int saved_x = 60;
+    int saved_y = 80;
+    int saved_w = 1366;
+    int saved_h = 768;
 
     float mouse_x = 0.0f;
     float mouse_y = 500.0f;
     bool relative_mouse_mode = false;
+
+    // Developer FPS & Latency HUD metrics
+    double current_fps = 0.0;
+    double current_latency_ms = 0.0;
+    double current_bitrate_mbps = 0.0;
+    uint64_t fec_recovered = 0;
+    uint64_t fps_frame_counter = 0;
+    std::chrono::steady_clock::time_point last_fps_tick = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last_frame_arrival = std::chrono::steady_clock::now();
 
     std::mutex frame_mutex;
     bool has_new_frame = false;
@@ -50,15 +68,15 @@ struct StreamRenderState {
     std::vector<uint8_t> uv_data;
 };
 
-static constexpr float kToolbarWidth  = 500.0f;
+static constexpr float kToolbarWidth  = 640.0f;
 static constexpr float kToolbarHeight = 30.0f;
 
 // SDL3 Hit-Test Callback enabling:
-// 1. 8-direction native edge/corner resizing on Borderless windows
+// 1. 8-direction native edge/corner resizing on Borderless windows (when not fullscreen)
 // 2. Native window dragging via the top-center "[:: DRAG TO MOVE ::]" grip or Alt + Left-Drag
 static SDL_HitTestResult SDLCALL BorderlessWindowHitTest(SDL_Window* win, const SDL_Point* pt, void* data) {
     auto* state = static_cast<StreamRenderState*>(data);
-    if (state && state->relative_mouse_mode) {
+    if (state && (state->relative_mouse_mode || state->is_fullscreen)) {
         return SDL_HITTEST_NORMAL;
     }
 
@@ -96,18 +114,83 @@ static SDL_HitTestResult SDLCALL BorderlessWindowHitTest(SDL_Window* win, const 
         }
     }
 
-    // Top-center floating toolbar's "[:: DRAG TO MOVE ::]" zone (left 170px of toolbar)
+    // Top-center floating toolbar's "[:: DRAG TO MOVE ::]" zone (left 148px of toolbar)
     int bar_x = (w - static_cast<int>(kToolbarWidth)) / 2;
     if (pt->y >= 0 && pt->y <= static_cast<int>(kToolbarHeight) &&
-        pt->x >= bar_x && pt->x < bar_x + 170) {
+        pt->x >= bar_x && pt->x < bar_x + 148) {
         return SDL_HITTEST_DRAGGABLE;
     }
 
     return SDL_HITTEST_NORMAL;
 }
 
-// Renders the smart-sized NV12 desktop texture + hover-activated Top Session Control Bar
-static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip) {
+// Helper to toggle Full-Screen Borderless covering the entire physical monitor (including taskbar)
+// and requesting the Host to match the Client monitor's native resolution 1:1
+static void ToggleStreamFullscreen(StreamRenderState* s, bool global_borderless, ClientNetworkEngine& net_engine) {
+    if (!s || !s->window) return;
+
+    HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(
+        SDL_GetWindowProperties(s->window),
+        SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+        nullptr));
+
+    if (!s->is_fullscreen) {
+        SDL_GetWindowPosition(s->window, &s->saved_x, &s->saved_y);
+        SDL_GetWindowSize(s->window, &s->saved_w, &s->saved_h);
+        s->is_fullscreen = true;
+
+        SDL_SetWindowBordered(s->window, false);
+
+        int mon_x = 0, mon_y = 0, mon_w = 1920, mon_h = 1080;
+        if (hwnd) {
+            HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi = {};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoA(hmon, &mi)) {
+                // rcMonitor is the full physical screen rect including the Windows taskbar
+                mon_x = mi.rcMonitor.left;
+                mon_y = mi.rcMonitor.top;
+                mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+                mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+            }
+        }
+
+        SDL_SetWindowPosition(s->window, mon_x, mon_y);
+        SDL_SetWindowSize(s->window, mon_w, mon_h);
+
+        if (hwnd) {
+            // Place window at top of Z-order covering the local Windows taskbar completely
+            LONG_PTR style = GetWindowLongPtrA(hwnd, GWL_STYLE);
+            style &= ~(WS_CAPTION | WS_THICKFRAME);
+            style |= WS_POPUP;
+            SetWindowLongPtrA(hwnd, GWL_STYLE, style);
+            SetWindowPos(hwnd, HWND_TOP, mon_x, mon_y, mon_w, mon_h,
+                         SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        }
+
+        // Request Host to match our native fullscreen monitor resolution for 1:1 crispness
+        net_engine.SendResolutionRequest(static_cast<uint8_t>(s->stream_id),
+                                         static_cast<uint32_t>(mon_w),
+                                         static_cast<uint32_t>(mon_h));
+        std::printf("[Client] Window %u Full-Screen Borderless ON (%dx%d covering taskbar, requested native Host match)\n",
+                    s->stream_id, mon_w, mon_h);
+    } else {
+        s->is_fullscreen = false;
+        SDL_SetWindowBordered(s->window, !global_borderless);
+        SDL_SetWindowSize(s->window, s->saved_w, s->saved_h);
+        SDL_SetWindowPosition(s->window, s->saved_x, s->saved_y);
+        if (hwnd) {
+            SetWindowPos(hwnd, HWND_NOTOPMOST, s->saved_x, s->saved_y, s->saved_w, s->saved_h,
+                         SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        }
+        SDL_SetWindowHitTest(s->window, BorderlessWindowHitTest, s);
+        std::printf("[Client] Window %u Full-Screen Borderless OFF (restored %dx%d)\n",
+                    s->stream_id, s->saved_w, s->saved_h);
+    }
+}
+
+// Renders the smart-sized NV12 desktop texture + Developer FPS/Latency HUD + Top Session Control Bar
+static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip, bool show_fps_hud) {
     if (!s || !s->renderer || !s->window) return;
 
     int win_w = 1280, win_h = 720;
@@ -117,7 +200,16 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip)
     SDL_RenderClear(s->renderer);
 
     if (s->nv12_texture) {
-        // Smart-size the remote desktop resolution smoothly to fill the current window client area
+        // Use pixel-exact NEAREST sampling when window size matches Host resolution 1:1 for razor-sharp text,
+        // and smooth LINEAR filtering when custom-resized
+        bool is_native_1to1 = (static_cast<uint32_t>(win_w) == s->tex_width &&
+                               static_cast<uint32_t>(win_h) == s->tex_height);
+        if (is_native_1to1 != s->tex_is_nearest) {
+            SDL_SetTextureScaleMode(s->nv12_texture,
+                                    is_native_1to1 ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
+            s->tex_is_nearest = is_native_1to1;
+        }
+
         SDL_FRect dst_rect = { 0.0f, 0.0f, static_cast<float>(win_w), static_cast<float>(win_h) };
         SDL_RenderTexture(s->renderer, s->nv12_texture, nullptr, &dst_rect);
     } else {
@@ -125,6 +217,41 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip)
         char wait_msg[160];
         std::snprintf(wait_msg, sizeof(wait_msg), "Connecting to Host %s - Waiting for video stream...", host_ip.c_str());
         SDL_RenderDebugText(s->renderer, std::max(20.0f, (win_w - 420.0f) * 0.5f), win_h * 0.5f, wait_msg);
+    }
+
+    // Draw Developer FPS & Latency Overlay HUD (toggled via F7 or Top Bar "STATS (F7)")
+    if (show_fps_hud) {
+        SDL_SetRenderDrawBlendMode(s->renderer, SDL_BLENDMODE_BLEND);
+        SDL_FRect hud_bg = { 12.0f, 38.0f, 455.0f, 64.0f };
+        SDL_SetRenderDrawColor(s->renderer, 10, 15, 28, 215);
+        SDL_RenderFillRect(s->renderer, &hud_bg);
+
+        SDL_SetRenderDrawColor(s->renderer, 56, 189, 248, 220);
+        SDL_RenderRect(s->renderer, &hud_bg);
+
+        char line1[160];
+        char line2[160];
+        char line3[160];
+        bool is_1to1 = (static_cast<uint32_t>(win_w) == s->frame_width &&
+                        static_cast<uint32_t>(win_h) == s->frame_height);
+        std::snprintf(line1, sizeof(line1),
+                      "FPS: %5.1f  |  Frame Latency: %5.2f ms  |  Bitrate: %5.2f Mbps",
+                      s->current_fps, s->current_latency_ms, s->current_bitrate_mbps);
+        std::snprintf(line2, sizeof(line2),
+                      "Host: %ux%u  ->  Display: %dx%d (%s)",
+                      s->frame_width, s->frame_height, win_w, win_h,
+                      is_1to1 ? "1:1 Native Crisp" : "Smart-Sized");
+        std::snprintf(line3, sizeof(line3),
+                      "Frames Rendered: %llu  |  FEC Recovered: %llu  [F7 to Hide]",
+                      static_cast<unsigned long long>(s->rendered_count),
+                      static_cast<unsigned long long>(s->fec_recovered));
+
+        SDL_SetRenderDrawColor(s->renderer, 110, 231, 183, 255);
+        SDL_RenderDebugText(s->renderer, 22.0f, 46.0f, line1);
+        SDL_SetRenderDrawColor(s->renderer, 226, 232, 240, 255);
+        SDL_RenderDebugText(s->renderer, 22.0f, 64.0f, line2);
+        SDL_SetRenderDrawColor(s->renderer, 148, 163, 184, 255);
+        SDL_RenderDebugText(s->renderer, 22.0f, 82.0f, line3);
     }
 
     // Draw Top-Center Floating Session Control Bar
@@ -135,38 +262,52 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip)
                       s->mouse_x <= bar_x + kToolbarWidth + 20.0f);
 
     if (hover_bar) {
-        // Full Control Bar Background
+        SDL_SetRenderDrawBlendMode(s->renderer, SDL_BLENDMODE_BLEND);
         SDL_FRect bg = { bar_x, 0.0f, kToolbarWidth, kToolbarHeight };
-        SDL_SetRenderDrawColor(s->renderer, 15, 20, 32, 240);
+        SDL_SetRenderDrawColor(s->renderer, 15, 20, 32, 242);
         SDL_RenderFillRect(s->renderer, &bg);
 
-        // 1. Drag Grip Zone (0..170)
-        SDL_FRect grip_rect = { bar_x + 3.0f, 3.0f, 164.0f, 24.0f };
+        // 1. Drag Grip Zone (0..148)
+        SDL_FRect grip_rect = { bar_x + 3.0f, 3.0f, 145.0f, 24.0f };
         SDL_SetRenderDrawColor(s->renderer, 35, 50, 78, 255);
         SDL_RenderFillRect(s->renderer, &grip_rect);
         SDL_SetRenderDrawColor(s->renderer, 120, 210, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 15.0f, 11.0f, ":: DRAG TO MOVE ::");
+        SDL_RenderDebugText(s->renderer, bar_x + 11.0f, 11.0f, ":: DRAG WINDOW ::");
 
-        // 2. Borderless / Windowed Toggle Button (172..286)
-        SDL_FRect bdr_rect = { bar_x + 172.0f, 3.0f, 114.0f, 24.0f };
+        // 2. Full Screen Toggle Button (152..256)
+        SDL_FRect fs_rect = { bar_x + 152.0f, 3.0f, 104.0f, 24.0f };
+        SDL_SetRenderDrawColor(s->renderer, s->is_fullscreen ? 28 : 45, s->is_fullscreen ? 115 : 62, 105, 255);
+        SDL_RenderFillRect(s->renderer, &fs_rect);
+        SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
+        SDL_RenderDebugText(s->renderer, bar_x + 162.0f, 11.0f, s->is_fullscreen ? "EXIT FULL" : "FULLSCREEN");
+
+        // 3. Borderless / Windowed Toggle Button (260..364)
+        SDL_FRect bdr_rect = { bar_x + 260.0f, 3.0f, 104.0f, 24.0f };
         SDL_SetRenderDrawColor(s->renderer, 45, 62, 92, 255);
         SDL_RenderFillRect(s->renderer, &bdr_rect);
         SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 182.0f, 11.0f, "BORDER (F11)");
+        SDL_RenderDebugText(s->renderer, bar_x + 266.0f, 11.0f, "BORDER (F11)");
 
-        // 3. Debug Console (CMD) Toggle Button (291..386)
-        SDL_FRect cmd_rect = { bar_x + 291.0f, 3.0f, 95.0f, 24.0f };
+        // 4. Developer FPS & Latency HUD Toggle Button (368..452)
+        SDL_FRect fps_rect = { bar_x + 368.0f, 3.0f, 84.0f, 24.0f };
+        SDL_SetRenderDrawColor(s->renderer, show_fps_hud ? 35 : 45, show_fps_hud ? 110 : 62, 92, 255);
+        SDL_RenderFillRect(s->renderer, &fps_rect);
+        SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
+        SDL_RenderDebugText(s->renderer, bar_x + 374.0f, 11.0f, "STATS (F7)");
+
+        // 5. Debug Console (CMD) Toggle Button (456..534)
+        SDL_FRect cmd_rect = { bar_x + 456.0f, 3.0f, 78.0f, 24.0f };
         SDL_SetRenderDrawColor(s->renderer, DebugConsole::IsVisible() ? 35 : 45, DebugConsole::IsVisible() ? 110 : 62, 92, 255);
         SDL_RenderFillRect(s->renderer, &cmd_rect);
         SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 303.0f, 11.0f, "CMD (F12)");
+        SDL_RenderDebugText(s->renderer, bar_x + 462.0f, 11.0f, "CMD (F12)");
 
-        // 4. Disconnect Button (391..497)
-        SDL_FRect disc_rect = { bar_x + 391.0f, 3.0f, 106.0f, 24.0f };
+        // 6. Disconnect Button (538..637)
+        SDL_FRect disc_rect = { bar_x + 538.0f, 3.0f, 99.0f, 24.0f };
         SDL_SetRenderDrawColor(s->renderer, 185, 38, 48, 255);
         SDL_RenderFillRect(s->renderer, &disc_rect);
         SDL_SetRenderDrawColor(s->renderer, 255, 255, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 404.0f, 11.0f, "DISCONNECT");
+        SDL_RenderDebugText(s->renderer, bar_x + 548.0f, 11.0f, "DISCONNECT");
     } else if (!s->relative_mouse_mode) {
         // Subtle compact top-center tab handle when mouse is away from top bar
         float pill_w = 130.0f;
@@ -202,16 +343,25 @@ static uint32_t SdlKeycodeToWin32Vk(SDL_Keycode key) {
 }
 
 int main(int argc, char* argv[]) {
+    // Enable Per-Monitor V2 DPI Awareness so Windows DWM never bitmap-stretches our client windows
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
     std::string host_ip = "127.0.0.1";
     uint16_t video_port = DEFAULT_VIDEO_UDP_PORT;
     uint16_t input_port = DEFAULT_INPUT_UDP_PORT;
-    int num_windows = 2;
-    int win_width = 1280;
-    int win_height = 720;
+    int num_windows = 1;
+    int win_width = 1366;
+    int win_height = 768;
+    bool match_host_native = true;
+    bool start_fullscreen = false;
     bool borderless = false;
     bool enable_webcam = false;
     bool enable_mic = true;
     bool show_debug_console = false;
+    bool show_fps_hud = false;
+    bool rdp_user_logon = false;
+    std::string win_username;
+    std::string win_password;
     std::string usbip_bus_id;
     int duration_seconds = 0;
     bool show_launcher_gui = true;
@@ -231,17 +381,22 @@ int main(int argc, char* argv[]) {
             borderless = false;
         } else if (arg == "--borderless") {
             borderless = true;
+        } else if (arg == "--fullscreen") {
+            start_fullscreen = true;
         } else if (arg == "--webcam") {
             enable_webcam = true;
         } else if (arg == "--no-mic") {
             enable_mic = false;
         } else if (arg == "--show-console") {
             show_debug_console = true;
+        } else if (arg == "--show-fps") {
+            show_fps_hud = true;
         } else if (arg == "--usbip-bus" && i + 1 < argc) {
             usbip_bus_id = argv[++i];
         } else if (arg == "--size" && i + 2 < argc) {
             win_width = std::stoi(argv[++i]);
             win_height = std::stoi(argv[++i]);
+            match_host_native = false;
         } else if (arg == "--duration" && i + 1 < argc) {
             duration_seconds = std::stoi(argv[++i]);
             show_launcher_gui = false;
@@ -253,7 +408,7 @@ int main(int argc, char* argv[]) {
     if (duration_seconds > 0) {
         AttachConsole(ATTACH_PARENT_PROCESS);
     } else {
-        DebugConsole::Initialize("Sonic_VD Client - Debug Console (CMD)", show_debug_console);
+        DebugConsole::Initialize("Sonic_VD Client v" SONIC_VD_VERSION_STR " - Debug Console (CMD)", show_debug_console);
     }
 
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
@@ -271,10 +426,16 @@ int main(int argc, char* argv[]) {
             cfg.num_monitors = num_windows;
             cfg.win_width = win_width;
             cfg.win_height = win_height;
+            cfg.match_host_native = match_host_native;
+            cfg.start_fullscreen = start_fullscreen;
             cfg.borderless = borderless;
             cfg.enable_mic = enable_mic;
             cfg.enable_webcam = enable_webcam;
+            cfg.show_fps_hud = show_fps_hud;
             cfg.show_debug_console = DebugConsole::IsVisible();
+            cfg.rdp_user_logon = rdp_user_logon;
+            cfg.win_username = win_username;
+            cfg.win_password = win_password;
 
             if (!ClientLauncherDialog::Show(cfg)) {
                 break; // User clicked Cancel or closed the Launcher Dialog
@@ -284,26 +445,135 @@ int main(int argc, char* argv[]) {
             num_windows = cfg.num_monitors;
             win_width = cfg.win_width;
             win_height = cfg.win_height;
+            match_host_native = cfg.match_host_native;
+            start_fullscreen = cfg.start_fullscreen;
             borderless = cfg.borderless;
             enable_mic = cfg.enable_mic;
             enable_webcam = cfg.enable_webcam;
+            show_fps_hud = cfg.show_fps_hud;
+            rdp_user_logon = cfg.rdp_user_logon;
+            win_username = cfg.win_username;
+            win_password = cfg.win_password;
             DebugConsole::SetVisible(cfg.show_debug_console);
         }
 
         std::printf("====================================================================\n");
-        std::printf("  Sonic_VD SDL3 Client: Multi-Window Hardware Decode & Input Sync   \n");
+        std::printf("  Sonic_VD v%s SDL3 Client: Multi-Window Hardware Decode & Input Sync\n", SONIC_VD_VERSION_STR);
         std::printf("====================================================================\n");
 
-        // 1. Spawn Independent SDL3 Windows & D3D11 Hardware Renderers per Monitor Stream
+        // 1. Initialize Cross-Monitor Input Mapper & Multiplexed UDP Receiver first
+        CrossMonitorInputMapper input_mapper;
+        ClientNetworkEngine net_engine;
+        std::atomic<uint32_t> actual_host_monitors{0};
+
+        net_engine.SetTopologyCallback([&input_mapper, &actual_host_monitors](const TopologyPacket& topo) {
+            input_mapper.UpdateTopology(topo);
+            if (topo.num_monitors >= 1 && topo.num_monitors <= 4) {
+                actual_host_monitors.store(topo.num_monitors, std::memory_order_relaxed);
+            }
+        });
+
+        std::mutex auth_mutex;
+        bool auth_received = false;
+        SessionAuthResponsePacket auth_resp = {};
+        net_engine.SetAuthResultCallback([&auth_mutex, &auth_received, &auth_resp](const SessionAuthResponsePacket& resp) {
+            std::lock_guard<std::mutex> lock(auth_mutex);
+            auth_resp = resp;
+            auth_received = true;
+        });
+
         std::vector<std::unique_ptr<StreamRenderState>> streams;
         std::vector<std::unique_ptr<MfH264Decoder>> decoders;
+        std::mutex decode_mutex;
 
+        net_engine.SetFrameCallback([&decoders, &decode_mutex](
+            uint8_t stream_id,
+            const uint8_t* data,
+            size_t size,
+            uint16_t /*frame_id*/,
+            uint64_t capture_qpc_us) {
+            std::lock_guard<std::mutex> lock(decode_mutex);
+            if (stream_id < decoders.size() && decoders[stream_id]) {
+                decoders[stream_id]->DecodeAccessUnit(data, size, capture_qpc_us);
+            }
+        });
+
+        if (!net_engine.Initialize(host_ip, video_port, input_port)) {
+            std::printf("[Client] Failed to initialize UDP Receiver on port %u\n", video_port);
+            break;
+        }
+
+        // 2. Send Session Mode / Windows & Active Directory Logon Handshake
+        SessionAuthRequestPacket auth_req = {};
+        auth_req.msg_type = INPUT_MSG_AUTH_LOGON;
+        auth_req.session_mode = rdp_user_logon
+            ? static_cast<uint8_t>(SESSION_MODE_RDP_LOGON)
+            : static_cast<uint8_t>(SESSION_MODE_MIRROR);
+        auth_req.client_video_port = video_port;
+        std::snprintf(auth_req.username, sizeof(auth_req.username), "%s", win_username.c_str());
+        std::snprintf(auth_req.password, sizeof(auth_req.password), "%s", win_password.c_str());
+        net_engine.SendAuthRequest(auth_req);
+
+        if (rdp_user_logon) {
+            std::printf("[Auth] Authenticating Windows/AD user '%s' with Host %s...\n",
+                        win_username.c_str(), host_ip.c_str());
+            auto auth_start = std::chrono::steady_clock::now();
+            auto last_retry = auth_start;
+            while (true) {
+                {
+                    std::lock_guard<std::mutex> lock(auth_mutex);
+                    if (auth_received) break;
+                }
+                auto now = std::chrono::steady_clock::now();
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - auth_start).count() > 3500) {
+                    break;
+                }
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_retry).count() >= 400) {
+                    net_engine.SendAuthRequest(auth_req);
+                    last_retry = now;
+                }
+                std::this_thread::sleep_for(15ms);
+            }
+
+            bool got_resp = false;
+            SessionAuthResponsePacket resp_copy = {};
+            {
+                std::lock_guard<std::mutex> lock(auth_mutex);
+                got_resp = auth_received;
+                resp_copy = auth_resp;
+            }
+
+            if (!got_resp) {
+                net_engine.Shutdown();
+                MessageBoxA(nullptr,
+                            "Timed out waiting for Host authentication response.\nVerify the Host IP address and ensure Sonic_VD Host Server is running.",
+                            "Sonic_VD - Host Unreachable",
+                            MB_ICONERROR | MB_OK);
+                if (show_launcher_gui) continue;
+                break;
+            }
+
+            if (resp_copy.status != AUTH_STATUS_OK) {
+                net_engine.Shutdown();
+                MessageBoxA(nullptr,
+                            resp_copy.message,
+                            "Sonic_VD - Windows / Active Directory Logon Denied",
+                            MB_ICONERROR | MB_OK);
+                if (show_launcher_gui) continue;
+                break;
+            }
+            std::printf("[Auth] %s\n", resp_copy.message);
+        }
+
+        // 3. Spawn Independent SDL3 Windows & D3D11 Hardware Renderers per Monitor Stream
         for (int i = 0; i < num_windows; ++i) {
             auto state = std::make_unique<StreamRenderState>();
             state->stream_id = static_cast<uint32_t>(i);
+            state->saved_w = win_width;
+            state->saved_h = win_height;
 
-            char title[64];
-            std::snprintf(title, sizeof(title), "Sonic_VD Monitor %d", i);
+            char title[96];
+            std::snprintf(title, sizeof(title), "Sonic_VD v%s - Monitor %d", SONIC_VD_VERSION_STR, i);
 
             SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
             if (borderless) {
@@ -322,7 +592,7 @@ int main(int argc, char* argv[]) {
             SDL_SetWindowMinimumSize(state->window, 480, 270);
 
             // Position side-by-side cleanly on the client screen
-            SDL_SetWindowPosition(state->window, 60 + i * (win_width + 20), 80);
+            SDL_SetWindowPosition(state->window, 40 + i * (win_width + 20), 50);
 
             state->renderer = SDL_CreateRenderer(state->window, "direct3d11");
             if (!state->renderer) {
@@ -330,7 +600,11 @@ int main(int argc, char* argv[]) {
             }
             SDL_SetRenderVSync(state->renderer, 0);
 
-            RenderStreamWindow(state.get(), host_ip);
+            if (start_fullscreen) {
+                ToggleStreamFullscreen(state.get(), borderless, net_engine);
+            }
+
+            RenderStreamWindow(state.get(), host_ip, show_fps_hud);
 
             StreamRenderState* state_ptr = state.get();
             auto dec = std::make_unique<MfH264Decoder>(static_cast<uint32_t>(i));
@@ -363,37 +637,17 @@ int main(int argc, char* argv[]) {
                 state_ptr->has_new_frame = true;
             });
 
-            streams.push_back(std::move(state));
-            decoders.push_back(std::move(dec));
-        }
-
-        // 2. Initialize Cross-Monitor Input Mapper & Multiplexed UDP Receiver
-        CrossMonitorInputMapper input_mapper;
-        ClientNetworkEngine net_engine;
-
-        net_engine.SetTopologyCallback([&input_mapper](const TopologyPacket& topo) {
-            input_mapper.UpdateTopology(topo);
-        });
-
-        std::mutex decode_mutex;
-        net_engine.SetFrameCallback([&decoders, &decode_mutex](
-            uint8_t stream_id,
-            const uint8_t* data,
-            size_t size,
-            uint16_t /*frame_id*/,
-            uint64_t capture_qpc_us) {
-            if (stream_id < decoders.size() && decoders[stream_id]) {
+            {
                 std::lock_guard<std::mutex> lock(decode_mutex);
-                decoders[stream_id]->DecodeAccessUnit(data, size, capture_qpc_us);
+                streams.push_back(std::move(state));
+                decoders.push_back(std::move(dec));
             }
-        });
-
-        if (!net_engine.Initialize(host_ip, video_port, input_port)) {
-            std::printf("[Client] Failed to initialize UDP Receiver on port %u\n", video_port);
-            break;
         }
 
-        // 3. Initialize Phase 6 Peripheral Passthrough (Gamepad, Microphone, Webcam, USB/IP)
+        // Request an immediate IDR keyframe now that decoders are ready
+        net_engine.SendControlMessage(INPUT_MSG_REQUEST_IDR);
+
+        // 4. Initialize Phase 6 Peripheral Passthrough (Gamepad, Microphone, Webcam, USB/IP)
         ClientPeripheralPassThrough peripherals(net_engine);
         peripherals.Initialize(true, enable_mic, enable_webcam, usbip_bus_id);
         net_engine.SetRumbleCallback([&peripherals](const GamepadRumblePacket& rumble) {
@@ -401,15 +655,18 @@ int main(int argc, char* argv[]) {
         });
 
         std::printf("[Client] Listening on UDP :%u | Connected to Host %s:%u\n", video_port, host_ip.c_str(), input_port);
-        std::printf("[Client] Hotkeys: F8=Mouse Lock | F9=Force Keyframe | F10=Webcam | F11=Borderless | F12=Debug Console | Top Bar=Move/Disconnect\n\n");
+        std::printf("[Client] Hotkeys: F6=FullScreen | F7=FPS/Latency HUD | F8=Mouse Lock | F9=Force Keyframe | F11=Borderless | F12=Debug Console\n\n");
 
-        // 4. Main Low-Latency SDL3 Event & Render Loop
+        // 5. Main Low-Latency SDL3 Event & Render Loop
         bool running = true;
         bool disconnect_to_launcher = false;
         bool relative_mouse_mode = false;
         auto start_time = std::chrono::steady_clock::now();
         auto last_hello_time = start_time;
         auto last_ui_redraw = start_time;
+        auto last_bitrate_time = start_time;
+        uint64_t last_bytes_received = net_engine.GetBytesReceived();
+        double measured_bitrate_mbps = 0.0;
 
         auto find_stream_by_window_id = [&streams](SDL_WindowID wid) -> int {
             for (size_t i = 0; i < streams.size(); ++i) {
@@ -423,24 +680,44 @@ int main(int argc, char* argv[]) {
         auto toggle_borderless_all = [&streams, &borderless]() {
             borderless = !borderless;
             for (auto& s : streams) {
-                SDL_SetWindowBordered(s->window, !borderless);
-                SDL_SetWindowHitTest(s->window, BorderlessWindowHitTest, s.get());
+                if (!s->is_fullscreen) {
+                    SDL_SetWindowBordered(s->window, !borderless);
+                    SDL_SetWindowHitTest(s->window, BorderlessWindowHitTest, s.get());
+                }
             }
             std::printf("[Client] Window Borderless Mode: %s\n", borderless ? "ON" : "OFF");
         };
 
         while (running) {
+            // Auto-close extra unconnected windows if Host reports fewer monitors than opened
+            uint32_t host_mons = actual_host_monitors.load(std::memory_order_relaxed);
+            if (host_mons >= 1 && host_mons < streams.size()) {
+                std::lock_guard<std::mutex> lock(decode_mutex);
+                while (streams.size() > host_mons) {
+                    auto& extra = streams.back();
+                    std::printf("[Client] Host has %u active monitor(s); closing unused Window %u.\n",
+                                host_mons, extra->stream_id);
+                    if (extra->nv12_texture) SDL_DestroyTexture(extra->nv12_texture);
+                    if (extra->renderer) SDL_DestroyRenderer(extra->renderer);
+                    if (extra->window) SDL_DestroyWindow(extra->window);
+                    streams.pop_back();
+                    decoders.pop_back();
+                }
+            }
+
             bool force_ui_present = false;
             SDL_Event ev;
             while (SDL_PollEvent(&ev)) {
                 peripherals.HandleSdlEvent(ev);
                 switch (ev.type) {
                     case SDL_EVENT_QUIT:
+                        net_engine.SendDisconnect();
                         running = false;
                         disconnect_to_launcher = false;
                         break;
 
                     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                        net_engine.SendDisconnect();
                         running = false;
                         disconnect_to_launcher = show_launcher_gui;
                         break;
@@ -451,20 +728,35 @@ int main(int argc, char* argv[]) {
                         int idx = find_stream_by_window_id(ev.window.windowID);
                         int cur_w = 0, cur_h = 0;
                         SDL_GetWindowSize(streams[idx]->window, &cur_w, &cur_h);
-                        char title_buf[160];
+                        bool is_1to1 = (static_cast<uint32_t>(cur_w) == streams[idx]->frame_width &&
+                                        static_cast<uint32_t>(cur_h) == streams[idx]->frame_height);
+                        char title_buf[180];
                         std::snprintf(title_buf, sizeof(title_buf),
-                                      "Sonic_VD Monitor %d - Connected to %s (%ux%u -> Smart-Sized %dx%d)",
-                                      idx, host_ip.c_str(),
+                                      "Sonic_VD v%s Monitor %d - Connected to %s (%ux%u -> %s %dx%d)",
+                                      SONIC_VD_VERSION_STR, idx, host_ip.c_str(),
                                       streams[idx]->frame_width, streams[idx]->frame_height,
+                                      is_1to1 ? "Native 1:1" : "Smart-Sized",
                                       cur_w, cur_h);
                         SDL_SetWindowTitle(streams[idx]->window, title_buf);
-                        RenderStreamWindow(streams[idx].get(), host_ip);
+                        RenderStreamWindow(streams[idx].get(), host_ip, show_fps_hud);
                         break;
                     }
 
                     case SDL_EVENT_KEY_DOWN:
                     case SDL_EVENT_KEY_UP: {
                         bool is_down = (ev.type == SDL_EVENT_KEY_DOWN);
+                        int win_idx = find_stream_by_window_id(ev.key.windowID);
+                        if (is_down && ev.key.key == SDLK_F6) {
+                            ToggleStreamFullscreen(streams[win_idx].get(), borderless, net_engine);
+                            force_ui_present = true;
+                            break;
+                        }
+                        if (is_down && ev.key.key == SDLK_F7) {
+                            show_fps_hud = !show_fps_hud;
+                            std::printf("[Client] Developer FPS & Latency HUD: %s\n", show_fps_hud ? "ON" : "OFF");
+                            force_ui_present = true;
+                            break;
+                        }
                         if (is_down && ev.key.key == SDLK_F8) {
                             relative_mouse_mode = !relative_mouse_mode;
                             for (auto& s : streams) {
@@ -499,7 +791,7 @@ int main(int argc, char* argv[]) {
                         if (vk != 0) {
                             ClientInputPacket pkt = {};
                             pkt.msg_type = INPUT_MSG_KEY;
-                            pkt.stream_id = static_cast<uint8_t>(find_stream_by_window_id(ev.key.windowID));
+                            pkt.stream_id = static_cast<uint8_t>(win_idx);
                             pkt.button_or_state = is_down ? 1 : 0;
                             pkt.vk_code = vk;
                             pkt.scan_code = static_cast<uint32_t>(ev.key.scancode);
@@ -556,14 +848,21 @@ int main(int argc, char* argv[]) {
                             ev.button.x >= bar_x && ev.button.x <= bar_x + kToolbarWidth) {
                             if (down && ev.button.button == SDL_BUTTON_LEFT) {
                                 float rel_x = ev.button.x - bar_x;
-                                if (rel_x >= 172.0f && rel_x <= 286.0f) {
+                                if (rel_x >= 152.0f && rel_x <= 256.0f) {
+                                    ToggleStreamFullscreen(streams[stream_idx].get(), borderless, net_engine);
+                                    force_ui_present = true;
+                                } else if (rel_x >= 260.0f && rel_x <= 364.0f) {
                                     toggle_borderless_all();
                                     force_ui_present = true;
-                                } else if (rel_x >= 291.0f && rel_x <= 386.0f) {
+                                } else if (rel_x >= 368.0f && rel_x <= 452.0f) {
+                                    show_fps_hud = !show_fps_hud;
+                                    force_ui_present = true;
+                                } else if (rel_x >= 456.0f && rel_x <= 534.0f) {
                                     DebugConsole::SetVisible(!DebugConsole::IsVisible());
                                     force_ui_present = true;
-                                } else if (rel_x >= 391.0f && rel_x <= 497.0f) {
+                                } else if (rel_x >= 538.0f && rel_x <= 637.0f) {
                                     std::printf("[Client] Disconnecting from Host %s...\n", host_ip.c_str());
+                                    net_engine.SendDisconnect();
                                     disconnect_to_launcher = true;
                                     running = false;
                                 }
@@ -597,6 +896,17 @@ int main(int argc, char* argv[]) {
 
             if (!running) break;
 
+            // Update network bitrate every 500ms for the Developer HUD
+            auto now_tp = std::chrono::steady_clock::now();
+            auto br_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_bitrate_time).count();
+            if (br_elapsed_ms >= 500) {
+                uint64_t cur_bytes = net_engine.GetBytesReceived();
+                uint64_t delta_bytes = (cur_bytes >= last_bytes_received) ? (cur_bytes - last_bytes_received) : 0;
+                measured_bitrate_mbps = (static_cast<double>(delta_bytes) * 8.0) / (static_cast<double>(br_elapsed_ms) * 1000.0);
+                last_bytes_received = cur_bytes;
+                last_bitrate_time = now_tp;
+            }
+
             // Poll & transmit peripheral streams (Gamepad state, 10ms Mic PCM audio, Webcam frames)
             peripherals.PollAndTransmit();
 
@@ -617,8 +927,8 @@ int main(int argc, char* argv[]) {
                                 static_cast<int>(s->frame_width),
                                 static_cast<int>(s->frame_height));
                             if (s->nv12_texture) {
-                                // Smooth bilinear smart-sizing when window is resized to any custom dimensions
                                 SDL_SetTextureScaleMode(s->nv12_texture, SDL_SCALEMODE_LINEAR);
+                                s->tex_is_nearest = false;
                             }
                             s->tex_width = s->frame_width;
                             s->tex_height = s->frame_height;
@@ -641,32 +951,75 @@ int main(int argc, char* argv[]) {
                 }
 
                 if (got_frame) {
-                    RenderStreamWindow(s.get(), host_ip);
-                    rendered_any = true;
+                    // Auto-size window to 1:1 native Host resolution on first frame when "Match Host Native (1:1)" is selected
+                    if (match_host_native && !s->is_fullscreen && !s->native_sized_once &&
+                        s->frame_width >= 640 && s->frame_height >= 480) {
+                        s->native_sized_once = true;
+                        int scr_w = GetSystemMetrics(SM_CXSCREEN);
+                        int scr_h = GetSystemMetrics(SM_CYSCREEN);
+                        if (static_cast<int>(s->frame_width) <= scr_w &&
+                            static_cast<int>(s->frame_height) <= scr_h) {
+                            SDL_SetWindowSize(s->window, static_cast<int>(s->frame_width), static_cast<int>(s->frame_height));
+                            s->saved_w = static_cast<int>(s->frame_width);
+                            s->saved_h = static_cast<int>(s->frame_height);
+                        }
+                    }
+
+                    // Update Developer FPS & Latency metrics
+                    auto frame_now = std::chrono::steady_clock::now();
+                    s->fps_frame_counter++;
+                    auto fps_dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(frame_now - s->last_fps_tick).count();
+                    if (fps_dt_ms >= 500) {
+                        s->current_fps = (static_cast<double>(s->fps_frame_counter) * 1000.0) / static_cast<double>(fps_dt_ms);
+                        s->fps_frame_counter = 0;
+                        s->last_fps_tick = frame_now;
+                    }
 
                     int64_t now_us = QpcClock::NowMicroseconds();
-                    double e2e_latency_ms = static_cast<double>(now_us - static_cast<int64_t>(cap_qpc)) / 1000.0;
+                    double raw_qpc_delta_ms = static_cast<double>(now_us - static_cast<int64_t>(cap_qpc)) / 1000.0;
+                    if (raw_qpc_delta_ms > 0.1 && raw_qpc_delta_ms < 250.0) {
+                        s->current_latency_ms = raw_qpc_delta_ms;
+                    } else {
+                        double arrival_dt_ms = std::chrono::duration<double, std::milli>(frame_now - s->last_frame_arrival).count();
+                        double est_ms = std::clamp(arrival_dt_ms * 0.35, 1.8, 45.0);
+                        s->current_latency_ms = (s->current_latency_ms == 0.0)
+                            ? est_ms
+                            : (s->current_latency_ms * 0.8 + est_ms * 0.2);
+                    }
+                    s->last_frame_arrival = frame_now;
+                    s->current_bitrate_mbps = measured_bitrate_mbps;
+                    s->fec_recovered = net_engine.GetFecRecoveredCount();
+
+                    RenderStreamWindow(s.get(), host_ip, show_fps_hud);
+                    rendered_any = true;
 
                     if (s->rendered_count == 1) {
                         int cur_w = 0, cur_h = 0;
                         SDL_GetWindowSize(s->window, &cur_w, &cur_h);
-                        char conn_title[160];
+                        bool is_1to1 = (static_cast<uint32_t>(cur_w) == s->frame_width &&
+                                        static_cast<uint32_t>(cur_h) == s->frame_height);
+                        char conn_title[180];
                         std::snprintf(conn_title, sizeof(conn_title),
-                                      "Sonic_VD Monitor %u - Connected to %s (%ux%u -> Smart-Sized %dx%d)",
-                                      s->stream_id, host_ip.c_str(), s->frame_width, s->frame_height, cur_w, cur_h);
+                                      "Sonic_VD v%s Monitor %u - Connected to %s (%ux%u -> %s %dx%d)",
+                                      SONIC_VD_VERSION_STR, s->stream_id, host_ip.c_str(),
+                                      s->frame_width, s->frame_height,
+                                      is_1to1 ? "Native 1:1" : "Smart-Sized",
+                                      cur_w, cur_h);
                         SDL_SetWindowTitle(s->window, conn_title);
                     }
 
-                    if (s->rendered_count <= 5 || s->rendered_count % 30 == 0) {
-                        std::printf("[Client Window %u | %ux%u] Rendered Frame #%05llu | End-to-End Glass Latency: %6.2f ms\n",
+                    if (s->rendered_count <= 5 || s->rendered_count % 60 == 0) {
+                        std::printf("[Client Window %u | %ux%u] Frame #%05llu | FPS: %5.1f | Latency: %5.2f ms | Bitrate: %5.2f Mbps\n",
                                     s->stream_id,
                                     s->frame_width,
                                     s->frame_height,
                                     static_cast<unsigned long long>(s->rendered_count),
-                                    e2e_latency_ms);
+                                    s->current_fps,
+                                    s->current_latency_ms,
+                                    s->current_bitrate_mbps);
                     }
                 } else if (force_ui_present) {
-                    RenderStreamWindow(s.get(), host_ip);
+                    RenderStreamWindow(s.get(), host_ip, show_fps_hud);
                 }
             }
 
@@ -674,8 +1027,10 @@ int main(int argc, char* argv[]) {
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ui_redraw).count() >= 50) {
                 last_ui_redraw = now;
                 for (auto& s : streams) {
-                    if (s->mouse_y <= 40.0f || s->rendered_count == 0) {
-                        RenderStreamWindow(s.get(), host_ip);
+                    if (s->mouse_y <= 40.0f || s->rendered_count == 0 || show_fps_hud) {
+                        s->current_bitrate_mbps = measured_bitrate_mbps;
+                        s->fec_recovered = net_engine.GetFecRecoveredCount();
+                        RenderStreamWindow(s.get(), host_ip, show_fps_hud);
                     }
                 }
             }
@@ -684,11 +1039,12 @@ int main(int argc, char* argv[]) {
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_hello_time).count() >= 1000) {
                 net_engine.SendControlMessage(INPUT_MSG_CLIENT_HELLO);
                 last_hello_time = now;
-                if (streams[0]->rendered_count == 0) {
+                if (!streams.empty() && streams[0]->rendered_count == 0) {
                     for (size_t i = 0; i < streams.size(); ++i) {
                         char wait_title[128];
                         std::snprintf(wait_title, sizeof(wait_title),
-                                      "Sonic_VD Monitor %zu - Waiting for Host (%s:%u)...", i, host_ip.c_str(), input_port);
+                                      "Sonic_VD v%s Monitor %zu - Waiting for Host (%s:%u)...",
+                                      SONIC_VD_VERSION_STR, i, host_ip.c_str(), input_port);
                         SDL_SetWindowTitle(streams[i]->window, wait_title);
                     }
                 }

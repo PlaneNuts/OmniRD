@@ -37,6 +37,7 @@ using CompleteFrameCallback = std::function<void(
 
 using TopologyUpdateCallback = std::function<void(const TopologyPacket&)>;
 using RumbleUpdateCallback = std::function<void(const GamepadRumblePacket&)>;
+using AuthResultCallback = std::function<void(const SessionAuthResponsePacket&)>;
 
 // Per-Stream Reassembly State with XOR FEC Single-Fragment Recovery
 struct StreamReassembler {
@@ -85,6 +86,10 @@ public:
 
     void SetRumbleCallback(RumbleUpdateCallback cb) {
         rumble_cb_ = std::move(cb);
+    }
+
+    void SetAuthResultCallback(AuthResultCallback cb) {
+        auth_cb_ = std::move(cb);
     }
 
     bool Initialize(const std::string& host_ip = "127.0.0.1",
@@ -156,6 +161,23 @@ public:
         SendInputPacket(pkt);
     }
 
+    void SendAuthRequest(const SessionAuthRequestPacket& req) {
+        SendRawPeripheralPacket(&req, sizeof(req));
+    }
+
+    void SendResolutionRequest(uint8_t stream_id, uint32_t width, uint32_t height) {
+        ResolutionChangePacket req = {};
+        req.msg_type = INPUT_MSG_SET_RESOLUTION;
+        req.stream_id = stream_id;
+        req.width = width;
+        req.height = height;
+        SendRawPeripheralPacket(&req, sizeof(req));
+    }
+
+    void SendDisconnect() {
+        SendControlMessage(INPUT_MSG_CLIENT_DISCONNECT);
+    }
+
     void Shutdown() {
         if (!running_.exchange(false)) return;
         if (recv_thread_.joinable()) {
@@ -173,6 +195,7 @@ public:
     }
 
     uint64_t GetFecRecoveredCount() const { return fec_recovered_.load(); }
+    uint64_t GetBytesReceived() const { return bytes_received_.load(std::memory_order_relaxed); }
 
 private:
     void ReceiveLoop() {
@@ -184,6 +207,7 @@ private:
             if (bytes < static_cast<int>(sizeof(VideoPacketHeader))) {
                 continue;
             }
+            bytes_received_.fetch_add(static_cast<uint64_t>(bytes), std::memory_order_relaxed);
 
             const VideoPacketHeader* hdr = reinterpret_cast<const VideoPacketHeader*>(buffer);
             const uint8_t* payload = buffer + sizeof(VideoPacketHeader);
@@ -195,6 +219,16 @@ private:
                     TopologyPacket topo = {};
                     std::memcpy(&topo, payload, sizeof(TopologyPacket));
                     topo_cb_(topo);
+                }
+                continue;
+            }
+
+            // Handle Host -> Client Auth Result Packet
+            if (hdr->stream_id == STREAM_ID_AUTH_RESULT) {
+                if (payload_len >= sizeof(SessionAuthResponsePacket) && auth_cb_) {
+                    SessionAuthResponsePacket resp = {};
+                    std::memcpy(&resp, payload, sizeof(SessionAuthResponsePacket));
+                    auth_cb_(resp);
                 }
                 continue;
             }
@@ -294,10 +328,12 @@ private:
     std::atomic<bool> running_{false};
     std::thread recv_thread_;
     std::atomic<uint64_t> fec_recovered_{0};
+    std::atomic<uint64_t> bytes_received_{0};
 
     CompleteFrameCallback frame_cb_;
     TopologyUpdateCallback topo_cb_;
     RumbleUpdateCallback rumble_cb_;
+    AuthResultCallback auth_cb_;
 };
 
 } // namespace sonic::client

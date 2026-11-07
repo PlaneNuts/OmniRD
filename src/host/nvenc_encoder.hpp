@@ -370,7 +370,7 @@ private:
             attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
         }
 
-        // Configure ICodecAPI for strict Ultra-Low-Latency, 0 B-Frames, and frequent IDR Keyframes (GOP=30)
+        // Configure ICodecAPI for strict Ultra-Low-Latency, 0 B-Frames, High Crispness Quality, and GOP=30
         if (SUCCEEDED(mf_encoder_.As(&mf_codec_api_)) && mf_codec_api_) {
             VARIANT v_low_lat = {};
             v_low_lat.vt = VT_BOOL;
@@ -386,12 +386,17 @@ private:
             v_gop.vt = VT_UI4;
             v_gop.ulVal = 30;
             mf_codec_api_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
+
+            VARIANT v_qual = {};
+            v_qual.vt = VT_UI4;
+            v_qual.ulVal = 95;
+            mf_codec_api_->SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
         }
 
-        // Cap VM software bitrate to 5 Mbps so keyframes fit in compact UDP bursts without packet loss
-        uint32_t vm_bitrate = std::min<uint32_t>(bitrate_bps, 5'000'000);
+        // Use high-crispness bitrate (16 Mbps minimum) so desktop text and icons remain razor-sharp
+        uint32_t vm_bitrate = std::max<uint32_t>(bitrate_bps, 16'000'000);
 
-        // Configure Output Type (H.264 Baseline Profile for 0 B-frame delay)
+        // Configure Output Type (H.264 High Profile with 0 B-frame delay for crisp desktop text)
         ComPtr<IMFMediaType> out_type;
         MFCreateMediaType(out_type.GetAddressOf());
         out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -400,9 +405,12 @@ private:
         MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, width_, height_);
         MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps, 1);
         out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 66); // eAVEncH264VProfile_Base
+        out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 100); // eAVEncH264VProfile_High
         out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, 30);
-        if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) return false;
+        if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) {
+            out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 66); // Fallback to Baseline if High not supported
+            if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) return false;
+        }
 
         // Configure Input Type (NV12)
         ComPtr<IMFMediaType> in_type;
@@ -531,19 +539,25 @@ private:
 
         for (uint32_t y = 0; y < height_; ++y) {
             const uint8_t* row = src_bgra + static_cast<size_t>(y) * mapped.RowPitch;
+            const uint8_t* next_row = (y + 1 < height_) ? (row + mapped.RowPitch) : row;
             uint8_t* y_row = y_plane + static_cast<size_t>(y) * width_;
             uint8_t* uv_row = uv_plane + static_cast<size_t>(y / 2) * width_;
 
-            for (uint32_t x = 0; x < width_; x += 2) {
-                uint8_t b0 = row[x * 4 + 0], g0 = row[x * 4 + 1], r0 = row[x * 4 + 2];
-                uint8_t b1 = row[(x + 1) * 4 + 0], g1 = row[(x + 1) * 4 + 1], r1 = row[(x + 1) * 4 + 2];
+            for (uint32_t x = 0; x + 1 < width_; x += 2) {
+                int b0 = row[x * 4 + 0], g0 = row[x * 4 + 1], r0 = row[x * 4 + 2];
+                int b1 = row[(x + 1) * 4 + 0], g1 = row[(x + 1) * 4 + 1], r1 = row[(x + 1) * 4 + 2];
 
                 y_row[x]     = static_cast<uint8_t>(((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16);
                 y_row[x + 1] = static_cast<uint8_t>(((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16);
 
                 if ((y & 1) == 0) {
-                    uv_row[x]     = static_cast<uint8_t>(((-38 * r0 - 74 * g0 + 112 * b0 + 128) >> 8) + 128);
-                    uv_row[x + 1] = static_cast<uint8_t>(((112 * r0 - 94 * g0 - 18 * b0 + 128) >> 8) + 128);
+                    int b2 = next_row[x * 4 + 0], g2 = next_row[x * 4 + 1], r2 = next_row[x * 4 + 2];
+                    int b3 = next_row[(x + 1) * 4 + 0], g3 = next_row[(x + 1) * 4 + 1], r3 = next_row[(x + 1) * 4 + 2];
+                    int r_avg = (r0 + r1 + r2 + r3 + 2) >> 2;
+                    int g_avg = (g0 + g1 + g2 + g3 + 2) >> 2;
+                    int b_avg = (b0 + b1 + b2 + b3 + 2) >> 2;
+                    uv_row[x]     = static_cast<uint8_t>(((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128);
+                    uv_row[x + 1] = static_cast<uint8_t>(((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128);
                 }
             }
         }

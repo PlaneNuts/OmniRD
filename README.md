@@ -65,23 +65,29 @@ Instead of manually copying files, installing virtual drivers, or opening firewa
    - On the **Host PC**, the moment the Client connects and streams mic audio, `sonic_host.exe` uses the Windows `IPolicyConfig` CoreAudio COM interface to **automatically switch the Host's active Default Recording Microphone** (`eConsole`, `eMultimedia`, and `eCommunications`) to the virtual microphone.
    - The moment you disconnect, `sonic_host.exe` **automatically restores the Host PC's original physical microphone**.
 
-### Rebuilding the All-In-One Installer
+### Rebuilding the All-In-One Installer & Local Version Archive (`completed_builds/`)
 Run [`build_installer.ps1`](file:///c:/Users/Terrell/Projects/Sonic_VD/build_installer.ps1) in PowerShell:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build_installer.ps1
 ```
-This compiles all targets and outputs the standalone **`dist\Sonic_VD_Setup.exe`**.
+This reads the current semantic version from [`src/common/version.h`](file:///c:/Users/Terrell/Projects/Sonic_VD/src/common/version.h), compiles all targets, outputs **`dist\Sonic_VD_Setup.exe`**, and saves a versioned copy into **`completed_builds\Sonic_VD_Setup_v<version>.exe`** (which is excluded from GitHub via `.gitignore` so you can keep local historical builds).
 
-### 3. Client Top Control Bar, Borderless Move/Resize & Hotkeys
+### 3. Client Top Control Bar, Full-Screen Borderless, RDP/AD Logon & Developer HUD
 Hovering near the top-center of any Client monitor window expands the **Floating Session Control Bar**:
-- **`[:: DRAG TO MOVE ::]`**: Drag this handle (or hold **`Alt + Left-Drag`** anywhere in the window) to move the window across monitors—even when borderless.
-- **8-Way Borderless Resizing & Smart-Sizing**: Drag any edge or corner of a borderless window to resize it; the remote desktop stream automatically smart-sizes its displayed resolution to fit the window smoothly while mapping mouse clicks 1:1.
+- **`[:: DRAG WINDOW ::]`**: Drag this handle (or hold **`Alt + Left-Drag`** anywhere in the window) to move the window across monitors—even when borderless.
+- **`[ FULLSCREEN ]` (`F6`)**: Toggles Full-Screen Borderless mode overlapping the local Windows taskbar across the entire physical monitor and automatically requests the Host to match your native monitor resolution 1:1.
 - **`[ BORDER (F11) ]`**: Toggle between Borderless and Windowed titlebar mode on the fly.
+- **`[ STATS (F7) ]`**: Toggle the **Developer Real-Time FPS, Frame Latency, Resolution & Bitrate HUD** overlay.
 - **`[ CMD (F12) ]`**: Show or hide the live Client Debug Console window (with no taskbar icon).
-- **`[ DISCONNECT ]`**: Cleanly disconnect from the Host and return to the Client Connection & LAN Discovery Dialog.
+- **`[ DISCONNECT ]`**: Cleanly disconnect from the Host (unlocking the Host's local lock screen if in RDP Logon mode) and return to the Client Connection Dialog.
+- **Session Modes (Mirror vs. Windows / Active Directory Logon)**:
+  - **Mirror Active Console Session**: Directly shares the active Host desktop.
+  - **Windows / AD User Logon (RDP-Style)**: Prompts for a local Windows account or Active Directory domain account (`DOMAIN\user`, `user@domain.com`, or `username`), authenticates via `LogonUserA`, verifies membership in **Administrators**, **Domain Admins**, or **Remote Desktop Users**, and displays a **Windows Lock Screen curtain** (`WDA_EXCLUDEFROMCAPTURE`) on the physical Host/VM screen while streaming the live desktop to the Client.
 
 | Hotkey | Action |
 | :--- | :--- |
+| **`F6`** | Toggle **Full-Screen Borderless** (overlaps taskbar + matches native monitor resolution) |
+| **`F7`** | Toggle **Developer FPS, Latency & Bitrate HUD Overlay** |
 | **`F8`** | Toggle **Relative Mouse Lock Mode** (locks cursor for FPS games / 3D apps and maps deltas across monitors) |
 | **`F9`** | Request immediate **IDR Keyframe** & Topology refresh from Host |
 | **`F10`** | Toggle **Live Webcam Passthrough** on/off |

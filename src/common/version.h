@@ -1,0 +1,7 @@
+#pragma once
+
+#define SONIC_VD_VERSION_MAJOR 1
+#define SONIC_VD_VERSION_MINOR 4
+#define SONIC_VD_VERSION_PATCH 0
+#define SONIC_VD_VERSION_STR   "1.4.0"
+#define SONIC_VD_FULL_TITLE    "Sonic_VD v" SONIC_VD_VERSION_STR

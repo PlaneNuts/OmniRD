@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "installer_resources.h"
+#include "../common/version.h"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "urlmon.lib")
@@ -265,7 +266,7 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             g_font_ui = CreateFontA(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
 
-            HWND lbl_title = CreateWindowExA(0, "STATIC", "Sonic_VD All-In-One Setup Wizard",
+            HWND lbl_title = CreateWindowExA(0, "STATIC", "Sonic_VD v" SONIC_VD_VERSION_STR " - All-In-One Setup Wizard",
                                              WS_CHILD | WS_VISIBLE, 24, 18, 480, 30, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(lbl_title, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_title), TRUE);
 
@@ -543,7 +544,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     g_hwnd = CreateWindowExA(
         WS_EX_APPWINDOW,
         wc.lpszClassName,
-        "Sonic_VD All-In-One Installer (Host & Client)",
+        "Sonic_VD All-In-One Installer v" SONIC_VD_VERSION_STR " (Host & Client)",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 550, 600,
         nullptr, nullptr, hInstance, nullptr);

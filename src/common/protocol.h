@@ -16,6 +16,7 @@ constexpr size_t MAX_UDP_PAYLOAD_SIZE = 1360;
 constexpr uint8_t STREAM_ID_WEBCAM      = 200; // Client -> Host Webcam Video Feed
 constexpr uint8_t STREAM_ID_MIC_AUDIO   = 201; // Client -> Host Microphone PCM Audio
 constexpr uint8_t STREAM_ID_HOST_AUDIO  = 202; // Host -> Client System Audio (Loopback)
+constexpr uint8_t STREAM_ID_AUTH_RESULT = 252; // Host -> Client Windows Logon / RDP Auth Result
 constexpr uint8_t STREAM_ID_RUMBLE      = 253; // Host -> Client Gamepad Force-Feedback Rumble
 constexpr uint8_t STREAM_ID_CONTROL     = 254;
 constexpr uint8_t STREAM_ID_TOPOLOGY    = 255;
@@ -69,16 +70,56 @@ struct HostDiscoveryBeacon {
 };
 
 enum InputMessageType : uint8_t {
-    INPUT_MSG_MOUSE_MOVE      = 1,
-    INPUT_MSG_MOUSE_BUTTON    = 2,
-    INPUT_MSG_MOUSE_WHEEL     = 3,
-    INPUT_MSG_KEY             = 4,
-    INPUT_MSG_REQUEST_IDR     = 5,
-    INPUT_MSG_CLIENT_HELLO    = 6,
-    INPUT_MSG_GAMEPAD_XUSB    = 7,  // Xbox 360 / XInput Controller State -> ViGEmBus
-    INPUT_MSG_MIC_PCM         = 8,  // Low-latency 10ms 16-bit PCM Microphone Frame
-    INPUT_MSG_WEBCAM_FRAGMENT = 9,  // Fragmented Webcam Frame (Client -> Host)
-    INPUT_MSG_USBIP_ATTACH    = 10, // Generic USB/IP Device Passthrough Control
+    INPUT_MSG_MOUSE_MOVE        = 1,
+    INPUT_MSG_MOUSE_BUTTON      = 2,
+    INPUT_MSG_MOUSE_WHEEL       = 3,
+    INPUT_MSG_KEY               = 4,
+    INPUT_MSG_REQUEST_IDR       = 5,
+    INPUT_MSG_CLIENT_HELLO      = 6,
+    INPUT_MSG_GAMEPAD_XUSB      = 7,  // Xbox 360 / XInput Controller State -> ViGEmBus
+    INPUT_MSG_MIC_PCM           = 8,  // Low-latency 10ms 16-bit PCM Microphone Frame
+    INPUT_MSG_WEBCAM_FRAGMENT   = 9,  // Fragmented Webcam Frame (Client -> Host)
+    INPUT_MSG_USBIP_ATTACH      = 10, // Generic USB/IP Device Passthrough Control
+    INPUT_MSG_AUTH_LOGON        = 11, // Windows User Logon / Session Mode Request (RDP-style or Mirror)
+    INPUT_MSG_SET_RESOLUTION    = 12, // Dynamic Host Display Resolution Request (Fullscreen Native Match)
+    INPUT_MSG_CLIENT_DISCONNECT = 13, // Clean Client Session Disconnect Notification
+};
+
+enum SessionMode : uint8_t {
+    SESSION_MODE_MIRROR    = 0, // Mirror active console session directly
+    SESSION_MODE_RDP_LOGON = 1, // Authenticate Windows user (Admin / Remote Desktop Users) & show Lock Screen on Host
+};
+
+enum AuthStatus : uint8_t {
+    AUTH_STATUS_OK                  = 0,
+    AUTH_STATUS_INVALID_CREDENTIALS = 1,
+    AUTH_STATUS_ACCESS_DENIED_GROUP = 2,
+};
+
+struct SessionAuthRequestPacket {
+    uint8_t  msg_type;          // INPUT_MSG_AUTH_LOGON
+    uint8_t  session_mode;      // SessionMode (0 = Mirror, 1 = Windows User Logon)
+    uint16_t client_video_port; // Client UDP video port
+    char     username[64];      // Windows Username (or DOMAIN\User)
+    char     domain[64];        // Windows Domain (or "." for local machine)
+    char     password[64];      // Windows Password
+    char     access_pin[16];    // Host 6-digit Session PIN (for Mirror mode)
+};
+
+struct SessionAuthResponsePacket {
+    uint8_t  status;            // AuthStatus
+    uint8_t  session_mode;      // SessionMode active
+    uint8_t  active_monitors;   // Number of monitors active on Host
+    uint8_t  reserved;
+    char     message[160];      // Human-readable status or error message
+};
+
+struct ResolutionChangePacket {
+    uint8_t  msg_type;          // INPUT_MSG_SET_RESOLUTION
+    uint8_t  stream_id;         // Target monitor index (0..3)
+    uint16_t reserved;
+    uint32_t width;             // Requested native width (e.g. 1920)
+    uint32_t height;            // Requested native height (e.g. 1080)
 };
 
 // Cross-Monitor Synchronized Input & Control Packet (Client -> Host)

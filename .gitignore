@@ -1,0 +1,3 @@
+# Local versioned build archive (do not sync to GitHub)
+completed_builds/
+build/

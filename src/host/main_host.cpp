@@ -30,6 +30,7 @@
 #include "time_utils.h"
 #include "udp_streamer.hpp"
 #include "vdd_manager.hpp"
+#include "version.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -123,8 +124,8 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             g_font_body   = CreateFontA(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
 
-            HWND title = CreateWindowExA(0, "STATIC", "Sonic_VD Host Server - Ready for Connections",
-                                         WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 22, 16, 460, 28, hwnd, nullptr, nullptr, nullptr);
+            HWND title = CreateWindowExA(0, "STATIC", "Sonic_VD Host Server v" SONIC_VD_VERSION_STR " - Ready for Connections",
+                                         WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 22, 16, 470, 28, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(title, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_header), TRUE);
 
             HWND grp_conn = CreateWindowExA(0, "BUTTON", "Host Connection Details (Share with Client or Auto-Discover on LAN)",
@@ -400,7 +401,7 @@ int main(int argc, char* argv[]) {
         g_host_hwnd = CreateWindowExA(
             WS_EX_APPWINDOW,
             wc.lpszClassName,
-            "Sonic_VD Host Server Dashboard",
+            "Sonic_VD Host Server Dashboard v" SONIC_VD_VERSION_STR,
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT, CW_USEDEFAULT, 525, 410,
             nullptr, nullptr, wc.hInstance, nullptr);

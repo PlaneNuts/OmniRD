@@ -340,16 +340,9 @@ private:
         HBITMAP hbm = CreateDIBSection(hdc_screen, &bmi, DIB_RGB_COLORS, &dib_pixels, nullptr, 0);
         HGDIOBJ old_obj = SelectObject(hdc_mem, hbm);
 
+        // Use SRCCOPY without CAPTUREBLT and without baking a duplicate cursor icon so the cursor never flickers
         BitBlt(hdc_mem, 0, 0, static_cast<int>(w), static_cast<int>(h),
-               hdc_screen, info_.desktop_coords.left, info_.desktop_coords.top, SRCCOPY | CAPTUREBLT);
-
-        // Draw live mouse cursor onto captured frame
-        CURSORINFO ci = { sizeof(ci) };
-        if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)) {
-            int cx = ci.ptScreenPos.x - info_.desktop_coords.left;
-            int cy = ci.ptScreenPos.y - info_.desktop_coords.top;
-            DrawIconEx(hdc_mem, cx, cy, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
-        }
+               hdc_screen, info_.desktop_coords.left, info_.desktop_coords.top, SRCCOPY);
 
         if (dib_pixels) {
             d3d_context_->UpdateSubresource(target_texture_.Get(), 0, nullptr, dib_pixels, w * 4, 0);
@@ -473,13 +466,13 @@ private:
             HRESULT hr = duplication_->AcquireNextFrame(33, &frame_info, desktop_resource.GetAddressOf());
 
             if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-                // Keep sending lightweight refresh frames (~15 FPS when static) and refresh via GDI
-                // so the Client always converges to the latest screen state even on VM software adapters
-                if (frame_callback_) {
+                // Keep sending lightweight refresh frames (~15 FPS when static) from the existing
+                // GPU target_texture_ so the Client always converges to the latest screen state
+                // without mixing GDI frames (which would cause the cursor to flash)
+                if (frame_counter_.load(std::memory_order_relaxed) > 0 && frame_callback_) {
                     int64_t now_us = QpcClock::NowMicroseconds();
                     if (now_us - last_capture_us_ >= 66'000) {
                         last_capture_us_ = now_us;
-                        CaptureDesktopViaGdiToTexture();
                         uint64_t count = ++frame_counter_;
                         frame_callback_(
                             info_.stream_id,

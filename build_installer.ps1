@@ -1,18 +1,38 @@
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $distDir = Join-Path $root "dist"
+$completedDir = Join-Path $root "completed_builds"
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+New-Item -ItemType Directory -Force -Path $completedDir | Out-Null
+
+# Read semantic version from src/common/version.h
+$versionHeader = Get-Content (Join-Path $root "src\common\version.h") -Raw
+$version = "1.0.0"
+if ($versionHeader -match 'SONIC_VD_VERSION_STR\s+"([^"]+)"') {
+    $version = $Matches[1]
+}
 
 $cmake = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 if (-not (Test-Path $cmake)) { $cmake = "cmake.exe" }
 
-Write-Host "[1/2] Building Release binaries & embedded Setup Wizard..." -ForegroundColor Cyan
+Write-Host ("[1/3] Building Sonic_VD v{0} Host & Client Release binaries..." -f $version) -ForegroundColor Cyan
 & $cmake -B "$root\build" -S $root
-& $cmake --build "$root\build" --config Release
+& $cmake --build "$root\build" --config Release --target sonic_host sonic_client
+
+# Touch installer_resources.rc so the newly built Host & Client binaries are always embedded into Sonic_VD_Setup.exe
+(Get-Item (Join-Path $root "src\installer\installer_resources.rc")).LastWriteTime = Get-Date
+
+Write-Host ("[2/3] Packaging embedded All-In-One Setup Wizard (v{0})..." -f $version) -ForegroundColor Cyan
+& $cmake --build "$root\build" --config Release --target Sonic_VD_Setup
 
 $setupExe = Join-Path $root "build\Release\Sonic_VD_Setup.exe"
 $distExe = Join-Path $distDir "Sonic_VD_Setup.exe"
+$versionedExe = Join-Path $completedDir ("Sonic_VD_Setup_v{0}.exe" -f $version)
 
 Copy-Item $setupExe $distExe -Force
+Copy-Item $setupExe $versionedExe -Force
+
 $item = Get-Item $distExe
-Write-Host ("[2/2] SUCCESS! Standalone All-In-One Installer ready: {0} ({1:N2} MB)" -f $item.FullName, ($item.Length / 1MB)) -ForegroundColor Green
+Write-Host ("[3/3] SUCCESS! Standalone All-In-One Installer ready:" -f $version) -ForegroundColor Green
+Write-Host ("  -> Latest Dist   : {0} ({1:N2} MB)" -f $item.FullName, ($item.Length / 1MB)) -ForegroundColor Green
+Write-Host ("  -> Saved Version : {0}" -f $versionedExe) -ForegroundColor Green
