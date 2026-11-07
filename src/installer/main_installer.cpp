@@ -3,6 +3,8 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <urlmon.h>
+#include <tlhelp32.h>
+#include <netfw.h>
 
 #include <cstdio>
 #include <cstring>
@@ -18,6 +20,7 @@
 #pragma comment(lib, "urlmon.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
@@ -156,6 +159,87 @@ static void CreateDesktopShortcut(const std::string& target_exe, const std::stri
     }
 }
 
+static void TerminateNamedProcesses(const std::vector<std::string>& proc_names) {
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap == INVALID_HANDLE_VALUE) return;
+
+    PROCESSENTRY32W pe = {};
+    pe.dwSize = sizeof(pe);
+
+    if (Process32FirstW(hSnap, &pe)) {
+        do {
+            char name_buf[MAX_PATH] = {};
+            WideCharToMultiByte(CP_ACP, 0, pe.szExeFile, -1, name_buf, sizeof(name_buf), nullptr, nullptr);
+            for (const auto& target : proc_names) {
+                if (_stricmp(name_buf, target.c_str()) == 0) {
+                    HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+                    if (hProc) {
+                        TerminateProcess(hProc, 0);
+                        WaitForSingleObject(hProc, 2000);
+                        CloseHandle(hProc);
+                    }
+                }
+            }
+        } while (Process32NextW(hSnap, &pe));
+    }
+    CloseHandle(hSnap);
+}
+
+static bool AddFirewallRuleNative(INetFwRules* pRules, const wchar_t* name, const wchar_t* port_str, const wchar_t* desc) {
+    if (!pRules) return false;
+
+    BSTR bstrName = SysAllocString(name);
+    // Remove old rule if present to avoid duplicates
+    pRules->Remove(bstrName);
+
+    INetFwRule* pRule = nullptr;
+    HRESULT hr = CoCreateInstance(__uuidof(NetFwRule), nullptr, CLSCTX_INPROC_SERVER,
+                                  __uuidof(INetFwRule), reinterpret_cast<void**>(&pRule));
+    if (SUCCEEDED(hr) && pRule) {
+        BSTR bstrPort = SysAllocString(port_str);
+        BSTR bstrDesc = SysAllocString(desc);
+
+        pRule->put_Name(bstrName);
+        pRule->put_Description(bstrDesc);
+        pRule->put_Protocol(NET_FW_IP_PROTOCOL_UDP);
+        pRule->put_LocalPorts(bstrPort);
+        pRule->put_Direction(NET_FW_RULE_DIR_IN);
+        pRule->put_Action(NET_FW_ACTION_ALLOW);
+        pRule->put_Enabled(VARIANT_TRUE);
+        pRule->put_Profiles(NET_FW_PROFILE2_ALL);
+
+        pRules->Add(pRule);
+
+        SysFreeString(bstrPort);
+        SysFreeString(bstrDesc);
+        pRule->Release();
+    }
+    SysFreeString(bstrName);
+    return SUCCEEDED(hr);
+}
+
+static void ConfigureFirewallNative(bool install_host, bool install_client) {
+    CoInitialize(nullptr);
+
+    INetFwPolicy2* pNetFwPolicy2 = nullptr;
+    HRESULT hr = CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER,
+                                  __uuidof(INetFwPolicy2), reinterpret_cast<void**>(&pNetFwPolicy2));
+    if (SUCCEEDED(hr) && pNetFwPolicy2) {
+        INetFwRules* pRules = nullptr;
+        if (SUCCEEDED(pNetFwPolicy2->get_Rules(&pRules)) && pRules) {
+            if (install_host) {
+                AddFirewallRuleNative(pRules, L"Sonic_VD Host UDP 48011", L"48011", L"Allow Sonic_VD Host Video Streaming and Control");
+            }
+            if (install_client) {
+                AddFirewallRuleNative(pRules, L"Sonic_VD Client UDP 48010", L"48010", L"Allow Sonic_VD Client UDP Video Receiver");
+            }
+            AddFirewallRuleNative(pRules, L"Sonic_VD LAN Discovery UDP 48012", L"48012", L"Allow Sonic_VD Auto-Discovery LAN Beacon");
+            pRules->Release();
+        }
+        pNetFwPolicy2->Release();
+    }
+}
+
 static void RegisterWindowsUninstaller(const std::string& install_dir) {
     // 1. Create clean uninstall.bat in install_dir
     std::string uninst_bat = install_dir + "\\uninstall.bat";
@@ -208,9 +292,9 @@ static void PerformInstallationThread(InstallOptions opts) {
     }
     g_installed_dir = install_dir;
 
-    // 0. Clean up previous versions (terminate running processes so binaries are not locked)
+    // 0. Clean up previous versions (terminate running processes natively via Win32 API)
     PostStatus(5, "Closing any active Sonic_VD processes from previous versions...");
-    RunCommandHidden("taskkill.exe /F /IM sonic_host.exe /IM sonic_client.exe /T");
+    TerminateNamedProcesses({"sonic_host.exe", "sonic_client.exe"});
     Sleep(500);
 
     std::string create_msg = "Creating installation directory " + install_dir + "...";
@@ -233,20 +317,10 @@ static void PerformInstallationThread(InstallOptions opts) {
     ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_README, src_dir + "\\README.md", install_dir + "\\README.md");
     ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_ICON, src_dir + "\\sonic_vd.ico", install_dir + "\\sonic_vd.ico");
 
-    // 2. Configure Windows Firewall Rules automatically
+    // 2. Configure Windows Firewall Rules via official Windows Firewall COM API (INetFwPolicy2)
     if (opts.configure_firewall) {
         PostStatus(45, "Configuring Windows Firewall rules for UDP ports 48010, 48011, & 48012...");
-        RunCommandHidden("netsh advfirewall firewall delete rule name=\"Sonic_VD Host UDP 48011\"");
-        RunCommandHidden("netsh advfirewall firewall delete rule name=\"Sonic_VD Client UDP 48010\"");
-        RunCommandHidden("netsh advfirewall firewall delete rule name=\"Sonic_VD LAN Discovery UDP 48012\"");
-
-        if (opts.install_host) {
-            RunCommandHidden("netsh advfirewall firewall add rule name=\"Sonic_VD Host UDP 48011\" dir=in action=allow protocol=UDP localport=48011");
-        }
-        if (opts.install_client) {
-            RunCommandHidden("netsh advfirewall firewall add rule name=\"Sonic_VD Client UDP 48010\" dir=in action=allow protocol=UDP localport=48010");
-        }
-        RunCommandHidden("netsh advfirewall firewall add rule name=\"Sonic_VD LAN Discovery UDP 48012\" dir=in action=allow protocol=UDP localport=48012");
+        ConfigureFirewallNative(opts.install_host, opts.install_client);
     }
 
     // 3. Provision Parsec Virtual Display Driver (Host)
