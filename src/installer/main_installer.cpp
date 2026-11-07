@@ -86,7 +86,7 @@ static void PostStatus(int progress_pct, const char* text) {
     PostMessageA(g_hwnd, WM_UPDATE_STATUS, static_cast<WPARAM>(progress_pct), reinterpret_cast<LPARAM>(copy));
 }
 
-static bool RunCommandHidden(const std::string& cmd_line) {
+static bool RunCommandHidden(const std::string& cmd_line, const char* work_dir = nullptr) {
     STARTUPINFOA si = { sizeof(si) };
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
@@ -95,7 +95,7 @@ static bool RunCommandHidden(const std::string& cmd_line) {
     std::vector<char> mutable_cmd(cmd_line.begin(), cmd_line.end());
     mutable_cmd.push_back('\0');
 
-    if (!CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    if (!CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, work_dir, &si, &pi)) {
         return false;
     }
     WaitForSingleObject(pi.hProcess, 120000); // Wait up to 2 minutes
@@ -461,13 +461,22 @@ static void PerformInstallationThread(InstallOptions opts) {
     // 3. Provision Parsec Virtual Display Driver (Host)
     if (opts.install_host && opts.install_vdd) {
         PostStatus(60, "Extracting & provisioning Parsec Virtual Display Driver v0.45...");
+
+        // 1. Always extract and execute official Parsec VDD silent setup (installs root cert + driver package)
+        std::string vdd_installer = install_dir + "\\parsec-vdd-setup.exe";
+        ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_PARSEC_VDD, src_dir + "\\parsec-vdd-setup.exe", vdd_installer);
+        if (GetFileAttributesA(vdd_installer.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            RunCommandHidden("\"" + vdd_installer + "\" /S", install_dir.c_str());
+        }
+
+        // 2. Also extract nefconw portable driver tools to .\vdd\ for direct runtime manipulation
         std::string vdd_zip = install_dir + "\\vdd.zip";
         std::string vdd_dir = install_dir + "\\vdd";
         CreateDirectoryA(vdd_dir.c_str(), nullptr);
 
         bool zip_extracted = ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_VDD_ZIP, src_dir + "\\parsec-vdd-driver.zip", vdd_zip);
         if (zip_extracted && GetFileAttributesA(vdd_zip.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            RunCommandHidden("tar.exe -xf \"" + vdd_zip + "\" -C \"" + vdd_dir + "\"");
+            RunCommandHidden("tar.exe -xf \"" + vdd_zip + "\" -C \"" + vdd_dir + "\"", install_dir.c_str());
             DeleteFileA(vdd_zip.c_str());
         }
 
@@ -475,16 +484,8 @@ static void PerformInstallationThread(InstallOptions opts) {
         std::string inf_path = vdd_dir + "\\driver\\mm.inf";
         if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES &&
             GetFileAttributesA(inf_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            RunCommandHidden("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\Parsec\\VDA --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"");
-            RunCommandHidden("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\Parsec\\VDA");
-            RunCommandHidden("\"" + nefcon + "\" --install-driver --inf-path \"" + inf_path + "\"");
-        } else {
-            // Fallback to setup executable
-            std::string vdd_installer = install_dir + "\\parsec-vdd-setup.exe";
-            ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_PARSEC_VDD, src_dir + "\\parsec-vdd-setup.exe", vdd_installer);
-            if (GetFileAttributesA(vdd_installer.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                RunCommandHidden("\"" + vdd_installer + "\" /S");
-            }
+            RunCommandHidden("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\Parsec\\VDA", vdd_dir.c_str());
+            RunCommandHidden("\"" + nefcon + "\" --install-driver --inf-path \"" + inf_path + "\"", vdd_dir.c_str());
         }
     }
 

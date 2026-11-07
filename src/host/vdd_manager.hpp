@@ -59,33 +59,35 @@ public:
         if (vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE) {
             int version = parsec_vdd::VddVersion(vdd_handle_);
             std::printf("[VDD] Connected to Parsec VDD (v0.%d)\n", version);
-            running_.store(true);
-            heartbeat_thread_ = std::thread([this]() {
-                while (running_.load(std::memory_order_relaxed)) {
-                    parsec_vdd::VddUpdate(vdd_handle_);
-                    std::this_thread::sleep_for(80ms);
-                }
-            });
+            StartHeartbeat();
             return true;
         }
 
-        // 2. If handle could not be opened, check if nefconw is available in .\vdd\ to auto-provision
+        // 2. If handle could not be opened, check if parsec-vdd-setup.exe is available to silently install
         char exe_path[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
         char* last_slash = std::strrchr(exe_path, '\\');
         if (last_slash) *last_slash = '\0';
         std::string dir(exe_path);
 
+        std::string setup_exe = dir + "\\parsec-vdd-setup.exe";
+        if (GetFileAttributesA(setup_exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::printf("[VDD] Auto-installing Parsec VDD via parsec-vdd-setup.exe /S...\n");
+            RunSilentCommand("\"" + setup_exe + "\" /S", dir.c_str());
+            std::this_thread::sleep_for(2000ms);
+        }
+
+        // 3. Also check nefconw in ./vdd/ with working directory set to ./vdd/
         std::string nefcon = dir + "\\vdd\\nefconw.exe";
         std::string inf = dir + "\\vdd\\driver\\mm.inf";
+        std::string vdd_work_dir = dir + "\\vdd";
 
         if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES &&
             GetFileAttributesA(inf.c_str()) != INVALID_FILE_ATTRIBUTES) {
             std::printf("[VDD] Auto-provisioning Parsec VDD device node via nefconw...\n");
-            RunSilentCommand("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\Parsec\\VDA --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"");
-            RunSilentCommand("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\Parsec\\VDA");
-            RunSilentCommand("\"" + nefcon + "\" --install-driver --inf-path \"" + inf + "\"");
-            std::this_thread::sleep_for(1200ms);
+            RunSilentCommand("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\Parsec\\VDA", vdd_work_dir.c_str());
+            RunSilentCommand("\"" + nefcon + "\" --install-driver --inf-path \"" + inf + "\"", vdd_work_dir.c_str());
+            std::this_thread::sleep_for(1500ms);
         }
 
         vdd_handle_ = parsec_vdd::OpenDeviceHandle(&parsec_vdd::VDD_ADAPTER_GUID);
@@ -96,16 +98,20 @@ public:
 
         int version = parsec_vdd::VddVersion(vdd_handle_);
         std::printf("[VDD] Connected to Parsec VDD (v0.%d)\n", version);
+        StartHeartbeat();
+        return true;
+    }
 
-        running_.store(true);
+    void StartHeartbeat() {
+        if (running_.exchange(true)) return;
         heartbeat_thread_ = std::thread([this]() {
             while (running_.load(std::memory_order_relaxed)) {
-                parsec_vdd::VddUpdate(vdd_handle_);
+                if (vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE) {
+                    parsec_vdd::VddUpdate(vdd_handle_);
+                }
                 std::this_thread::sleep_for(80ms);
             }
         });
-
-        return true;
     }
 
     int AddVirtualDisplay(int width = 1920, int height = 1080, int hz = 60) {
@@ -252,7 +258,7 @@ public:
     }
 
 private:
-    static bool RunSilentCommand(const std::string& cmd_line) {
+    static bool RunSilentCommand(const std::string& cmd_line, const char* work_dir = nullptr) {
         STARTUPINFOA si = { sizeof(si) };
         si.dwFlags = STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE;
@@ -261,10 +267,10 @@ private:
         std::vector<char> mutable_cmd(cmd_line.begin(), cmd_line.end());
         mutable_cmd.push_back('\0');
 
-        if (!CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        if (!CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, work_dir, &si, &pi)) {
             return false;
         }
-        WaitForSingleObject(pi.hProcess, 15000);
+        WaitForSingleObject(pi.hProcess, 30000);
         DWORD exit_code = 1;
         GetExitCodeProcess(pi.hProcess, &exit_code);
         CloseHandle(pi.hThread);

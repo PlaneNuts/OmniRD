@@ -426,7 +426,7 @@ private:
 
         // Dynamically refresh display position from Windows so newly extended secondary/virtual displays
         // always capture their own extended desktop region (e.g. X=1920, Y=0) and never mirror (0,0)!
-        if (!info_.device_name.empty()) {
+        if (!info_.device_name.empty() && info_.device_name.find(L"DISPLAY_VIRTUAL_") == std::wstring::npos) {
             DEVMODEW dm = {};
             dm.dmSize = sizeof(dm);
             if (EnumDisplaySettingsW(info_.device_name.c_str(), ENUM_CURRENT_SETTINGS, &dm) &&

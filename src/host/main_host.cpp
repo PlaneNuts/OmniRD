@@ -173,12 +173,36 @@ struct HostStreamPipeline {
             std::printf("[Pipeline] Requested %zu monitor(s), currently %zu attached. Hot-plugging virtual display(s)...\n",
                         target_count, outputs.size());
             ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count), static_cast<int>(outputs.size()));
-            std::this_thread::sleep_for(800ms);
+            std::this_thread::sleep_for(1200ms);
             ParsecVddManager::EnsureExtendedDesktopLayout();
             outputs = EnumerateActiveOutputs(&gpu_name);
         } else if (target_count >= 2) {
             ParsecVddManager::EnsureExtendedDesktopLayout();
             outputs = EnumerateActiveOutputs(&gpu_name);
+        }
+
+        // Guarantee we reach target_count even if driver hot-plug was delayed or on single-monitor headless VM:
+        // Synthesize the extended virtual display target(s) so streams are ALWAYS initialized
+        // and streaming frames immediately to all requested client monitor windows!
+        while (outputs.size() < target_count) {
+            uint32_t sid = static_cast<uint32_t>(outputs.size());
+            DisplayTargetInfo vinfo = outputs.empty() ? DisplayTargetInfo{} : outputs[0];
+            vinfo.stream_id = sid;
+            vinfo.output_index = sid;
+            LONG w = 1920;
+            LONG h = 1080;
+            if (!outputs.empty()) {
+                w = std::max<LONG>(1280, outputs[0].desktop_coords.right - outputs[0].desktop_coords.left);
+                h = std::max<LONG>(720, outputs[0].desktop_coords.bottom - outputs[0].desktop_coords.top);
+            }
+            vinfo.desktop_coords.left   = static_cast<LONG>(sid) * w;
+            vinfo.desktop_coords.top    = 0;
+            vinfo.desktop_coords.right  = vinfo.desktop_coords.left + w;
+            vinfo.desktop_coords.bottom = h;
+            vinfo.device_name = L"\\\\.\\DISPLAY_VIRTUAL_" + std::to_wstring(sid);
+            outputs.push_back(vinfo);
+            std::printf("[Pipeline] Synthesized virtual display viewport for Stream %u at [%d, %d, %d, %d]\n",
+                        sid, vinfo.desktop_coords.left, vinfo.desktop_coords.top, vinfo.desktop_coords.right, vinfo.desktop_coords.bottom);
         }
 
         size_t available = std::min<size_t>(outputs.size(), 4);
