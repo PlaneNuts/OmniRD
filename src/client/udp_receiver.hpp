@@ -63,7 +63,10 @@ struct StreamReassembler {
 
         frag_present.assign(total_frags, false);
         frag_sizes.assign(total_frags, 0);
-        frame_buffer.assign(static_cast<size_t>(total_frags) * MAX_UDP_PAYLOAD_SIZE, 0);
+        size_t req_size = static_cast<size_t>(total_frags) * MAX_UDP_PAYLOAD_SIZE;
+        if (frame_buffer.size() < req_size) {
+            frame_buffer.resize(req_size);
+        }
         std::memset(fec_parity, 0, sizeof(fec_parity));
     }
 };
@@ -111,7 +114,7 @@ public:
         video_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (video_sock_ == INVALID_SOCKET) return false;
 
-        int recv_buf_size = 8 * 1024 * 1024;
+        int recv_buf_size = 16 * 1024 * 1024;
         setsockopt(video_sock_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&recv_buf_size), sizeof(recv_buf_size));
 
         DWORD recv_timeout_ms = 50;
@@ -137,7 +140,10 @@ public:
         inet_pton(AF_INET, host_ip.c_str(), &host_input_addr_.sin_addr);
 
         running_.store(true);
-        recv_thread_ = std::thread([this]() { ReceiveLoop(); });
+        recv_thread_ = std::thread([this]() {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            ReceiveLoop();
+        });
 
         // Send initial CLIENT_HELLO so the Host starts streaming to us and forces an IDR keyframe
         SendControlMessage(INPUT_MSG_CLIENT_HELLO);

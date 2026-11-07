@@ -1,5 +1,18 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#include <mmsystem.h>
+
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+
+#pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "synchronization.lib")
 
 #include <algorithm>
 #include <atomic>
@@ -407,7 +420,9 @@ static uint32_t SdlKeycodeToWin32Vk(SDL_Keycode key) {
 }
 
 int main(int argc, char* argv[]) {
-    // Enable Per-Monitor V2 DPI Awareness so Windows DWM never bitmap-stretches our client windows
+    // Enable 1ms High-Resolution System Timer and Per-Monitor V2 DPI Awareness for 60-240 FPS rendering
+    timeBeginPeriod(1);
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     std::string host_ip = "127.0.0.1";
@@ -555,6 +570,7 @@ int main(int argc, char* argv[]) {
         std::vector<std::unique_ptr<StreamRenderState>> streams;
         std::vector<std::unique_ptr<MfH264Decoder>> decoders;
         std::mutex decode_mutex;
+        std::atomic<uint8_t> any_new_frame_ready{0};
 
         net_engine.SetFrameCallback([&decoders, &decode_mutex](
             uint8_t stream_id,
@@ -688,7 +704,7 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
 
-            dec->SetDecodedFrameCallback([state_ptr](
+            dec->SetDecodedFrameCallback([state_ptr, &any_new_frame_ready](
                 uint32_t /*stream_id*/,
                 const uint8_t* y_plane,
                 int y_pitch,
@@ -697,18 +713,22 @@ int main(int argc, char* argv[]) {
                 uint32_t width,
                 uint32_t height,
                 uint64_t capture_qpc_us) {
-                std::lock_guard<std::mutex> lock(state_ptr->frame_mutex);
-                state_ptr->frame_width = width;
-                state_ptr->frame_height = height;
-                state_ptr->y_pitch = y_pitch;
-                state_ptr->uv_pitch = uv_pitch;
-                state_ptr->capture_qpc_us = capture_qpc_us;
+                {
+                    std::lock_guard<std::mutex> lock(state_ptr->frame_mutex);
+                    state_ptr->frame_width = width;
+                    state_ptr->frame_height = height;
+                    state_ptr->y_pitch = y_pitch;
+                    state_ptr->uv_pitch = uv_pitch;
+                    state_ptr->capture_qpc_us = capture_qpc_us;
 
-                size_t y_bytes = static_cast<size_t>(y_pitch) * height;
-                size_t uv_bytes = static_cast<size_t>(uv_pitch) * (height / 2);
-                state_ptr->y_data.assign(y_plane, y_plane + y_bytes);
-                state_ptr->uv_data.assign(uv_plane, uv_plane + uv_bytes);
-                state_ptr->has_new_frame = true;
+                    size_t y_bytes = static_cast<size_t>(y_pitch) * height;
+                    size_t uv_bytes = static_cast<size_t>(uv_pitch) * (height / 2);
+                    state_ptr->y_data.assign(y_plane, y_plane + y_bytes);
+                    state_ptr->uv_data.assign(uv_plane, uv_plane + uv_bytes);
+                    state_ptr->has_new_frame = true;
+                }
+                any_new_frame_ready.store(1, std::memory_order_release);
+                WakeByAddressSingle(&any_new_frame_ready);
             });
 
             {
@@ -1156,7 +1176,7 @@ int main(int argc, char* argv[]) {
                         SDL_SetWindowTitle(s->window, conn_title);
                     }
 
-                    if (s->rendered_count <= 5 || s->rendered_count % 60 == 0) {
+                    if (s->rendered_count <= 5 || s->rendered_count % 300 == 0) {
                         std::printf("[Client Window %u | %ux%u] Frame #%05llu | FPS: %5.1f | Latency: %5.2f ms | Bitrate: %5.2f Mbps\n",
                                     s->stream_id,
                                     s->frame_width,
@@ -1205,7 +1225,11 @@ int main(int argc, char* argv[]) {
             }
 
             if (!rendered_any) {
-                std::this_thread::sleep_for(1ms);
+                uint8_t zero = 0;
+                WaitOnAddress(&any_new_frame_ready, &zero, sizeof(zero), 1);
+                any_new_frame_ready.store(0, std::memory_order_relaxed);
+            } else {
+                any_new_frame_ready.store(0, std::memory_order_relaxed);
             }
         }
 
@@ -1238,5 +1262,6 @@ int main(int argc, char* argv[]) {
     }
 
     SDL_Quit();
+    timeEndPeriod(1);
     return 0;
 }

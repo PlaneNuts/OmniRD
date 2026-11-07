@@ -9,6 +9,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <commctrl.h>
+#include <shellapi.h>
+#include <mmsystem.h>
 #include <iphlpapi.h>
 
 #include <algorithm>
@@ -39,6 +41,8 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
@@ -46,12 +50,22 @@ using namespace std::chrono_literals;
 using namespace sonic;
 using namespace sonic::host;
 
+constexpr UINT WM_TRAYICON       = WM_APP + 50;
+constexpr int  ID_TRAY_OPEN      = 2001;
+constexpr int  ID_TRAY_DISCONNECT = 2002;
+constexpr int  ID_TRAY_STOP      = 2003;
+
 static std::atomic<bool> g_running{true};
 static HWND g_host_hwnd = nullptr;
+static HWND g_lbl_displays = nullptr;
 static HWND g_lbl_status = nullptr;
 static HWND g_lbl_stats = nullptr;
 static HWND g_chk_console = nullptr;
 static HWND g_chk_startup = nullptr;
+static UINT g_wm_taskbar_created = 0;
+static NOTIFYICONDATAA g_tray_nid = {};
+static bool g_tray_added = false;
+static HANDLE g_show_dash_event = nullptr;
 
 // Helper to determine the Host PC's primary LAN IPv4 address
 static std::string GetLocalLanIp() {
@@ -91,13 +105,17 @@ static std::string GenerateAccessCode() {
     std::uniform_int_distribution<int> dist(100000, 999999);
     char buf[16];
     std::snprintf(buf, sizeof(buf), "%06d", dist(gen));
-    return std::string(buf);
+    return HostStartupManager::LoadOrSavePersistentPin(std::string(buf));
 }
 
 static BOOL WINAPI ConsoleCtrlHandler(DWORD ctrl_type) {
-    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) {
         g_running.store(false);
-        if (g_host_hwnd) PostMessageA(g_host_hwnd, WM_CLOSE, 0, 0);
+        if (g_host_hwnd) PostMessageA(g_host_hwnd, WM_DESTROY, 0, 0);
+        return TRUE;
+    }
+    // Ignore CTRL_LOGOFF_EVENT so SYSTEM service/agent doesn't abort on user logoff
+    if (ctrl_type == CTRL_LOGOFF_EVENT) {
         return TRUE;
     }
     return FALSE;
@@ -109,6 +127,7 @@ struct HostDashboardInfo {
     std::string access_code;
     std::string gpu_name;
     uint16_t input_port = DEFAULT_INPUT_UDP_PORT;
+    uint16_t video_port = DEFAULT_VIDEO_UDP_PORT;
     size_t monitor_count = 0;
 };
 
@@ -126,7 +145,7 @@ struct HostStreamPipeline {
     std::vector<std::thread> capture_threads;
     TopologyPacket topo = {};
     sonic::host::HostNetworkEngine* net_engine = nullptr;
-    uint32_t bitrate_mbps = 15;
+    uint32_t bitrate_mbps = 35;
     std::string gpu_name;
 
     void Initialize(sonic::host::HostNetworkEngine* engine, uint32_t bitrate, const std::string& gpu) {
@@ -136,37 +155,52 @@ struct HostStreamPipeline {
         std::memcpy(topo.magic, "SNVD", 4);
     }
 
-    void EnsureStreams(size_t target_count) {
+    void EnsureStreams(size_t requested_count) {
         std::lock_guard<std::mutex> lock(pipeline_mutex);
-        target_count = std::clamp<size_t>(target_count, 1, 4);
-        if (target_count <= capturers.size()) return;
-
-        std::printf("[Pipeline] Client requested %zu monitor(s); currently running %zu. Provisioning displays...\n",
-                    target_count, capturers.size());
-
-        int cur_count = static_cast<int>(capturers.size());
-        if (target_count > cur_count) {
-            ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count), cur_count);
-            std::this_thread::sleep_for(800ms);
-        }
+        SwitchThreadToInputDesktop();
 
         auto outputs = EnumerateActiveOutputs(&gpu_name);
+        // Always initialize ALL physically connected displays (up to 4), or more if the client requested virtual displays!
+        size_t target_count = std::clamp<size_t>(std::max(requested_count, outputs.size()), 1, 4);
+        if (target_count <= capturers.size()) return;
+
+        // Only hot-plug Parsec Virtual Displays if requested_count exceeds currently attached displays
+        if (outputs.size() < target_count) {
+            std::printf("[Pipeline] Requested %zu monitor(s), currently %zu attached. Hot-plugging virtual display(s)...\n",
+                        target_count, outputs.size());
+            ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count), static_cast<int>(outputs.size()));
+            std::this_thread::sleep_for(800ms);
+            outputs = EnumerateActiveOutputs(&gpu_name);
+        }
+
         size_t available = std::min<size_t>(outputs.size(), 4);
         if (available <= capturers.size()) return;
 
-        for (size_t i = capturers.size(); i < available && capturers.size() < target_count; ++i) {
+        bool added_any = false;
+        for (size_t i = 0; i < available && capturers.size() < target_count; ++i) {
+            // Skip any display output already captured by an active stream
+            bool already_captured = false;
+            for (const auto& existing : capturers) {
+                if (!outputs[i].device_name.empty() && existing->GetInfo().device_name == outputs[i].device_name) {
+                    already_captured = true;
+                    break;
+                }
+            }
+            if (already_captured) continue;
+
+            uint32_t sid = static_cast<uint32_t>(capturers.size());
+            outputs[i].stream_id = sid;
+
             auto cap = std::make_unique<DxgiDisplayCapturer>(outputs[i]);
             if (!cap->Initialize()) continue;
 
-            uint32_t sid = static_cast<uint32_t>(capturers.size());
             auto enc = std::make_unique<NvencD3D11Encoder>(sid);
-
             if (enc->Initialize(
                     cap->GetDevice(),
                     cap->GetTargetTexture(),
                     cap->GetWidth(),
                     cap->GetHeight(),
-                    60,
+                    240,
                     bitrate_mbps * 1'000'000)) {
 
                 NvencD3D11Encoder* enc_ptr = enc.get();
@@ -203,16 +237,17 @@ struct HostStreamPipeline {
 
             DxgiDisplayCapturer* cap_ptr = cap.get();
             capture_threads.emplace_back([cap_ptr]() {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
                 cap_ptr->RunCaptureLoop(g_running);
             });
 
             capturers.push_back(std::move(cap));
-            std::printf("[Pipeline] Dynamically streaming monitor %u (%dx%d at %d,%d) to Client!\n",
+            added_any = true;
+            std::printf("[Pipeline] Streaming Monitor %u (%dx%d at %d,%d) to Client!\n",
                         sid, md.width, md.height, md.desktop_left, md.desktop_top);
         }
 
-        if (net_engine) {
+        if (added_any && net_engine) {
             net_engine->UpdateTopology(topo);
             net_engine->BroadcastTopology();
             for (auto& enc : encoders) {
@@ -224,6 +259,11 @@ struct HostStreamPipeline {
     size_t GetActiveStreamsCount() {
         std::lock_guard<std::mutex> lock(pipeline_mutex);
         return capturers.size();
+    }
+
+    std::string GetGpuName() {
+        std::lock_guard<std::mutex> lock(pipeline_mutex);
+        return gpu_name.empty() ? "Windows Display Adapter" : gpu_name;
     }
 
     uint64_t GetTotalEncodedFrames() {
@@ -256,7 +296,56 @@ struct HostStreamPipeline {
 
 static HostStreamPipeline* g_pipeline_ptr = nullptr;
 
+static void AddOrUpdateTrayIcon(HWND hwnd) {
+    ZeroMemory(&g_tray_nid, sizeof(g_tray_nid));
+    g_tray_nid.cbSize = sizeof(NOTIFYICONDATAA);
+    g_tray_nid.hWnd = hwnd;
+    g_tray_nid.uID = 1;
+    g_tray_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_tray_nid.uCallbackMessage = WM_TRAYICON;
+    g_tray_nid.hIcon = LoadIconA(GetModuleHandleA(nullptr), MAKEINTRESOURCEA(1));
+    if (!g_tray_nid.hIcon) {
+        g_tray_nid.hIcon = LoadIconA(nullptr, IDI_APPLICATION);
+    }
+    std::snprintf(g_tray_nid.szTip, sizeof(g_tray_nid.szTip),
+                  "Sonic_VD Host Server v%s (%s)", SONIC_VD_VERSION_STR, g_dash_info.lan_ip.c_str());
+
+    if (g_tray_added) {
+        Shell_NotifyIconA(NIM_MODIFY, &g_tray_nid);
+    } else {
+        g_tray_added = (Shell_NotifyIconA(NIM_ADD, &g_tray_nid) != FALSE);
+    }
+}
+
+static void RemoveTrayIcon() {
+    if (g_tray_added) {
+        Shell_NotifyIconA(NIM_DELETE, &g_tray_nid);
+        g_tray_added = false;
+    }
+}
+
+// Hides the Host Dashboard window from the desktop & taskbar into the System Tray
+static void MinimizeHostToTray(HWND hwnd) {
+    if (!hwnd) return;
+    AddOrUpdateTrayIcon(hwnd);
+    ShowWindow(hwnd, SW_HIDE);
+}
+
+// Restores the Host Dashboard window from the System Tray onto the desktop
+static void RestoreHostFromTray(HWND hwnd) {
+    if (!hwnd) return;
+    ShowWindow(hwnd, SW_SHOW);
+    ShowWindow(hwnd, SW_RESTORE);
+    SetForegroundWindow(hwnd);
+}
+
 static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (g_wm_taskbar_created != 0 && msg == g_wm_taskbar_created) {
+        g_tray_added = false;
+        AddOrUpdateTrayIcon(hwnd);
+        return 0;
+    }
+
     switch (msg) {
         case WM_CREATE: {
             g_font_header = CreateFontA(22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -280,10 +369,10 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
 
             HWND l1 = CreateWindowExA(0, "STATIC", line1.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 78, 435, 20, hwnd, nullptr, nullptr, nullptr);
             HWND l2 = CreateWindowExA(0, "STATIC", line2.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 102, 435, 20, hwnd, nullptr, nullptr, nullptr);
-            HWND l3 = CreateWindowExA(0, "STATIC", line3.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 126, 435, 20, hwnd, nullptr, nullptr, nullptr);
+            g_lbl_displays = CreateWindowExA(0, "STATIC", line3.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 126, 435, 20, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(l1, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
             SendMessageA(l2, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
-            SendMessageA(l3, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            SendMessageA(g_lbl_displays, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
 
             HWND lbl_pin_title = CreateWindowExA(0, "STATIC", "Session Access PIN:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 162, 150, 24, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(lbl_pin_title, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
@@ -310,8 +399,8 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             SendMessageA(g_chk_startup, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
             SendMessageA(g_chk_startup, BM_SETCHECK, HostStartupManager::IsStartupEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
 
-            // Disconnect & Unlock Local Console Button
-            HWND btn_disconnect = CreateWindowExA(0, "BUTTON", "Disconnect & Lock",
+            // Disconnect Remote Client Button (keeps local user unlocked on desktop)
+            HWND btn_disconnect = CreateWindowExA(0, "BUTTON", "Disconnect Client",
                                                   WS_CHILD | WS_VISIBLE,
                                                   350, 324, 140, 26, hwnd, reinterpret_cast<HMENU>(1003), nullptr, nullptr);
             SendMessage(btn_disconnect, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
@@ -333,18 +422,57 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                                             WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
                                             350, 354, 140, 28, hwnd, reinterpret_cast<HMENU>(1001), nullptr, nullptr);
             SendMessageA(btn_stop, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+
+            AddOrUpdateTrayIcon(hwnd);
             return 0;
         }
+
+        case WM_TRAYICON: {
+            if (lparam == WM_LBUTTONUP || lparam == WM_LBUTTONDBLCLK) {
+                RestoreHostFromTray(hwnd);
+            } else if (lparam == WM_RBUTTONUP) {
+                POINT pt;
+                GetCursorPos(&pt);
+                HMENU hMenu = CreatePopupMenu();
+                AppendMenuA(hMenu, MF_STRING, ID_TRAY_OPEN, "Open Host Server Dashboard");
+                AppendMenuA(hMenu, MF_STRING, ID_TRAY_DISCONNECT, "Disconnect Remote Client");
+                AppendMenuA(hMenu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuA(hMenu, MF_STRING, ID_TRAY_STOP, "Stop Host Server");
+                SetForegroundWindow(hwnd);
+                TrackPopupMenu(hMenu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, nullptr);
+                DestroyMenu(hMenu);
+            }
+            return 0;
+        }
+
+        case WM_SYSCOMMAND: {
+            if ((wparam & 0xFFF0) == SC_MINIMIZE) {
+                MinimizeHostToTray(hwnd);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_DISPLAYCHANGE: {
+            if (g_pipeline_ptr) {
+                g_pipeline_ptr->EnsureStreams(1);
+            }
+            return 0;
+        }
+
         case WM_COMMAND:
-            if (LOWORD(wparam) == 1001) {
+            if (LOWORD(wparam) == 1001 || LOWORD(wparam) == ID_TRAY_STOP) {
+                HostStartupManager::SetManualStopState(true);
                 g_running.store(false);
+                RemoveTrayIcon();
                 DestroyWindow(hwnd);
+            } else if (LOWORD(wparam) == ID_TRAY_OPEN) {
+                RestoreHostFromTray(hwnd);
             } else if (LOWORD(wparam) == 1002) {
                 bool show = (SendMessageA(g_chk_console, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 DebugConsole::SetVisible(show);
-            } else if (LOWORD(wparam) == 1003) {
-                // Disconnect remote client locally from Host Server Dashboard.
-                // The local user remains right here on their desktop - DO NOT call LockWorkStation()!
+            } else if (LOWORD(wparam) == 1003 || LOWORD(wparam) == ID_TRAY_DISCONNECT) {
+                // Disconnect remote client locally from Host Server Dashboard without locking local user out
                 if (g_net_engine_ptr) {
                     g_net_engine_ptr->DisconnectCurrentClient("Session disconnected locally from Host Server Dashboard");
                 }
@@ -357,11 +485,15 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                 HostStartupManager::SetStartupEnabled(enable, exe_path);
             }
             return 0;
+
         case WM_CLOSE:
-            g_running.store(false);
-            DestroyWindow(hwnd);
+            // Clicking [X] minimizes the Host Dashboard to the System Tray so the user never
+            // accidentally kills the Host Server while working or streaming!
+            MinimizeHostToTray(hwnd);
             return 0;
+
         case WM_DESTROY:
+            RemoveTrayIcon();
             g_running.store(false);
             PostQuitMessage(0);
             return 0;
@@ -370,22 +502,35 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
 }
 
 int main(int argc, char* argv[]) {
+    // 1. Enable 1ms High-Resolution System Timer for 60-240 FPS low-latency pacing
+    timeBeginPeriod(1);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     EnableProcessPrivilege(SE_DEBUG_NAME);
     EnableProcessPrivilege(SE_TCB_NAME);
+    EnableProcessPrivilege(SE_INC_BASE_PRIORITY_NAME);
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
 
     std::string client_ip = "127.0.0.1";
     uint16_t video_port = DEFAULT_VIDEO_UDP_PORT;
     uint16_t input_port = DEFAULT_INPUT_UDP_PORT;
-    uint32_t bitrate_mbps = 15;
+    uint32_t bitrate_mbps = 35;
     int duration_seconds = 0;
     bool show_gui = true;
+    bool start_minimized_in_tray = false;
+    bool is_service_mode = false;
+    bool is_agent_mode = false;
     bool start_console_visible = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--client-ip" && i + 1 < argc) {
+        if (arg == "--service") {
+            is_service_mode = true;
+        } else if (arg == "--agent") {
+            is_agent_mode = true;
+        } else if (arg == "--tray") {
+            start_minimized_in_tray = true;
+        } else if (arg == "--client-ip" && i + 1 < argc) {
             client_ip = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
             video_port = static_cast<uint16_t>(std::stoi(argv[++i]));
@@ -397,11 +542,52 @@ int main(int argc, char* argv[]) {
             duration_seconds = std::stoi(argv[++i]);
             show_gui = false; // Automated CLI test mode
         } else if (arg == "--headless") {
-            show_gui = false;
+            is_agent_mode = true;
         } else if (arg == "--show-console") {
             start_console_visible = true;
         }
     }
+
+    // 2. If invoked by Windows Service Control Manager (`--service`), run Session 0 Watchdog Service
+    if (is_service_mode) {
+        return HostStartupManager::RunServiceDispatcher();
+    }
+
+    // 3. Single-Instance Coordination & SYSTEM Service Handoff:
+    // If the user double-clicks "Sonic_VD Host Server" on the Desktop while the SYSTEM agent is
+    // already running in the background/tray, signal the running instance to pop up its Dashboard!
+    HostStartupManager::SetManualStopState(false);
+
+    if (duration_seconds == 0) {
+        bool already_running = false;
+        HANDLE hSingleInstanceMutex = HostStartupManager::CreateAgentSingleInstanceMutex(already_running);
+        if (already_running) {
+            HostStartupManager::SignalShowDashboard();
+            if (hSingleInstanceMutex) CloseHandle(hSingleInstanceMutex);
+            return 0;
+        }
+
+        // If launched interactively by a user (not `--agent`) and the Windows Service is installed,
+        // start the Windows Service so it spawns the persistent SYSTEM agent, then ask it to show Dashboard.
+        if (!is_agent_mode && HostStartupManager::TryStartServiceIfInstalled()) {
+            if (hSingleInstanceMutex) CloseHandle(hSingleInstanceMutex);
+            for (int wait_i = 0; wait_i < 20; ++wait_i) {
+                Sleep(100);
+                bool agent_up = false;
+                HANDLE hCheck = HostStartupManager::CreateAgentSingleInstanceMutex(agent_up);
+                if (hCheck) CloseHandle(hCheck);
+                if (agent_up) {
+                    HostStartupManager::SignalShowDashboard();
+                    return 0;
+                }
+            }
+            // Fallback: re-acquire mutex if service did not spawn agent
+            hSingleInstanceMutex = HostStartupManager::CreateAgentSingleInstanceMutex(already_running);
+        }
+    }
+
+    g_show_dash_event = HostStartupManager::CreateOrOpenGlobalEvent(
+        HostStartupManager::kShowDashEventName, FALSE, FALSE);
 
     if (show_gui) {
         DebugConsole::Initialize("Sonic_VD Host Server - Debug Console (CMD)", start_console_visible);
@@ -413,14 +599,14 @@ int main(int argc, char* argv[]) {
     std::printf("  Sonic_VD Host: Multi-Monitor Zero-Copy DXGI/WGC -> NVENC -> UDP   \n");
     std::printf("====================================================================\n");
 
-    // Attach thread to active input desktop (handles Winlogon lock screen at boot)
+    // Attach to active input desktop (Winlogon at pre-login boot screen, or Default when logged in)
     SwitchThreadToInputDesktop();
 
-    // 1. Initialize Peripheral Manager (ViGEmBus Gamepads, RDP-Style WASAPI Mic Sink, Shared Webcam, USB/IP)
+    // 4. Initialize Peripheral Manager (ViGEmBus Gamepads, RDP-Style WASAPI Mic Sink, Shared Webcam, USB/IP)
     HostPeripheralManager peripheral_mgr;
     peripheral_mgr.Initialize();
 
-    // 2. Initialize Multiplexed UDP Network Engine & LAN Discovery Beacon
+    // 5. Initialize Multiplexed UDP Network Engine & LAN Discovery Beacon
     HostNetworkEngine net_engine;
     g_net_engine_ptr = &net_engine;
     net_engine.SetPeripheralManager(&peripheral_mgr);
@@ -429,19 +615,19 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // 3. Initialize Dynamic Stream Capture & Hardware NVENC Pipeline
+    // 6. Initialize Dynamic Stream Capture & Hardware NVENC Pipeline across ALL connected displays
     std::string gpu_name;
-    EnumerateActiveOutputs(&gpu_name);
+    auto initial_outputs = EnumerateActiveOutputs(&gpu_name);
 
     HostStreamPipeline pipeline;
     g_pipeline_ptr = &pipeline;
     pipeline.Initialize(&net_engine, bitrate_mbps, gpu_name);
 
-    // Pre-seed stream 0 if active display available
-    pipeline.EnsureStreams(1);
+    // Initialize all physically attached monitors immediately (e.g., 2 monitors on RTX 4070)
+    pipeline.EnsureStreams(std::max<size_t>(1, initial_outputs.size()));
 
     if (pipeline.GetActiveStreamsCount() == 0) {
-        std::printf("[Host] No active display captured yet at startup; keeping network & LAN discovery beacon active on UDP :%u/:%u\n",
+        std::printf("[Host] Waiting for display output initialization; keeping UDP & LAN discovery beacon active on :%u/:%u\n",
                     input_port, DEFAULT_DISCOVERY_UDP_PORT);
     }
 
@@ -456,8 +642,9 @@ int main(int argc, char* argv[]) {
     g_dash_info.hostname = GetHostComputerName();
     g_dash_info.lan_ip = GetLocalLanIp();
     g_dash_info.access_code = GenerateAccessCode();
-    g_dash_info.gpu_name = gpu_name;
+    g_dash_info.gpu_name = pipeline.GetGpuName();
     g_dash_info.input_port = input_port;
+    g_dash_info.video_port = video_port;
     g_dash_info.monitor_count = pipeline.GetActiveStreamsCount();
 
     net_engine.SetBeaconDetails(
@@ -465,7 +652,7 @@ int main(int argc, char* argv[]) {
         g_dash_info.lan_ip,
         g_dash_info.access_code,
         g_dash_info.gpu_name,
-        static_cast<uint8_t>(pipeline.GetActiveStreamsCount()),
+        static_cast<uint8_t>(std::max<size_t>(1, g_dash_info.monitor_count)),
         input_port,
         video_port);
 
@@ -474,54 +661,137 @@ int main(int argc, char* argv[]) {
     std::printf("  -> Host Name   : %s\n", g_dash_info.hostname.c_str());
     std::printf("  -> Host LAN IP : %s:%u\n", g_dash_info.lan_ip.c_str(), input_port);
     std::printf("  -> Access PIN  : %s\n", g_dash_info.access_code.c_str());
+    std::printf("  -> Monitors    : %zu active on %s\n", g_dash_info.monitor_count, g_dash_info.gpu_name.c_str());
     std::printf("====================================================================\n\n");
 
     if (show_gui) {
-        INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
-        InitCommonControlsEx(&icc);
-
-        WNDCLASSEXA wc = { sizeof(wc) };
-        wc.lpfnWndProc = HostDashboardWndProc;
-        wc.hInstance = GetModuleHandleA(nullptr);
-        wc.hIcon = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(1));
-        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW);
-        wc.lpszClassName = "SonicVDHostDashboard";
-        RegisterClassExA(&wc);
-
-        g_host_hwnd = CreateWindowExA(
-            WS_EX_APPWINDOW,
-            wc.lpszClassName,
-            "Sonic_VD Host Server Dashboard v" SONIC_VD_VERSION_STR,
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-            CW_USEDEFAULT, CW_USEDEFAULT, 525, 440,
-            nullptr, nullptr, wc.hInstance, nullptr);
-
-        ShowWindow(g_host_hwnd, SW_SHOW);
-        UpdateWindow(g_host_hwnd);
-        SetTimer(g_host_hwnd, 1, 500, nullptr);
-
-        MSG msg;
-        while (g_running.load(std::memory_order_relaxed) && GetMessageA(&msg, nullptr, 0, 0) > 0) {
-            if (msg.message == WM_TIMER && g_host_hwnd) {
-                std::string client_conn = net_engine.GetConnectedClientIp();
-                if (!client_conn.empty()) {
-                    std::string st = "Status: Connected & Streaming to Client at " + client_conn;
-                    SetWindowTextA(g_lbl_status, st.c_str());
+        // If started at cold boot before any user logs in (active desktop is "Winlogon"),
+        // keep streaming & broadcasting the LAN beacon on Winlogon until a user signs in to "Default" desktop!
+        while (g_running.load(std::memory_order_relaxed) && !IsInputDesktopDefault()) {
+            if (pipeline.GetActiveStreamsCount() == 0) {
+                pipeline.EnsureStreams(1);
+                size_t cur_mon = pipeline.GetActiveStreamsCount();
+                if (cur_mon > 0) {
+                    g_dash_info.monitor_count = cur_mon;
+                    g_dash_info.gpu_name = pipeline.GetGpuName();
+                    net_engine.SetBeaconDetails(
+                        g_dash_info.hostname, g_dash_info.lan_ip, g_dash_info.access_code,
+                        g_dash_info.gpu_name, static_cast<uint8_t>(cur_mon), input_port, video_port);
                 }
-                uint64_t total_enc = pipeline.GetTotalEncodedFrames();
-                g_dash_info.monitor_count = pipeline.GetActiveStreamsCount();
-                char stat_buf[256];
-                std::snprintf(stat_buf, sizeof(stat_buf),
-                              "Frames Encoded: %llu  |  Sent: %.2f MB  |  Mic Pkts: %llu  |  Gamepad Pkts: %llu",
-                              static_cast<unsigned long long>(total_enc),
-                              static_cast<double>(net_engine.GetBytesSent()) / (1024.0 * 1024.0),
-                              static_cast<unsigned long long>(peripheral_mgr.GetMicPackets()),
-                              static_cast<unsigned long long>(peripheral_mgr.GetGamepadPackets()));
-                SetWindowTextA(g_lbl_stats, stat_buf);
             }
-            TranslateMessage(&msg);
-            DispatchMessageA(&msg);
+            std::string cur_ip = GetLocalLanIp();
+            if (cur_ip != "127.0.0.1" && cur_ip != g_dash_info.lan_ip) {
+                g_dash_info.lan_ip = cur_ip;
+                net_engine.SetBeaconDetails(
+                    g_dash_info.hostname, g_dash_info.lan_ip, g_dash_info.access_code,
+                    g_dash_info.gpu_name, static_cast<uint8_t>(std::max<size_t>(1, g_dash_info.monitor_count)),
+                    input_port, video_port);
+            }
+            std::this_thread::sleep_for(400ms);
+        }
+
+        if (g_running.load(std::memory_order_relaxed)) {
+            // Attach GUI thread to the logged-in user's "Default" desktop
+            SwitchThreadToInputDesktop();
+
+            INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
+            InitCommonControlsEx(&icc);
+            g_wm_taskbar_created = RegisterWindowMessageA("TaskbarCreated");
+
+            WNDCLASSEXA wc = { sizeof(wc) };
+            wc.lpfnWndProc = HostDashboardWndProc;
+            wc.hInstance = GetModuleHandleA(nullptr);
+            wc.hIcon = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(1));
+            wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+            wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW);
+            wc.lpszClassName = "SonicVDHostDashboard";
+            RegisterClassExA(&wc);
+
+            g_host_hwnd = CreateWindowExA(
+                WS_EX_APPWINDOW,
+                wc.lpszClassName,
+                "Sonic_VD Host Server Dashboard v" SONIC_VD_VERSION_STR,
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                CW_USEDEFAULT, CW_USEDEFAULT, 525, 440,
+                nullptr, nullptr, wc.hInstance, nullptr);
+
+            // If a remote client is already connected or `--tray` was requested, start minimized in the System Tray
+            bool initially_connected = !net_engine.GetConnectedClientIp().empty();
+            if (start_minimized_in_tray || initially_connected) {
+                MinimizeHostToTray(g_host_hwnd);
+            } else {
+                ShowWindow(g_host_hwnd, SW_SHOW);
+                UpdateWindow(g_host_hwnd);
+            }
+            SetTimer(g_host_hwnd, 1, 400, nullptr);
+
+            bool was_connected = initially_connected;
+            MSG msg;
+            while (g_running.load(std::memory_order_relaxed) && GetMessageA(&msg, nullptr, 0, 0) > 0) {
+                if (msg.message == WM_TIMER && g_host_hwnd) {
+                    // 1. Check if user double-clicked Desktop shortcut to bring Dashboard up from Tray
+                    if (g_show_dash_event && WaitForSingleObject(g_show_dash_event, 0) == WAIT_OBJECT_0) {
+                        RestoreHostFromTray(g_host_hwnd);
+                    }
+
+                    // 2. Re-check physical displays if 0 were active at early boot
+                    if (pipeline.GetActiveStreamsCount() == 0) {
+                        pipeline.EnsureStreams(1);
+                    }
+
+                    // 3. Refresh LAN IP if DHCP finished after boot
+                    std::string cur_ip = GetLocalLanIp();
+                    if (cur_ip != "127.0.0.1" && cur_ip != g_dash_info.lan_ip) {
+                        g_dash_info.lan_ip = cur_ip;
+                    }
+
+                    // 4. Update monitor count label & LAN beacon if display count changed
+                    size_t active_mons = pipeline.GetActiveStreamsCount();
+                    if (active_mons != g_dash_info.monitor_count) {
+                        g_dash_info.monitor_count = active_mons;
+                        g_dash_info.gpu_name = pipeline.GetGpuName();
+                        std::string line3 = "Display & Encoder:    " + std::to_string(g_dash_info.monitor_count) +
+                                            " Display(s) on " + g_dash_info.gpu_name;
+                        if (g_lbl_displays) {
+                            SetWindowTextA(g_lbl_displays, line3.c_str());
+                        }
+                        net_engine.SetBeaconDetails(
+                            g_dash_info.hostname,
+                            g_dash_info.lan_ip,
+                            g_dash_info.access_code,
+                            g_dash_info.gpu_name,
+                            static_cast<uint8_t>(std::max<size_t>(1, g_dash_info.monitor_count)),
+                            input_port,
+                            video_port);
+                    }
+
+                    // 5. Auto-Minimize Host Window to System Tray when a Client connects!
+                    std::string client_conn = net_engine.GetConnectedClientIp();
+                    bool is_connected = !client_conn.empty();
+                    if (is_connected) {
+                        std::string st = "Status: Connected & Streaming to Client at " + client_conn;
+                        SetWindowTextA(g_lbl_status, st.c_str());
+                        if (!was_connected) {
+                            MinimizeHostToTray(g_host_hwnd);
+                        }
+                    } else if (was_connected) {
+                        SetWindowTextA(g_lbl_status, "Status: Listening for Client on UDP :48011 (Broadcasting LAN Beacon on :48012)...");
+                    }
+                    was_connected = is_connected;
+
+                    uint64_t total_enc = pipeline.GetTotalEncodedFrames();
+                    char stat_buf[256];
+                    std::snprintf(stat_buf, sizeof(stat_buf),
+                                  "Frames Encoded: %llu  |  Sent: %.2f MB  |  Mic Pkts: %llu  |  Gamepad Pkts: %llu",
+                                  static_cast<unsigned long long>(total_enc),
+                                  static_cast<double>(net_engine.GetBytesSent()) / (1024.0 * 1024.0),
+                                  static_cast<unsigned long long>(peripheral_mgr.GetMicPackets()),
+                                  static_cast<unsigned long long>(peripheral_mgr.GetGamepadPackets()));
+                    SetWindowTextA(g_lbl_stats, stat_buf);
+                }
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
         }
     } else {
         auto start_time = std::chrono::steady_clock::now();
@@ -539,6 +809,10 @@ int main(int argc, char* argv[]) {
     }
 
     pipeline.StopAll();
+    if (g_show_dash_event) {
+        CloseHandle(g_show_dash_event);
+        g_show_dash_event = nullptr;
+    }
 
     std::printf("\n====================================================================\n");
     std::printf("[Summary] Host Pipeline Clean Shutdown:\n");
@@ -552,5 +826,6 @@ int main(int argc, char* argv[]) {
                 static_cast<unsigned long long>(peripheral_mgr.GetWebcamFrames()));
     std::printf("====================================================================\n");
 
+    timeEndPeriod(1);
     return 0;
 }

@@ -159,6 +159,38 @@ static void CreateDesktopShortcut(const std::string& target_exe, const std::stri
     }
 }
 
+static void CleanOldDesktopShortcuts() {
+    const int folders[] = { CSIDL_DESKTOPDIRECTORY, CSIDL_COMMON_DESKTOPDIRECTORY };
+    for (int csidl : folders) {
+        char dir[MAX_PATH] = {};
+        if (SUCCEEDED(SHGetFolderPathA(nullptr, csidl, nullptr, 0, dir))) {
+            std::string base(dir);
+            DeleteFileA((base + "\\Sonic_VD Host Server.lnk").c_str());
+            DeleteFileA((base + "\\Sonic_VD Client.lnk").c_str());
+        }
+    }
+}
+
+static void StopExistingHostService() {
+    SC_HANDLE hSCM = OpenSCManagerA(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!hSCM) return;
+    SC_HANDLE hSvc = OpenServiceA(hSCM, sonic::host::HostStartupManager::kServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    if (hSvc) {
+        SERVICE_STATUS ss = {};
+        ControlService(hSvc, SERVICE_CONTROL_STOP, &ss);
+        for (int i = 0; i < 20; ++i) {
+            SERVICE_STATUS_PROCESS ssp = {};
+            DWORD needed = 0;
+            if (QueryServiceStatusEx(hSvc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)) {
+                if (ssp.dwCurrentState == SERVICE_STOPPED) break;
+            }
+            Sleep(100);
+        }
+        CloseServiceHandle(hSvc);
+    }
+    CloseServiceHandle(hSCM);
+}
+
 static void TerminateNamedProcesses(const std::vector<std::string>& proc_names) {
     HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (hSnap == INVALID_HANDLE_VALUE) return;
@@ -243,23 +275,28 @@ static void ConfigureFirewallNative(bool install_host, bool install_client) {
 static void RegisterWindowsUninstaller(const std::string& install_dir) {
     // 1. Create clean uninstall.bat in install_dir
     std::string uninst_bat = install_dir + "\\uninstall.bat";
-    FILE* f = fopen(uninst_bat.c_str(), "w");
-    if (f) {
-        fputs(
-            "@echo off\r\n"
-            "echo Uninstalling Sonic_VD...\r\n"
-            "taskkill.exe /F /IM sonic_host.exe /IM sonic_client.exe /T >nul 2>&1\r\n"
-            "schtasks.exe /delete /tn \"Sonic_VD_Host_Boot\" /f >nul 2>&1\r\n"
-            "reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"Sonic_VD_Host\" /f >nul 2>&1\r\n"
-            "reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sonic_VD\" /f >nul 2>&1\r\n"
-            "netsh advfirewall firewall delete rule name=\"Sonic_VD Host UDP 48011\" >nul 2>&1\r\n"
-            "netsh advfirewall firewall delete rule name=\"Sonic_VD Client UDP 48010\" >nul 2>&1\r\n"
-            "netsh advfirewall firewall delete rule name=\"Sonic_VD LAN Discovery UDP 48012\" >nul 2>&1\r\n"
-            "del /f /q \"%PUBLIC%\\Desktop\\Sonic_VD*.lnk\" >nul 2>&1\r\n"
-            "del /f /q \"%USERPROFILE%\\Desktop\\Sonic_VD*.lnk\" >nul 2>&1\r\n"
-            "echo Sonic_VD has been uninstalled.\r\n"
-            "pause\r\n", f);
-        std::fclose(f);
+    const char* bat_content =
+        "@echo off\r\n"
+        "echo Uninstalling Sonic_VD...\r\n"
+        "sc.exe stop \"SonicVDHostService\" >nul 2>&1\r\n"
+        "sc.exe delete \"SonicVDHostService\" >nul 2>&1\r\n"
+        "taskkill.exe /F /IM sonic_host.exe /IM sonic_client.exe /T >nul 2>&1\r\n"
+        "schtasks.exe /delete /tn \"Sonic_VD_Host_Boot\" /f >nul 2>&1\r\n"
+        "reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"Sonic_VD_Host\" /f >nul 2>&1\r\n"
+        "reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sonic_VD\" /f >nul 2>&1\r\n"
+        "netsh advfirewall firewall delete rule name=\"Sonic_VD Host UDP 48011\" >nul 2>&1\r\n"
+        "netsh advfirewall firewall delete rule name=\"Sonic_VD Client UDP 48010\" >nul 2>&1\r\n"
+        "netsh advfirewall firewall delete rule name=\"Sonic_VD LAN Discovery UDP 48012\" >nul 2>&1\r\n"
+        "del /f /q \"%PUBLIC%\\Desktop\\Sonic_VD*.lnk\" >nul 2>&1\r\n"
+        "del /f /q \"%USERPROFILE%\\Desktop\\Sonic_VD*.lnk\" >nul 2>&1\r\n"
+        "echo Sonic_VD has been uninstalled.\r\n"
+        "pause\r\n";
+
+    HANDLE hFile = CreateFileA(uninst_bat.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(hFile, bat_content, static_cast<DWORD>(std::strlen(bat_content)), &written, nullptr);
+        CloseHandle(hFile);
     }
 
     // 2. Register in Windows Add/Remove Programs (HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Sonic_VD)
@@ -292,8 +329,9 @@ static void PerformInstallationThread(InstallOptions opts) {
     }
     g_installed_dir = install_dir;
 
-    // 0. Clean up previous versions (terminate running processes natively via Win32 API)
-    PostStatus(5, "Closing any active Sonic_VD processes from previous versions...");
+    // 0. Clean up previous versions (stop service & terminate running processes natively via Win32 API)
+    PostStatus(5, "Closing any active Sonic_VD service & processes from previous versions...");
+    StopExistingHostService();
     TerminateNamedProcesses({"sonic_host.exe", "sonic_client.exe"});
     Sleep(500);
 
@@ -391,15 +429,16 @@ static void PerformInstallationThread(InstallOptions opts) {
         }
     }
 
-    // 6. Register High-Priority Pre-Logon Boot Startup (Host)
-    if (opts.install_host && opts.run_at_startup) {
-        PostStatus(92, "Configuring Host service to run at Windows boot (Pre-logon)...");
-        sonic::host::HostStartupManager::SetStartupEnabled(true, install_dir + "\\sonic_host.exe");
+    // 6. Register & Start High-Priority Windows SYSTEM Service (Host)
+    if (opts.install_host) {
+        PostStatus(92, "Registering & starting Sonic_VD Host SYSTEM Service (Pre-logon & Logoff persistent)...");
+        sonic::host::HostStartupManager::SetStartupEnabled(opts.run_at_startup, install_dir + "\\sonic_host.exe");
     }
 
     // 7. Create Desktop Shortcuts & Helper Launch Scripts
     if (opts.create_shortcuts) {
         PostStatus(95, "Creating Desktop & Start Menu shortcuts...");
+        CleanOldDesktopShortcuts();
         if (opts.install_host) {
             CreateDesktopShortcut(install_dir + "\\sonic_host.exe", "", "Sonic_VD Host Server", install_dir);
         }

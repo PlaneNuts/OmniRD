@@ -83,7 +83,7 @@ public:
             return false;
         }
 
-        int send_buf_size = 8 * 1024 * 1024;
+        int send_buf_size = 16 * 1024 * 1024;
         setsockopt(video_sock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&send_buf_size), sizeof(send_buf_size));
 
         ZeroMemory(&client_video_addr_, sizeof(client_video_addr_));
@@ -263,8 +263,8 @@ public:
                 bytes_sent_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
             }
 
-            // Micro-pace large UDP bursts (>12 fragments) so VM virtual NIC queues do not drop packets
-            if (total_fragments > 12 && (frag % 12 == 11)) {
+            // Micro-pace only very large keyframe bursts (>64 fragments)
+            if (total_fragments > 64 && (frag % 32 == 31)) {
                 SwitchToThread();
             }
         }
@@ -458,6 +458,12 @@ private:
                             std::printf("[Auth] Rejected remote logon from %s: %s\n", req.username, auth_msg.c_str());
                         }
                     } else {
+                        char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
+                        inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
+                        {
+                            std::lock_guard<std::mutex> lock(send_mutex_);
+                            connected_client_ip_ = ip_buf;
+                        }
                         resp.status = AUTH_STATUS_OK;
                         strncpy_s(resp.message, sizeof(resp.message), "Direct Mirror Session Connected.", _TRUNCATE);
                         HostSessionManager::SetLocalLockScreenCurtain(false, "");
@@ -531,9 +537,9 @@ private:
             const auto& pkt = *reinterpret_cast<const ClientInputPacket*>(buf);
 
             if (pkt.msg_type == INPUT_MSG_CLIENT_HELLO || pkt.msg_type == INPUT_MSG_REQUEST_IDR) {
-                // If client requested 2 or more monitors, dynamically notify host capture pipeline to provision & stream them
-                uint8_t req_monitors = pkt.stream_id;
-                if (req_monitors >= 2 && monitors_req_cb_) {
+                // Ensure requested number of monitors (or at least 1 if headless at boot) are active and streaming
+                uint8_t req_monitors = std::max<uint8_t>(1, pkt.stream_id);
+                if (monitors_req_cb_) {
                     monitors_req_cb_(req_monitors);
                 }
 

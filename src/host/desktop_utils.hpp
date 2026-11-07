@@ -13,9 +13,33 @@
 
 namespace sonic::host {
 
+// Helper to query the name of a Windows Desktop handle (e.g., "Default" or "Winlogon")
+inline bool GetDesktopName(HDESK hDesk, char* out_buf, size_t buf_size) {
+    if (!hDesk || !out_buf || buf_size == 0) return false;
+    out_buf[0] = '\0';
+    DWORD needed = 0;
+    return GetUserObjectInformationA(hDesk, UOI_NAME, out_buf, static_cast<DWORD>(buf_size), &needed) != 0;
+}
+
+// Returns true if the current active input desktop is the logged-in user "Default" desktop
+// (as opposed to "Winlogon" pre-logon screen, lock screen, or UAC secure desktop)
+inline bool IsInputDesktopDefault() {
+    HDESK hInput = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+    if (!hInput) {
+        hInput = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    }
+    if (!hInput) return false;
+    char name[128] = {};
+    bool is_default = false;
+    if (GetDesktopName(hInput, name, sizeof(name))) {
+        is_default = (_stricmp(name, "Default") == 0);
+    }
+    CloseDesktop(hInput);
+    return is_default;
+}
+
 // Attaches the caller thread to whichever Windows desktop is currently active
-// (e.g., switches seamlessly between "Default" and the "Winlogon" Secure Desktop
-// when a UAC prompt like Computer Management elevation appears)
+// (e.g., switches seamlessly between "Default" and the "Winlogon" Secure/Login Desktop)
 inline bool SwitchThreadToInputDesktop() {
     HDESK hInput = OpenInputDesktop(0, FALSE, GENERIC_ALL);
     if (!hInput) {
@@ -24,14 +48,29 @@ inline bool SwitchThreadToInputDesktop() {
     if (!hInput) {
         hInput = OpenInputDesktop(0, FALSE, DESKTOP_SWITCHDESKTOP | DESKTOP_WRITEOBJECTS | DESKTOP_READOBJECTS);
     }
-    if (hInput) {
-        HDESK hCurr = GetThreadDesktop(GetCurrentThreadId());
-        if (hCurr != hInput) {
-            SetThreadDesktop(hInput);
-        }
+    if (!hInput) return false;
+
+    char input_name[128] = {};
+    char curr_name[128] = {};
+    HDESK hCurr = GetThreadDesktop(GetCurrentThreadId());
+
+    if (GetDesktopName(hInput, input_name, sizeof(input_name)) &&
+        GetDesktopName(hCurr, curr_name, sizeof(curr_name)) &&
+        _stricmp(input_name, curr_name) == 0) {
         CloseDesktop(hInput);
         return true;
     }
+
+    static thread_local HDESK tl_assigned_desk = nullptr;
+    if (SetThreadDesktop(hInput)) {
+        if (tl_assigned_desk && tl_assigned_desk != hInput) {
+            CloseDesktop(tl_assigned_desk);
+        }
+        tl_assigned_desk = hInput;
+        return true;
+    }
+
+    CloseDesktop(hInput);
     return false;
 }
 

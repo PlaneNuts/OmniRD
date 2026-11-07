@@ -67,7 +67,7 @@ public:
     }
 
     bool Initialize(ID3D11Device* d3d_device, ID3D11Texture2D* shared_gpu_texture,
-                    uint32_t width, uint32_t height, uint32_t fps = 60, uint32_t bitrate_bps = 15'000'000) {
+                    uint32_t width, uint32_t height, uint32_t fps = 240, uint32_t bitrate_bps = 35'000'000) {
         d3d_device_ = d3d_device;
         d3d_device_->GetImmediateContext(d3d_context_.GetAddressOf());
         shared_gpu_texture_ = shared_gpu_texture;
@@ -150,11 +150,12 @@ public:
         encode_config_.frameIntervalP = 1; // bf = 0 (strictly zero B-frames)
         encode_config_.gopLength = NVENC_INFINITE_GOPLENGTH;
 
-        // Rate Control: CBR Low-Delay HQ
+        // Rate Control: CBR Low-Delay HQ tuned for 60-240 FPS high-refresh streaming
+        uint32_t eff_fps = std::clamp<uint32_t>(fps, 60, 240);
         encode_config_.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         encode_config_.rcParams.averageBitRate = bitrate_bps;
-        encode_config_.rcParams.maxBitRate = bitrate_bps;
-        encode_config_.rcParams.vbvBufferSize = bitrate_bps / fps; // 1-frame VBV buffer for ultra-low latency
+        encode_config_.rcParams.maxBitRate = bitrate_bps + (bitrate_bps / 2);
+        encode_config_.rcParams.vbvBufferSize = std::max<uint32_t>(bitrate_bps / 60, 600'000);
         encode_config_.rcParams.vbvInitialDelay = encode_config_.rcParams.vbvBufferSize;
         encode_config_.rcParams.lowDelayKeyFrameScale = 1;
         encode_config_.rcParams.zeroReorderDelay = 1;
@@ -164,7 +165,7 @@ public:
         h264.repeatSPSPPS = 1;
         h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
         h264.enableIntraRefresh = 1;
-        h264.intraRefreshPeriod = fps;     // Full wave refresh every 1 second (60 frames)
+        h264.intraRefreshPeriod = 120;     // Smooth wave refresh every 120 frames
         h264.intraRefreshCnt = 5;          // Refresh across 5 frames to avoid packet bursts
         h264.sliceMode = 0;
         h264.chromaFormatIDC = 1;          // 4:2:0
@@ -181,7 +182,7 @@ public:
         init_params_.darHeight = height_;
         init_params_.maxEncodeWidth = width_;
         init_params_.maxEncodeHeight = height_;
-        init_params_.frameRateNum = fps;
+        init_params_.frameRateNum = eff_fps;
         init_params_.frameRateDen = 1;
         init_params_.enablePTD = 1; // Picture Type Decision handled by NVENC
         init_params_.encodeConfig = &encode_config_;
@@ -226,6 +227,7 @@ public:
     }
 
     bool EncodeFrame(uint64_t frame_id, uint64_t capture_qpc_us) {
+        std::lock_guard<std::mutex> lock(encode_mutex_);
         if (!initialized_) return false;
         if (use_mf_fallback_) {
             return EncodeFrameMf(frame_id, capture_qpc_us);
@@ -623,6 +625,7 @@ private:
 
     uint64_t encoded_frames_ = 0;
     uint64_t total_bytes_ = 0;
+    std::mutex encode_mutex_;
     EncodedPacketCallback packet_callback_;
 };
 

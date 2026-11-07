@@ -116,7 +116,7 @@ public:
         in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
         MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, width_, height_);
-        MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, 60, 1);
+        MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, 240, 1);
         in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
 
         hr = decoder_->SetInputType(0, in_type.Get(), 0);
@@ -157,7 +157,7 @@ public:
         MFCreateSample(in_sample.GetAddressOf());
         in_sample->AddBuffer(in_buf.Get());
         in_sample->SetSampleTime(static_cast<LONGLONG>(capture_qpc_us * 10)); // 100ns units
-        in_sample->SetSampleDuration(166666);
+        in_sample->SetSampleDuration(41666); // 240 FPS sample duration
 
         HRESULT hr = decoder_->ProcessInput(0, in_sample.Get(), 0);
         if (FAILED(hr) && hr != MF_E_NOTACCEPTING) {
