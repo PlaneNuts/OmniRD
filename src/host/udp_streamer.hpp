@@ -26,6 +26,7 @@
 #include "session_auth.hpp"
 #include "time_utils.h"
 #include "desktop_utils.hpp"
+#include "vdd_manager.hpp"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -330,6 +331,7 @@ public:
         if (is_rdp_session_active_.exchange(false)) {
             LockWorkStation();
         }
+        ParsecVddManager::Instance().Shutdown();
 
         if (input_thread_.joinable()) {
             input_thread_.join();
@@ -430,17 +432,6 @@ private:
                             }
                             std::printf("[Auth] %s\n", auth_msg.c_str());
 
-                            // Check active console user: if different, lock active session to allow user logon switch
-                            char console_user[256] = {};
-                            DWORD cuser_len = sizeof(console_user);
-                            if (GetUserNameA(console_user, &cuser_len)) {
-                                if (_stricmp(console_user, req.username) != 0) {
-                                    std::printf("[Auth] Switching user from '%s' to '%s' - locking active user session.\n",
-                                                console_user, req.username);
-                                    LockWorkStation();
-                                }
-                            }
-
                             is_rdp_session_active_.store(true);
                             HostSessionManager::SetLocalLockScreenCurtain(true, req.username);
                             BroadcastTopology();
@@ -523,6 +514,13 @@ private:
             const auto& pkt = *reinterpret_cast<const ClientInputPacket*>(buf);
 
             if (pkt.msg_type == INPUT_MSG_CLIENT_HELLO || pkt.msg_type == INPUT_MSG_REQUEST_IDR) {
+                // If client requested 2 or more monitors, dynamically ensure virtual displays exist on host
+                uint8_t req_monitors = pkt.stream_id;
+                if (req_monitors >= 2) {
+                    int cur_monitors = has_topology_ ? static_cast<int>(topology_.num_monitors) : 1;
+                    ParsecVddManager::Instance().EnsureDisplays(req_monitors, cur_monitors);
+                }
+
                 {
                     std::lock_guard<std::mutex> lock(send_mutex_);
                     client_video_addr_.sin_addr = sender_addr.sin_addr;
@@ -555,6 +553,14 @@ private:
 
         switch (pkt.msg_type) {
             case INPUT_MSG_MOUSE_MOVE: {
+                if (!pkt.is_relative) {
+                    // Visibly position and show the cursor on the host display so anyone viewing the host screen sees the cursor move
+                    SetCursorPos(pkt.virtual_x, pkt.virtual_y);
+                    CURSORINFO ci = { sizeof(ci) };
+                    if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) == 0) {
+                        ShowCursor(TRUE);
+                    }
+                }
                 input.type = INPUT_MOUSE;
                 if (pkt.is_relative) {
                     input.mi.dx = pkt.rel_dx;

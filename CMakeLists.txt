@@ -84,7 +84,7 @@ add_executable(Sonic_VD_Setup WIN32
 add_dependencies(Sonic_VD_Setup sonic_host sonic_client)
 
 set_source_files_properties(src/installer/installer_resources.rc PROPERTIES
-    COMPILE_FLAGS "/I\"${CMAKE_CURRENT_BINARY_DIR}/Release\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/src/installer\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/assets\""
+    COMPILE_FLAGS "/I\"${CMAKE_CURRENT_BINARY_DIR}/Release\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/src/installer\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/assets\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/third_party\""
 )
 
 target_include_directories(Sonic_VD_Setup PRIVATE

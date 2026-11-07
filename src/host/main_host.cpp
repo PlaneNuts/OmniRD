@@ -31,6 +31,7 @@
 #include "time_utils.h"
 #include "udp_streamer.hpp"
 #include "vdd_manager.hpp"
+#include "startup_manager.hpp"
 #include "version.h"
 
 #pragma comment(lib, "d3d11.lib")
@@ -50,6 +51,7 @@ static HWND g_host_hwnd = nullptr;
 static HWND g_lbl_status = nullptr;
 static HWND g_lbl_stats = nullptr;
 static HWND g_chk_console = nullptr;
+static HWND g_chk_startup = nullptr;
 
 // Helper to determine the Host PC's primary LAN IPv4 address
 static std::string GetLocalLanIp() {
@@ -162,10 +164,23 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             SendMessageA(g_lbl_status, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
             SendMessageA(g_lbl_stats, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
 
+            // Startup Checkbox (Boot before login)
+            g_chk_startup = CreateWindowExA(0, "BUTTON", "Run Host at Windows Startup (Boot before login)",
+                                             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                             22, 326, 320, 24, hwnd, reinterpret_cast<HMENU>(1004), nullptr, nullptr);
+            SendMessageA(g_chk_startup, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            SendMessageA(g_chk_startup, BM_SETCHECK, HostStartupManager::IsStartupEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+
+            // Virtual Display Hot-Plug Button
+            HWND btn_add_vdd = CreateWindowExA(0, "BUTTON", "+ Add Virtual Display",
+                                               WS_CHILD | WS_VISIBLE,
+                                               350, 324, 140, 26, hwnd, reinterpret_cast<HMENU>(1003), nullptr, nullptr);
+            SendMessageA(btn_add_vdd, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+
             // Toggleable Debug Console (CMD) Checkbox (No Taskbar Icon)
             g_chk_console = CreateWindowExA(0, "BUTTON", "Show Debug Console Window (CMD Output)",
                                             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                            22, 330, 310, 24, hwnd, reinterpret_cast<HMENU>(1002), nullptr, nullptr);
+                                            22, 356, 320, 24, hwnd, reinterpret_cast<HMENU>(1002), nullptr, nullptr);
             SendMessageA(g_chk_console, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
             SendMessageA(g_chk_console, BM_SETCHECK, DebugConsole::IsVisible() ? BST_CHECKED : BST_UNCHECKED, 0);
 
@@ -177,7 +192,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
 
             HWND btn_stop = CreateWindowExA(0, "BUTTON", "Stop Host Server",
                                             WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                                            350, 326, 140, 32, hwnd, reinterpret_cast<HMENU>(1001), nullptr, nullptr);
+                                            350, 354, 140, 28, hwnd, reinterpret_cast<HMENU>(1001), nullptr, nullptr);
             SendMessageA(btn_stop, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
             return 0;
         }
@@ -188,6 +203,17 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             } else if (LOWORD(wparam) == 1002) {
                 bool show = (SendMessageA(g_chk_console, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 DebugConsole::SetVisible(show);
+            } else if (LOWORD(wparam) == 1003) {
+                // Hot-plug another Virtual Display
+                ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(g_dash_info.monitor_count + 1), static_cast<int>(g_dash_info.monitor_count));
+                g_dash_info.monitor_count++;
+                std::string st = "Status: Virtual display hot-plug requested (" + std::to_string(g_dash_info.monitor_count) + " total displays).";
+                SetWindowTextA(g_lbl_status, st.c_str());
+            } else if (LOWORD(wparam) == 1004) {
+                bool enable = (SendMessageA(g_chk_startup, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                char exe_path[MAX_PATH] = {};
+                GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
+                HostStartupManager::SetStartupEnabled(enable, exe_path);
             }
             return 0;
         case WM_CLOSE:
@@ -247,21 +273,15 @@ int main(int argc, char* argv[]) {
     std::printf("====================================================================\n");
 
     // 1. Enumerate Displays (Supports Physical GPUs + VM Software/Basic Display Adapters)
-    ParsecVddManager vdd_manager;
     std::string gpu_name;
     auto outputs = EnumerateActiveOutputs(&gpu_name);
     std::printf("[Host] Detected %zu active desktop display(s) on '%s'.\n", outputs.size(), gpu_name.c_str());
 
     if (outputs.size() < 2) {
         std::printf("[Host] Fewer than 2 displays found. Attempting to hot-plug virtual display via Parsec VDD...\n");
-        if (vdd_manager.Initialize()) {
-            int needed = 2 - static_cast<int>(outputs.size());
-            for (int i = 0; i < needed; ++i) {
-                vdd_manager.AddVirtualDisplay(1920, 1080, 60);
-            }
-            outputs = EnumerateActiveOutputs(&gpu_name);
-            std::printf("[Host] Re-enumerated %zu active desktop display(s).\n", outputs.size());
-        }
+        ParsecVddManager::Instance().EnsureDisplays(2, static_cast<int>(outputs.size()));
+        outputs = EnumerateActiveOutputs(&gpu_name);
+        std::printf("[Host] Re-enumerated %zu active desktop display(s).\n", outputs.size());
     }
 
     if (outputs.empty()) {
@@ -406,7 +426,7 @@ int main(int argc, char* argv[]) {
             wc.lpszClassName,
             "Sonic_VD Host Server Dashboard v" SONIC_VD_VERSION_STR,
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-            CW_USEDEFAULT, CW_USEDEFAULT, 525, 410,
+            CW_USEDEFAULT, CW_USEDEFAULT, 525, 440,
             nullptr, nullptr, wc.hInstance, nullptr);
 
         ShowWindow(g_host_hwnd, SW_SHOW);

@@ -253,8 +253,12 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip,
     } else {
         SDL_SetRenderDrawColor(s->renderer, 140, 175, 220, 255);
         char wait_msg[160];
-        std::snprintf(wait_msg, sizeof(wait_msg), "Connecting to Host %s - Waiting for video stream...", host_ip.c_str());
-        SDL_RenderDebugText(s->renderer, std::max(20.0f, (win_w - 420.0f) * 0.5f), win_h * 0.5f, wait_msg);
+        if (s->stream_id > 0) {
+            std::snprintf(wait_msg, sizeof(wait_msg), "Monitor %u: Waiting for Host Virtual Display stream...", s->stream_id);
+        } else {
+            std::snprintf(wait_msg, sizeof(wait_msg), "Connecting to Host %s - Waiting for video stream...", host_ip.c_str());
+        }
+        SDL_RenderDebugText(s->renderer, std::max(20.0f, (win_w - 440.0f) * 0.5f), win_h * 0.5f, wait_msg);
     }
 
     // Draw Developer FPS & Latency Overlay HUD (toggled via F7 or Top Bar "STATS (F7)")
@@ -763,22 +767,6 @@ int main(int argc, char* argv[]) {
         };
 
         while (running) {
-            // Auto-close extra unconnected windows if Host reports fewer monitors than opened
-            uint32_t host_mons = actual_host_monitors.load(std::memory_order_relaxed);
-            if (host_mons >= 1 && host_mons < streams.size()) {
-                std::lock_guard<std::mutex> lock(decode_mutex);
-                while (streams.size() > host_mons) {
-                    auto& extra = streams.back();
-                    std::printf("[Client] Host has %u active monitor(s); closing unused Window %u.\n",
-                                host_mons, extra->stream_id);
-                    if (extra->nv12_texture) SDL_DestroyTexture(extra->nv12_texture);
-                    if (extra->renderer) SDL_DestroyRenderer(extra->renderer);
-                    if (extra->window) SDL_DestroyWindow(extra->window);
-                    streams.pop_back();
-                    decoders.pop_back();
-                }
-            }
-
             bool force_ui_present = false;
             SDL_Event ev;
             while (SDL_PollEvent(&ev)) {
@@ -1197,7 +1185,7 @@ int main(int argc, char* argv[]) {
 
             // Periodically send CLIENT_HELLO keepalive every 1s
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_hello_time).count() >= 1000) {
-                net_engine.SendControlMessage(INPUT_MSG_CLIENT_HELLO);
+                net_engine.SendControlMessage(INPUT_MSG_CLIENT_HELLO, static_cast<uint8_t>(num_windows));
                 last_hello_time = now;
                 if (!streams.empty() && streams[0]->rendered_count == 0) {
                     for (size_t i = 0; i < streams.size(); ++i) {

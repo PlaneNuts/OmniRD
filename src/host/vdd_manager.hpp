@@ -28,11 +28,28 @@ using namespace std::chrono_literals;
 // ============================================================================
 class ParsecVddManager {
 public:
+    static ParsecVddManager& Instance() {
+        static ParsecVddManager s_instance;
+        return s_instance;
+    }
+
     ParsecVddManager() = default;
     ~ParsecVddManager() { Shutdown(); }
 
     ParsecVddManager(const ParsecVddManager&) = delete;
     ParsecVddManager& operator=(const ParsecVddManager&) = delete;
+
+    bool EnsureDisplays(int target_total, int current_hardware) {
+        if (!running_.load()) {
+            if (!Initialize()) return false;
+        }
+        int needed = target_total - current_hardware;
+        while (static_cast<int>(added_displays_.size()) < needed) {
+            int idx = AddVirtualDisplay();
+            if (idx < 0) break;
+        }
+        return !added_displays_.empty();
+    }
 
     bool Initialize() {
         parsec_vdd::DeviceStatus status = parsec_vdd::QueryDeviceStatus(

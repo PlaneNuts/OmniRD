@@ -12,6 +12,7 @@
 
 #include "installer_resources.h"
 #include "../common/version.h"
+#include "../host/startup_manager.hpp"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "urlmon.lib")
@@ -36,6 +37,7 @@ constexpr int IDC_BTN_INSTALL     = 112;
 constexpr int IDC_BTN_EXIT        = 113;
 constexpr int IDC_EDIT_INSTALL_DIR = 114;
 constexpr int IDC_BTN_BROWSE_DIR  = 115;
+constexpr int IDC_CHK_STARTUP     = 116;
 
 constexpr UINT WM_UPDATE_STATUS   = WM_APP + 1;
 constexpr UINT WM_INSTALL_DONE    = WM_APP + 2;
@@ -47,6 +49,7 @@ static HWND g_radio_client = nullptr;
 static HWND g_chk_vdd = nullptr;
 static HWND g_chk_vigem = nullptr;
 static HWND g_chk_vbcable = nullptr;
+static HWND g_chk_startup = nullptr;
 static HWND g_chk_firewall = nullptr;
 static HWND g_chk_shortcuts = nullptr;
 static HWND g_edit_dir = nullptr;
@@ -65,6 +68,7 @@ struct InstallOptions {
     bool install_vdd = true;
     bool install_vigem = true;
     bool install_vbcable = true;
+    bool run_at_startup = true;
     bool configure_firewall = true;
     bool create_shortcuts = true;
     std::string install_dir = "C:\\Program Files\\Sonic_VD";
@@ -192,11 +196,10 @@ static void PerformInstallationThread(InstallOptions opts) {
 
     // 3. Provision Parsec Virtual Display Driver (Host)
     if (opts.install_host && opts.install_vdd) {
-        PostStatus(60, "Downloading & installing Parsec Virtual Display Driver v0.45...");
-        std::string vdd_installer = install_dir + "\\parsec-vdd-0.45.0.0.exe";
-        if (GetFileAttributesA((src_dir + "\\parsec-vdd-0.45.0.0.exe").c_str()) != INVALID_FILE_ATTRIBUTES) {
-            CopyFileA((src_dir + "\\parsec-vdd-0.45.0.0.exe").c_str(), vdd_installer.c_str(), FALSE);
-        } else {
+        PostStatus(60, "Extracting & installing Parsec Virtual Display Driver v0.45...");
+        std::string vdd_installer = install_dir + "\\parsec-vdd-setup.exe";
+        bool extracted = ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_PARSEC_VDD, src_dir + "\\parsec-vdd-setup.exe", vdd_installer);
+        if (!extracted || GetFileAttributesA(vdd_installer.c_str()) == INVALID_FILE_ATTRIBUTES) {
             URLDownloadToFileA(nullptr, "https://builds.parsec.app/vdd/parsec-vdd-0.45.0.0.exe", vdd_installer.c_str(), 0, nullptr);
         }
         if (GetFileAttributesA(vdd_installer.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -241,7 +244,13 @@ static void PerformInstallationThread(InstallOptions opts) {
         }
     }
 
-    // 6. Create Desktop Shortcuts & Helper Launch Scripts
+    // 6. Register High-Priority Pre-Logon Boot Startup (Host)
+    if (opts.install_host && opts.run_at_startup) {
+        PostStatus(92, "Configuring Host service to run at Windows boot (Pre-logon)...");
+        sonic::host::HostStartupManager::SetStartupEnabled(true, install_dir + "\\sonic_host.exe");
+    }
+
+    // 7. Create Desktop Shortcuts & Helper Launch Scripts
     if (opts.create_shortcuts) {
         PostStatus(95, "Creating Desktop & Start Menu shortcuts...");
         if (opts.install_host) {
@@ -295,79 +304,84 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
 
             // Drivers & Components Group
             HWND grp_drv = CreateWindowExA(0, "BUTTON", "2. Automated Driver & System Provisioning",
-                                           WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 24, 186, 490, 150, hwnd, nullptr, nullptr, nullptr);
+                                           WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 24, 182, 490, 172, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(grp_drv, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
             g_chk_vdd = CreateWindowExA(0, "BUTTON", "Install Parsec Virtual Display Driver v0.45 (Virtual Monitors)",
                                         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                        40, 210, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_VDD), nullptr, nullptr);
+                                        40, 204, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_VDD), nullptr, nullptr);
             g_chk_vigem = CreateWindowExA(0, "BUTTON", "Install ViGEmBus Kernel Driver v1.22 (Virtual Xbox 360 Gamepads)",
                                           WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                          40, 234, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_VIGEM), nullptr, nullptr);
+                                          40, 226, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_VIGEM), nullptr, nullptr);
             g_chk_vbcable = CreateWindowExA(0, "BUTTON", "Install VB-Audio Virtual Cable (Virtual Microphone Passthrough)",
                                             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                            40, 258, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_VBCABLE), nullptr, nullptr);
+                                            40, 248, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_VBCABLE), nullptr, nullptr);
+            g_chk_startup = CreateWindowExA(0, "BUTTON", "Launch Host at Windows Boot (Pre-logon startup before user logs in)",
+                                            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                            40, 270, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_STARTUP), nullptr, nullptr);
             g_chk_firewall = CreateWindowExA(0, "BUTTON", "Automatically configure Windows Firewall UDP ports (48010 & 48011)",
                                              WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                             40, 282, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_FIREWALL), nullptr, nullptr);
+                                             40, 292, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_FIREWALL), nullptr, nullptr);
             g_chk_shortcuts = CreateWindowExA(0, "BUTTON", "Create Desktop Shortcuts for one-click launch",
                                               WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                              40, 306, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_SHORTCUTS), nullptr, nullptr);
+                                              40, 314, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_SHORTCUTS), nullptr, nullptr);
 
             SendMessageA(g_chk_vdd, BM_SETCHECK, BST_CHECKED, 0);
             SendMessageA(g_chk_vigem, BM_SETCHECK, BST_CHECKED, 0);
             SendMessageA(g_chk_vbcable, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageA(g_chk_startup, BM_SETCHECK, BST_CHECKED, 0);
             SendMessageA(g_chk_firewall, BM_SETCHECK, BST_CHECKED, 0);
             SendMessageA(g_chk_shortcuts, BM_SETCHECK, BST_CHECKED, 0);
 
             SendMessageA(g_chk_vdd, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
             SendMessageA(g_chk_vigem, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
             SendMessageA(g_chk_vbcable, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            SendMessageA(g_chk_startup, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
             SendMessageA(g_chk_firewall, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
             SendMessageA(g_chk_shortcuts, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
             // Installation Directory Group
             HWND grp_dir = CreateWindowExA(0, "BUTTON", "3. Installation Directory",
-                                           WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 24, 346, 490, 64, hwnd, nullptr, nullptr, nullptr);
+                                           WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 24, 360, 490, 64, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(grp_dir, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
             g_edit_dir = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "C:\\Program Files\\Sonic_VD",
                                          WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                         40, 372, 368, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_INSTALL_DIR), nullptr, nullptr);
+                                         40, 386, 368, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_INSTALL_DIR), nullptr, nullptr);
             SendMessageA(g_edit_dir, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
             g_btn_browse = CreateWindowExA(0, "BUTTON", "Browse...",
                                            WS_CHILD | WS_VISIBLE,
-                                           416, 371, 82, 26, hwnd, reinterpret_cast<HMENU>(IDC_BTN_BROWSE_DIR), nullptr, nullptr);
+                                           416, 385, 82, 26, hwnd, reinterpret_cast<HMENU>(IDC_BTN_BROWSE_DIR), nullptr, nullptr);
             SendMessageA(g_btn_browse, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
             // Default Host IP Box for Client Shortcut
             HWND lbl_ip = CreateWindowExA(0, "STATIC", "Default Host IP (for Client shortcut):",
-                                          WS_CHILD | WS_VISIBLE, 24, 422, 240, 22, hwnd, nullptr, nullptr, nullptr);
+                                          WS_CHILD | WS_VISIBLE, 24, 432, 240, 22, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(lbl_ip, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
             g_edit_ip = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "127.0.0.1",
                                         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                        265, 420, 249, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_HOST_IP), nullptr, nullptr);
+                                        265, 430, 249, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_HOST_IP), nullptr, nullptr);
             SendMessageA(g_edit_ip, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
             // Progress Bar & Status
             g_progress = CreateWindowExA(0, PROGRESS_CLASSA, nullptr,
                                          WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-                                         24, 456, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_PROGRESS), nullptr, nullptr);
+                                         24, 464, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_PROGRESS), nullptr, nullptr);
             SendMessageA(g_progress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
             g_status = CreateWindowExA(0, "STATIC", "Ready to install Sonic_VD.",
-                                       WS_CHILD | WS_VISIBLE, 24, 484, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_STATUS_TEXT), nullptr, nullptr);
+                                       WS_CHILD | WS_VISIBLE, 24, 492, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_STATUS_TEXT), nullptr, nullptr);
             SendMessageA(g_status, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
             // Buttons
             g_btn_install = CreateWindowExA(0, "BUTTON", "Install Now",
                                             WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                                            294, 514, 110, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_INSTALL), nullptr, nullptr);
+                                            294, 520, 110, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_INSTALL), nullptr, nullptr);
             HWND btn_exit = CreateWindowExA(0, "BUTTON", "Close",
                                             WS_CHILD | WS_VISIBLE,
-                                            414, 514, 100, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_EXIT), nullptr, nullptr);
+                                            414, 520, 100, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_EXIT), nullptr, nullptr);
             SendMessageA(g_btn_install, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
             SendMessageA(btn_exit, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
             return 0;
@@ -379,10 +393,12 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 EnableWindow(g_chk_vdd, FALSE);
                 EnableWindow(g_chk_vigem, FALSE);
                 EnableWindow(g_chk_vbcable, FALSE);
+                EnableWindow(g_chk_startup, FALSE);
             } else if (id == IDC_RADIO_BOTH || id == IDC_RADIO_HOST) {
                 EnableWindow(g_chk_vdd, TRUE);
                 EnableWindow(g_chk_vigem, TRUE);
                 EnableWindow(g_chk_vbcable, TRUE);
+                EnableWindow(g_chk_startup, TRUE);
             } else if (id == IDC_BTN_BROWSE_DIR) {
                 CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
                 BROWSEINFOA bi = {};
@@ -424,6 +440,7 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 opts.install_vdd = (SendMessageA(g_chk_vdd, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 opts.install_vigem = (SendMessageA(g_chk_vigem, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 opts.install_vbcable = (SendMessageA(g_chk_vbcable, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                opts.run_at_startup = (SendMessageA(g_chk_startup, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 opts.configure_firewall = (SendMessageA(g_chk_firewall, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 opts.create_shortcuts = (SendMessageA(g_chk_shortcuts, BM_GETCHECK, 0, 0) == BST_CHECKED);
 

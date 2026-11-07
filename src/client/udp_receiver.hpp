@@ -158,9 +158,10 @@ public:
                sizeof(host_input_addr_));
     }
 
-    void SendControlMessage(InputMessageType msg_type) {
+    void SendControlMessage(InputMessageType msg_type, uint8_t requested_monitors = 1) {
         ClientInputPacket pkt = {};
         pkt.msg_type = msg_type;
+        pkt.stream_id = requested_monitors;
         pkt.virtual_x = static_cast<int32_t>(listen_port_);
         pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
         SendInputPacket(pkt);
