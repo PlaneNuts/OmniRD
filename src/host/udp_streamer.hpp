@@ -24,6 +24,7 @@
 #include "peripheral_receiver.hpp"
 #include "protocol.h"
 #include "session_auth.hpp"
+#include "startup_manager.hpp"
 #include "time_utils.h"
 #include "desktop_utils.hpp"
 #include "vdd_manager.hpp"
@@ -55,6 +56,7 @@ public:
             connected_client_ip_.clear();
             is_rdp_session_active_.store(false);
         }
+        HostStartupManager::ClearActiveClientSession();
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
     }
 
@@ -162,6 +164,16 @@ public:
     std::string GetConnectedClientIp() {
         std::lock_guard<std::mutex> lock(send_mutex_);
         return connected_client_ip_;
+    }
+
+    void RestoreActiveClient(const std::string& client_ip, uint16_t video_port) {
+        if (client_ip.empty() || client_ip == "127.0.0.1") return;
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        inet_pton(AF_INET, client_ip.c_str(), &client_video_addr_.sin_addr);
+        if (video_port > 0) {
+            client_video_addr_.sin_port = htons(video_port);
+        }
+        connected_client_ip_ = client_ip;
     }
 
     void UpdateTopology(const TopologyPacket& topo) {
@@ -443,10 +455,12 @@ private:
                         if (resp.status == AUTH_STATUS_OK) {
                             char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
                             inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
+                            uint16_t vport = req.client_video_port > 0 ? req.client_video_port : ntohs(default_video_port_);
                             {
                                 std::lock_guard<std::mutex> lock(send_mutex_);
                                 connected_client_ip_ = std::string(ip_buf) + " (RDP User: " + req.username + ")";
                             }
+                            HostStartupManager::SaveActiveClientSession(ip_buf, vport, resp.active_monitors);
                             std::printf("[Auth] %s\n", auth_msg.c_str());
 
                             is_rdp_session_active_.store(true);
@@ -460,10 +474,12 @@ private:
                     } else {
                         char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
                         inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
+                        uint16_t vport = req.client_video_port > 0 ? req.client_video_port : ntohs(default_video_port_);
                         {
                             std::lock_guard<std::mutex> lock(send_mutex_);
                             connected_client_ip_ = ip_buf;
                         }
+                        HostStartupManager::SaveActiveClientSession(ip_buf, vport, resp.active_monitors);
                         resp.status = AUTH_STATUS_OK;
                         strncpy_s(resp.message, sizeof(resp.message), "Direct Mirror Session Connected.", _TRUNCATE);
                         HostSessionManager::SetLocalLockScreenCurtain(false, "");
@@ -497,6 +513,7 @@ private:
                     std::lock_guard<std::mutex> lock(send_mutex_);
                     connected_client_ip_.clear();
                 }
+                HostStartupManager::ClearActiveClientSession();
                 std::printf("[Host] Client disconnected cleanly; local display unlocked.\n");
                 continue;
             }
@@ -543,23 +560,44 @@ private:
                     monitors_req_cb_(req_monitors);
                 }
 
+                bool was_new_client = false;
+                char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
+                inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
+                uint16_t vport = ntohs(default_video_port_);
                 {
                     std::lock_guard<std::mutex> lock(send_mutex_);
+                    was_new_client = connected_client_ip_.empty();
                     client_video_addr_.sin_addr = sender_addr.sin_addr;
-                    char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
-                    inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
-                    connected_client_ip_ = ip_buf;
+                    if (connected_client_ip_.empty()) {
+                        connected_client_ip_ = ip_buf;
+                    }
 
                     if (pkt.virtual_x > 0 && pkt.virtual_x < 65536) {
-                        client_video_addr_.sin_port = htons(static_cast<uint16_t>(pkt.virtual_x));
+                        vport = static_cast<uint16_t>(pkt.virtual_x);
+                        client_video_addr_.sin_port = htons(vport);
                     } else {
                         client_video_addr_.sin_port = default_video_port_;
                     }
                 }
+                HostStartupManager::SaveActiveClientSession(ip_buf, vport, req_monitors);
                 BroadcastTopology();
                 CheckAndSendCursorUpdate(true);
-                if (force_idr_cb_) force_idr_cb_();
+                if (pkt.msg_type == INPUT_MSG_REQUEST_IDR || was_new_client || packets_sent_.load(std::memory_order_relaxed) < 5) {
+                    if (force_idr_cb_) force_idr_cb_();
+                }
                 continue;
+            }
+
+            // If an already-connected Client sends mouse/keyboard input right after a session switch,
+            // immediately adopt its IP address so video frames flow without waiting for the next keepalive!
+            {
+                std::lock_guard<std::mutex> lock(send_mutex_);
+                if (connected_client_ip_.empty()) {
+                    char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
+                    inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
+                    client_video_addr_.sin_addr = sender_addr.sin_addr;
+                    connected_client_ip_ = ip_buf;
+                }
             }
 
             InjectHostInput(pkt);

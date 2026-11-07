@@ -92,31 +92,64 @@ public:
         HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()));
         if (FAILED(hr)) return false;
 
-        ComPtr<IDXGIAdapter1> adapter;
-        hr = factory->EnumAdapters1(info_.adapter_index, adapter.GetAddressOf());
-        if (FAILED(hr)) {
-            hr = factory->EnumAdapters1(0, adapter.GetAddressOf());
-            if (FAILED(hr)) return false;
-        }
-
-        D3D_FEATURE_LEVEL feature_levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        D3D_FEATURE_LEVEL feature_levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
         D3D_FEATURE_LEVEL created_level;
         UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
 
-        hr = D3D11CreateDevice(
-            adapter.Get(),
-            D3D_DRIVER_TYPE_UNKNOWN,
-            nullptr,
-            flags,
-            feature_levels,
-            ARRAYSIZE(feature_levels),
-            D3D11_SDK_VERSION,
-            d3d_device_.GetAddressOf(),
-            &created_level,
-            d3d_context_.GetAddressOf());
+        ComPtr<IDXGIAdapter1> adapter;
+        hr = E_FAIL;
+        if (SUCCEEDED(factory->EnumAdapters1(info_.adapter_index, adapter.GetAddressOf())) && adapter) {
+            DXGI_ADAPTER_DESC1 desc = {};
+            adapter->GetDesc1(&desc);
+            // Parsec Virtual Display Adapter is a display-only IddCx driver without a 3D engine;
+            // only create D3D11 directly on the adapter if it is not a display-only virtual adapter.
+            if ( std::wcsstr(desc.Description, L"Parsec") == nullptr) {
+                hr = D3D11CreateDevice(
+                    adapter.Get(),
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    nullptr,
+                    flags,
+                    feature_levels,
+                    ARRAYSIZE(feature_levels),
+                    D3D11_SDK_VERSION,
+                    d3d_device_.ReleaseAndGetAddressOf(),
+                    &created_level,
+                    d3d_context_.ReleaseAndGetAddressOf());
+            }
+        }
 
-        if (FAILED(hr)) {
-            std::printf("[Stream %u] D3D11CreateDevice failed: 0x%08X\n", info_.stream_id, hr);
+        // Fallback 1: Default Hardware / Basic Render Driver D3D11 device
+        if (FAILED(hr) || !d3d_device_) {
+            hr = D3D11CreateDevice(
+                nullptr,
+                D3D_DRIVER_TYPE_HARDWARE,
+                nullptr,
+                flags,
+                feature_levels,
+                ARRAYSIZE(feature_levels),
+                D3D11_SDK_VERSION,
+                d3d_device_.ReleaseAndGetAddressOf(),
+                &created_level,
+                d3d_context_.ReleaseAndGetAddressOf());
+        }
+
+        // Fallback 2: High-speed WARP D3D11 device (guarantees D3D11 succeeds on all headless VMs & sessions)
+        if (FAILED(hr) || !d3d_device_) {
+            hr = D3D11CreateDevice(
+                nullptr,
+                D3D_DRIVER_TYPE_WARP,
+                nullptr,
+                flags,
+                feature_levels,
+                ARRAYSIZE(feature_levels),
+                D3D11_SDK_VERSION,
+                d3d_device_.ReleaseAndGetAddressOf(),
+                &created_level,
+                d3d_context_.ReleaseAndGetAddressOf());
+        }
+
+        if (FAILED(hr) || !d3d_device_) {
+            std::printf("[Stream %u] D3D11CreateDevice failed across all driver types: 0x%08X\n", info_.stream_id, hr);
             return false;
         }
 
@@ -201,8 +234,27 @@ private:
         ComPtr<IDXGIAdapter> adapter;
         if (FAILED(dxgi_device->GetAdapter(adapter.GetAddressOf()))) return false;
 
+        // Locate the exact IDXGIOutput matching info_.device_name (e.g. \\.\DISPLAY1 vs \\.\DISPLAY2)
+        // so Stream 1 on a secondary/virtual display NEVER accidentally duplicates Output 0 (Stream 0)!
         ComPtr<IDXGIOutput> output;
-        if (FAILED(adapter->EnumOutputs(info_.output_index, output.GetAddressOf()))) return false;
+        ComPtr<IDXGIOutput> candidate;
+        for (UINT idx = 0; adapter->EnumOutputs(idx, candidate.ReleaseAndGetAddressOf()) != DXGI_ERROR_NOT_FOUND; ++idx) {
+            DXGI_OUTPUT_DESC out_desc = {};
+            if (SUCCEEDED(candidate->GetDesc(&out_desc)) && out_desc.AttachedToDesktop) {
+                if (!info_.device_name.empty()) {
+                    if (_wcsicmp(out_desc.DeviceName, info_.device_name.c_str()) == 0) {
+                        output = candidate;
+                        info_.desktop_coords = out_desc.DesktopCoordinates;
+                        info_.hmonitor = out_desc.Monitor;
+                        break;
+                    }
+                } else if (idx == info_.output_index) {
+                    output = candidate;
+                    break;
+                }
+            }
+        }
+        if (!output) return false;
 
         HRESULT hr = E_FAIL;
 
@@ -251,6 +303,7 @@ private:
     }
 
     bool InitWgcCapture() {
+        if (!info_.hmonitor) return false;
         try {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
         } catch (...) {
@@ -308,6 +361,7 @@ private:
                     if (SUCCEEDED(access->GetInterface(__uuidof(ID3D11Texture2D),
                                                        reinterpret_cast<void**>(acquired_tex.GetAddressOf())))) {
                         int64_t sys_qpc = frame.SystemRelativeTime().count(); // 100ns units
+                        last_wgc_event_us_.store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
                         d3d_context_->CopyResource(target_texture_.Get(), acquired_tex.Get());
                         DispatchCopiedGpuTexture(sys_qpc, 0);
                     }
@@ -365,6 +419,26 @@ private:
         // Ensure capture thread is attached to the active input desktop (Default, Winlogon, or UAC Secure Desktop)
         SwitchThreadToInputDesktop();
 
+        // Dynamically refresh display position from Windows so newly extended secondary/virtual displays
+        // always capture their own extended desktop region (e.g. X=1920, Y=0) and never mirror (0,0)!
+        if (!info_.device_name.empty()) {
+            DEVMODEW dm = {};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(info_.device_name.c_str(), ENUM_CURRENT_SETTINGS, &dm) &&
+                dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480) {
+                info_.desktop_coords.left   = dm.dmPosition.x;
+                info_.desktop_coords.top    = dm.dmPosition.y;
+                info_.desktop_coords.right  = dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth);
+                info_.desktop_coords.bottom = dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight);
+            }
+        }
+
+        int src_x = static_cast<int>(info_.desktop_coords.left);
+        int src_y = static_cast<int>(info_.desktop_coords.top);
+        if (info_.stream_id > 0 && src_x == 0 && src_y == 0) {
+            src_x = static_cast<int>(info_.stream_id * w);
+        }
+
         HDC hdc_screen = GetDC(nullptr);
         if (!hdc_screen) return;
 
@@ -389,7 +463,7 @@ private:
 
         if (gdi_hdc_mem_ && gdi_dib_pixels_) {
             BitBlt(gdi_hdc_mem_, 0, 0, static_cast<int>(w), static_cast<int>(h),
-                   hdc_screen, info_.desktop_coords.left, info_.desktop_coords.top, SRCCOPY);
+                   hdc_screen, src_x, src_y, SRCCOPY | CAPTUREBLT);
             d3d_context_->UpdateSubresource(target_texture_.Get(), 0, nullptr, gdi_dib_pixels_, w * 4, 0);
         }
 
@@ -495,8 +569,30 @@ private:
         last_capture_us_ = QpcClock::NowMicroseconds();
         while (running_flag.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(2ms);
-            if (frame_counter_.load(std::memory_order_relaxed) > 0 && frame_callback_) {
-                int64_t now_us = QpcClock::NowMicroseconds();
+            int64_t now_us = QpcClock::NowMicroseconds();
+            int64_t last_wgc = last_wgc_event_us_.load(std::memory_order_relaxed);
+
+            // If on Secure Desktop (Winlogon / UAC) OR if WGC hasn't delivered a frame within 45ms
+            // (e.g. VM Basic Display Driver, Parsec VDD, or SYSTEM session where FrameArrived is silent),
+            // capture directly via GDI -> D3D11 Texture at 60 FPS so the stream NEVER stalls at 0 frames!
+            if (!IsInputDesktopDefault() || (now_us - last_wgc) >= 45'000) {
+                if (now_us - last_capture_us_ >= 15'500) {
+                    CaptureDesktopViaGdiToTexture();
+                    last_capture_us_ = now_us;
+                    uint64_t count = ++frame_counter_;
+                    if (frame_callback_) {
+                        frame_callback_(
+                            info_.stream_id,
+                            d3d_device_.Get(),
+                            d3d_context_.Get(),
+                            target_texture_.Get(),
+                            tex_desc_.Width,
+                            tex_desc_.Height,
+                            count,
+                            static_cast<uint64_t>(now_us));
+                    }
+                }
+            } else if (frame_counter_.load(std::memory_order_relaxed) > 0 && frame_callback_) {
                 // Maintain strict >= 60 FPS minimum floor even when WGC surface is static
                 if (now_us - last_capture_us_ >= 16'000) {
                     last_capture_us_ = now_us;
@@ -558,11 +654,13 @@ private:
             HRESULT hr = duplication_->AcquireNextFrame(4, &frame_info, desktop_resource.GetAddressOf());
 
             if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-                if (frame_counter_.load(std::memory_order_relaxed) > 0 && frame_callback_) {
-                    int64_t now_us = QpcClock::NowMicroseconds();
-                    if (now_us - last_capture_us_ >= 16'000) {
-                        last_capture_us_ = now_us;
-                        uint64_t count = ++frame_counter_;
+                int64_t now_us = QpcClock::NowMicroseconds();
+                if (frame_counter_.load(std::memory_order_relaxed) == 0) {
+                    // Seed initial frame immediately even if the desktop is completely static at connect time
+                    CaptureDesktopViaGdiToTexture();
+                    last_capture_us_ = now_us;
+                    uint64_t count = ++frame_counter_;
+                    if (frame_callback_) {
                         frame_callback_(
                             info_.stream_id,
                             d3d_device_.Get(),
@@ -573,6 +671,18 @@ private:
                             count,
                             static_cast<uint64_t>(now_us));
                     }
+                } else if (frame_callback_ && (now_us - last_capture_us_ >= 16'000)) {
+                    last_capture_us_ = now_us;
+                    uint64_t count = ++frame_counter_;
+                    frame_callback_(
+                        info_.stream_id,
+                        d3d_device_.Get(),
+                        d3d_context_.Get(),
+                        target_texture_.Get(),
+                        tex_desc_.Width,
+                        tex_desc_.Height,
+                        count,
+                        static_cast<uint64_t>(now_us));
                 }
                 continue;
             }
@@ -652,12 +762,13 @@ private:
 
     int64_t last_capture_us_ = 0;
     int64_t last_present_qpc_ = 0;
+    std::atomic<int64_t> last_wgc_event_us_{0};
     std::atomic<uint64_t> frame_counter_{0};
     FrameCapturedCallback frame_callback_;
     static inline std::mutex console_mutex_;
 };
 
-// Helper: Enumerate all active Desktop Outputs across DXGI Adapters & Win32 HMONITORs
+// Helper: Enumerate all active Desktop Outputs across DXGI Adapters, Win32 HMONITORs, and GDI Display Devices
 // Supports multiple physical monitors across one or more GPUs as well as Virtual Display Drivers & VMs!
 inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_primary_gpu_name = nullptr) {
     SwitchThreadToInputDesktop();
@@ -680,6 +791,13 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
             bool is_software = (adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
             if (pass == 0 && is_software) continue;
             if (pass == 1 && !is_software) continue;
+
+            if (out_primary_gpu_name && out_primary_gpu_name->empty() &&
+                std::wcsstr(adapter_desc.Description, L"Parsec") == nullptr) {
+                char gpu_buf[128] = {};
+                WideCharToMultiByte(CP_UTF8, 0, adapter_desc.Description, -1, gpu_buf, sizeof(gpu_buf), nullptr, nullptr);
+                *out_primary_gpu_name = gpu_buf;
+            }
 
             ComPtr<IDXGIOutput> output;
             for (UINT output_idx = 0; adapter->EnumOutputs(output_idx, output.ReleaseAndGetAddressOf()) != DXGI_ERROR_NOT_FOUND; ++output_idx) {
@@ -735,6 +853,54 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&targets));
+
+    // Also inspect EnumDisplayDevicesW + EnumDisplaySettingsW so newly hot-plugged virtual displays
+    // or pre-logon Winlogon displays are always discovered with their exact desktop coordinates!
+    DISPLAY_DEVICEW dd = {};
+    dd.cb = sizeof(dd);
+    for (DWORD dev_idx = 0; EnumDisplayDevicesW(nullptr, dev_idx, &dd, 0); ++dev_idx) {
+        if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
+            !(dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER)) {
+            bool already_listed = false;
+            for (auto& existing : targets) {
+                if (_wcsicmp(existing.device_name.c_str(), dd.DeviceName) == 0) {
+                    DEVMODEW dm = {};
+                    dm.dmSize = sizeof(dm);
+                    if (EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm) &&
+                        dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480) {
+                        existing.desktop_coords.left   = dm.dmPosition.x;
+                        existing.desktop_coords.top    = dm.dmPosition.y;
+                        existing.desktop_coords.right  = dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth);
+                        existing.desktop_coords.bottom = dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight);
+                    }
+                    already_listed = true;
+                    break;
+                }
+            }
+            if (!already_listed) {
+                DEVMODEW dm = {};
+                dm.dmSize = sizeof(dm);
+                if (EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm) &&
+                    dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480) {
+                    DisplayTargetInfo info{};
+                    info.stream_id = static_cast<uint32_t>(targets.size());
+                    info.adapter_index = 0;
+                    info.output_index = static_cast<uint32_t>(targets.size());
+                    info.refresh_hz = 240;
+                    info.device_name = dd.DeviceName;
+                    info.desktop_coords.left   = dm.dmPosition.x;
+                    info.desktop_coords.top    = dm.dmPosition.y;
+                    info.desktop_coords.right  = dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth);
+                    info.desktop_coords.bottom = dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight);
+                    POINT pt = { dm.dmPosition.x + 1, dm.dmPosition.y + 1 };
+                    info.hmonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                    targets.push_back(info);
+                }
+            }
+        }
+        ZeroMemory(&dd, sizeof(dd));
+        dd.cb = sizeof(dd);
+    }
 
     if (out_primary_gpu_name && out_primary_gpu_name->empty() && !targets.empty()) {
         *out_primary_gpu_name = "Windows Display Adapter";

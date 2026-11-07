@@ -95,12 +95,35 @@ public:
         return signaled;
     }
 
+    // Ensures HKLM\SOFTWARE\Sonic_VD has a permissive NULL DACL so both SYSTEM and standard AD users
+    // can read/write persistent session state (AccessPin, ActiveClientIp) across session transitions.
+    static HKEY OpenOrCreateSharedRegistryKey(REGSAM sam_desired = KEY_READ | KEY_WRITE) {
+        SECURITY_ATTRIBUTES sa = {};
+        SECURITY_DESCRIPTOR sd = {};
+        InitPermissiveSecurityAttributes(sa, sd);
+
+        HKEY hKey = nullptr;
+        if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Sonic_VD", 0, nullptr,
+                            REG_OPTION_NON_VOLATILE, sam_desired, &sa, &hKey, nullptr) == ERROR_SUCCESS) {
+            if (sam_desired & WRITE_DAC) {
+                RegSetKeySecurity(hKey, DACL_SECURITY_INFORMATION, &sd);
+            }
+            return hKey;
+        }
+        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Sonic_VD", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+            return hKey;
+        }
+        return nullptr;
+    }
+
     // Persists the 6-digit Host Access PIN in HKLM\SOFTWARE\Sonic_VD so it remains stable
     // across user logoffs, session transitions, and reboots.
     static std::string LoadOrSavePersistentPin(const std::string& fallback_pin) {
-        HKEY hKey = nullptr;
-        if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Sonic_VD", 0, nullptr,
-                            REG_OPTION_NON_VOLATILE, KEY_READ | KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+        HKEY hKey = OpenOrCreateSharedRegistryKey(KEY_READ | KEY_WRITE);
+        if (!hKey) {
+            hKey = OpenOrCreateSharedRegistryKey(KEY_READ);
+        }
+        if (hKey) {
             char buf[32] = {};
             DWORD sz = sizeof(buf);
             DWORD type = 0;
@@ -115,6 +138,62 @@ public:
             RegCloseKey(hKey);
         }
         return fallback_pin;
+    }
+
+    // Saves active Client connection state so if an AD/Windows user logs in or out and the agent
+    // transitions between pre-logon SYSTEM and the logged-in User process, streaming resumes seamlessly!
+    static void SaveActiveClientSession(const std::string& client_ip, uint16_t video_port, uint8_t monitors) {
+        HKEY hKey = OpenOrCreateSharedRegistryKey(KEY_READ | KEY_WRITE);
+        if (!hKey) return;
+        DWORD port_dw = video_port;
+        DWORD mons_dw = monitors;
+        DWORD ts_dw   = GetTickCount();
+        RegSetValueExA(hKey, "ActiveClientIp", 0, REG_SZ,
+                       reinterpret_cast<const BYTE*>(client_ip.c_str()),
+                       static_cast<DWORD>(client_ip.size() + 1));
+        RegSetValueExA(hKey, "ActiveClientPort", 0, REG_DWORD,
+                       reinterpret_cast<const BYTE*>(&port_dw), sizeof(DWORD));
+        RegSetValueExA(hKey, "ActiveMonitors", 0, REG_DWORD,
+                       reinterpret_cast<const BYTE*>(&mons_dw), sizeof(DWORD));
+        RegSetValueExA(hKey, "ActiveTick", 0, REG_DWORD,
+                       reinterpret_cast<const BYTE*>(&ts_dw), sizeof(DWORD));
+        RegCloseKey(hKey);
+    }
+
+    static void ClearActiveClientSession() {
+        HKEY hKey = OpenOrCreateSharedRegistryKey(KEY_READ | KEY_WRITE);
+        if (!hKey) return;
+        RegDeleteValueA(hKey, "ActiveClientIp");
+        RegDeleteValueA(hKey, "ActiveClientPort");
+        RegDeleteValueA(hKey, "ActiveMonitors");
+        RegDeleteValueA(hKey, "ActiveTick");
+        RegCloseKey(hKey);
+    }
+
+    static bool LoadActiveClientSession(std::string& out_client_ip, uint16_t& out_video_port, uint8_t& out_monitors) {
+        HKEY hKey = OpenOrCreateSharedRegistryKey(KEY_READ);
+        if (!hKey) return false;
+
+        char ip_buf[64] = {};
+        DWORD ip_sz = sizeof(ip_buf);
+        DWORD type = 0;
+        if (RegQueryValueExA(hKey, "ActiveClientIp", nullptr, &type, reinterpret_cast<LPBYTE>(ip_buf), &ip_sz) != ERROR_SUCCESS ||
+            type != REG_SZ || std::strlen(ip_buf) == 0 || std::strcmp(ip_buf, "127.0.0.1") == 0) {
+            RegCloseKey(hKey);
+            return false;
+        }
+
+        DWORD port_dw = 0, mons_dw = 1;
+        DWORD dw_sz = sizeof(DWORD);
+        RegQueryValueExA(hKey, "ActiveClientPort", nullptr, nullptr, reinterpret_cast<LPBYTE>(&port_dw), &dw_sz);
+        dw_sz = sizeof(DWORD);
+        RegQueryValueExA(hKey, "ActiveMonitors", nullptr, nullptr, reinterpret_cast<LPBYTE>(&mons_dw), &dw_sz);
+        RegCloseKey(hKey);
+
+        out_client_ip = ip_buf;
+        out_video_port = (port_dw > 0 && port_dw < 65536) ? static_cast<uint16_t>(port_dw) : 48010;
+        out_monitors = static_cast<uint8_t>(mons_dw >= 1 && mons_dw <= 4 ? mons_dw : 1);
+        return true;
     }
 
     static bool IsStartupEnabled() {
@@ -343,12 +422,16 @@ private:
         CloseHandle(hSnap);
     }
 
-    // Spawns `sonic_host.exe --agent` as NT AUTHORITY\SYSTEM directly inside the active Console Session
-    // so it has full GPU DXGI access, Winlogon pre-login screen capture, UAC Secure Desktop access,
-    // and survives across user logoffs via the Session 0 watchdog.
-    static bool SpawnAgentInConsoleSession(DWORD console_session_id, HANDLE* out_process_handle) {
+    // Spawns `sonic_host.exe --agent` inside the active Console Session:
+    // - When a Windows / Active Directory user is logged in (`WTSQueryUserToken` succeeds),
+    //   spawns the Host Agent AS THE LOGGED-IN USER so it natively captures the user's GUI desktop,
+    //   DWM surfaces, multi-monitor layout, and taskbar system tray!
+    // - When NO user is logged in yet (at the pre-logon Winlogon screen after cold reboot or logoff),
+    //   spawns the Host Agent as SYSTEM in the console session so clients can still discover and connect!
+    static bool SpawnAgentInConsoleSession(DWORD console_session_id, HANDLE* out_process_handle, bool* out_used_user_token = nullptr) {
         if (!out_process_handle) return false;
         *out_process_handle = nullptr;
+        if (out_used_user_token) *out_used_user_token = false;
 
         HANDLE hProcToken = nullptr;
         if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &hProcToken)) {
@@ -361,22 +444,50 @@ private:
         EnableTokenPrivilege(hProcToken, SE_DEBUG_NAME);
 
         HANDLE hPrimaryToken = nullptr;
-        if (!DuplicateTokenEx(hProcToken, MAXIMUM_ALLOWED, nullptr,
-                              SecurityImpersonation, TokenPrimary, &hPrimaryToken)) {
-            CloseHandle(hProcToken);
-            return false;
+        HANDLE hEnvToken = nullptr;
+        bool used_user_token = false;
+
+        // 1. Prefer the logged-in Console User's token (Local or Active Directory user) when signed in
+        HANDLE hUserToken = nullptr;
+        if (WTSQueryUserToken(console_session_id, &hUserToken) && hUserToken != nullptr) {
+            TOKEN_LINKED_TOKEN linked = {};
+            DWORD linked_len = 0;
+            if (GetTokenInformation(hUserToken, TokenLinkedToken, &linked, sizeof(linked), &linked_len) &&
+                linked.LinkedToken != nullptr) {
+                DuplicateTokenEx(linked.LinkedToken, MAXIMUM_ALLOWED, nullptr,
+                                 SecurityImpersonation, TokenPrimary, &hPrimaryToken);
+                CloseHandle(linked.LinkedToken);
+            }
+            if (!hPrimaryToken) {
+                DuplicateTokenEx(hUserToken, MAXIMUM_ALLOWED, nullptr,
+                                 SecurityImpersonation, TokenPrimary, &hPrimaryToken);
+            }
+            if (hPrimaryToken) {
+                SetTokenInformation(hPrimaryToken, TokenSessionId, &console_session_id, sizeof(DWORD));
+                hEnvToken = hUserToken;
+                used_user_token = true;
+            } else {
+                CloseHandle(hUserToken);
+                hUserToken = nullptr;
+            }
+        }
+
+        // 2. Fallback to SYSTEM token in Console Session when at pre-logon Winlogon screen (nobody logged in yet)
+        if (!hPrimaryToken) {
+            if (!DuplicateTokenEx(hProcToken, MAXIMUM_ALLOWED, nullptr,
+                                  SecurityImpersonation, TokenPrimary, &hPrimaryToken)) {
+                CloseHandle(hProcToken);
+                return false;
+            }
+            if (!SetTokenInformation(hPrimaryToken, TokenSessionId, &console_session_id, sizeof(DWORD))) {
+                CloseHandle(hPrimaryToken);
+                CloseHandle(hProcToken);
+                return false;
+            }
+            hEnvToken = hPrimaryToken;
+            used_user_token = false;
         }
         CloseHandle(hProcToken);
-
-        // Bind the SYSTEM primary token to the active physical/VM Console Session
-        if (!SetTokenInformation(hPrimaryToken, TokenSessionId, &console_session_id, sizeof(DWORD))) {
-            CloseHandle(hPrimaryToken);
-            return false;
-        }
-
-        // Also enable UIAccess on the token so it can interact seamlessly across windows
-        DWORD ui_access = 1;
-        SetTokenInformation(hPrimaryToken, TokenUIAccess, &ui_access, sizeof(DWORD));
 
         char exe_path[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
@@ -395,7 +506,13 @@ private:
         PROCESS_INFORMATION pi = {};
 
         LPVOID env_block = nullptr;
-        CreateEnvironmentBlock(&env_block, hPrimaryToken, FALSE);
+        if (hEnvToken) {
+            CreateEnvironmentBlock(&env_block, hEnvToken, FALSE);
+        }
+        if (hUserToken) {
+            CloseHandle(hUserToken);
+        }
+
         DWORD creation_flags = CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS;
         if (env_block) {
             creation_flags |= CREATE_UNICODE_ENVIRONMENT;
@@ -425,6 +542,7 @@ private:
 
         CloseHandle(pi.hThread);
         *out_process_handle = pi.hProcess;
+        if (out_used_user_token) *out_used_user_token = used_user_token;
         return true;
     }
 
@@ -435,6 +553,10 @@ private:
         ReportServiceStatus(SERVICE_START_PENDING, NO_ERROR, 3000);
         s_stop_event = CreateEventA(nullptr, TRUE, FALSE, nullptr);
 
+        // Ensure HKLM\SOFTWARE\Sonic_VD has a permissive DACL so standard AD users and SYSTEM share state
+        HKEY hInitKey = OpenOrCreateSharedRegistryKey(KEY_READ | KEY_WRITE | WRITE_DAC);
+        if (hInitKey) RegCloseKey(hInitKey);
+
         // Create global synchronization events with NULL DACL so desktop users can signal them
         HANDLE hShowEv = CreateOrOpenGlobalEvent(kShowDashEventName, FALSE, FALSE);
         HANDLE hStopEv = CreateOrOpenGlobalEvent(kManualStopEventName, TRUE, FALSE);
@@ -443,6 +565,7 @@ private:
 
         HANDLE hAgentProc = nullptr;
         DWORD agent_session_id = 0xFFFFFFFF;
+        bool agent_is_user_token = false;
 
         while (WaitForSingleObject(s_stop_event, 800) == WAIT_TIMEOUT) {
             // If user explicitly clicked "Stop Host Server" in the Dashboard, pause agent until restarted
@@ -462,13 +585,21 @@ private:
                 continue;
             }
 
+            HANDLE hCheckUser = nullptr;
+            bool has_logged_in_user = (WTSQueryUserToken(console_session, &hCheckUser) != FALSE && hCheckUser != nullptr);
+            if (hCheckUser) CloseHandle(hCheckUser);
+
             if (hAgentProc) {
                 if (WaitForSingleObject(hAgentProc, 0) == WAIT_OBJECT_0) {
                     // Agent exited (e.g. user logged out of Windows session) -> close handle so we respawn immediately
                     CloseHandle(hAgentProc);
                     hAgentProc = nullptr;
-                } else if (console_session != agent_session_id) {
-                    // Active console switched to a new session ID -> move agent to the new console session
+                } else if (console_session != agent_session_id || has_logged_in_user != agent_is_user_token) {
+                    // Session switched OR a Windows / AD user just signed in (or signed out):
+                    // Relaunch the Host Agent under the logged-in user's account (or SYSTEM if logged out)!
+                    if (has_logged_in_user && !agent_is_user_token) {
+                        Sleep(500); // Allow user desktop (winsta0\default) to finish initializing
+                    }
                     TerminateProcess(hAgentProc, 0);
                     WaitForSingleObject(hAgentProc, 1000);
                     CloseHandle(hAgentProc);
@@ -478,8 +609,10 @@ private:
 
             if (!hAgentProc) {
                 KillOtherHostAgents(0);
-                if (SpawnAgentInConsoleSession(console_session, &hAgentProc)) {
+                bool used_user = false;
+                if (SpawnAgentInConsoleSession(console_session, &hAgentProc, &used_user)) {
                     agent_session_id = console_session;
+                    agent_is_user_token = used_user;
                 }
             }
         }

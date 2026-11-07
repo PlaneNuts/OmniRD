@@ -24,7 +24,8 @@ using namespace std::chrono_literals;
 
 // ============================================================================
 // RAII Parsec Virtual Display Manager
-// Hot-plugs virtual displays and maintains the mandatory <100ms heartbeat.
+// Hot-plugs virtual displays, enforces Extended Desktop topology (never Clone),
+// and maintains the mandatory <100ms driver heartbeat.
 // ============================================================================
 class ParsecVddManager {
 public:
@@ -48,6 +49,7 @@ public:
             int idx = AddVirtualDisplay();
             if (idx < 0) break;
         }
+        EnsureExtendedDesktopLayout();
         return !added_displays_.empty();
     }
 
@@ -109,10 +111,123 @@ public:
         if (idx >= 0) {
             added_displays_.push_back(idx);
             std::printf("[VDD] Hot-plugged virtual display index %d. Waiting for Windows topology update...\n", idx);
-            std::this_thread::sleep_for(600ms);
-            ExtendDesktopToNewDisplays(width, height, hz);
+            std::this_thread::sleep_for(700ms);
+            EnsureExtendedDesktopLayout(width, height, hz);
         }
         return idx;
+    }
+
+    // Ensures all connected physical and virtual monitors are arranged in Extended Desktop mode
+    // (side-by-side at distinct X coordinates) and NEVER stuck in Windows Clone/Duplicate mode at (0,0)!
+    static void EnsureExtendedDesktopLayout(int width = 1920, int height = 1080, int hz = 60) {
+        // 1. Ask Windows CCD API to switch any Cloned/Duplicated displays into Extended Desktop mode
+        SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+
+        DISPLAY_DEVICEA dd = {};
+        dd.cb = sizeof(dd);
+        int primary_x = 0;
+        int primary_y = 0;
+        int max_right = 1920;
+
+        // 2. Locate Primary display bounds
+        for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
+            if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
+                (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)) {
+                DEVMODEA dm = {};
+                dm.dmSize = sizeof(dm);
+                if (EnumDisplaySettingsA(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) {
+                    primary_x = dm.dmPosition.x;
+                    primary_y = dm.dmPosition.y;
+                    max_right = dm.dmPosition.x + static_cast<int>(dm.dmPelsWidth);
+                }
+            }
+            ZeroMemory(&dd, sizeof(dd));
+            dd.cb = sizeof(dd);
+        }
+
+        // Also advance max_right past any already-extended secondary displays (where Position != primary)
+        for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
+            if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
+                !(dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)) {
+                DEVMODEA dm = {};
+                dm.dmSize = sizeof(dm);
+                if (EnumDisplaySettingsA(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) {
+                    if (dm.dmPosition.x != primary_x || dm.dmPosition.y != primary_y) {
+                        int right = dm.dmPosition.x + static_cast<int>(dm.dmPelsWidth);
+                        if (right > max_right) max_right = right;
+                    }
+                }
+            }
+            ZeroMemory(&dd, sizeof(dd));
+            dd.cb = sizeof(dd);
+        }
+
+        // 3. Attach any unattached displays AND un-clone any secondary displays stuck at (primary_x, primary_y)
+        bool changed = false;
+        for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
+            if (dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) {
+                ZeroMemory(&dd, sizeof(dd));
+                dd.cb = sizeof(dd);
+                continue;
+            }
+            if (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) {
+                ZeroMemory(&dd, sizeof(dd));
+                dd.cb = sizeof(dd);
+                continue;
+            }
+
+            bool is_attached = (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
+            bool is_candidate = is_attached ||
+                                (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0 ||
+                                std::strstr(dd.DeviceString, "Parsec") != nullptr ||
+                                std::strstr(dd.DeviceString, "Indirect") != nullptr;
+
+            if (is_candidate) {
+                DEVMODEA dm = {};
+                dm.dmSize = sizeof(dm);
+                bool has_cur = (EnumDisplaySettingsA(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm) != FALSE);
+                if (!has_cur) {
+                    EnumDisplaySettingsA(dd.DeviceName, ENUM_REGISTRY_SETTINGS, &dm);
+                }
+
+                // Needs extending if unattached OR if attached in Clone/Duplicate mode at (primary_x, primary_y)
+                bool is_cloned_on_primary = is_attached && has_cur &&
+                                            (dm.dmPosition.x == primary_x && dm.dmPosition.y == primary_y);
+
+                if (!is_attached || is_cloned_on_primary) {
+                    int target_w = (has_cur && dm.dmPelsWidth >= 640) ? static_cast<int>(dm.dmPelsWidth) : width;
+                    int target_h = (has_cur && dm.dmPelsHeight >= 480) ? static_cast<int>(dm.dmPelsHeight) : height;
+                    int target_hz = (has_cur && dm.dmDisplayFrequency >= 30) ? static_cast<int>(dm.dmDisplayFrequency) : hz;
+
+                    ZeroMemory(&dm, sizeof(dm));
+                    dm.dmSize = sizeof(dm);
+                    dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+                    dm.dmPosition.x = max_right;
+                    dm.dmPosition.y = 0;
+                    dm.dmPelsWidth = static_cast<DWORD>(target_w);
+                    dm.dmPelsHeight = static_cast<DWORD>(target_h);
+                    dm.dmDisplayFrequency = static_cast<DWORD>(target_hz);
+                    dm.dmBitsPerPel = 32;
+
+                    LONG res = ChangeDisplaySettingsExA(
+                        dd.DeviceName, &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+                    if (res == DISP_CHANGE_SUCCESSFUL) {
+                        std::printf("[VDD] Positioned secondary display %s (%dx%d @ %dHz) in Extended mode at X=%d\n",
+                                    dd.DeviceName, target_w, target_h, target_hz, max_right);
+                        max_right += target_w;
+                        changed = true;
+                    }
+                }
+            }
+
+            ZeroMemory(&dd, sizeof(dd));
+            dd.cb = sizeof(dd);
+        }
+
+        if (changed) {
+            ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
+            std::this_thread::sleep_for(350ms);
+        }
     }
 
     void Shutdown() {
@@ -154,53 +269,6 @@ private:
         return (exit_code == 0);
     }
 
-    static void ExtendDesktopToNewDisplays(int width, int height, int hz) {
-        DISPLAY_DEVICEA dd = {};
-        dd.cb = sizeof(dd);
-        int max_right = 0;
-
-        // 1. Find rightmost edge of currently active desktop displays
-        for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
-            if (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) {
-                DEVMODEA dm = {};
-                dm.dmSize = sizeof(dm);
-                if (EnumDisplaySettingsA(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) {
-                    int right = dm.dmPosition.x + static_cast<int>(dm.dmPelsWidth);
-                    if (right > max_right) max_right = right;
-                }
-            }
-            ZeroMemory(&dd, sizeof(dd));
-            dd.cb = sizeof(dd);
-        }
-
-        // 2. Attach any newly plugged unattached displays to the right edge
-        for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
-            if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
-                (dd.StateFlags & DISPLAY_DEVICE_ACTIVE || std::strstr(dd.DeviceString, "Parsec") != nullptr)) {
-                DEVMODEA dm = {};
-                dm.dmSize = sizeof(dm);
-                dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
-                dm.dmPosition.x = max_right;
-                dm.dmPosition.y = 0;
-                dm.dmPelsWidth = width;
-                dm.dmPelsHeight = height;
-                dm.dmDisplayFrequency = hz;
-                dm.dmBitsPerPel = 32;
-
-                LONG res = ChangeDisplaySettingsExA(
-                    dd.DeviceName, &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
-                if (res == DISP_CHANGE_SUCCESSFUL) {
-                    ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
-                    std::printf("[VDD] Extended desktop onto %s (%dx%d @ %dHz at X=%d)\n",
-                                dd.DeviceName, width, height, hz, max_right);
-                    max_right += width;
-                }
-            }
-            ZeroMemory(&dd, sizeof(dd));
-            dd.cb = sizeof(dd);
-        }
-    }
-
     HANDLE vdd_handle_ = INVALID_HANDLE_VALUE;
     std::atomic<bool> running_{false};
     std::thread heartbeat_thread_;
@@ -208,4 +276,3 @@ private:
 };
 
 } // namespace sonic::host
-

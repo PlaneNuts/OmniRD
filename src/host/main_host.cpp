@@ -159,6 +159,10 @@ struct HostStreamPipeline {
         std::lock_guard<std::mutex> lock(pipeline_mutex);
         SwitchThreadToInputDesktop();
 
+        if (requested_count >= 2) {
+            ParsecVddManager::EnsureExtendedDesktopLayout();
+        }
+
         auto outputs = EnumerateActiveOutputs(&gpu_name);
         // Always initialize ALL physically connected displays (up to 4), or more if the client requested virtual displays!
         size_t target_count = std::clamp<size_t>(std::max(requested_count, outputs.size()), 1, 4);
@@ -170,6 +174,10 @@ struct HostStreamPipeline {
                         target_count, outputs.size());
             ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count), static_cast<int>(outputs.size()));
             std::this_thread::sleep_for(800ms);
+            ParsecVddManager::EnsureExtendedDesktopLayout();
+            outputs = EnumerateActiveOutputs(&gpu_name);
+        } else if (target_count >= 2) {
+            ParsecVddManager::EnsureExtendedDesktopLayout();
             outputs = EnumerateActiveOutputs(&gpu_name);
         }
 
@@ -190,6 +198,13 @@ struct HostStreamPipeline {
 
             uint32_t sid = static_cast<uint32_t>(capturers.size());
             outputs[i].stream_id = sid;
+            if (sid > 0 && outputs[i].desktop_coords.left == 0 && outputs[i].desktop_coords.top == 0) {
+                LONG w = std::max<LONG>(1920, outputs[i].desktop_coords.right - outputs[i].desktop_coords.left);
+                LONG h = std::max<LONG>(1080, outputs[i].desktop_coords.bottom - outputs[i].desktop_coords.top);
+                outputs[i].desktop_coords.left = static_cast<LONG>(sid) * w;
+                outputs[i].desktop_coords.right = outputs[i].desktop_coords.left + w;
+                outputs[i].desktop_coords.bottom = h;
+            }
 
             auto cap = std::make_unique<DxgiDisplayCapturer>(outputs[i]);
             if (!cap->Initialize()) continue;
@@ -234,6 +249,9 @@ struct HostStreamPipeline {
             md.desktop_top = info.desktop_coords.top;
             md.width = static_cast<int32_t>(cap->GetWidth());
             md.height = static_cast<int32_t>(cap->GetHeight());
+            if (sid > 0 && md.desktop_left == 0 && md.desktop_top == 0) {
+                md.desktop_left = static_cast<int32_t>(sid) * md.width;
+            }
 
             DxgiDisplayCapturer* cap_ptr = cap.get();
             capture_threads.emplace_back([cap_ptr]() {
@@ -607,12 +625,24 @@ int main(int argc, char* argv[]) {
     peripheral_mgr.Initialize();
 
     // 5. Initialize Multiplexed UDP Network Engine & LAN Discovery Beacon
+    std::string saved_client_ip;
+    uint16_t saved_video_port = 0;
+    uint8_t saved_monitors = 1;
+    bool has_saved_session = HostStartupManager::LoadActiveClientSession(saved_client_ip, saved_video_port, saved_monitors);
+    if (has_saved_session && client_ip == "127.0.0.1") {
+        client_ip = saved_client_ip;
+        if (saved_video_port > 0) video_port = saved_video_port;
+    }
+
     HostNetworkEngine net_engine;
     g_net_engine_ptr = &net_engine;
     net_engine.SetPeripheralManager(&peripheral_mgr);
     if (!net_engine.Initialize(client_ip, video_port, input_port)) {
         std::printf("[Error] Failed to initialize UDP Network Engine.\n");
         return 1;
+    }
+    if (has_saved_session) {
+        net_engine.RestoreActiveClient(saved_client_ip, saved_video_port);
     }
 
     // 6. Initialize Dynamic Stream Capture & Hardware NVENC Pipeline across ALL connected displays
@@ -623,8 +653,8 @@ int main(int argc, char* argv[]) {
     g_pipeline_ptr = &pipeline;
     pipeline.Initialize(&net_engine, bitrate_mbps, gpu_name);
 
-    // Initialize all physically attached monitors immediately (e.g., 2 monitors on RTX 4070)
-    pipeline.EnsureStreams(std::max<size_t>(1, initial_outputs.size()));
+    // Initialize all physically attached monitors immediately (or saved client monitor count across user logon switch)
+    pipeline.EnsureStreams(std::max<size_t>({ static_cast<size_t>(1), initial_outputs.size(), static_cast<size_t>(saved_monitors) }));
 
     if (pipeline.GetActiveStreamsCount() == 0) {
         std::printf("[Host] Waiting for display output initialization; keeping UDP & LAN discovery beacon active on :%u/:%u\n",
@@ -740,12 +770,14 @@ int main(int argc, char* argv[]) {
                     }
 
                     // 3. Refresh LAN IP if DHCP finished after boot
+                    bool beacon_dirty = false;
                     std::string cur_ip = GetLocalLanIp();
                     if (cur_ip != "127.0.0.1" && cur_ip != g_dash_info.lan_ip) {
                         g_dash_info.lan_ip = cur_ip;
+                        beacon_dirty = true;
                     }
 
-                    // 4. Update monitor count label & LAN beacon if display count changed
+                    // 4. Update monitor count label & LAN beacon if display count or IP changed
                     size_t active_mons = pipeline.GetActiveStreamsCount();
                     if (active_mons != g_dash_info.monitor_count) {
                         g_dash_info.monitor_count = active_mons;
@@ -755,6 +787,10 @@ int main(int argc, char* argv[]) {
                         if (g_lbl_displays) {
                             SetWindowTextA(g_lbl_displays, line3.c_str());
                         }
+                        beacon_dirty = true;
+                    }
+
+                    if (beacon_dirty) {
                         net_engine.SetBeaconDetails(
                             g_dash_info.hostname,
                             g_dash_info.lan_ip,

@@ -167,21 +167,58 @@ private:
             if (r < static_cast<int>(sizeof(HostDiscoveryBeacon))) break;
             if (std::memcmp(beacon.magic, "SNDC", 4) != 0 || beacon.is_probe != 0) continue;
 
-            // Check if already in list
-            bool exists = false;
-            for (const auto& h : s_hosts_) {
-                if ( std::strcmp(h.host_ip, beacon.host_ip) == 0 &&
-                     std::strcmp(h.hostname, beacon.hostname) == 0 ) {
-                    exists = true;
+            // Use the actual UDP packet sender IP whenever it's a valid non-loopback LAN address
+            // (prevents showing 127.0.0.1 if the Host booted before DHCP finished)
+            char sender_ip[INET_ADDRSTRLEN] = {};
+            if (inet_ntop(AF_INET, &sender.sin_addr, sender_ip, sizeof(sender_ip))) {
+                if (std::strcmp(sender_ip, "127.0.0.1") != 0 && std::strcmp(sender_ip, "0.0.0.0") != 0) {
+                    strncpy_s(beacon.host_ip, sizeof(beacon.host_ip), sender_ip, _TRUNCATE);
+                }
+            }
+
+            char line[256];
+            std::snprintf(line, sizeof(line), "%s  (%s)  |  %u Display(s)  |  PIN: %s  |  %s",
+                          beacon.hostname, beacon.host_ip, beacon.active_monitors,
+                          beacon.access_code, beacon.gpu_name);
+
+            // Deduplicate by hostname so a single Host never appears twice (e.g. 127.0.0.1 + LAN IP)
+            int existing_idx = -1;
+            for (size_t i = 0; i < s_hosts_.size(); ++i) {
+                if (_stricmp(s_hosts_[i].hostname, beacon.hostname) == 0) {
+                    existing_idx = static_cast<int>(i);
                     break;
                 }
             }
-            if (!exists) {
+
+            if (existing_idx >= 0) {
+                auto& prev = s_hosts_[existing_idx];
+                bool prev_is_loopback = (std::strcmp(prev.host_ip, "127.0.0.1") == 0);
+                bool new_is_loopback  = (std::strcmp(beacon.host_ip, "127.0.0.1") == 0);
+
+                // Prefer real LAN IP over 127.0.0.1
+                if (!prev_is_loopback && new_is_loopback) {
+                    strncpy_s(beacon.host_ip, sizeof(beacon.host_ip), prev.host_ip, _TRUNCATE);
+                    std::snprintf(line, sizeof(line), "%s  (%s)  |  %u Display(s)  |  PIN: %s  |  %s",
+                                  beacon.hostname, beacon.host_ip, beacon.active_monitors,
+                                  beacon.access_code, beacon.gpu_name);
+                }
+
+                if (std::strcmp(prev.host_ip, beacon.host_ip) != 0 ||
+                    prev.active_monitors != beacon.active_monitors ||
+                    std::strcmp(prev.access_code, beacon.access_code) != 0 ||
+                    std::strcmp(prev.gpu_name, beacon.gpu_name) != 0) {
+                    int cur_sel = static_cast<int>(SendMessageA(s_list_hosts_, LB_GETCURSEL, 0, 0));
+                    prev = beacon;
+                    SendMessageA(s_list_hosts_, LB_DELETESTRING, existing_idx, 0);
+                    SendMessageA(s_list_hosts_, LB_INSERTSTRING, existing_idx, reinterpret_cast<LPARAM>(line));
+                    if (cur_sel == existing_idx) {
+                        SendMessageA(s_list_hosts_, LB_SETCURSEL, existing_idx, 0);
+                        SetWindowTextA(s_edit_ip_, beacon.host_ip);
+                        SetWindowTextA(s_edit_pin_, beacon.access_code);
+                    }
+                }
+            } else {
                 s_hosts_.push_back(beacon);
-                char line[256];
-                std::snprintf(line, sizeof(line), "%s  (%s)  |  %u Display(s)  |  PIN: %s  |  %s",
-                              beacon.hostname, beacon.host_ip, beacon.active_monitors,
-                              beacon.access_code, beacon.gpu_name);
                 int idx = static_cast<int>(SendMessageA(s_list_hosts_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line)));
                 if (s_hosts_.size() == 1) {
                     SendMessageA(s_list_hosts_, LB_SETCURSEL, idx, 0);

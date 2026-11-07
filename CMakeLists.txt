@@ -108,7 +108,7 @@ if(MSVC)
     # does not automatically spawn a CMD / Windows Terminal window or taskbar icon on launch.
     # sonic_host is marked with requireAdministrator so it can capture UAC Secure Desktop prompts
     # and inject input seamlessly into elevated windows (Computer Management, Task Manager, etc.)
-    target_link_options(sonic_host PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+    target_link_options(sonic_host PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup "/MANIFESTUAC:level='asInvoker' uiAccess='false'")
     target_link_options(sonic_client PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
 endif()
 
