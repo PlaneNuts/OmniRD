@@ -422,7 +422,51 @@ private:
         CloseHandle(hSnap);
     }
 
-    // Spawns `sonic_host.exe --agent` inside the active Console Session:
+    // Finds the active interactive user session:
+    // Checks physical console session first; if no user is signed into the physical console,
+    // also checks WTSActive sessions (such as Hyper-V Enhanced Session Mode / vmconnect or RDP)
+    // so `sonic_host.exe` always launches under the logged-in User's graphical desktop session!
+    static DWORD GetActiveInteractiveSessionId(bool& out_has_logged_in_user) {
+        out_has_logged_in_user = false;
+
+        HANDLE hProcTok = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hProcTok)) {
+            EnableTokenPrivilege(hProcTok, SE_TCB_NAME);
+            CloseHandle(hProcTok);
+        }
+
+        DWORD console_session = WTSGetActiveConsoleSessionId();
+        if (console_session != 0xFFFFFFFF && console_session != 0) {
+            HANDLE hTok = nullptr;
+            if (WTSQueryUserToken(console_session, &hTok) && hTok != nullptr) {
+                CloseHandle(hTok);
+                out_has_logged_in_user = true;
+                return console_session;
+            }
+        }
+
+        WTS_SESSION_INFOA* pSessions = nullptr;
+        DWORD count = 0;
+        if (WTSEnumerateSessionsA(WTS_CURRENT_SERVER_HANDLE, 0, 1, &pSessions, &count) && pSessions) {
+            for (DWORD i = 0; i < count; ++i) {
+                if (pSessions[i].State == WTSActive && pSessions[i].SessionId != 0) {
+                    HANDLE hTok = nullptr;
+                    if (WTSQueryUserToken(pSessions[i].SessionId, &hTok) && hTok != nullptr) {
+                        CloseHandle(hTok);
+                        DWORD active_sid = pSessions[i].SessionId;
+                        WTSFreeMemory(pSessions);
+                        out_has_logged_in_user = true;
+                        return active_sid;
+                    }
+                }
+            }
+            WTSFreeMemory(pSessions);
+        }
+
+        return console_session;
+    }
+
+    // Spawns `sonic_host.exe --agent` inside the active Interactive / Console Session:
     // - When a Windows / Active Directory user is logged in (`WTSQueryUserToken` succeeds),
     //   spawns the Host Agent AS THE LOGGED-IN USER so it natively captures the user's GUI desktop,
     //   DWM surfaces, multi-monitor layout, and taskbar system tray!
@@ -443,52 +487,6 @@ private:
         EnableTokenPrivilege(hProcToken, SE_INCREASE_QUOTA_NAME);
         EnableTokenPrivilege(hProcToken, SE_DEBUG_NAME);
 
-        HANDLE hPrimaryToken = nullptr;
-        HANDLE hEnvToken = nullptr;
-        bool used_user_token = false;
-
-        // 1. Prefer the logged-in Console User's token (Local or Active Directory user) when signed in
-        HANDLE hUserToken = nullptr;
-        if (WTSQueryUserToken(console_session_id, &hUserToken) && hUserToken != nullptr) {
-            TOKEN_LINKED_TOKEN linked = {};
-            DWORD linked_len = 0;
-            if (GetTokenInformation(hUserToken, TokenLinkedToken, &linked, sizeof(linked), &linked_len) &&
-                linked.LinkedToken != nullptr) {
-                DuplicateTokenEx(linked.LinkedToken, MAXIMUM_ALLOWED, nullptr,
-                                 SecurityImpersonation, TokenPrimary, &hPrimaryToken);
-                CloseHandle(linked.LinkedToken);
-            }
-            if (!hPrimaryToken) {
-                DuplicateTokenEx(hUserToken, MAXIMUM_ALLOWED, nullptr,
-                                 SecurityImpersonation, TokenPrimary, &hPrimaryToken);
-            }
-            if (hPrimaryToken) {
-                SetTokenInformation(hPrimaryToken, TokenSessionId, &console_session_id, sizeof(DWORD));
-                hEnvToken = hUserToken;
-                used_user_token = true;
-            } else {
-                CloseHandle(hUserToken);
-                hUserToken = nullptr;
-            }
-        }
-
-        // 2. Fallback to SYSTEM token in Console Session when at pre-logon Winlogon screen (nobody logged in yet)
-        if (!hPrimaryToken) {
-            if (!DuplicateTokenEx(hProcToken, MAXIMUM_ALLOWED, nullptr,
-                                  SecurityImpersonation, TokenPrimary, &hPrimaryToken)) {
-                CloseHandle(hProcToken);
-                return false;
-            }
-            if (!SetTokenInformation(hPrimaryToken, TokenSessionId, &console_session_id, sizeof(DWORD))) {
-                CloseHandle(hPrimaryToken);
-                CloseHandle(hProcToken);
-                return false;
-            }
-            hEnvToken = hPrimaryToken;
-            used_user_token = false;
-        }
-        CloseHandle(hProcToken);
-
         char exe_path[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
         std::string work_dir = exe_path;
@@ -498,43 +496,98 @@ private:
         }
 
         std::string cmd = "\"" + std::string(exe_path) + "\" --agent";
-        std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
-        mutable_cmd.push_back('\0');
+
+        // 1. Try launching as the logged-in User (Local or Active Directory user) first
+        HANDLE hUserToken = nullptr;
+        if (WTSQueryUserToken(console_session_id, &hUserToken) && hUserToken != nullptr) {
+            HANDLE hUserPrimary = nullptr;
+            if (!DuplicateTokenEx(hUserToken, MAXIMUM_ALLOWED, nullptr,
+                                  SecurityImpersonation, TokenPrimary, &hUserPrimary)) {
+                hUserPrimary = hUserToken;
+                hUserToken = nullptr;
+            }
+
+            if (hUserPrimary) {
+                LPVOID env_block = nullptr;
+                CreateEnvironmentBlock(&env_block, hUserPrimary, FALSE);
+                DWORD creation_flags = CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS;
+                if (env_block) creation_flags |= CREATE_UNICODE_ENVIRONMENT;
+
+                STARTUPINFOA si = { sizeof(si) };
+                si.lpDesktop = const_cast<LPSTR>("winsta0\\default");
+                PROCESS_INFORMATION pi = {};
+                std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
+                mutable_cmd.push_back('\0');
+
+                BOOL created = CreateProcessAsUserA(
+                    hUserPrimary,
+                    nullptr,
+                    mutable_cmd.data(),
+                    nullptr,
+                    nullptr,
+                    FALSE,
+                    creation_flags,
+                    env_block,
+                    work_dir.c_str(),
+                    &si,
+                    &pi);
+
+                if (env_block) DestroyEnvironmentBlock(env_block);
+                CloseHandle(hUserPrimary);
+                if (hUserToken) CloseHandle(hUserToken);
+
+                if (created) {
+                    CloseHandle(hProcToken);
+                    CloseHandle(pi.hThread);
+                    *out_process_handle = pi.hProcess;
+                    if (out_used_user_token) *out_used_user_token = true;
+                    return true;
+                }
+            } else if (hUserToken) {
+                CloseHandle(hUserToken);
+            }
+        }
+
+        // 2. Fallback to SYSTEM token in Console Session when at pre-logon Winlogon screen (nobody logged in yet)
+        HANDLE hSysPrimary = nullptr;
+        if (!DuplicateTokenEx(hProcToken, MAXIMUM_ALLOWED, nullptr,
+                              SecurityImpersonation, TokenPrimary, &hSysPrimary)) {
+            CloseHandle(hProcToken);
+            return false;
+        }
+        CloseHandle(hProcToken);
+
+        if (!SetTokenInformation(hSysPrimary, TokenSessionId, &console_session_id, sizeof(DWORD))) {
+            CloseHandle(hSysPrimary);
+            return false;
+        }
+
+        LPVOID sys_env = nullptr;
+        CreateEnvironmentBlock(&sys_env, hSysPrimary, FALSE);
+        DWORD sys_flags = CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS;
+        if (sys_env) sys_flags |= CREATE_UNICODE_ENVIRONMENT;
 
         STARTUPINFOA si = { sizeof(si) };
         si.lpDesktop = const_cast<LPSTR>("winsta0\\default");
         PROCESS_INFORMATION pi = {};
-
-        LPVOID env_block = nullptr;
-        if (hEnvToken) {
-            CreateEnvironmentBlock(&env_block, hEnvToken, FALSE);
-        }
-        if (hUserToken) {
-            CloseHandle(hUserToken);
-        }
-
-        DWORD creation_flags = CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS;
-        if (env_block) {
-            creation_flags |= CREATE_UNICODE_ENVIRONMENT;
-        }
+        std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
+        mutable_cmd.push_back('\0');
 
         BOOL created = CreateProcessAsUserA(
-            hPrimaryToken,
+            hSysPrimary,
             nullptr,
             mutable_cmd.data(),
             nullptr,
             nullptr,
             FALSE,
-            creation_flags,
-            env_block,
+            sys_flags,
+            sys_env,
             work_dir.c_str(),
             &si,
             &pi);
 
-        if (env_block) {
-            DestroyEnvironmentBlock(env_block);
-        }
-        CloseHandle(hPrimaryToken);
+        if (sys_env) DestroyEnvironmentBlock(sys_env);
+        CloseHandle(hSysPrimary);
 
         if (!created) {
             return false;
@@ -542,7 +595,7 @@ private:
 
         CloseHandle(pi.hThread);
         *out_process_handle = pi.hProcess;
-        if (out_used_user_token) *out_used_user_token = used_user_token;
+        if (out_used_user_token) *out_used_user_token = false;
         return true;
     }
 
@@ -579,22 +632,19 @@ private:
                 continue;
             }
 
-            DWORD console_session = WTSGetActiveConsoleSessionId();
-            if (console_session == 0xFFFFFFFF) {
-                // Console session is momentarily transitioning (e.g. during user logoff/logon)
+            bool has_logged_in_user = false;
+            DWORD target_session = GetActiveInteractiveSessionId(has_logged_in_user);
+            if (target_session == 0xFFFFFFFF) {
+                // Session is momentarily transitioning (e.g. during user logoff/logon)
                 continue;
             }
-
-            HANDLE hCheckUser = nullptr;
-            bool has_logged_in_user = (WTSQueryUserToken(console_session, &hCheckUser) != FALSE && hCheckUser != nullptr);
-            if (hCheckUser) CloseHandle(hCheckUser);
 
             if (hAgentProc) {
                 if (WaitForSingleObject(hAgentProc, 0) == WAIT_OBJECT_0) {
                     // Agent exited (e.g. user logged out of Windows session) -> close handle so we respawn immediately
                     CloseHandle(hAgentProc);
                     hAgentProc = nullptr;
-                } else if (console_session != agent_session_id || has_logged_in_user != agent_is_user_token) {
+                } else if (target_session != agent_session_id || has_logged_in_user != agent_is_user_token) {
                     // Session switched OR a Windows / AD user just signed in (or signed out):
                     // Relaunch the Host Agent under the logged-in user's account (or SYSTEM if logged out)!
                     if (has_logged_in_user && !agent_is_user_token) {
@@ -610,8 +660,8 @@ private:
             if (!hAgentProc) {
                 KillOtherHostAgents(0);
                 bool used_user = false;
-                if (SpawnAgentInConsoleSession(console_session, &hAgentProc, &used_user)) {
-                    agent_session_id = console_session;
+                if (SpawnAgentInConsoleSession(target_session, &hAgentProc, &used_user)) {
+                    agent_session_id = target_session;
                     agent_is_user_token = used_user;
                 }
             }

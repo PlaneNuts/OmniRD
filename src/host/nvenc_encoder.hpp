@@ -331,7 +331,13 @@ public:
 
 private:
     bool InitMfSoftwareFallback(uint32_t fps, uint32_t bitrate_bps) {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(MFStartup(MF_VERSION))) return false;
+
+        // Windows Media Foundation H.264 software encoder (CLSID_CMSH264EncoderMFT) enforces
+        // H.264 Level 5.1 MaxMBPS limits (max 60 FPS media type attribute at 1920x1080).
+        // Clamp media type attribute to 60 FPS so SetOutputType/SetInputType never fail with MF_E_INVALIDMEDIATYPE!
+        uint32_t mf_fps = std::clamp<uint32_t>(fps, 30, 60);
 
         // Allocate CPU-readable staging texture for VM fallback
         D3D11_TEXTURE2D_DESC desc = {};
@@ -405,7 +411,7 @@ private:
         out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
         out_type->SetUINT32(MF_MT_AVG_BITRATE, vm_bitrate);
         MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, width_, height_);
-        MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps, 1);
+        MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, mf_fps, 1);
         out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 100); // eAVEncH264VProfile_High
         out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, 30);
@@ -420,7 +426,7 @@ private:
         in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
         MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, width_, height_);
-        MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, fps, 1);
+        MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, mf_fps, 1);
         in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         if (FAILED(mf_encoder_->SetInputType(0, in_type.Get(), 0))) return false;
 

@@ -165,12 +165,17 @@ public:
             return true;
         }
 
-        std::printf("[Stream %u] Falling back to zero-copy Windows.Graphics.Capture (Direct3D11CaptureFramePool)...\n",
-                    info_.stream_id);
-        if (InitWgcCapture()) {
-            use_wgc_ = true;
-            use_gdi_ = false;
-            return true;
+        // Skip Windows.Graphics.Capture inside RDP / Hyper-V Enhanced Sessions (SM_REMOTESESSION),
+        // because WGC CreateForMonitor on an RDP virtual display does not deliver frames reliably;
+        // go directly to high-speed GDI BitBlt -> D3D11 Texture in remote sessions.
+        if (GetSystemMetrics(SM_REMOTESESSION) == 0) {
+            std::printf("[Stream %u] Falling back to zero-copy Windows.Graphics.Capture (Direct3D11CaptureFramePool)...\n",
+                        info_.stream_id);
+            if (InitWgcCapture()) {
+                use_wgc_ = true;
+                use_gdi_ = false;
+                return true;
+            }
         }
 
         std::printf("[Stream %u] Falling back to Win32 Desktop GDI BitBlt -> D3D11 Texture (VM / Basic Display Mode)...\n",
@@ -900,6 +905,22 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
         }
         ZeroMemory(&dd, sizeof(dd));
         dd.cb = sizeof(dd);
+    }
+
+    // Guarantee at least 1 primary desktop stream even on headless VMs, RDP/Enhanced Sessions, or Winlogon
+    if (targets.empty()) {
+        DisplayTargetInfo fallback{};
+        fallback.stream_id = 0;
+        fallback.adapter_index = 0;
+        fallback.output_index = 0;
+        fallback.refresh_hz = 240;
+        fallback.device_name = L"\\\\.\\DISPLAY1";
+        int cx = GetSystemMetrics(SM_CXSCREEN);
+        int cy = GetSystemMetrics(SM_CYSCREEN);
+        fallback.desktop_coords = { 0, 0, (cx >= 640 ? cx : 1920), (cy >= 480 ? cy : 1080) };
+        POINT pt = { 1, 1 };
+        fallback.hmonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+        targets.push_back(fallback);
     }
 
     if (out_primary_gpu_name && out_primary_gpu_name->empty() && !targets.empty()) {

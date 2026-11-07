@@ -41,9 +41,11 @@ constexpr int IDC_BTN_EXIT        = 113;
 constexpr int IDC_EDIT_INSTALL_DIR = 114;
 constexpr int IDC_BTN_BROWSE_DIR  = 115;
 constexpr int IDC_CHK_STARTUP     = 116;
+constexpr int IDC_BTN_UNINSTALL   = 117;
 
 constexpr UINT WM_UPDATE_STATUS   = WM_APP + 1;
 constexpr UINT WM_INSTALL_DONE    = WM_APP + 2;
+constexpr UINT WM_UNINSTALL_DONE  = WM_APP + 3;
 
 static HWND g_hwnd = nullptr;
 static HWND g_radio_both = nullptr;
@@ -61,6 +63,7 @@ static HWND g_edit_ip = nullptr;
 static HWND g_progress = nullptr;
 static HWND g_status = nullptr;
 static HWND g_btn_install = nullptr;
+static HWND g_btn_uninstall = nullptr;
 static HFONT g_font_title = nullptr;
 static HFONT g_font_ui = nullptr;
 static std::string g_installed_dir = "C:\\Program Files\\Sonic_VD";
@@ -171,10 +174,11 @@ static void CleanOldDesktopShortcuts() {
     }
 }
 
-static void StopExistingHostService() {
+static void StopExistingHostService(bool also_delete = false) {
     SC_HANDLE hSCM = OpenSCManagerA(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!hSCM) return;
-    SC_HANDLE hSvc = OpenServiceA(hSCM, sonic::host::HostStartupManager::kServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    DWORD access = SERVICE_STOP | SERVICE_QUERY_STATUS | (also_delete ? DELETE : 0);
+    SC_HANDLE hSvc = OpenServiceA(hSCM, sonic::host::HostStartupManager::kServiceName, access);
     if (hSvc) {
         SERVICE_STATUS ss = {};
         ControlService(hSvc, SERVICE_CONTROL_STOP, &ss);
@@ -185,6 +189,9 @@ static void StopExistingHostService() {
                 if (ssp.dwCurrentState == SERVICE_STOPPED) break;
             }
             Sleep(100);
+        }
+        if (also_delete) {
+            DeleteService(hSvc);
         }
         CloseServiceHandle(hSvc);
     }
@@ -269,6 +276,96 @@ static void ConfigureFirewallNative(bool install_host, bool install_client) {
             pRules->Release();
         }
         pNetFwPolicy2->Release();
+    }
+}
+
+static void RemoveFirewallRulesNative() {
+    CoInitialize(nullptr);
+    INetFwPolicy2* pNetFwPolicy2 = nullptr;
+    HRESULT hr = CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER,
+                                  __uuidof(INetFwPolicy2), reinterpret_cast<void**>(&pNetFwPolicy2));
+    if (SUCCEEDED(hr) && pNetFwPolicy2) {
+        INetFwRules* pRules = nullptr;
+        if (SUCCEEDED(pNetFwPolicy2->get_Rules(&pRules)) && pRules) {
+            const wchar_t* rule_names[] = {
+                L"Sonic_VD Host UDP 48011",
+                L"Sonic_VD Client UDP 48010",
+                L"Sonic_VD LAN Discovery UDP 48012"
+            };
+            for (const wchar_t* rname : rule_names) {
+                BSTR bstr = SysAllocString(rname);
+                pRules->Remove(bstr);
+                SysFreeString(bstr);
+            }
+            pRules->Release();
+        }
+        pNetFwPolicy2->Release();
+    }
+}
+
+static void RemoveDirectoryRecursive(const std::string& dir) {
+    if (dir.empty() || dir.size() < 4) return; // safety guard against root paths
+    WIN32_FIND_DATAA fd = {};
+    std::string pattern = dir + "\\*";
+    HANDLE hFind = FindFirstFileA(pattern.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (std::strcmp(fd.cFileName, ".") == 0 || std::strcmp(fd.cFileName, "..") == 0) {
+                continue;
+            }
+            std::string full_path = dir + "\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                RemoveDirectoryRecursive(full_path);
+            } else {
+                SetFileAttributesA(full_path.c_str(), FILE_ATTRIBUTE_NORMAL);
+                DeleteFileA(full_path.c_str());
+            }
+        } while (FindNextFileA(hFind, &fd));
+        FindClose(hFind);
+    }
+    RemoveDirectoryA(dir.c_str());
+}
+
+static void PerformUninstallThread(std::string install_dir) {
+    while (!install_dir.empty() && (install_dir.back() == '\\' || install_dir.back() == '/')) {
+        install_dir.pop_back();
+    }
+    if (install_dir.empty()) {
+        install_dir = "C:\\Program Files\\Sonic_VD";
+    }
+    g_installed_dir = install_dir;
+
+    PostStatus(15, "Stopping & removing Sonic_VD Host SYSTEM Service...");
+    StopExistingHostService(true);
+
+    PostStatus(35, "Terminating any running Sonic_VD Host & Client processes...");
+    TerminateNamedProcesses({"sonic_host.exe", "sonic_client.exe"});
+    Sleep(500);
+
+    PostStatus(55, "Removing Parsec Virtual Display Driver node...");
+    std::string nefcon = install_dir + "\\vdd\\nefconw.exe";
+    if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        RunCommandHidden("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\Parsec\\VDA --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"");
+    }
+
+    PostStatus(70, "Removing Windows Firewall rules & Registry keys...");
+    RemoveFirewallRulesNative();
+
+    HKEY hRun = nullptr;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hRun) == ERROR_SUCCESS) {
+        RegDeleteValueA(hRun, "Sonic_VD_Host");
+        RegCloseKey(hRun);
+    }
+    RegDeleteKeyA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Sonic_VD");
+    RegDeleteKeyA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sonic_VD");
+
+    PostStatus(85, "Removing Desktop shortcuts & installation directory...");
+    CleanOldDesktopShortcuts();
+    RemoveDirectoryRecursive(install_dir);
+
+    PostStatus(100, "Full Uninstall Complete! Sonic_VD has been completely removed.");
+    if (g_hwnd) {
+        PostMessageA(g_hwnd, WM_UNINSTALL_DONE, 0, 0);
     }
 }
 
@@ -564,12 +661,16 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             SendMessageA(g_status, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
             // Buttons
+            g_btn_uninstall = CreateWindowExA(0, "BUTTON", "Full Uninstall",
+                                              WS_CHILD | WS_VISIBLE,
+                                              24, 520, 125, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_UNINSTALL), nullptr, nullptr);
             g_btn_install = CreateWindowExA(0, "BUTTON", "Install Now",
                                             WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
                                             294, 520, 110, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_INSTALL), nullptr, nullptr);
             HWND btn_exit = CreateWindowExA(0, "BUTTON", "Close",
                                             WS_CHILD | WS_VISIBLE,
                                             414, 520, 100, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_EXIT), nullptr, nullptr);
+            SendMessageA(g_btn_uninstall, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
             SendMessageA(g_btn_install, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
             SendMessageA(btn_exit, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
             return 0;
@@ -613,7 +714,22 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 }
             } else if (id == IDC_BTN_EXIT) {
                 PostQuitMessage(0);
+            } else if (id == IDC_BTN_UNINSTALL) {
+                char dir_buf[MAX_PATH] = "C:\\Program Files\\Sonic_VD";
+                GetWindowTextA(g_edit_dir, dir_buf, sizeof(dir_buf));
+                std::string target_dir = dir_buf;
+                std::string prompt = "Are you sure you want to perform a Full Uninstall of Sonic_VD?\n\n"
+                                     "This will stop and delete the Sonic_VD Host SYSTEM Service, terminate active processes, "
+                                     "remove virtual display nodes, delete firewall rules & shortcuts, and remove:\n" + target_dir;
+                if (MessageBoxA(hwnd, prompt.c_str(), "Confirm Sonic_VD Full Uninstall", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                    EnableWindow(g_btn_uninstall, FALSE);
+                    EnableWindow(g_btn_install, FALSE);
+                    EnableWindow(g_edit_dir, FALSE);
+                    EnableWindow(g_btn_browse, FALSE);
+                    std::thread(PerformUninstallThread, target_dir).detach();
+                }
             } else if (id == IDC_BTN_INSTALL) {
+                EnableWindow(g_btn_uninstall, FALSE);
                 EnableWindow(g_btn_install, FALSE);
                 EnableWindow(g_edit_dir, FALSE);
                 EnableWindow(g_btn_browse, FALSE);
@@ -664,6 +780,21 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                         "Sonic_VD Setup Complete",
                         MB_OK | MB_ICONINFORMATION);
             SetWindowTextA(g_btn_install, "Installed");
+            EnableWindow(g_btn_uninstall, TRUE);
+            return 0;
+        }
+
+        case WM_UNINSTALL_DONE: {
+            std::string msg_text = "Sonic_VD has been completely uninstalled from " + g_installed_dir + ".\n\n"
+                                   "All services, processes, virtual display nodes, firewall rules, and shortcuts have been removed.";
+            MessageBoxA(hwnd,
+                        msg_text.c_str(),
+                        "Sonic_VD Full Uninstall Complete",
+                        MB_OK | MB_ICONINFORMATION);
+            SetWindowTextA(g_btn_uninstall, "Uninstalled");
+            EnableWindow(g_btn_install, TRUE);
+            EnableWindow(g_edit_dir, TRUE);
+            EnableWindow(g_btn_browse, TRUE);
             return 0;
         }
 
@@ -700,6 +831,27 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     std::string args = lpCmdLine ? lpCmdLine : "";
 
     if (!EnsureElevated(args.c_str())) {
+        return 0;
+    }
+
+    if (args.find("--uninstall") != std::string::npos) {
+        std::string install_dir = "C:\\Program Files\\Sonic_VD";
+        size_t dir_pos = args.find("--install-dir");
+        if (dir_pos != std::string::npos) {
+            size_t val_start = args.find_first_not_of(' ', dir_pos + 13);
+            if (val_start != std::string::npos) {
+                if (args[val_start] == '"') {
+                    size_t val_end = args.find('"', val_start + 1);
+                    if (val_end != std::string::npos) {
+                        install_dir = args.substr(val_start + 1, val_end - val_start - 1);
+                    }
+                } else {
+                    size_t val_end = args.find(' ', val_start);
+                    install_dir = args.substr(val_start, val_end - val_start);
+                }
+            }
+        }
+        PerformUninstallThread(install_dir);
         return 0;
     }
 
