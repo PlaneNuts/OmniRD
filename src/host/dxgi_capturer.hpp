@@ -518,15 +518,13 @@ private:
                     static_cast<uint64_t>(start_us));
             }
 
-            // Target >= 60 FPS (15,500 us) with high-precision 1ms timer resolution
+            // Target >= 60 FPS (16,000 us) with precise sleep, NO CPU-burning busy-spin
             int64_t elapsed_us = QpcClock::NowMicroseconds() - start_us;
-            if (elapsed_us < 15'500) {
-                int64_t remain_us = 15'500 - elapsed_us;
-                if (remain_us > 2000) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(remain_us - 1000));
-                }
-                while ((QpcClock::NowMicroseconds() - start_us) < 15'500) {
-                    SwitchToThread();
+            if (elapsed_us < 16'000) {
+                int64_t remain_us = 16'000 - elapsed_us;
+                int64_t sleep_ms = remain_us / 1000;
+                if (sleep_ms > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
                 }
             }
         }
@@ -594,7 +592,7 @@ private:
     void RunWgcLoop(std::atomic<bool>& running_flag) {
         last_capture_us_ = QpcClock::NowMicroseconds();
         while (running_flag.load(std::memory_order_relaxed)) {
-            std::this_thread::sleep_for(2ms);
+            std::this_thread::sleep_for(5ms);
             int64_t now_us = QpcClock::NowMicroseconds();
             int64_t last_wgc = last_wgc_event_us_.load(std::memory_order_relaxed);
 
@@ -675,9 +673,9 @@ private:
             DXGI_OUTDUPL_FRAME_INFO frame_info = {};
             ComPtr<IDXGIResource> desktop_resource;
 
-            // Use 4ms timeout so active frames are acquired at up to 240 FPS immediately on VSync,
-            // while static desktop state triggers the >= 60 FPS floor (16,000 us) with minimal latency.
-            HRESULT hr = duplication_->AcquireNextFrame(4, &frame_info, desktop_resource.GetAddressOf());
+            // Use 8ms timeout so active frames are acquired at up to 240 FPS immediately on VSync,
+            // while static desktop state triggers the >= 60 FPS floor (16,000 us) with minimal latency and zero CPU waste.
+            HRESULT hr = duplication_->AcquireNextFrame(8, &frame_info, desktop_resource.GetAddressOf());
 
             if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
                 int64_t now_us = QpcClock::NowMicroseconds();
@@ -709,6 +707,8 @@ private:
                         tex_desc_.Height,
                         count,
                         static_cast<uint64_t>(now_us));
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
                 continue;
             }

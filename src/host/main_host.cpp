@@ -233,6 +233,13 @@ struct HostStreamPipeline {
             auto cap = std::make_unique<DxgiDisplayCapturer>(outputs[i]);
             if (!cap->Initialize()) continue;
 
+            uint32_t stream_bitrate = bitrate_mbps;
+            if (target_count >= 3) {
+                stream_bitrate = std::clamp<uint32_t>(bitrate_mbps * 2 / 3, 16, 25);
+            } else if (target_count == 2) {
+                stream_bitrate = std::clamp<uint32_t>(bitrate_mbps * 4 / 5, 20, 30);
+            }
+
             auto enc = std::make_unique<NvencD3D11Encoder>(sid);
             if (enc->Initialize(
                     cap->GetDevice(),
@@ -240,7 +247,7 @@ struct HostStreamPipeline {
                     cap->GetWidth(),
                     cap->GetHeight(),
                     240,
-                    bitrate_mbps * 1'000'000)) {
+                    stream_bitrate * 1'000'000)) {
 
                 NvencD3D11Encoder* enc_ptr = enc.get();
                 enc->SetPacketCallback([this](

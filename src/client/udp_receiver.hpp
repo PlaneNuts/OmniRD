@@ -114,7 +114,8 @@ public:
         video_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (video_sock_ == INVALID_SOCKET) return false;
 
-        int recv_buf_size = 16 * 1024 * 1024;
+        // Set 4MB socket receive buffer: ample for multi-monitor I-frame bursts without accumulating stale backlog
+        int recv_buf_size = 4 * 1024 * 1024;
         setsockopt(video_sock_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&recv_buf_size), sizeof(recv_buf_size));
 
         DWORD recv_timeout_ms = 50;

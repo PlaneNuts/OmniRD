@@ -130,7 +130,8 @@ public:
     // Ensures all connected physical and virtual monitors are arranged in Extended Desktop mode
     // (side-by-side at distinct X coordinates) and NEVER stuck in Windows Clone/Duplicate mode at (0,0)!
     static void EnsureExtendedDesktopLayout(int width = 1920, int height = 1080, int hz = 60) {
-        // 1. Ask Windows CCD API to switch any Cloned/Duplicated displays into Extended Desktop mode
+        // 1. Ask Windows DWM and CCD API to switch any Cloned/Duplicated displays into Extended Desktop mode
+        RunSilentCommand("DisplaySwitch.exe /extend");
         SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
 
         DISPLAY_DEVICEA dd = {};
@@ -220,6 +221,12 @@ public:
 
                     LONG res = ChangeDisplaySettingsExA(
                         dd.DeviceName, &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+                    if (res != DISP_CHANGE_SUCCESSFUL) {
+                        // Retry with basic position and geometry flags
+                        dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+                        res = ChangeDisplaySettingsExA(
+                            dd.DeviceName, &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+                    }
                     if (res == DISP_CHANGE_SUCCESSFUL) {
                         std::printf("[VDD] Positioned secondary display %s (%dx%d @ %dHz) in Extended mode at X=%d\n",
                                     dd.DeviceName, target_w, target_h, target_hz, max_right);
@@ -235,7 +242,9 @@ public:
 
         if (changed) {
             ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
-            std::this_thread::sleep_for(350ms);
+            std::this_thread::sleep_for(250ms);
+            RunSilentCommand("DisplaySwitch.exe /extend");
+            SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
         }
     }
 

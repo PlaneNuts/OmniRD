@@ -636,19 +636,17 @@ int main(int argc, char* argv[]) {
         });
 
         std::vector<std::unique_ptr<StreamRenderState>> streams;
-        std::vector<std::unique_ptr<MfH264Decoder>> decoders;
-        std::mutex decode_mutex;
+        std::vector<std::unique_ptr<AsyncStreamDecoder>> decoders;
         std::atomic<uint8_t> any_new_frame_ready{0};
 
-        net_engine.SetFrameCallback([&decoders, &decode_mutex](
+        net_engine.SetFrameCallback([&decoders](
             uint8_t stream_id,
             const uint8_t* data,
             size_t size,
             uint16_t /*frame_id*/,
             uint64_t capture_qpc_us) {
-            std::lock_guard<std::mutex> lock(decode_mutex);
             if (stream_id < decoders.size() && decoders[stream_id]) {
-                decoders[stream_id]->DecodeAccessUnit(data, size, capture_qpc_us);
+                decoders[stream_id]->PushAccessUnit(data, size, capture_qpc_us);
             }
         });
 
@@ -765,9 +763,9 @@ int main(int argc, char* argv[]) {
             RenderStreamWindow(state.get(), host_ip, show_fps_hud);
 
             StreamRenderState* state_ptr = state.get();
-            auto dec = std::make_unique<MfH264Decoder>(static_cast<uint32_t>(i));
+            auto dec = std::make_unique<AsyncStreamDecoder>(static_cast<uint32_t>(i));
             if (!dec->Initialize(1920, 1080)) {
-                std::printf("[Client] Failed to initialize H.264 decoder for stream %d\n", i);
+                std::printf("[Client] Failed to initialize asynchronous H.264 decoder for stream %d\n", i);
                 SDL_Quit();
                 return 1;
             }
@@ -799,11 +797,8 @@ int main(int argc, char* argv[]) {
                 WakeByAddressSingle(&any_new_frame_ready);
             });
 
-            {
-                std::lock_guard<std::mutex> lock(decode_mutex);
-                streams.push_back(std::move(state));
-                decoders.push_back(std::move(dec));
-            }
+            streams.push_back(std::move(state));
+            decoders.push_back(std::move(dec));
         }
 
         // Request an immediate IDR keyframe now that decoders are ready, passing requested monitors
