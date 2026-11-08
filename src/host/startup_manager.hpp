@@ -485,7 +485,6 @@ private:
         EnableTokenPrivilege(hProcToken, SE_TCB_NAME);
         EnableTokenPrivilege(hProcToken, SE_ASSIGNPRIMARYTOKEN_NAME);
         EnableTokenPrivilege(hProcToken, SE_INCREASE_QUOTA_NAME);
-        EnableTokenPrivilege(hProcToken, SE_DEBUG_NAME);
 
         char exe_path[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exe_path, MAX_PATH);

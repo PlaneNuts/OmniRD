@@ -569,9 +569,6 @@ int main(int argc, char* argv[]) {
     // 1. Enable 1ms High-Resolution System Timer for 60-240 FPS low-latency pacing
     timeBeginPeriod(1);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    EnableProcessPrivilege(SE_DEBUG_NAME);
-    EnableProcessPrivilege(SE_TCB_NAME);
-    EnableProcessPrivilege(SE_INC_BASE_PRIORITY_NAME);
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
 

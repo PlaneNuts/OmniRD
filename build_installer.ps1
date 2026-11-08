@@ -32,6 +32,23 @@ $versionedExe = Join-Path $completedDir ("Sonic_VD_Setup_v{0}.exe" -f $version)
 Copy-Item $setupExe $distExe -Force
 Copy-Item $setupExe $versionedExe -Force
 
+# Auto-sign executables with an Authenticode certificate so Windows Defender ML recognizes genuine builds
+try {
+    $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -like "*Sonic_VD*" } | Select-Object -First 1
+    if (-not $cert) {
+        $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Sonic_VD Development, O=Sonic_VD Project" -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(5)
+    }
+    if ($cert) {
+        Write-Host "Signing binaries with Authenticode certificate..." -ForegroundColor Cyan
+        Set-AuthenticodeSignature -FilePath $distExe -Certificate $cert | Out-Null
+        Set-AuthenticodeSignature -FilePath $versionedExe -Certificate $cert | Out-Null
+        Set-AuthenticodeSignature -FilePath (Join-Path $root "build\Release\sonic_host.exe") -Certificate $cert | Out-Null
+        Set-AuthenticodeSignature -FilePath (Join-Path $root "build\Release\sonic_client.exe") -Certificate $cert | Out-Null
+    }
+} catch {
+    Write-Warning ("Code signing skipped: " + $_.Exception.Message)
+}
+
 $item = Get-Item $distExe
 Write-Host ("[3/3] SUCCESS! Standalone All-In-One Installer ready:" -f $version) -ForegroundColor Green
 Write-Host ("  -> Latest Dist   : {0} ({1:N2} MB)" -f $item.FullName, ($item.Length / 1MB)) -ForegroundColor Green

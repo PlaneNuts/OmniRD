@@ -370,31 +370,11 @@ static void PerformUninstallThread(std::string install_dir) {
 }
 
 static void RegisterWindowsUninstaller(const std::string& install_dir) {
-    // 1. Create clean uninstall.bat in install_dir
-    std::string uninst_bat = install_dir + "\\uninstall.bat";
-    const char* bat_content =
-        "@echo off\r\n"
-        "echo Uninstalling Sonic_VD...\r\n"
-        "sc.exe stop \"SonicVDHostService\" >nul 2>&1\r\n"
-        "sc.exe delete \"SonicVDHostService\" >nul 2>&1\r\n"
-        "taskkill.exe /F /IM sonic_host.exe /IM sonic_client.exe /T >nul 2>&1\r\n"
-        "schtasks.exe /delete /tn \"Sonic_VD_Host_Boot\" /f >nul 2>&1\r\n"
-        "reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"Sonic_VD_Host\" /f >nul 2>&1\r\n"
-        "reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sonic_VD\" /f >nul 2>&1\r\n"
-        "netsh advfirewall firewall delete rule name=\"Sonic_VD Host UDP 48011\" >nul 2>&1\r\n"
-        "netsh advfirewall firewall delete rule name=\"Sonic_VD Client UDP 48010\" >nul 2>&1\r\n"
-        "netsh advfirewall firewall delete rule name=\"Sonic_VD LAN Discovery UDP 48012\" >nul 2>&1\r\n"
-        "del /f /q \"%PUBLIC%\\Desktop\\Sonic_VD*.lnk\" >nul 2>&1\r\n"
-        "del /f /q \"%USERPROFILE%\\Desktop\\Sonic_VD*.lnk\" >nul 2>&1\r\n"
-        "echo Sonic_VD has been uninstalled.\r\n"
-        "pause\r\n";
-
-    HANDLE hFile = CreateFileA(uninst_bat.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        WriteFile(hFile, bat_content, static_cast<DWORD>(std::strlen(bat_content)), &written, nullptr);
-        CloseHandle(hFile);
-    }
+    // 1. Copy the current installer executable into install_dir as uninstall.exe
+    char current_installer[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, current_installer, MAX_PATH);
+    std::string uninst_exe = install_dir + "\\uninstall.exe";
+    CopyFileA(current_installer, uninst_exe.c_str(), FALSE);
 
     // 2. Register in Windows Add/Remove Programs (HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Sonic_VD)
     HKEY hKey = nullptr;
@@ -404,11 +384,13 @@ static void RegisterWindowsUninstaller(const std::string& install_dir) {
         const char* name = "Sonic_VD Ultra-Low-Latency Remote Desktop";
         const char* ver = SONIC_VD_VERSION_STR;
         const char* pub = "Sonic_VD Project";
-        std::string uninst_cmd = "\"" + uninst_bat + "\"";
+        std::string uninst_cmd = "\"" + uninst_exe + "\" --uninstall";
+        std::string icon_path = install_dir + "\\sonic_vd.ico";
 
         RegSetValueExA(hKey, "DisplayName", 0, REG_SZ, reinterpret_cast<const BYTE*>(name), static_cast<DWORD>(strlen(name) + 1));
         RegSetValueExA(hKey, "DisplayVersion", 0, REG_SZ, reinterpret_cast<const BYTE*>(ver), static_cast<DWORD>(strlen(ver) + 1));
         RegSetValueExA(hKey, "Publisher", 0, REG_SZ, reinterpret_cast<const BYTE*>(pub), static_cast<DWORD>(strlen(pub) + 1));
+        RegSetValueExA(hKey, "DisplayIcon", 0, REG_SZ, reinterpret_cast<const BYTE*>(icon_path.c_str()), static_cast<DWORD>(icon_path.length() + 1));
         RegSetValueExA(hKey, "InstallLocation", 0, REG_SZ, reinterpret_cast<const BYTE*>(install_dir.c_str()), static_cast<DWORD>(install_dir.length() + 1));
         RegSetValueExA(hKey, "UninstallString", 0, REG_SZ, reinterpret_cast<const BYTE*>(uninst_cmd.c_str()), static_cast<DWORD>(uninst_cmd.length() + 1));
         CloseHandle(hKey);
