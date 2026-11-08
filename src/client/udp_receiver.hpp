@@ -178,6 +178,21 @@ public:
         SendRawPeripheralPacket(&req, sizeof(req));
     }
 
+    void SendPing() {
+        PingPacket ping = {};
+        ping.msg_type = INPUT_MSG_PING;
+        ping.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+        SendRawPeripheralPacket(&ping, sizeof(ping));
+    }
+
+    int64_t GetClockOffsetUs() const {
+        return clock_offset_us_.load(std::memory_order_relaxed);
+    }
+
+    bool HasClockOffset() const {
+        return clock_offset_initialized_.load(std::memory_order_relaxed);
+    }
+
     void SendResolutionRequest(uint8_t stream_id, uint32_t width, uint32_t height) {
         ResolutionChangePacket req = {};
         req.msg_type = INPUT_MSG_SET_RESOLUTION;
@@ -262,6 +277,28 @@ private:
                     CursorShapePacket cur = {};
                     std::memcpy(&cur, payload, sizeof(CursorShapePacket));
                     cursor_cb_(cur);
+                }
+                continue;
+            }
+
+            // Handle Host -> Client Latency Synchronization Pong Packet
+            if (hdr->stream_id == STREAM_ID_PONG) {
+                if (payload_len >= sizeof(PingPacket)) {
+                    PingPacket pong = {};
+                    std::memcpy(&pong, payload, sizeof(PingPacket));
+                    int64_t client_now_us = QpcClock::NowMicroseconds();
+                    int64_t rtt_us = client_now_us - static_cast<int64_t>(pong.client_time_us);
+                    if (rtt_us >= 0 && rtt_us < 2'000'000) {
+                        int64_t estimated_client_at_host = static_cast<int64_t>(pong.client_time_us) + (rtt_us / 2);
+                        int64_t offset_us = static_cast<int64_t>(pong.host_time_us) - estimated_client_at_host;
+                        if (clock_offset_initialized_.load(std::memory_order_relaxed)) {
+                            int64_t prev = clock_offset_us_.load(std::memory_order_relaxed);
+                            clock_offset_us_.store(static_cast<int64_t>(prev * 0.75 + offset_us * 0.25), std::memory_order_relaxed);
+                        } else {
+                            clock_offset_us_.store(offset_us, std::memory_order_relaxed);
+                            clock_offset_initialized_.store(true, std::memory_order_relaxed);
+                        }
+                    }
                 }
                 continue;
             }
@@ -352,6 +389,9 @@ private:
     std::thread recv_thread_;
     std::atomic<uint64_t> fec_recovered_{0};
     std::atomic<uint64_t> bytes_received_{0};
+
+    std::atomic<int64_t> clock_offset_us_{0};
+    std::atomic<bool> clock_offset_initialized_{false};
 
     CompleteFrameCallback frame_cb_;
     TopologyUpdateCallback topo_cb_;

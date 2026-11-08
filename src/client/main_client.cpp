@@ -1179,7 +1179,7 @@ int main(int argc, char* argv[]) {
 
             if (!running) break;
 
-            // Update network bitrate every 500ms for the Developer HUD
+            // Update network bitrate & ping host every 500ms for Developer HUD true latency calculation
             auto now_tp = std::chrono::steady_clock::now();
             auto br_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_bitrate_time).count();
             if (br_elapsed_ms >= 500) {
@@ -1188,6 +1188,7 @@ int main(int argc, char* argv[]) {
                 measured_bitrate_mbps = (static_cast<double>(delta_bytes) * 8.0) / (static_cast<double>(br_elapsed_ms) * 1000.0);
                 last_bytes_received = cur_bytes;
                 last_bitrate_time = now_tp;
+                net_engine.SendPing();
             }
 
             // Poll & transmit peripheral streams (Gamepad state, 10ms Mic PCM audio, Webcam frames)
@@ -1259,15 +1260,23 @@ int main(int argc, char* argv[]) {
                     }
 
                     int64_t now_us = QpcClock::NowMicroseconds();
-                    double raw_qpc_delta_ms = static_cast<double>(now_us - static_cast<int64_t>(cap_qpc)) / 1000.0;
-                    if (raw_qpc_delta_ms > 0.1 && raw_qpc_delta_ms < 250.0) {
-                        s->current_latency_ms = raw_qpc_delta_ms;
+                    if (net_engine.HasClockOffset()) {
+                        int64_t host_cap_client_time = static_cast<int64_t>(cap_qpc) - net_engine.GetClockOffsetUs();
+                        double true_latency_ms = static_cast<double>(now_us - host_cap_client_time) / 1000.0;
+                        if (true_latency_ms >= 0.0 && true_latency_ms < 500.0) {
+                            s->current_latency_ms = true_latency_ms;
+                        }
                     } else {
-                        double arrival_dt_ms = std::chrono::duration<double, std::milli>(frame_now - s->last_frame_arrival).count();
-                        double est_ms = std::clamp(arrival_dt_ms * 0.35, 1.8, 45.0);
-                        s->current_latency_ms = (s->current_latency_ms == 0.0)
-                            ? est_ms
-                            : (s->current_latency_ms * 0.8 + est_ms * 0.2);
+                        double raw_qpc_delta_ms = static_cast<double>(now_us - static_cast<int64_t>(cap_qpc)) / 1000.0;
+                        if (raw_qpc_delta_ms > 0.1 && raw_qpc_delta_ms < 250.0) {
+                            s->current_latency_ms = raw_qpc_delta_ms;
+                        } else {
+                            double arrival_dt_ms = std::chrono::duration<double, std::milli>(frame_now - s->last_frame_arrival).count();
+                            double est_ms = std::clamp(arrival_dt_ms * 0.35, 1.8, 45.0);
+                            s->current_latency_ms = (s->current_latency_ms == 0.0)
+                                ? est_ms
+                                : (s->current_latency_ms * 0.8 + est_ms * 0.2);
+                        }
                     }
                     s->last_frame_arrival = frame_now;
                     s->current_bitrate_mbps = measured_bitrate_mbps;

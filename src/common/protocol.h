@@ -17,6 +17,7 @@ constexpr uint8_t STREAM_ID_WEBCAM      = 200; // Client -> Host Webcam Video Fe
 constexpr uint8_t STREAM_ID_MIC_AUDIO   = 201; // Client -> Host Microphone PCM Audio
 constexpr uint8_t STREAM_ID_HOST_AUDIO  = 202; // Host -> Client System Audio (Loopback)
 constexpr uint8_t STREAM_ID_CURSOR      = 250; // Host -> Client Mouse Cursor Shape Update
+constexpr uint8_t STREAM_ID_PONG        = 251; // Host -> Client High-Precision Clock Calibration Pong
 constexpr uint8_t STREAM_ID_AUTH_RESULT = 252; // Host -> Client Windows Logon / RDP Auth Result
 constexpr uint8_t STREAM_ID_RUMBLE      = 253; // Host -> Client Gamepad Force-Feedback Rumble
 constexpr uint8_t STREAM_ID_CONTROL     = 254;
@@ -84,6 +85,8 @@ enum InputMessageType : uint8_t {
     INPUT_MSG_AUTH_LOGON        = 11, // Windows User Logon / Session Mode Request (RDP-style or Mirror)
     INPUT_MSG_SET_RESOLUTION    = 12, // Dynamic Host Display Resolution Request (Fullscreen Native Match)
     INPUT_MSG_CLIENT_DISCONNECT = 13, // Clean Client Session Disconnect Notification
+    INPUT_MSG_PING              = 14, // Client -> Host high-precision latency clock synchronization ping
+    INPUT_MSG_PONG              = 15, // Host -> Client ping reply with host timestamp
 };
 
 enum SessionMode : uint8_t {
@@ -144,6 +147,14 @@ struct ResolutionChangePacket {
     uint16_t reserved;
     uint32_t width;             // Requested native width (e.g. 1920)
     uint32_t height;            // Requested native height (e.g. 1080)
+};
+
+// High-precision clock calibration packet for microsecond-exact glass-to-glass latency
+struct PingPacket {
+    uint8_t  msg_type;          // INPUT_MSG_PING or INPUT_MSG_PONG
+    uint8_t  reserved[7];
+    uint64_t client_time_us;    // Client QPC timestamp when ping sent
+    uint64_t host_time_us;      // Host QPC timestamp when ping received
 };
 
 // Cross-Monitor Synchronized Input & Control Packet (Client -> Host)

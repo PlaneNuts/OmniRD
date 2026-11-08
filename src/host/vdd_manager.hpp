@@ -73,20 +73,32 @@ public:
         std::string setup_exe = dir + "\\parsec-vdd-setup.exe";
         if (GetFileAttributesA(setup_exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
             std::printf("[VDD] Auto-installing Parsec VDD via parsec-vdd-setup.exe /S...\n");
-            RunSilentCommand("\"" + setup_exe + "\" /S", dir.c_str());
-            std::this_thread::sleep_for(2000ms);
+            RunSilentCommand("\"" + setup_exe + "\" /S _?=\"" + dir + "\"", dir.c_str());
+            std::this_thread::sleep_for(1500ms);
         }
 
-        // 3. Also check nefconw in ./vdd/ with working directory set to ./vdd/
-        std::string nefcon = dir + "\\vdd\\nefconw.exe";
-        std::string inf = dir + "\\vdd\\driver\\mm.inf";
         std::string vdd_work_dir = dir + "\\vdd";
+        std::string nefcon = vdd_work_dir + "\\nefconw.exe";
+        std::string inf = vdd_work_dir + "\\driver\\mm.inf";
+        std::string dll = vdd_work_dir + "\\driver\\mm.dll";
+        std::string vddinstall_bat = vdd_work_dir + "\\vddinstall.bat";
 
-        if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES &&
-            GetFileAttributesA(inf.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            std::printf("[VDD] Auto-provisioning Parsec VDD device node via nefconw...\n");
-            RunSilentCommand("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\Parsec\\VDA", vdd_work_dir.c_str());
-            RunSilentCommand("\"" + nefcon + "\" --install-driver --inf-path \"" + inf + "\"", vdd_work_dir.c_str());
+        if (GetFileAttributesA(inf.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::printf("[VDD] Auto-provisioning Parsec VDD driver into DriverStore...\n");
+            RunSilentCommand("certutil.exe -addstore -f \"TrustedPublisher\" \"" + dll + "\"", vdd_work_dir.c_str());
+            RunSilentCommand("certutil.exe -addstore -f \"Root\" \"" + dll + "\"", vdd_work_dir.c_str());
+            RunSilentCommand("pnputil.exe /add-driver \"" + inf + "\" /install", vdd_work_dir.c_str());
+
+            if (GetFileAttributesA(vddinstall_bat.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                RunSilentCommand("cmd.exe /c \"" + vddinstall_bat + "\"", vdd_work_dir.c_str());
+            } else if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                RunSilentCommand("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\Parsec\\VDA --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"", vdd_work_dir.c_str());
+                RunSilentCommand("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\Parsec\\VDA", vdd_work_dir.c_str());
+                RunSilentCommand("\"" + nefcon + "\" --install-driver --inf-path \"" + inf + "\"", vdd_work_dir.c_str());
+            }
+            if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                RunSilentCommand("\"" + nefcon + "\" --enable-device-node --hardware-id Root\\Parsec\\VDA", vdd_work_dir.c_str());
+            }
             std::this_thread::sleep_for(1500ms);
         }
 

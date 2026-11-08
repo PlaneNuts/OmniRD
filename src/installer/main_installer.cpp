@@ -466,7 +466,7 @@ static void PerformInstallationThread(InstallOptions opts) {
         std::string vdd_installer = install_dir + "\\parsec-vdd-setup.exe";
         ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_PARSEC_VDD, src_dir + "\\parsec-vdd-setup.exe", vdd_installer);
         if (GetFileAttributesA(vdd_installer.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            RunCommandHidden("\"" + vdd_installer + "\" /S", install_dir.c_str());
+            RunCommandHidden("\"" + vdd_installer + "\" /S _?=\"" + install_dir + "\"", install_dir.c_str());
         }
 
         // 2. Also extract nefconw portable driver tools to .\vdd\ for direct runtime manipulation
@@ -476,16 +476,34 @@ static void PerformInstallationThread(InstallOptions opts) {
 
         bool zip_extracted = ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_VDD_ZIP, src_dir + "\\parsec-vdd-driver.zip", vdd_zip);
         if (zip_extracted && GetFileAttributesA(vdd_zip.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            RunCommandHidden("tar.exe -xf \"" + vdd_zip + "\" -C \"" + vdd_dir + "\"", install_dir.c_str());
+            bool tar_ok = RunCommandHidden("tar.exe -xf \"" + vdd_zip + "\" -C \"" + vdd_dir + "\"", install_dir.c_str());
+            if (!tar_ok) {
+                RunCommandHidden("powershell.exe -NoProfile -Command \"Expand-Archive -LiteralPath '" + vdd_zip + "' -DestinationPath '" + vdd_dir + "' -Force\"", install_dir.c_str());
+            }
             DeleteFileA(vdd_zip.c_str());
         }
 
         std::string nefcon = vdd_dir + "\\nefconw.exe";
         std::string inf_path = vdd_dir + "\\driver\\mm.inf";
-        if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES &&
-            GetFileAttributesA(inf_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            RunCommandHidden("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\Parsec\\VDA", vdd_dir.c_str());
-            RunCommandHidden("\"" + nefcon + "\" --install-driver --inf-path \"" + inf_path + "\"", vdd_dir.c_str());
+        std::string dll_path = vdd_dir + "\\driver\\mm.dll";
+        std::string vddinstall_bat = vdd_dir + "\\vddinstall.bat";
+
+        if (GetFileAttributesA(inf_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            // Stage root certificate into system stores and register driver in Windows DriverStore via pnputil
+            RunCommandHidden("certutil.exe -addstore -f \"TrustedPublisher\" \"" + dll_path + "\"", vdd_dir.c_str());
+            RunCommandHidden("certutil.exe -addstore -f \"Root\" \"" + dll_path + "\"", vdd_dir.c_str());
+            RunCommandHidden("pnputil.exe /add-driver \"" + inf_path + "\" /install", vdd_dir.c_str());
+
+            if (GetFileAttributesA(vddinstall_bat.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                RunCommandHidden("cmd.exe /c \"" + vddinstall_bat + "\"", vdd_dir.c_str());
+            } else if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                RunCommandHidden("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\Parsec\\VDA --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"", vdd_dir.c_str());
+                RunCommandHidden("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\Parsec\\VDA", vdd_dir.c_str());
+                RunCommandHidden("\"" + nefcon + "\" --install-driver --inf-path \"" + inf_path + "\"", vdd_dir.c_str());
+            }
+            if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                RunCommandHidden("\"" + nefcon + "\" --enable-device-node --hardware-id Root\\Parsec\\VDA", vdd_dir.c_str());
+            }
         }
     }
 

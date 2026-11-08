@@ -322,6 +322,24 @@ public:
                reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
     }
 
+    void SendPong(const PingPacket& pong) {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        if (video_sock_ == INVALID_SOCKET || client_video_addr_.sin_family == 0) return;
+
+        uint8_t packet[sizeof(VideoPacketHeader) + sizeof(PingPacket)];
+        VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
+        hdr->stream_id = STREAM_ID_PONG;
+        hdr->flags = FLAG_END_OF_FRAME;
+        hdr->frame_id = 0;
+        hdr->fragment_idx = 0;
+        hdr->total_fragments = 1;
+        hdr->capture_qpc_us = pong.host_time_us;
+
+        std::memcpy(packet + sizeof(VideoPacketHeader), &pong, sizeof(PingPacket));
+        sendto(video_sock_, reinterpret_cast<const char*>(packet), sizeof(packet), 0,
+               reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
+    }
+
     void SendCursorShape(RemoteCursorType type, bool is_visible) {
         std::lock_guard<std::mutex> lock(send_mutex_);
         if (video_sock_ == INVALID_SOCKET) return;
@@ -499,6 +517,15 @@ private:
                     HostSessionManager::TryMatchClientResolution(res_pkt.width, res_pkt.height);
                     if (force_idr_cb_) force_idr_cb_();
                 }
+                continue;
+            }
+
+            // High-precision clock calibration ping response
+            if (msg_type == INPUT_MSG_PING && recvd >= static_cast<int>(sizeof(PingPacket))) {
+                PingPacket pong = *reinterpret_cast<const PingPacket*>(buf);
+                pong.msg_type = INPUT_MSG_PONG;
+                pong.host_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+                SendPong(pong);
                 continue;
             }
 

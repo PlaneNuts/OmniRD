@@ -67,6 +67,9 @@ using FrameCapturedCallback = std::function<void(
     uint64_t frame_id,
     uint64_t capture_qpc_us)>;
 
+// Callback fired when the host display resolution dynamically changes
+using ResolutionChangedCallback = std::function<void(uint32_t stream_id, uint32_t width, uint32_t height)>;
+
 // ============================================================================
 // Per-Monitor Zero-Copy GPU Display Capturer (60 FPS Floor -> 240 FPS Max)
 // Primary: DXGI Desktop Duplication (IDXGIOutput5::DuplicateOutput1 / IDXGIOutput1::DuplicateOutput)
@@ -83,6 +86,10 @@ public:
 
     void SetFrameCallback(FrameCapturedCallback cb) {
         frame_callback_ = std::move(cb);
+    }
+
+    void SetResolutionChangedCallback(ResolutionChangedCallback cb) {
+        res_change_callback_ = std::move(cb);
     }
 
     bool Initialize() {
@@ -424,8 +431,8 @@ private:
         // Ensure capture thread is attached to the active input desktop (Default, Winlogon, or UAC Secure Desktop)
         SwitchThreadToInputDesktop();
 
-        // Dynamically refresh display position from Windows so newly extended secondary/virtual displays
-        // always capture their own extended desktop region (e.g. X=1920, Y=0) and never mirror (0,0)!
+        // Dynamically refresh display position & resolution from Windows so VM resize or mode changes
+        // instantly adapt capturer, encoder, and client topology!
         if (!info_.device_name.empty() && info_.device_name.find(L"DISPLAY_VIRTUAL_") == std::wstring::npos) {
             DEVMODEW dm = {};
             dm.dmSize = sizeof(dm);
@@ -435,6 +442,19 @@ private:
                 info_.desktop_coords.top    = dm.dmPosition.y;
                 info_.desktop_coords.right  = dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth);
                 info_.desktop_coords.bottom = dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight);
+
+                if (dm.dmPelsWidth != tex_desc_.Width || dm.dmPelsHeight != tex_desc_.Height) {
+                    std::lock_guard<std::mutex> lock(console_mutex_);
+                    std::printf("[Stream %u] Host display resolution changed from %ux%u to %ux%u. Re-allocating capture & encoder buffers...\n",
+                                info_.stream_id, tex_desc_.Width, tex_desc_.Height, dm.dmPelsWidth, dm.dmPelsHeight);
+                    AllocateTargetTexture(dm.dmPelsWidth, dm.dmPelsHeight);
+                    FreeGdiResources();
+                    w = tex_desc_.Width;
+                    h = tex_desc_.Height;
+                    if (res_change_callback_) {
+                        res_change_callback_(info_.stream_id, dm.dmPelsWidth, dm.dmPelsHeight);
+                    }
+                }
             }
         }
 
@@ -791,6 +811,7 @@ private:
     std::atomic<int64_t> last_wgc_event_us_{0};
     std::atomic<uint64_t> frame_counter_{0};
     FrameCapturedCallback frame_callback_;
+    ResolutionChangedCallback res_change_callback_;
     static inline std::mutex console_mutex_;
 };
 
