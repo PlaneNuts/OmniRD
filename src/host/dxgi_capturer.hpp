@@ -38,6 +38,7 @@
 
 #include "time_utils.h"
 #include "desktop_utils.hpp"
+#include "../common/logger.hpp"
 
 #pragma comment(lib, "windowsapp.lib")
 
@@ -428,8 +429,13 @@ private:
         UINT h = tex_desc_.Height;
         if (w == 0 || h == 0) return;
 
-        // Ensure capture thread is attached to the active input desktop (Default, Winlogon, or UAC Secure Desktop)
-        SwitchThreadToInputDesktop();
+        // Throttled input desktop check: Only attach once every 2 seconds to avoid desktop lock contention & lag
+        static thread_local uint64_t last_gdi_desktop_switch_us = 0;
+        uint64_t now_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+        if (now_us - last_gdi_desktop_switch_us >= 2'000'000) {
+            SwitchThreadToInputDesktop();
+            last_gdi_desktop_switch_us = now_us;
+        }
 
         // Dynamically refresh display position & resolution from Windows so VM resize or mode changes
         // instantly adapt capturer, encoder, and client topology!
@@ -444,6 +450,8 @@ private:
                 info_.desktop_coords.bottom = dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight);
 
                 if (dm.dmPelsWidth != tex_desc_.Width || dm.dmPelsHeight != tex_desc_.Height) {
+                    SONIC_LOG_INFO("[Stream %u] Host display resolution changed from %ux%u to %ux%u. Re-allocating capture & encoder...",
+                                   info_.stream_id, tex_desc_.Width, tex_desc_.Height, dm.dmPelsWidth, dm.dmPelsHeight);
                     std::lock_guard<std::mutex> lock(console_mutex_);
                     std::printf("[Stream %u] Host display resolution changed from %ux%u to %ux%u. Re-allocating capture & encoder buffers...\n",
                                 info_.stream_id, tex_desc_.Width, tex_desc_.Height, dm.dmPelsWidth, dm.dmPelsHeight);
@@ -465,7 +473,11 @@ private:
         }
 
         HDC hdc_screen = GetDC(nullptr);
-        if (!hdc_screen) return;
+        if (!hdc_screen) {
+            SwitchThreadToInputDesktop();
+            last_gdi_desktop_switch_us = now_us;
+            return;
+        }
 
         if (!gdi_hdc_mem_ || !gdi_hbm_ || gdi_w_ != w || gdi_h_ != h) {
             FreeGdiResources();
@@ -487,25 +499,30 @@ private:
         }
 
         if (gdi_hdc_mem_ && gdi_dib_pixels_) {
-            BitBlt(gdi_hdc_mem_, 0, 0, static_cast<int>(w), static_cast<int>(h),
-                   hdc_screen, src_x, src_y, SRCCOPY | CAPTUREBLT);
-
-            // Draw the live Host Mouse Cursor directly onto the captured frame so the remote client
-            // and mirror session always see the host cursor in real-time!
-            CURSORINFO ci = { sizeof(ci) };
-            if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)) {
-                int cur_x = ci.ptScreenPos.x - src_x;
-                int cur_y = ci.ptScreenPos.y - src_y;
-                if (cur_x >= -64 && cur_x < static_cast<int>(w) + 64 &&
-                    cur_y >= -64 && cur_y < static_cast<int>(h) + 64) {
-                    ICONINFO ii = {};
-                    if (GetIconInfo(ci.hCursor, &ii)) {
-                        DrawIconEx(gdi_hdc_mem_,
-                                   cur_x - static_cast<int>(ii.xHotspot),
-                                   cur_y - static_cast<int>(ii.yHotspot),
-                                   ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL | DI_DEFAULTSIZE);
-                        if (ii.hbmMask) DeleteObject(ii.hbmMask);
-                        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+            // Use pure SRCCOPY (without CAPTUREBLT) to prevent DWM composition invalidation and screen flickering!
+            BOOL blt_ok = BitBlt(gdi_hdc_mem_, 0, 0, static_cast<int>(w), static_cast<int>(h),
+                                 hdc_screen, src_x, src_y, SRCCOPY);
+            if (!blt_ok) {
+                // If BitBlt fails, desktop was locked or UAC prompt active: immediately re-attach desktop
+                SwitchThreadToInputDesktop();
+                last_gdi_desktop_switch_us = now_us;
+            } else {
+                // Draw the live Host Mouse Cursor directly onto the captured frame only if within this monitor's bounds
+                CURSORINFO ci = { sizeof(ci) };
+                if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)) {
+                    int cur_x = ci.ptScreenPos.x - src_x;
+                    int cur_y = ci.ptScreenPos.y - src_y;
+                    if (cur_x >= 0 && cur_x < static_cast<int>(w) &&
+                        cur_y >= 0 && cur_y < static_cast<int>(h)) {
+                        ICONINFO ii = {};
+                        if (GetIconInfo(ci.hCursor, &ii)) {
+                            DrawIconEx(gdi_hdc_mem_,
+                                       cur_x - static_cast<int>(ii.xHotspot),
+                                       cur_y - static_cast<int>(ii.yHotspot),
+                                       ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL | DI_DEFAULTSIZE);
+                            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                            if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                        }
                     }
                 }
             }

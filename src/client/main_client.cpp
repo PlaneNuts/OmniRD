@@ -34,6 +34,7 @@
 #include "time_utils.h"
 #include "udp_receiver.hpp"
 #include "version.h"
+#include "../common/logger.hpp"
 
 using namespace std::chrono_literals;
 using namespace sonic;
@@ -116,7 +117,7 @@ static SDL_Cursor* GetSdlCursorForRemoteType(uint8_t type) {
     return s_cursors[CURSOR_TYPE_ARROW];
 }
 
-static constexpr float kToolbarWidth  = 750.0f;
+static constexpr float kToolbarWidth  = 820.0f;
 static constexpr float kToolbarHeight = 30.0f;
 
 // SDL3 Hit-Test Callback enabling:
@@ -391,12 +392,19 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip,
         SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
         SDL_RenderDebugText(s->renderer, bar_x + 548.0f, 11.0f, "CMD (F12)");
 
-        // 7. Disconnect Button (622..722)
-        SDL_FRect disc_rect = { bar_x + 622.0f, 3.0f, 96.0f, 24.0f };
+        // 7. Open Logs Folder Button (622..702)
+        SDL_FRect logs_rect = { bar_x + 622.0f, 3.0f, 80.0f, 24.0f };
+        SDL_SetRenderDrawColor(s->renderer, 30, 64, 115, 255);
+        SDL_RenderFillRect(s->renderer, &logs_rect);
+        SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
+        SDL_RenderDebugText(s->renderer, bar_x + 628.0f, 11.0f, "LOGS (F9)");
+
+        // 8. Disconnect Button (706..814)
+        SDL_FRect disc_rect = { bar_x + 706.0f, 3.0f, 108.0f, 24.0f };
         SDL_SetRenderDrawColor(s->renderer, 185, 38, 48, 255);
         SDL_RenderFillRect(s->renderer, &disc_rect);
         SDL_SetRenderDrawColor(s->renderer, 255, 255, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 630.0f, 11.0f, "DISCONNECT");
+        SDL_RenderDebugText(s->renderer, bar_x + 714.0f, 11.0f, "DISCONNECT");
     } else if (!s->relative_mouse_mode) {
         // Subtle compact top-center tab handle when mouse is away from top bar
         float pill_w = 130.0f;
@@ -408,83 +416,93 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip,
     SDL_RenderPresent(s->renderer);
 }
 
-static uint32_t SdlKeycodeToWin32Vk(SDL_Keycode key) {
-    if (key >= SDLK_A && key <= SDLK_Z) return static_cast<uint32_t>('A' + (key - SDLK_A));
-    if (key >= SDLK_0 && key <= SDLK_9) return static_cast<uint32_t>('0' + (key - SDLK_0));
-    if (key >= SDLK_F1 && key <= SDLK_F12) return static_cast<uint32_t>(VK_F1 + (key - SDLK_F1));
-    if (key >= SDLK_KP_1 && key <= SDLK_KP_9) return static_cast<uint32_t>(VK_NUMPAD1 + (key - SDLK_KP_1));
+static uint32_t SdlKeyToWin32Vk(SDL_Scancode scancode, SDL_Keycode key, uint16_t raw_scan) {
+    // 1. If we have a native Windows scan code from SDL on Windows client, map it directly
+    if (raw_scan != 0) {
+        UINT vk = MapVirtualKeyA(raw_scan, MAPVK_VSC_TO_VK_EX);
+        if (vk != 0) return vk;
+    }
 
-    switch (key) {
-        // Standard Control & Editing Keys
-        case SDLK_RETURN:       return VK_RETURN;
-        case SDLK_ESCAPE:       return VK_ESCAPE;
-        case SDLK_BACKSPACE:    return VK_BACK;
-        case SDLK_TAB:          return VK_TAB;
-        case SDLK_SPACE:        return VK_SPACE;
-        case SDLK_LEFT:         return VK_LEFT;
-        case SDLK_RIGHT:        return VK_RIGHT;
-        case SDLK_UP:           return VK_UP;
-        case SDLK_DOWN:         return VK_DOWN;
-        case SDLK_LSHIFT:       return VK_LSHIFT;
-        case SDLK_RSHIFT:       return VK_RSHIFT;
-        case SDLK_LCTRL:        return VK_LCONTROL;
-        case SDLK_RCTRL:        return VK_RCONTROL;
-        case SDLK_LALT:         return VK_LMENU;
-        case SDLK_RALT:         return VK_RMENU;
-        case SDLK_LGUI:         return VK_LWIN;
-        case SDLK_RGUI:         return VK_RWIN;
-        case SDLK_MENU:
-        case SDLK_APPLICATION:  return VK_APPS;
-        case SDLK_INSERT:       return VK_INSERT;
-        case SDLK_DELETE:       return VK_DELETE;
-        case SDLK_HOME:         return VK_HOME;
-        case SDLK_END:          return VK_END;
-        case SDLK_PAGEUP:       return VK_PRIOR;
-        case SDLK_PAGEDOWN:     return VK_NEXT;
-        case SDLK_CAPSLOCK:     return VK_CAPITAL;
-        case SDLK_SCROLLLOCK:   return VK_SCROLL;
-        case SDLK_NUMLOCKCLEAR: return VK_NUMLOCK;
-        case SDLK_PRINTSCREEN:  return VK_SNAPSHOT;
-        case SDLK_PAUSE:        return VK_PAUSE;
+    // 2. Map punctuation & OEM symbols by physical scancode (consistent regardless of Shift/Caps/Alt state)
+    switch (scancode) {
+        case SDL_SCANCODE_SEMICOLON:    return VK_OEM_1;      // ; and :
+        case SDL_SCANCODE_EQUALS:       return VK_OEM_PLUS;   // = and +
+        case SDL_SCANCODE_COMMA:        return VK_OEM_COMMA;  // , and <
+        case SDL_SCANCODE_MINUS:        return VK_OEM_MINUS;  // - and _
+        case SDL_SCANCODE_PERIOD:       return VK_OEM_PERIOD; // . and >
+        case SDL_SCANCODE_SLASH:        return VK_OEM_2;      // / and ?
+        case SDL_SCANCODE_GRAVE:        return VK_OEM_3;      // ` and ~
+        case SDL_SCANCODE_LEFTBRACKET:  return VK_OEM_4;      // [ and {
+        case SDL_SCANCODE_BACKSLASH:    return VK_OEM_5;      // \ and |
+        case SDL_SCANCODE_RIGHTBRACKET: return VK_OEM_6;      // ] and }
+        case SDL_SCANCODE_APOSTROPHE:   return VK_OEM_7;      // ' and "
+        default: break;
+    }
 
-        // Punctuation & Special Symbols (Standard US & International OEM Keys)
-        case SDLK_SEMICOLON:    return VK_OEM_1;      // ; and :
-        case SDLK_EQUALS:
-        case SDLK_PLUS:         return VK_OEM_PLUS;   // = and +
-        case SDLK_COMMA:
-        case SDLK_LESS:         return VK_OEM_COMMA;  // , and <
-        case SDLK_MINUS:
-        case SDLK_UNDERSCORE:   return VK_OEM_MINUS;  // - and _
-        case SDLK_PERIOD:
-        case SDLK_GREATER:      return VK_OEM_PERIOD; // . and >
-        case SDLK_SLASH:
-        case SDLK_QUESTION:     return VK_OEM_2;      // / and ?
-        case SDLK_GRAVE:        return VK_OEM_3;      // ` and ~
-        case SDLK_LEFTBRACKET:  return VK_OEM_4;      // [ and {
-        case SDLK_BACKSLASH:    return VK_OEM_5;      // \ and |
-        case SDLK_RIGHTBRACKET: return VK_OEM_6;      // ] and }
-        case SDLK_APOSTROPHE:   return VK_OEM_7;      // ' and "
+    // 3. Map letters, numbers, function keys, and keypad keys by scancode
+    if (scancode >= SDL_SCANCODE_A && scancode <= SDL_SCANCODE_Z) {
+        return static_cast<uint32_t>('A' + (scancode - SDL_SCANCODE_A));
+    }
+    if (scancode >= SDL_SCANCODE_1 && scancode <= SDL_SCANCODE_9) {
+        return static_cast<uint32_t>('1' + (scancode - SDL_SCANCODE_1));
+    }
+    if (scancode == SDL_SCANCODE_0) return static_cast<uint32_t>('0');
+    if (scancode >= SDL_SCANCODE_F1 && scancode <= SDL_SCANCODE_F12) {
+        return static_cast<uint32_t>(VK_F1 + (scancode - SDL_SCANCODE_F1));
+    }
+    if (scancode >= SDL_SCANCODE_KP_1 && scancode <= SDL_SCANCODE_KP_9) {
+        return static_cast<uint32_t>(VK_NUMPAD1 + (scancode - SDL_SCANCODE_KP_1));
+    }
 
-        // Keypad Keys
-        case SDLK_KP_0:         return VK_NUMPAD0;
-        case SDLK_KP_PERIOD:    return VK_DECIMAL;
-        case SDLK_KP_DIVIDE:    return VK_DIVIDE;
-        case SDLK_KP_MULTIPLY:  return VK_MULTIPLY;
-        case SDLK_KP_MINUS:     return VK_SUBTRACT;
-        case SDLK_KP_PLUS:      return VK_ADD;
-        case SDLK_KP_ENTER:     return VK_RETURN;
-        case SDLK_KP_EQUALS:    return VK_OEM_PLUS;
+    // Standard Control & Editing Keys by scancode
+    switch (scancode) {
+        case SDL_SCANCODE_RETURN:       return VK_RETURN;
+        case SDL_SCANCODE_ESCAPE:       return VK_ESCAPE;
+        case SDL_SCANCODE_BACKSPACE:    return VK_BACK;
+        case SDL_SCANCODE_TAB:          return VK_TAB;
+        case SDL_SCANCODE_SPACE:        return VK_SPACE;
+        case SDL_SCANCODE_LEFT:         return VK_LEFT;
+        case SDL_SCANCODE_RIGHT:        return VK_RIGHT;
+        case SDL_SCANCODE_UP:           return VK_UP;
+        case SDL_SCANCODE_DOWN:         return VK_DOWN;
+        case SDL_SCANCODE_LSHIFT:       return VK_LSHIFT;
+        case SDL_SCANCODE_RSHIFT:       return VK_RSHIFT;
+        case SDL_SCANCODE_LCTRL:        return VK_LCONTROL;
+        case SDL_SCANCODE_RCTRL:        return VK_RCONTROL;
+        case SDL_SCANCODE_LALT:         return VK_LMENU;
+        case SDL_SCANCODE_RALT:         return VK_RMENU;
+        case SDL_SCANCODE_LGUI:         return VK_LWIN;
+        case SDL_SCANCODE_RGUI:         return VK_RWIN;
+        case SDL_SCANCODE_APPLICATION:  return VK_APPS;
+        case SDL_SCANCODE_INSERT:       return VK_INSERT;
+        case SDL_SCANCODE_DELETE:       return VK_DELETE;
+        case SDL_SCANCODE_HOME:         return VK_HOME;
+        case SDL_SCANCODE_END:          return VK_END;
+        case SDL_SCANCODE_PAGEUP:       return VK_PRIOR;
+        case SDL_SCANCODE_PAGEDOWN:     return VK_NEXT;
+        case SDL_SCANCODE_CAPSLOCK:     return VK_CAPITAL;
+        case SDL_SCANCODE_SCROLLLOCK:   return VK_SCROLL;
+        case SDL_SCANCODE_NUMLOCKCLEAR: return VK_NUMLOCK;
+        case SDL_SCANCODE_PRINTSCREEN:  return VK_SNAPSHOT;
+        case SDL_SCANCODE_PAUSE:        return VK_PAUSE;
+        case SDL_SCANCODE_KP_0:         return VK_NUMPAD0;
+        case SDL_SCANCODE_KP_PERIOD:    return VK_DECIMAL;
+        case SDL_SCANCODE_KP_DIVIDE:    return VK_DIVIDE;
+        case SDL_SCANCODE_KP_MULTIPLY:  return VK_MULTIPLY;
+        case SDL_SCANCODE_KP_MINUS:     return VK_SUBTRACT;
+        case SDL_SCANCODE_KP_PLUS:      return VK_ADD;
+        case SDL_SCANCODE_KP_ENTER:     return VK_RETURN;
+        default: break;
+    }
 
-        default: {
-            if (key > 0 && key < 128) {
-                SHORT vk_scan = VkKeyScanA(static_cast<char>(key));
-                if (vk_scan != -1) {
-                    return static_cast<uint32_t>(LOBYTE(vk_scan));
-                }
-            }
-            return 0;
+    // 4. Fallback to keycode or VkKeyScanA
+    if (key > 0 && key < 128) {
+        SHORT vk_scan = VkKeyScanA(static_cast<char>(key));
+        if (vk_scan != -1) {
+            return static_cast<uint32_t>(LOBYTE(vk_scan));
         }
     }
+    return 0;
 }
 
 int main(int argc, char* argv[]) {
@@ -492,6 +510,9 @@ int main(int argc, char* argv[]) {
     timeBeginPeriod(1);
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    sonic::common::Logger::Instance().Init("sonic_client");
+    SONIC_LOG_INFO("=== Sonic_VD Client v%s (PID: %lu) Started ===", SONIC_VD_VERSION_STR, GetCurrentProcessId());
 
     std::string host_ip = "127.0.0.1";
     uint16_t video_port = DEFAULT_VIDEO_UDP_PORT;
@@ -607,6 +628,10 @@ int main(int argc, char* argv[]) {
         std::printf("====================================================================\n");
         std::printf("  Sonic_VD v%s SDL3 Client: Multi-Window Hardware Decode & Input Sync\n", SONIC_VD_VERSION_STR);
         std::printf("====================================================================\n");
+
+        SONIC_LOG_INFO("Connecting to host %s (video port %u, input port %u), monitors=%d, res=%dx%d, mode=%s",
+                       host_ip.c_str(), video_port, input_port, num_windows, win_width, win_height,
+                       rdp_user_logon ? "Windows/AD Logon" : "Mirror Session");
 
         // 1. Initialize Cross-Monitor Input Mapper & Multiplexed UDP Receiver first
         CrossMonitorInputMapper input_mapper;
@@ -917,6 +942,10 @@ int main(int argc, char* argv[]) {
                             std::printf("[Input] Sent Force-IDR request to Host.\n");
                             break;
                         }
+                        if (is_down && ev.key.key == SDLK_F9) {
+                            sonic::common::OpenLogsFolderInExplorer();
+                            break;
+                        }
                         if (is_down && ev.key.key == SDLK_F10) {
                             peripherals.ToggleWebcam();
                             break;
@@ -933,14 +962,15 @@ int main(int argc, char* argv[]) {
                         }
 
                         if (!streams[win_idx]->input_locked) {
-                            uint32_t vk = SdlKeycodeToWin32Vk(ev.key.key);
+                            uint32_t vk = SdlKeyToWin32Vk(ev.key.scancode, ev.key.key, ev.key.raw);
                             if (vk != 0) {
                                 ClientInputPacket pkt = {};
                                 pkt.msg_type = INPUT_MSG_KEY;
                                 pkt.stream_id = static_cast<uint8_t>(win_idx);
                                 pkt.button_or_state = is_down ? 1 : 0;
                                 pkt.vk_code = vk;
-                                pkt.scan_code = static_cast<uint32_t>(ev.key.scancode);
+                                pkt.scan_code = (ev.key.raw != 0) ? static_cast<uint32_t>(ev.key.raw)
+                                                                  : static_cast<uint32_t>(MapVirtualKeyA(vk, MAPVK_VK_TO_VSC));
                                 pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
                                 net_engine.SendInputPacket(pkt);
                             }
@@ -1125,8 +1155,12 @@ int main(int argc, char* argv[]) {
                                 } else if (rel_x >= 542.0f && rel_x <= 618.0f) {
                                     DebugConsole::SetVisible(!DebugConsole::IsVisible());
                                     force_ui_present = true;
-                                } else if (rel_x >= 622.0f && rel_x <= 722.0f) {
+                                } else if (rel_x >= 622.0f && rel_x <= 702.0f) {
+                                    sonic::common::OpenLogsFolderInExplorer();
+                                    force_ui_present = true;
+                                } else if (rel_x >= 706.0f && rel_x <= 814.0f) {
                                     std::printf("[Client] Disconnecting from Host %s...\n", host_ip.c_str());
+                                    SONIC_LOG_INFO("User clicked toolbar Disconnect button");
                                     net_engine.SendDisconnect();
                                     disconnect_to_launcher = true;
                                     running = false;

@@ -21,6 +21,7 @@
 #include "debug_console.hpp"
 #include "protocol.h"
 #include "version.h"
+#include "../common/logger.hpp"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -160,6 +161,7 @@ private:
     static constexpr int IDC_EDIT_USER   = 315;
     static constexpr int IDC_EDIT_PASS   = 316;
     static constexpr int IDC_CHK_FPS     = 317;
+    static constexpr int IDC_BTN_LOGS    = 318;
 
     static void SendDiscoveryProbe() {
         if (s_disc_sock_ == INVALID_SOCKET) return;
@@ -406,13 +408,17 @@ private:
                 SendMessageA(s_chk_fps_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 SendMessageA(s_chk_console_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
 
-                // Connect / Cancel Buttons
+                // Logs / Connect / Cancel Buttons
+                HWND btn_logs    = CreateWindowExA(0, "BUTTON", "Open Logs Folder",
+                                                   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                                   34, 586, 150, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_LOGS), nullptr, nullptr);
                 HWND btn_connect = CreateWindowExA(0, "BUTTON", "Connect to Host",
                                                    WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
                                                    315, 586, 130, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CONNECT), nullptr, nullptr);
                 HWND btn_cancel  = CreateWindowExA(0, "BUTTON", "Cancel",
                                                    WS_CHILD | WS_VISIBLE,
                                                    455, 586, 100, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CANCEL), nullptr, nullptr);
+                SendMessageA(btn_logs, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 SendMessageA(btn_connect, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 SendMessageA(btn_cancel, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 return 0;
@@ -451,6 +457,8 @@ private:
                     s_hosts_.clear();
                     SendMessageA(s_list_hosts_, LB_RESETCONTENT, 0, 0);
                     SendDiscoveryProbe();
+                } else if (id == IDC_BTN_LOGS) {
+                    sonic::common::OpenLogsFolderInExplorer();
                 } else if (id == IDC_BTN_CANCEL) {
                     s_config_.accepted = false;
                     DestroyWindow(hwnd);

@@ -17,6 +17,7 @@
 
 // Include Parsec Virtual Display Driver core API from workspace
 #include "parsec-vdd.h"
+#include "../common/logger.hpp"
 
 namespace sonic::host {
 
@@ -178,6 +179,9 @@ public:
             ZeroMemory(&dd, sizeof(dd));
             dd.cb = sizeof(dd);
         }
+
+        SONIC_LOG_INFO("[VDD] EnumDisplayDevices found %zu Parsec display(s), %zu other display(s)",
+                       parsec_devs.size(), host_devs.size());
 
         if (!parsec_devs.empty()) {
             std::printf("[VDD] Configuring %zu Parsec Virtual Display(s) as exclusive Primary/Extended desktop...\n",

@@ -35,6 +35,7 @@
 #include "vdd_manager.hpp"
 #include "startup_manager.hpp"
 #include "version.h"
+#include "../common/logger.hpp"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -54,6 +55,7 @@ constexpr UINT WM_TRAYICON       = WM_APP + 50;
 constexpr int  ID_TRAY_OPEN      = 2001;
 constexpr int  ID_TRAY_DISCONNECT = 2002;
 constexpr int  ID_TRAY_STOP      = 2003;
+constexpr int  ID_TRAY_LOGS      = 2004;
 
 static std::atomic<bool> g_running{true};
 static HWND g_host_hwnd = nullptr;
@@ -162,12 +164,21 @@ struct HostStreamPipeline {
         // Ensure dedicated Parsec Virtual Displays are provisioned (1 to 3) as requested by user,
         // completely ignoring native host basic/physical monitors to avoid mixing display types!
         size_t target_count = std::clamp<size_t>(requested_count, 1, 3);
+        SONIC_LOG_INFO("[Pipeline] Client requested %zu monitor(s). Active capturers: %zu. Ensuring dedicated Parsec VDD...",
+                       requested_count, capturers.size());
         std::printf("[Pipeline] Client requested %zu monitor(s). Ensuring dedicated Parsec Virtual Displays...\n", target_count);
         ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count));
         std::this_thread::sleep_for(1200ms);
         ParsecVddManager::EnsureExtendedDesktopLayout();
 
         auto outputs = EnumerateActiveOutputs(&gpu_name);
+        SONIC_LOG_INFO("[Pipeline] EnumerateActiveOutputs found %zu output(s) on GPU '%s'", outputs.size(), gpu_name.c_str());
+        for (size_t o = 0; o < outputs.size(); ++o) {
+            SONIC_LOG_INFO("  Output #%zu: device='%S', coords=(%ld,%ld,%ld,%ld)",
+                           o, outputs[o].device_name.c_str(),
+                           outputs[o].desktop_coords.left, outputs[o].desktop_coords.top,
+                           outputs[o].desktop_coords.right, outputs[o].desktop_coords.bottom);
+        }
         size_t available = std::min<size_t>(outputs.size(), target_count);
         if (available <= capturers.size()) return;
 
@@ -468,6 +479,11 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                                             350, 354, 140, 28, hwnd, reinterpret_cast<HMENU>(1001), nullptr, nullptr);
             SendMessageA(btn_stop, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
 
+            HWND btn_logs = CreateWindowExA(0, "BUTTON", "Open Logs Folder",
+                                            WS_CHILD | WS_VISIBLE,
+                                            22, 386, 160, 26, hwnd, reinterpret_cast<HMENU>(1005), nullptr, nullptr);
+            SendMessageA(btn_logs, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+
             AddOrUpdateTrayIcon(hwnd);
             return 0;
         }
@@ -480,6 +496,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                 GetCursorPos(&pt);
                 HMENU hMenu = CreatePopupMenu();
                 AppendMenuA(hMenu, MF_STRING, ID_TRAY_OPEN, "Open Host Server Dashboard");
+                AppendMenuA(hMenu, MF_STRING, ID_TRAY_LOGS, "Open Logs Folder");
                 AppendMenuA(hMenu, MF_STRING, ID_TRAY_DISCONNECT, "Disconnect Remote Client");
                 AppendMenuA(hMenu, MF_SEPARATOR, 0, nullptr);
                 AppendMenuA(hMenu, MF_STRING, ID_TRAY_STOP, "Stop Host Server");
@@ -528,6 +545,8 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                 char exe_path[MAX_PATH] = {};
                 GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
                 HostStartupManager::SetStartupEnabled(enable, exe_path);
+            } else if (LOWORD(wparam) == 1005 || LOWORD(wparam) == ID_TRAY_LOGS) {
+                sonic::common::OpenLogsFolderInExplorer();
             }
             return 0;
 
@@ -555,6 +574,9 @@ int main(int argc, char* argv[]) {
     EnableProcessPrivilege(SE_INC_BASE_PRIORITY_NAME);
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+
+    sonic::common::Logger::Instance().Init("sonic_host");
+    SONIC_LOG_INFO("=== Sonic_VD Host Server v%s (PID: %lu) Started ===", SONIC_VD_VERSION_STR, GetCurrentProcessId());
 
     std::string client_ip = "127.0.0.1";
     uint16_t video_port = DEFAULT_VIDEO_UDP_PORT;
@@ -769,7 +791,7 @@ int main(int argc, char* argv[]) {
                 wc.lpszClassName,
                 "Sonic_VD Host Server Dashboard v" SONIC_VD_VERSION_STR,
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                CW_USEDEFAULT, CW_USEDEFAULT, 525, 440,
+                CW_USEDEFAULT, CW_USEDEFAULT, 525, 465,
                 nullptr, nullptr, wc.hInstance, nullptr);
 
             // If a remote client is already connected or `--tray` was requested, start minimized in the System Tray

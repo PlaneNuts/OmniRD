@@ -28,6 +28,7 @@
 #include "time_utils.h"
 #include "desktop_utils.hpp"
 #include "vdd_manager.hpp"
+#include "../common/logger.hpp"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -635,19 +636,18 @@ private:
     }
 
     static void InjectHostInput(const ClientInputPacket& pkt) {
-        SwitchThreadToInputDesktop();
+        // Throttled desktop attachment: attach at most once every 2 seconds to avoid lock contention & lag
+        static thread_local uint64_t last_input_desktop_switch_us = 0;
+        uint64_t now_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+        if (now_us - last_input_desktop_switch_us >= 2'000'000) {
+            SwitchThreadToInputDesktop();
+            last_input_desktop_switch_us = now_us;
+        }
+
         INPUT input = {};
 
         switch (pkt.msg_type) {
             case INPUT_MSG_MOUSE_MOVE: {
-                if (!pkt.is_relative) {
-                    // Visibly position and show the cursor on the host display so anyone viewing the host screen sees the cursor move
-                    SetCursorPos(pkt.virtual_x, pkt.virtual_y);
-                    CURSORINFO ci = { sizeof(ci) };
-                    if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) == 0) {
-                        ShowCursor(TRUE);
-                    }
-                }
                 input.type = INPUT_MOUSE;
                 if (pkt.is_relative) {
                     input.mi.dx = pkt.rel_dx;
@@ -663,7 +663,12 @@ private:
                     input.mi.dy = ((pkt.virtual_y - vy_top) * 65535) / v_height;
                     input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
                 }
-                SendInput(1, &input, sizeof(INPUT));
+                UINT sent = SendInput(1, &input, sizeof(INPUT));
+                if (sent == 0) {
+                    SwitchThreadToInputDesktop();
+                    last_input_desktop_switch_us = now_us;
+                    SendInput(1, &input, sizeof(INPUT));
+                }
                 break;
             }
             case INPUT_MSG_MOUSE_BUTTON: {
@@ -673,20 +678,34 @@ private:
                 if (btn == 1) input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
                 else if (btn == 2) input.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
                 else if (btn == 3) input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
-                if (input.mi.dwFlags != 0) SendInput(1, &input, sizeof(INPUT));
+                if (input.mi.dwFlags != 0) {
+                    UINT sent = SendInput(1, &input, sizeof(INPUT));
+                    if (sent == 0) {
+                        SwitchThreadToInputDesktop();
+                        last_input_desktop_switch_us = now_us;
+                        SendInput(1, &input, sizeof(INPUT));
+                    }
+                }
                 break;
             }
             case INPUT_MSG_MOUSE_WHEEL: {
                 input.type = INPUT_MOUSE;
                 input.mi.dwFlags = MOUSEEVENTF_WHEEL;
                 input.mi.mouseData = static_cast<DWORD>(pkt.wheel_delta);
-                SendInput(1, &input, sizeof(INPUT));
+                UINT sent = SendInput(1, &input, sizeof(INPUT));
+                if (sent == 0) {
+                    SwitchThreadToInputDesktop();
+                    last_input_desktop_switch_us = now_us;
+                    SendInput(1, &input, sizeof(INPUT));
+                }
                 break;
             }
             case INPUT_MSG_KEY: {
                 input.type = INPUT_KEYBOARD;
                 input.ki.wVk = static_cast<WORD>(pkt.vk_code);
-                input.ki.wScan = static_cast<WORD>(MapVirtualKeyA(pkt.vk_code, MAPVK_VK_TO_VSC));
+                WORD vsc = (pkt.scan_code != 0) ? static_cast<WORD>(pkt.scan_code & 0xFFFF)
+                                                : static_cast<WORD>(MapVirtualKeyA(pkt.vk_code, MAPVK_VK_TO_VSC));
+                input.ki.wScan = vsc;
                 input.ki.dwFlags = (pkt.button_or_state == 0) ? KEYEVENTF_KEYUP : 0;
                 if (pkt.vk_code == VK_LEFT || pkt.vk_code == VK_RIGHT ||
                     pkt.vk_code == VK_UP || pkt.vk_code == VK_DOWN ||
@@ -698,7 +717,12 @@ private:
                     pkt.vk_code == VK_RWIN || pkt.vk_code == VK_APPS) {
                     input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
                 }
-                SendInput(1, &input, sizeof(INPUT));
+                UINT sent = SendInput(1, &input, sizeof(INPUT));
+                if (sent == 0) {
+                    SwitchThreadToInputDesktop();
+                    last_input_desktop_switch_us = now_us;
+                    SendInput(1, &input, sizeof(INPUT));
+                }
                 break;
             }
             default:
