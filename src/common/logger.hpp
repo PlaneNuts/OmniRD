@@ -9,6 +9,7 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <share.h>
 #include <cstdarg>
 #include <cstdio>
 #include <chrono>
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace sonic::common {
 
@@ -25,6 +27,16 @@ enum class LogLevel {
     Warn,
     Error
 };
+
+inline const char* LogLevelToString(LogLevel l) {
+    switch (l) {
+        case LogLevel::Debug: return "DEBUG";
+        case LogLevel::Info:  return "INFO ";
+        case LogLevel::Warn:  return "WARN ";
+        case LogLevel::Error: return "ERROR";
+        default: return "INFO ";
+    }
+}
 
 inline std::string GetLogsDirectory() {
     char progdata[MAX_PATH] = {};
@@ -43,6 +55,8 @@ inline void OpenLogsFolderInExplorer() {
 
 class Logger {
 public:
+    static constexpr size_t kMaxFileBytes = 20 * 1024 * 1024; // 20 MB rotation limit
+
     static Logger& Instance() {
         static Logger s_instance;
         return s_instance;
@@ -50,52 +64,25 @@ public:
 
     void Init(const std::string& app_name) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (file_) {
-            std::fclose(file_);
-            file_ = nullptr;
-        }
         app_name_ = app_name;
-        std::string dir = GetLogsDirectory();
-        log_path_ = dir + "\\" + app_name + ".log";
-
-        // Open in append mode so multi-session history is preserved (with session header)
-        fopen_s(&file_, log_path_.c_str(), "a");
-        if (file_) {
-            char time_buf[64] = {};
-            GetTimestampString(time_buf, sizeof(time_buf));
-            std::fprintf(file_, "\n================================================================================\n");
-            std::fprintf(file_, "=== %s Log Session Started at %s (PID: %lu) ===\n",
-                         app_name_.c_str(), time_buf, GetCurrentProcessId());
-            std::fprintf(file_, "================================================================================\n");
-            std::fflush(file_);
-        }
+        OpenNewTimestampedLogFile();
+        LogWindowsSystemEvents();
     }
 
     ~Logger() {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (file_) {
-            char time_buf[64] = {};
-            GetTimestampString(time_buf, sizeof(time_buf));
-            std::fprintf(file_, "=== %s Log Session Closed at %s ===\n\n", app_name_.c_str(), time_buf);
-            std::fclose(file_);
-            file_ = nullptr;
-        }
+        CloseCurrentFile();
     }
 
-    void Log(LogLevel level, const char* file, int line, const char* fmt, ...) {
+    void Log(LogLevel level, const char* category, const char* file, int line, const char* fmt, ...) {
         char msg_buf[2048] = {};
         va_list args;
         va_start(args, fmt);
         vsnprintf(msg_buf, sizeof(msg_buf), fmt, args);
         va_end(args);
 
-        const char* lvl_str = "INFO";
-        switch (level) {
-            case LogLevel::Debug: lvl_str = "DEBUG"; break;
-            case LogLevel::Info:  lvl_str = "INFO";  break;
-            case LogLevel::Warn:  lvl_str = "WARN";  break;
-            case LogLevel::Error: lvl_str = "ERROR"; break;
-        }
+        const char* lvl_str = LogLevelToString(level);
+        const char* cat_str = category ? category : "CORE ";
 
         // Extract base filename
         const char* base_file = file;
@@ -108,24 +95,117 @@ public:
         GetTimestampString(time_buf, sizeof(time_buf));
 
         char line_buf[2560] = {};
-        snprintf(line_buf, sizeof(line_buf), "[%s] [TID %5lu] [%-5s] [%s:%d] %s\n",
-                 time_buf, GetCurrentThreadId(), lvl_str, base_file, line, msg_buf);
+        int written = snprintf(line_buf, sizeof(line_buf), "[%s] [TID %5lu] [%s] [%-5s] [%s:%d] %s\n",
+                               time_buf, GetCurrentThreadId(), lvl_str, cat_str, base_file, line, msg_buf);
 
         std::lock_guard<std::mutex> lock(mutex_);
         if (file_) {
             std::fputs(line_buf, file_);
-            std::fflush(file_);
+            std::fflush(file_); // Immediate flush so nothing is lost if a crash occurs
+            if (written > 0) {
+                current_file_bytes_ += static_cast<size_t>(written);
+            }
+            if (current_file_bytes_ >= kMaxFileBytes) {
+                OpenNewTimestampedLogFile();
+            }
         }
         OutputDebugStringA(line_buf);
     }
 
-    std::string GetLogPath() const {
+    // Queries recent Windows System & Application event logs for warnings/errors related to display, DWM, or graphics
+    void LogWindowsSystemEvents() {
+        const char* channels[] = { "System", "Application" };
+        for (const char* ch : channels) {
+            HANDLE hEventLog = OpenEventLogA(nullptr, ch);
+            if (!hEventLog) continue;
+
+            DWORD bytes_read = 0, min_bytes = 0;
+            BYTE buffer[4096] = {};
+            if (ReadEventLogA(hEventLog,
+                              EVENTLOG_BACKWARDS_READ | EVENTLOG_SEQUENTIAL_READ,
+                              0, buffer, sizeof(buffer), &bytes_read, &min_bytes)) {
+                BYTE* p = buffer;
+                int count = 0;
+                while (p < buffer + bytes_read && count < 5) {
+                    auto* pev = reinterpret_cast<EVENTLOGRECORD*>(p);
+                    if (pev->EventType == EVENTLOG_ERROR_TYPE || pev->EventType == EVENTLOG_WARNING_TYPE) {
+                        const char* src_name = reinterpret_cast<const char*>(p + sizeof(EVENTLOGRECORD));
+                        if (std::strstr(src_name, "Display") || std::strstr(src_name, "DWM") ||
+                            std::strstr(src_name, "Graphics") || std::strstr(src_name, "Sonic") ||
+                            std::strstr(src_name, "Parsec") || std::strstr(src_name, "Application Error")) {
+                            char time_str[64] = {};
+                            std::time_t t = pev->TimeGenerated;
+                            std::tm tm_buf = {};
+                            localtime_s(&tm_buf, &t);
+                            snprintf(time_str, sizeof(time_str), "%04d-%02d-%02d %02d:%02d:%02d",
+                                     tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
+                                     tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+
+                            if (file_) {
+                                std::fprintf(file_, "[%s] [WINDOWS_EVENT_LOG] [%s] Source: '%s' EventID: %lu\n",
+                                             time_str, (pev->EventType == EVENTLOG_ERROR_TYPE) ? "ERROR" : "WARN",
+                                             src_name, pev->EventID & 0xFFFF);
+                                std::fflush(file_);
+                            }
+                            count++;
+                        }
+                    }
+                    p += pev->Length;
+                }
+            }
+            CloseEventLog(hEventLog);
+        }
+    }
+
+    std::string GetCurrentLogPath() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return log_path_;
+        return current_log_path_;
     }
 
 private:
     Logger() = default;
+
+    void CloseCurrentFile() {
+        if (file_) {
+            char time_buf[64] = {};
+            GetTimestampString(time_buf, sizeof(time_buf));
+            std::fprintf(file_, "=== %s Session Closed at %s ===\n", app_name_.c_str(), time_buf);
+            std::fclose(file_);
+            file_ = nullptr;
+            current_file_bytes_ = 0;
+        }
+    }
+
+    void OpenNewTimestampedLogFile() {
+        CloseCurrentFile();
+
+        std::string dir = GetLogsDirectory();
+        char file_stamp[64] = {};
+        auto now = std::chrono::system_clock::now();
+        auto now_c = std::chrono::system_clock::to_time_t(now);
+        std::tm tm_buf = {};
+        localtime_s(&tm_buf, &now_c);
+        snprintf(file_stamp, sizeof(file_stamp), "%04d%02d%02d_%02d%02d%02d",
+                 tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
+                 tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+
+        current_log_path_ = dir + "\\" + app_name_ + "_" + file_stamp + ".log";
+
+        // Open with _fsopen using _SH_DENYNO so other processes (Notepad, VS Code, tail tools)
+        // can open and read the log simultaneously without "file in use by another process" errors!
+        file_ = _fsopen(current_log_path_.c_str(), "a", _SH_DENYNO);
+        if (file_) {
+            current_file_bytes_ = 0;
+            char time_buf[64] = {};
+            GetTimestampString(time_buf, sizeof(time_buf));
+            std::fprintf(file_, "================================================================================\n");
+            std::fprintf(file_, "=== %s Log Session Started at %s (PID: %lu) ===\n",
+                         app_name_.c_str(), time_buf, GetCurrentProcessId());
+            std::fprintf(file_, "=== Log File: %s (Max: 20 MB Rotation) ===\n", current_log_path_.c_str());
+            std::fprintf(file_, "================================================================================\n");
+            std::fflush(file_);
+        }
+    }
 
     static void GetTimestampString(char* buf, size_t buf_len) {
         auto now = std::chrono::system_clock::now();
@@ -141,13 +221,30 @@ private:
 
     mutable std::mutex mutex_;
     FILE* file_ = nullptr;
+    size_t current_file_bytes_ = 0;
     std::string app_name_;
-    std::string log_path_;
+    std::string current_log_path_;
 };
 
 } // namespace sonic::common
 
-#define SONIC_LOG_DEBUG(fmt, ...) ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Debug, __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define SONIC_LOG_INFO(fmt, ...)  ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Info,  __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define SONIC_LOG_WARN(fmt, ...)  ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Warn,  __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define SONIC_LOG_ERROR(fmt, ...) ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Error, __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define LOG_LEVEL_DEBUG ::sonic::common::LogLevel::Debug
+#define LOG_LEVEL_INFO  ::sonic::common::LogLevel::Info
+#define LOG_LEVEL_WARN  ::sonic::common::LogLevel::Warn
+#define LOG_LEVEL_ERROR ::sonic::common::LogLevel::Error
+
+// Categorized logging macros
+#define SONIC_LOG_CORE(level, fmt, ...)   ::sonic::common::Logger::Instance().Log(level, "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define SONIC_LOG_NET(level, fmt, ...)    ::sonic::common::Logger::Instance().Log(level, "NET  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define SONIC_LOG_CAP(level, fmt, ...)    ::sonic::common::Logger::Instance().Log(level, "CAP  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define SONIC_LOG_ENC(level, fmt, ...)    ::sonic::common::Logger::Instance().Log(level, "ENC  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define SONIC_LOG_DEC(level, fmt, ...)    ::sonic::common::Logger::Instance().Log(level, "DEC  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define SONIC_LOG_INPUT(level, fmt, ...)  ::sonic::common::Logger::Instance().Log(level, "INPUT", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define SONIC_LOG_VDD(level, fmt, ...)    ::sonic::common::Logger::Instance().Log(level, "VDD  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define SONIC_LOG_SYS(level, fmt, ...)    ::sonic::common::Logger::Instance().Log(level, "SYS  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+
+// General logging macros
+#define SONIC_LOG_INFO(fmt, ...)  ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Info,  "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define SONIC_LOG_WARN(fmt, ...)  ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Warn,  "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define SONIC_LOG_ERROR(fmt, ...) ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Error, "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define SONIC_LOG_DEBUG(fmt, ...) ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Debug, "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)

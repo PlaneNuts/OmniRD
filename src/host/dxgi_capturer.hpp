@@ -55,6 +55,7 @@ struct DisplayTargetInfo {
     std::wstring device_name;
     RECT desktop_coords = {};
     HMONITOR hmonitor = nullptr;
+    bool is_parsec_vdd = false;
 };
 
 // Callback fired whenever a new frame is copied into the GPU-resident target ID3D11Texture2D

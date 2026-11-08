@@ -449,6 +449,12 @@ private:
             if (msg_type == INPUT_MSG_AUTH_LOGON) {
                 if (recvd >= static_cast<int>(sizeof(SessionAuthRequestPacket))) {
                     const auto& req = *reinterpret_cast<const SessionAuthRequestPacket*>(buf);
+                    char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
+                    inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
+                    SONIC_LOG_NET(LOG_LEVEL_INFO, "Connection request from %s (Mode: %s, User: '%s', Port: %u)",
+                                  ip_buf, (req.session_mode == SESSION_MODE_RDP_LOGON) ? "RDP_LOGON" : "MIRROR",
+                                  req.username, req.client_video_port);
+
                     {
                         std::lock_guard<std::mutex> lock(send_mutex_);
                         client_video_addr_.sin_addr = sender_addr.sin_addr;
@@ -472,8 +478,6 @@ private:
                         SendAuthResult(resp);
 
                         if (resp.status == AUTH_STATUS_OK) {
-                            char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
-                            inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
                             uint16_t vport = req.client_video_port > 0 ? req.client_video_port : ntohs(default_video_port_);
                             {
                                 std::lock_guard<std::mutex> lock(send_mutex_);
@@ -481,6 +485,7 @@ private:
                             }
                             HostStartupManager::SaveActiveClientSession(ip_buf, vport, resp.active_monitors);
                             std::printf("[Auth] %s\n", auth_msg.c_str());
+                            SONIC_LOG_NET(LOG_LEVEL_INFO, "Authentication succeeded for %s: %s", req.username, auth_msg.c_str());
 
                             is_rdp_session_active_.store(true);
                             HostSessionManager::SetLocalLockScreenCurtain(true, req.username);
@@ -489,10 +494,9 @@ private:
                             if (force_idr_cb_) force_idr_cb_();
                         } else {
                             std::printf("[Auth] Rejected remote logon from %s: %s\n", req.username, auth_msg.c_str());
+                            SONIC_LOG_NET(LOG_LEVEL_WARN, "Authentication failed for %s: %s", req.username, auth_msg.c_str());
                         }
                     } else {
-                        char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
-                        inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
                         uint16_t vport = req.client_video_port > 0 ? req.client_video_port : ntohs(default_video_port_);
                         {
                             std::lock_guard<std::mutex> lock(send_mutex_);
@@ -505,6 +509,7 @@ private:
                         SendAuthResult(resp);
                         BroadcastTopology();
                         CheckAndSendCursorUpdate(true);
+                        SONIC_LOG_NET(LOG_LEVEL_INFO, "Mirror session connected from %s (Monitors: %u)", ip_buf, resp.active_monitors);
                         if (force_idr_cb_) force_idr_cb_();
                     }
                 }
@@ -532,6 +537,7 @@ private:
 
             // Dispatch Clean Client Disconnect (Unlock local RDP Lock Screen Curtain & Lock Workstation)
             if (msg_type == INPUT_MSG_CLIENT_DISCONNECT) {
+                SONIC_LOG_NET(LOG_LEVEL_INFO, "Client disconnected cleanly; unlocking local display");
                 HostSessionManager::SetLocalLockScreenCurtain(false, "");
                 if (is_rdp_session_active_.exchange(false)) {
                     LockWorkStation();
@@ -648,30 +654,21 @@ private:
 
         switch (pkt.msg_type) {
             case INPUT_MSG_MOUSE_MOVE: {
-                input.type = INPUT_MOUSE;
                 if (pkt.is_relative) {
+                    input.type = INPUT_MOUSE;
                     input.mi.dx = pkt.rel_dx;
                     input.mi.dy = pkt.rel_dy;
                     input.mi.dwFlags = MOUSEEVENTF_MOVE;
-                } else {
-                    int vx_left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                    int vy_top  = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                    int v_width = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
-                    int v_height = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-
-                    input.mi.dx = ((pkt.virtual_x - vx_left) * 65535) / v_width;
-                    input.mi.dy = ((pkt.virtual_y - vy_top) * 65535) / v_height;
-                    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-                }
-                UINT sent = SendInput(1, &input, sizeof(INPUT));
-                if (sent == 0) {
-                    SwitchThreadToInputDesktop();
-                    last_input_desktop_switch_us = now_us;
                     SendInput(1, &input, sizeof(INPUT));
+                } else {
+                    SetCursorPos(pkt.virtual_x, pkt.virtual_y);
                 }
                 break;
             }
             case INPUT_MSG_MOUSE_BUTTON: {
+                if (!pkt.is_relative) {
+                    SetCursorPos(pkt.virtual_x, pkt.virtual_y);
+                }
                 input.type = INPUT_MOUSE;
                 bool down = (pkt.button_or_state & 0x80) != 0;
                 uint8_t btn = pkt.button_or_state & 0x7F;

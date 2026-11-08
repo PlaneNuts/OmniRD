@@ -104,25 +104,40 @@ public:
 
         MSG msg;
         while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
-            // Infallible Tab key switching between connection fields (especially User -> Password)
+            // Infallible Tab key switching between connection fields (especially User <-> Password)
             if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB) {
-                if (msg.hwnd == s_edit_user_) {
-                    SetFocus(s_edit_pass_);
-                    SendMessageA(s_edit_pass_, EM_SETSEL, 0, -1);
+                HWND focused = GetFocus();
+                bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                if (focused == s_edit_user_ || msg.hwnd == s_edit_user_) {
+                    HWND target = shift ? s_edit_pin_ : s_edit_pass_;
+                    SetFocus(target);
+                    SendMessageA(target, EM_SETSEL, 0, -1);
                     continue;
-                } else if (msg.hwnd == s_edit_pass_) {
-                    SetFocus(s_cmb_mons_);
-                    continue;
-                } else if (msg.hwnd == s_edit_ip_) {
-                    SetFocus(s_edit_pin_);
-                    SendMessageA(s_edit_pin_, EM_SETSEL, 0, -1);
-                    continue;
-                } else if (msg.hwnd == s_edit_pin_) {
-                    if (s_config_.rdp_user_logon) {
+                } else if (focused == s_edit_pass_ || msg.hwnd == s_edit_pass_) {
+                    if (shift) {
                         SetFocus(s_edit_user_);
                         SendMessageA(s_edit_user_, EM_SETSEL, 0, -1);
                     } else {
                         SetFocus(s_cmb_mons_);
+                    }
+                    continue;
+                } else if (focused == s_edit_ip_ || msg.hwnd == s_edit_ip_) {
+                    if (!shift) {
+                        SetFocus(s_edit_pin_);
+                        SendMessageA(s_edit_pin_, EM_SETSEL, 0, -1);
+                    }
+                    continue;
+                } else if (focused == s_edit_pin_ || msg.hwnd == s_edit_pin_) {
+                    if (shift) {
+                        SetFocus(s_edit_ip_);
+                        SendMessageA(s_edit_ip_, EM_SETSEL, 0, -1);
+                    } else {
+                        if (s_config_.rdp_user_logon) {
+                            SetFocus(s_edit_user_);
+                            SendMessageA(s_edit_user_, EM_SETSEL, 0, -1);
+                        } else {
+                            SetFocus(s_cmb_mons_);
+                        }
                     }
                     continue;
                 }

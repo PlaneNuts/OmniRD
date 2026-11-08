@@ -664,19 +664,31 @@ int main(int argc, char* argv[]) {
         std::vector<std::unique_ptr<AsyncStreamDecoder>> decoders;
         std::atomic<uint8_t> any_new_frame_ready{0};
 
-        net_engine.SetFrameCallback([&decoders](
+        net_engine.SetFrameCallback([&decoders, &net_engine](
             uint8_t stream_id,
             const uint8_t* data,
             size_t size,
-            uint16_t /*frame_id*/,
+            uint16_t frame_id,
             uint64_t capture_qpc_us) {
+            int64_t recv_time_us = QpcClock::NowMicroseconds();
+            double latency_ms = 0.0;
+            if (net_engine.HasClockOffset()) {
+                int64_t host_cap_client_time = static_cast<int64_t>(capture_qpc_us) - net_engine.GetClockOffsetUs();
+                latency_ms = static_cast<double>(recv_time_us - host_cap_client_time) / 1000.0;
+            }
+            SONIC_LOG_DEC(LOG_LEVEL_DEBUG, "[Stream %u] Frame #%u received: size=%zu bytes, latency=%.2f ms",
+                          stream_id, frame_id, size, latency_ms);
             if (stream_id < decoders.size() && decoders[stream_id]) {
                 decoders[stream_id]->PushAccessUnit(data, size, capture_qpc_us);
             }
         });
 
+        SONIC_LOG_NET(LOG_LEVEL_INFO, "Connecting to Host %s (Video Port: %u, Input Port: %u, Mode: %s)",
+                      host_ip.c_str(), video_port, input_port, rdp_user_logon ? "RDP_LOGON" : "MIRROR");
+
         if (!net_engine.Initialize(host_ip, video_port, input_port)) {
             std::printf("[Client] Failed to initialize UDP Receiver on port %u\n", video_port);
+            SONIC_LOG_NET(LOG_LEVEL_ERROR, "Failed to initialize UDP Receiver on port %u", video_port);
             break;
         }
 
@@ -722,6 +734,7 @@ int main(int argc, char* argv[]) {
 
             if (!got_resp) {
                 net_engine.Shutdown();
+                SONIC_LOG_NET(LOG_LEVEL_ERROR, "Timed out waiting for Host authentication response from %s", host_ip.c_str());
                 MessageBoxA(nullptr,
                             "Timed out waiting for Host authentication response.\nVerify the Host IP address and ensure Sonic_VD Host Server is running.",
                             "Sonic_VD - Host Unreachable",
@@ -732,6 +745,7 @@ int main(int argc, char* argv[]) {
 
             if (resp_copy.status != AUTH_STATUS_OK) {
                 net_engine.Shutdown();
+                SONIC_LOG_NET(LOG_LEVEL_ERROR, "Host authentication denied: %s", resp_copy.message);
                 MessageBoxA(nullptr,
                             resp_copy.message,
                             "Sonic_VD - Windows / Active Directory Logon Denied",
@@ -740,6 +754,7 @@ int main(int argc, char* argv[]) {
                 break;
             }
             std::printf("[Auth] %s\n", resp_copy.message);
+            SONIC_LOG_NET(LOG_LEVEL_INFO, "Host authentication accepted: %s", resp_copy.message);
         }
 
         // 3. Spawn Independent SDL3 Windows & D3D11 Hardware Renderers per Monitor Stream
@@ -1039,32 +1054,7 @@ int main(int argc, char* argv[]) {
                             }
                         }
 
-                        // Seamless cross-window mouse dragging: If user is dragging across windows or moving
-                        // outside window bounds, check which client window the physical mouse is hovering over
-                        // so window-to-window drag seamlessly crosses into the 2nd display!
-                        int target_stream_idx = stream_idx;
-                        float mapped_x = ev.motion.x;
-                        float mapped_y = ev.motion.y;
-                        int mapped_w = cur_w;
-                        int mapped_h = cur_h;
-
-                        float gx = 0.0f, gy = 0.0f;
-                        SDL_GetGlobalMouseState(&gx, &gy);
-                        for (size_t wi = 0; wi < streams.size(); ++wi) {
-                            int wx = 0, wy = 0, ww = 0, wh = 0;
-                            SDL_GetWindowPosition(streams[wi]->window, &wx, &wy);
-                            SDL_GetWindowSize(streams[wi]->window, &ww, &wh);
-                            if (gx >= wx && gx < wx + ww && gy >= wy && gy < wy + wh) {
-                                target_stream_idx = static_cast<int>(wi);
-                                mapped_x = gx - wx;
-                                mapped_y = gy - wy;
-                                mapped_w = ww;
-                                mapped_h = wh;
-                                break;
-                            }
-                        }
-
-                        if (!st->input_locked && !streams[target_stream_idx]->input_locked) {
+                        if (!st->input_locked) {
                             ClientInputPacket pkt = {};
                             pkt.msg_type = INPUT_MSG_MOUSE_MOVE;
                             pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
@@ -1078,10 +1068,10 @@ int main(int argc, char* argv[]) {
                                     pkt.stream_id);
                             } else {
                                 pkt.is_relative = 0;
-                                pkt.stream_id = static_cast<uint8_t>(target_stream_idx);
+                                pkt.stream_id = static_cast<uint8_t>(stream_idx);
                                 input_mapper.MapWindowPosToHostVirtual(
-                                    pkt.stream_id, mapped_x, mapped_y, mapped_w, mapped_h,
-                                    pkt.virtual_x, pkt.virtual_y, true);
+                                    pkt.stream_id, ev.motion.x, ev.motion.y, cur_w, cur_h,
+                                    pkt.virtual_x, pkt.virtual_y, false);
                             }
                             net_engine.SendInputPacket(pkt);
                         }
@@ -1170,24 +1160,14 @@ int main(int argc, char* argv[]) {
                         }
 
                         if (!st->input_locked) {
-                            int target_stream_idx = stream_idx;
-                            float gx = 0.0f, gy = 0.0f;
-                            SDL_GetGlobalMouseState(&gx, &gy);
-                            for (size_t wi = 0; wi < streams.size(); ++wi) {
-                                int wx = 0, wy = 0, ww = 0, wh = 0;
-                                SDL_GetWindowPosition(streams[wi]->window, &wx, &wy);
-                                SDL_GetWindowSize(streams[wi]->window, &ww, &wh);
-                                if (gx >= wx && gx < wx + ww && gy >= wy && gy < wy + wh) {
-                                    target_stream_idx = static_cast<int>(wi);
-                                    break;
-                                }
-                            }
-
                             ClientInputPacket pkt = {};
                             pkt.msg_type = INPUT_MSG_MOUSE_BUTTON;
-                            pkt.stream_id = static_cast<uint8_t>(target_stream_idx);
+                            pkt.stream_id = static_cast<uint8_t>(stream_idx);
                             pkt.button_or_state = static_cast<uint8_t>((down ? 0x80 : 0x00) | (ev.button.button & 0x7F));
                             pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+                            input_mapper.MapWindowPosToHostVirtual(
+                                pkt.stream_id, ev.button.x, ev.button.y, cur_w, cur_h,
+                                pkt.virtual_x, pkt.virtual_y, false);
                             net_engine.SendInputPacket(pkt);
                         }
                         break;
@@ -1343,6 +1323,11 @@ int main(int argc, char* argv[]) {
                                     s->current_fps,
                                     s->current_latency_ms,
                                     s->current_bitrate_mbps);
+                        SONIC_LOG_DEC(LOG_LEVEL_INFO, "[Stream %u | %ux%u] Frame #%llu | FPS: %.1f | Latency: %.2f ms | Throughput: %.2f Mbps | FEC: %llu",
+                                      s->stream_id, s->frame_width, s->frame_height,
+                                      static_cast<unsigned long long>(s->rendered_count),
+                                      s->current_fps, s->current_latency_ms, s->current_bitrate_mbps,
+                                      static_cast<unsigned long long>(s->fec_recovered));
                     }
                 } else if (force_ui_present) {
                     RenderStreamWindow(s.get(), host_ip, show_fps_hud);

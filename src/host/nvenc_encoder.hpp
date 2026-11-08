@@ -278,6 +278,12 @@ public:
                 encoded_frames_++;
                 total_bytes_ += lock_bs.bitstreamSizeInBytes;
 
+                if (encoded_frames_ <= 5 || encoded_frames_ % 300 == 0) {
+                    SONIC_LOG_ENC(LOG_LEVEL_INFO, "[NVENC Stream %u] Frame #%llu encoded: size=%u bytes, IDR=%d",
+                                  stream_id_, static_cast<unsigned long long>(frame_id),
+                                  lock_bs.bitstreamSizeInBytes, is_idr ? 1 : 0);
+                }
+
                 if (packet_callback_) {
                     packet_callback_(
                         stream_id_,
@@ -494,6 +500,11 @@ private:
                         }
 
                         encoded_frames_++;
+                        if (encoded_frames_ <= 5 || encoded_frames_ % 300 == 0) {
+                            SONIC_LOG_ENC(LOG_LEVEL_INFO, "[MF Stream %u] Frame #%llu encoded: size=%lu bytes, IDR=%d",
+                                          stream_id_, static_cast<unsigned long long>(frame_id),
+                                          len, is_idr ? 1 : 0);
+                        }
                         if (is_idr && !sps_pps_header_.empty()) {
                             // Check if this keyframe already starts with SPS (NAL type 7)
                             bool has_sps = false;

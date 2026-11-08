@@ -209,28 +209,17 @@ public:
                                          CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
             }
 
-            // 3. Detach native host monitor(s) so Windows does not mirror or fight with 1024x768 basic VM display
-            for (const auto& hdev : host_devs) {
-                DEVMODEA dm_off = {};
-                dm_off.dmSize = sizeof(dm_off);
-                dm_off.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-                dm_off.dmPelsWidth = 0;
-                dm_off.dmPelsHeight = 0;
-                ChangeDisplaySettingsExA(hdev.c_str(), &dm_off, nullptr,
-                                         CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
-            }
-
-            // 4. Commit desktop changes
-            ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
-            std::this_thread::sleep_for(250ms);
+            // 3. Extend desktop topology without detaching native monitors to prevent DWM composition crashes
             RunSilentCommand("DisplaySwitch.exe /extend");
             SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied with %zu Parsec Virtual Display(s)", parsec_devs.size());
             return;
         }
 
         // Fallback: If no Parsec displays are installed, arrange whatever native displays exist
         RunSilentCommand("DisplaySwitch.exe /extend");
         SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+        SONIC_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied to native displays");
     }
 
     void Shutdown() {
