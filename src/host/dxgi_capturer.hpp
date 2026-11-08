@@ -969,6 +969,45 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
         *out_primary_gpu_name = "Windows Display Adapter";
     }
 
+    // If Parsec Virtual Displays are active, use ONLY the Parsec Virtual Displays (up to 3)
+    // as requested by the user, completely ignoring host basic/physical monitors to avoid mixing display types!
+    std::vector<DisplayTargetInfo> parsec_targets;
+    for (const auto& t : targets) {
+        bool is_parsec = false;
+        DISPLAY_DEVICEW dd_mon = {};
+        dd_mon.cb = sizeof(dd_mon);
+        if (EnumDisplayDevicesW(t.device_name.c_str(), 0, &dd_mon, 0)) {
+            if (std::wcsstr(dd_mon.DeviceString, L"Parsec") != nullptr ||
+                std::wcsstr(dd_mon.DeviceID, L"PSCCDD0") != nullptr ||
+                std::wcsstr(dd_mon.DeviceID, L"Parsec") != nullptr) {
+                is_parsec = true;
+            }
+        }
+        if (!is_parsec) {
+            DISPLAY_DEVICEW dd_adap = {};
+            dd_adap.cb = sizeof(dd_adap);
+            for (DWORD d = 0; EnumDisplayDevicesW(nullptr, d, &dd_adap, 0); ++d) {
+                if (_wcsicmp(dd_adap.DeviceName, t.device_name.c_str()) == 0) {
+                    if (std::wcsstr(dd_adap.DeviceString, L"Parsec") != nullptr) {
+                        is_parsec = true;
+                    }
+                    break;
+                }
+                ZeroMemory(&dd_adap, sizeof(dd_adap));
+                dd_adap.cb = sizeof(dd_adap);
+            }
+        }
+        if (is_parsec) {
+            parsec_targets.push_back(t);
+        }
+    }
+
+    if (!parsec_targets.empty()) {
+        std::printf("[Display] Using %zu dedicated Parsec Virtual Display(s) exclusively (ignoring native host displays).\n",
+                    parsec_targets.size());
+        targets = std::move(parsec_targets);
+    }
+
     // Sort targets left-to-right by desktop_coords.left so Monitor 0, 1, 2 match physical layout
     std::sort(targets.begin(), targets.end(), [](const DisplayTargetInfo& a, const DisplayTargetInfo& b) {
         if (a.desktop_coords.left != b.desktop_coords.left) {

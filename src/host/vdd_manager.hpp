@@ -40,11 +40,13 @@ public:
     ParsecVddManager(const ParsecVddManager&) = delete;
     ParsecVddManager& operator=(const ParsecVddManager&) = delete;
 
-    bool EnsureDisplays(int target_total, int current_hardware) {
+    bool EnsureDisplays(int target_total, int /*current_hardware*/ = 0) {
         if (!running_.load()) {
             if (!Initialize()) return false;
         }
-        int needed = target_total - current_hardware;
+        // Always provision the requested count (1 to 3) of dedicated Parsec Virtual Displays
+        // so we never mix host basic/physical monitors with virtual displays!
+        int needed = std::clamp(target_total, 1, 3);
         while (static_cast<int>(added_displays_.size()) < needed) {
             int idx = AddVirtualDisplay();
             if (idx < 0) break;
@@ -139,125 +141,95 @@ public:
         return idx;
     }
 
-    // Ensures all connected physical and virtual monitors are arranged in Extended Desktop mode
-    // (side-by-side at distinct X coordinates) and NEVER stuck in Windows Clone/Duplicate mode at (0,0)!
+    // Ensures Parsec Virtual Displays are set as the exclusive Primary & Extended desktop monitors,
+    // detaching any low-resolution host VM/basic monitors to prevent mixing display types and screen flashing!
     static void EnsureExtendedDesktopLayout(int width = 1920, int height = 1080, int hz = 60) {
-        // 1. Ask Windows DWM and CCD API to switch any Cloned/Duplicated displays into Extended Desktop mode
-        RunSilentCommand("DisplaySwitch.exe /extend");
-        SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+        // Collect all Parsec and non-Parsec display device names
+        std::vector<std::string> parsec_devs;
+        std::vector<std::string> host_devs;
 
         DISPLAY_DEVICEA dd = {};
         dd.cb = sizeof(dd);
-        int primary_x = 0;
-        int primary_y = 0;
-        int max_right = 1920;
-
-        // 2. Locate Primary display bounds
-        for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
-            if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
-                (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)) {
-                DEVMODEA dm = {};
-                dm.dmSize = sizeof(dm);
-                if (EnumDisplaySettingsA(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) {
-                    primary_x = dm.dmPosition.x;
-                    primary_y = dm.dmPosition.y;
-                    max_right = dm.dmPosition.x + static_cast<int>(dm.dmPelsWidth);
-                }
-            }
-            ZeroMemory(&dd, sizeof(dd));
-            dd.cb = sizeof(dd);
-        }
-
-        // Also advance max_right past any already-extended secondary displays (where Position != primary)
-        for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
-            if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
-                !(dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)) {
-                DEVMODEA dm = {};
-                dm.dmSize = sizeof(dm);
-                if (EnumDisplaySettingsA(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) {
-                    if (dm.dmPosition.x != primary_x || dm.dmPosition.y != primary_y) {
-                        int right = dm.dmPosition.x + static_cast<int>(dm.dmPelsWidth);
-                        if (right > max_right) max_right = right;
-                    }
-                }
-            }
-            ZeroMemory(&dd, sizeof(dd));
-            dd.cb = sizeof(dd);
-        }
-
-        // 3. Attach any unattached displays AND un-clone any secondary displays stuck at (primary_x, primary_y)
-        bool changed = false;
         for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
             if (dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) {
                 ZeroMemory(&dd, sizeof(dd));
                 dd.cb = sizeof(dd);
                 continue;
             }
-            if (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) {
-                ZeroMemory(&dd, sizeof(dd));
-                dd.cb = sizeof(dd);
-                continue;
+
+            bool is_parsec = false;
+            if (std::strstr(dd.DeviceString, "Parsec") != nullptr) {
+                is_parsec = true;
+            } else {
+                DISPLAY_DEVICEA dd_mon = {};
+                dd_mon.cb = sizeof(dd_mon);
+                if (EnumDisplayDevicesA(dd.DeviceName, 0, &dd_mon, 0)) {
+                    if (std::strstr(dd_mon.DeviceString, "Parsec") != nullptr ||
+                        std::strstr(dd_mon.DeviceID, "PSCCDD0") != nullptr ||
+                        std::strstr(dd_mon.DeviceID, "Parsec") != nullptr) {
+                        is_parsec = true;
+                    }
+                }
             }
 
-            bool is_attached = (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
-            // Every non-primary, non-mirroring display adapter/endpoint (whether physical or virtual)
-            // is eligible to be attached and arranged in Extended Desktop mode!
-            bool is_candidate = true;
-
-            if (is_candidate) {
-                DEVMODEA dm = {};
-                dm.dmSize = sizeof(dm);
-                bool has_cur = (EnumDisplaySettingsA(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm) != FALSE);
-                if (!has_cur) {
-                    EnumDisplaySettingsA(dd.DeviceName, ENUM_REGISTRY_SETTINGS, &dm);
-                }
-
-                // Needs extending if unattached OR if attached in Clone/Duplicate mode at (primary_x, primary_y)
-                bool is_cloned_on_primary = is_attached && has_cur &&
-                                            (dm.dmPosition.x == primary_x && dm.dmPosition.y == primary_y);
-
-                if (!is_attached || is_cloned_on_primary) {
-                    int target_w = (has_cur && dm.dmPelsWidth >= 640) ? static_cast<int>(dm.dmPelsWidth) : width;
-                    int target_h = (has_cur && dm.dmPelsHeight >= 480) ? static_cast<int>(dm.dmPelsHeight) : height;
-                    int target_hz = (has_cur && dm.dmDisplayFrequency >= 30) ? static_cast<int>(dm.dmDisplayFrequency) : hz;
-
-                    ZeroMemory(&dm, sizeof(dm));
-                    dm.dmSize = sizeof(dm);
-                    dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
-                    dm.dmPosition.x = max_right;
-                    dm.dmPosition.y = 0;
-                    dm.dmPelsWidth = static_cast<DWORD>(target_w);
-                    dm.dmPelsHeight = static_cast<DWORD>(target_h);
-                    dm.dmDisplayFrequency = static_cast<DWORD>(target_hz);
-                    dm.dmBitsPerPel = 32;
-
-                    LONG res = ChangeDisplaySettingsExA(
-                        dd.DeviceName, &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
-                    if (res != DISP_CHANGE_SUCCESSFUL) {
-                        // Retry with basic position and geometry flags
-                        dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
-                        res = ChangeDisplaySettingsExA(
-                            dd.DeviceName, &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
-                    }
-                    if (res == DISP_CHANGE_SUCCESSFUL) {
-                        std::printf("[VDD] Positioned secondary display %s (%dx%d @ %dHz) in Extended mode at X=%d\n",
-                                    dd.DeviceName, target_w, target_h, target_hz, max_right);
-                        max_right += target_w;
-                        changed = true;
-                    }
-                }
+            if (is_parsec) {
+                parsec_devs.push_back(dd.DeviceName);
+            } else {
+                host_devs.push_back(dd.DeviceName);
             }
 
             ZeroMemory(&dd, sizeof(dd));
             dd.cb = sizeof(dd);
         }
 
-        if (changed) {
+        if (!parsec_devs.empty()) {
+            std::printf("[VDD] Configuring %zu Parsec Virtual Display(s) as exclusive Primary/Extended desktop...\n",
+                        parsec_devs.size());
+
+            // 1. Configure 1st Parsec Virtual Display as PRIMARY at (0, 0)
+            DEVMODEA dm = {};
+            dm.dmSize = sizeof(dm);
+            dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+            dm.dmPosition.x = 0;
+            dm.dmPosition.y = 0;
+            dm.dmPelsWidth = static_cast<DWORD>(width);
+            dm.dmPelsHeight = static_cast<DWORD>(height);
+            dm.dmDisplayFrequency = static_cast<DWORD>(hz);
+            dm.dmBitsPerPel = 32;
+
+            ChangeDisplaySettingsExA(parsec_devs[0].c_str(), &dm, nullptr,
+                                     CDS_SET_PRIMARY | CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+
+            // 2. Configure additional Parsec displays side-by-side at X = 1920, 3840...
+            for (size_t p = 1; p < parsec_devs.size(); ++p) {
+                dm.dmPosition.x = static_cast<LONG>(p * width);
+                dm.dmPosition.y = 0;
+                ChangeDisplaySettingsExA(parsec_devs[p].c_str(), &dm, nullptr,
+                                         CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+            }
+
+            // 3. Detach native host monitor(s) so Windows does not mirror or fight with 1024x768 basic VM display
+            for (const auto& hdev : host_devs) {
+                DEVMODEA dm_off = {};
+                dm_off.dmSize = sizeof(dm_off);
+                dm_off.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+                dm_off.dmPelsWidth = 0;
+                dm_off.dmPelsHeight = 0;
+                ChangeDisplaySettingsExA(hdev.c_str(), &dm_off, nullptr,
+                                         CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+            }
+
+            // 4. Commit desktop changes
             ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
             std::this_thread::sleep_for(250ms);
             RunSilentCommand("DisplaySwitch.exe /extend");
             SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+            return;
         }
+
+        // Fallback: If no Parsec displays are installed, arrange whatever native displays exist
+        RunSilentCommand("DisplaySwitch.exe /extend");
+        SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
     }
 
     void Shutdown() {

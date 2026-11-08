@@ -159,29 +159,16 @@ struct HostStreamPipeline {
         std::lock_guard<std::mutex> lock(pipeline_mutex);
         SwitchThreadToInputDesktop();
 
-        if (requested_count >= 2) {
-            ParsecVddManager::EnsureExtendedDesktopLayout();
-        }
+        // Ensure dedicated Parsec Virtual Displays are provisioned (1 to 3) as requested by user,
+        // completely ignoring native host basic/physical monitors to avoid mixing display types!
+        size_t target_count = std::clamp<size_t>(requested_count, 1, 3);
+        std::printf("[Pipeline] Client requested %zu monitor(s). Ensuring dedicated Parsec Virtual Displays...\n", target_count);
+        ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count));
+        std::this_thread::sleep_for(1200ms);
+        ParsecVddManager::EnsureExtendedDesktopLayout();
 
         auto outputs = EnumerateActiveOutputs(&gpu_name);
-        // Always initialize ALL physically connected displays (up to 4), or more if the client requested virtual displays!
-        size_t target_count = std::clamp<size_t>(std::max(requested_count, outputs.size()), 1, 4);
-        if (target_count <= capturers.size()) return;
-
-        // Only hot-plug Parsec Virtual Displays if requested_count exceeds currently attached displays
-        if (outputs.size() < target_count) {
-            std::printf("[Pipeline] Requested %zu monitor(s), currently %zu attached. Hot-plugging virtual display(s)...\n",
-                        target_count, outputs.size());
-            ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count), static_cast<int>(outputs.size()));
-            std::this_thread::sleep_for(1500ms);
-            ParsecVddManager::EnsureExtendedDesktopLayout();
-            outputs = EnumerateActiveOutputs(&gpu_name);
-        } else if (target_count >= 2) {
-            ParsecVddManager::EnsureExtendedDesktopLayout();
-            outputs = EnumerateActiveOutputs(&gpu_name);
-        }
-
-        size_t available = std::min<size_t>(outputs.size(), 4);
+        size_t available = std::min<size_t>(outputs.size(), target_count);
         if (available <= capturers.size()) return;
 
         bool added_any = false;

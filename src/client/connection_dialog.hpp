@@ -103,8 +103,34 @@ public:
 
         MSG msg;
         while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
-            TranslateMessage(&msg);
-            DispatchMessageA(&msg);
+            // Infallible Tab key switching between connection fields (especially User -> Password)
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB) {
+                if (msg.hwnd == s_edit_user_) {
+                    SetFocus(s_edit_pass_);
+                    SendMessageA(s_edit_pass_, EM_SETSEL, 0, -1);
+                    continue;
+                } else if (msg.hwnd == s_edit_pass_) {
+                    SetFocus(s_cmb_mons_);
+                    continue;
+                } else if (msg.hwnd == s_edit_ip_) {
+                    SetFocus(s_edit_pin_);
+                    SendMessageA(s_edit_pin_, EM_SETSEL, 0, -1);
+                    continue;
+                } else if (msg.hwnd == s_edit_pin_) {
+                    if (s_config_.rdp_user_logon) {
+                        SetFocus(s_edit_user_);
+                        SendMessageA(s_edit_user_, EM_SETSEL, 0, -1);
+                    } else {
+                        SetFocus(s_cmb_mons_);
+                    }
+                    continue;
+                }
+            }
+
+            if (!IsDialogMessageA(hwnd, &msg)) {
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
         }
 
         if (s_disc_sock_ != INVALID_SOCKET) {
@@ -266,12 +292,12 @@ private:
 
                 HWND lbl_ip = CreateWindowExA(0, "STATIC", "Host IP Address:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 206, 115, 22, hwnd, nullptr, nullptr, nullptr);
                 s_edit_ip_ = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.host_ip.c_str(),
-                                             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                                              152, 204, 165, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_IP), nullptr, nullptr);
 
                 HWND lbl_pin = CreateWindowExA(0, "STATIC", "Access PIN:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 335, 206, 80, 22, hwnd, nullptr, nullptr, nullptr);
                 s_edit_pin_ = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.access_code.c_str(),
-                                              WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                              WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                                               418, 204, 125, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_PIN), nullptr, nullptr);
 
                 SendMessageA(lbl_ip, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
@@ -299,13 +325,13 @@ private:
                 HWND lbl_user = CreateWindowExA(0, "STATIC", "User / Domain:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                                                 36, 334, 98, 22, hwnd, nullptr, nullptr, nullptr);
                 s_edit_user_ = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.win_username.c_str(),
-                                               WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                               WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                                                136, 332, 175, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_USER), nullptr, nullptr);
 
                 HWND lbl_pass = CreateWindowExA(0, "STATIC", "Password:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                                                 322, 334, 68, 22, hwnd, nullptr, nullptr, nullptr);
                 s_edit_pass_ = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.win_password.c_str(),
-                                               WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL,
+                                               WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP,
                                                392, 332, 152, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_PASS), nullptr, nullptr);
 
                 HWND lbl_ad_hint = CreateWindowExA(0, "STATIC", "Supports local user, DOMAIN\\user, or user@domain.com (Requires Admin / Remote Desktop Users)",
