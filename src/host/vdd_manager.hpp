@@ -82,13 +82,10 @@ public:
         std::string vdd_work_dir = dir + "\\vdd";
         std::string nefcon = vdd_work_dir + "\\nefconw.exe";
         std::string inf = vdd_work_dir + "\\driver\\mm.inf";
-        std::string dll = vdd_work_dir + "\\driver\\mm.dll";
         std::string vddinstall_bat = vdd_work_dir + "\\vddinstall.bat";
 
         if (GetFileAttributesA(inf.c_str()) != INVALID_FILE_ATTRIBUTES) {
             std::printf("[VDD] Auto-provisioning Parsec VDD driver into DriverStore...\n");
-            RunSilentCommand("certutil.exe -addstore -f \"TrustedPublisher\" \"" + dll + "\"", vdd_work_dir.c_str());
-            RunSilentCommand("certutil.exe -addstore -f \"Root\" \"" + dll + "\"", vdd_work_dir.c_str());
             RunSilentCommand("pnputil.exe /add-driver \"" + inf + "\" /install", vdd_work_dir.c_str());
 
             if (GetFileAttributesA(vddinstall_bat.c_str()) != INVALID_FILE_ATTRIBUTES) {

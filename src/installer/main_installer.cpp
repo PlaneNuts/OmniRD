@@ -476,22 +476,15 @@ static void PerformInstallationThread(InstallOptions opts) {
 
         bool zip_extracted = ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_VDD_ZIP, src_dir + "\\parsec-vdd-driver.zip", vdd_zip);
         if (zip_extracted && GetFileAttributesA(vdd_zip.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            bool tar_ok = RunCommandHidden("tar.exe -xf \"" + vdd_zip + "\" -C \"" + vdd_dir + "\"", install_dir.c_str());
-            if (!tar_ok) {
-                RunCommandHidden("powershell.exe -NoProfile -Command \"Expand-Archive -LiteralPath '" + vdd_zip + "' -DestinationPath '" + vdd_dir + "' -Force\"", install_dir.c_str());
-            }
+            RunCommandHidden("tar.exe -xf \"" + vdd_zip + "\" -C \"" + vdd_dir + "\"", install_dir.c_str());
             DeleteFileA(vdd_zip.c_str());
         }
 
         std::string nefcon = vdd_dir + "\\nefconw.exe";
         std::string inf_path = vdd_dir + "\\driver\\mm.inf";
-        std::string dll_path = vdd_dir + "\\driver\\mm.dll";
         std::string vddinstall_bat = vdd_dir + "\\vddinstall.bat";
 
         if (GetFileAttributesA(inf_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            // Stage root certificate into system stores and register driver in Windows DriverStore via pnputil
-            RunCommandHidden("certutil.exe -addstore -f \"TrustedPublisher\" \"" + dll_path + "\"", vdd_dir.c_str());
-            RunCommandHidden("certutil.exe -addstore -f \"Root\" \"" + dll_path + "\"", vdd_dir.c_str());
             RunCommandHidden("pnputil.exe /add-driver \"" + inf_path + "\" /install", vdd_dir.c_str());
 
             if (GetFileAttributesA(vddinstall_bat.c_str()) != INVALID_FILE_ATTRIBUTES) {
