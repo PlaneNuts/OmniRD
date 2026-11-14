@@ -559,6 +559,8 @@ int main(int argc, char* argv[]) {
             show_debug_console = true;
         } else if (arg == "--show-fps") {
             show_fps_hud = true;
+        } else if (arg == "--verbose-log") {
+            sonic::common::Logger::Instance().SetEnhancedLogging(true);
         } else if (arg == "--usbip-bus" && i + 1 < argc) {
             usbip_bus_id = argv[++i];
         } else if (arg == "--size" && i + 2 < argc) {
@@ -601,6 +603,7 @@ int main(int argc, char* argv[]) {
             cfg.enable_webcam = enable_webcam;
             cfg.show_fps_hud = show_fps_hud;
             cfg.show_debug_console = DebugConsole::IsVisible();
+            cfg.enhanced_logging = sonic::common::Logger::Instance().IsEnhancedLoggingEnabled();
             cfg.rdp_user_logon = rdp_user_logon;
             cfg.win_username = win_username;
             cfg.win_password = win_password;
@@ -686,7 +689,7 @@ int main(int argc, char* argv[]) {
         SONIC_LOG_NET(LOG_LEVEL_INFO, "Connecting to Host %s (Video Port: %u, Input Port: %u, Mode: %s)",
                       host_ip.c_str(), video_port, input_port, rdp_user_logon ? "RDP_LOGON" : "MIRROR");
 
-        if (!net_engine.Initialize(host_ip, video_port, input_port)) {
+        if (!net_engine.Initialize(host_ip, video_port, input_port, static_cast<uint8_t>(num_windows))) {
             std::printf("[Client] Failed to initialize UDP Receiver on port %u\n", video_port);
             SONIC_LOG_NET(LOG_LEVEL_ERROR, "Failed to initialize UDP Receiver on port %u", video_port);
             break;
@@ -1389,10 +1392,14 @@ int main(int argc, char* argv[]) {
         std::printf("\n====================================================================\n");
         std::printf("[Summary] Client Session Ended:\n");
         for (size_t i = 0; i < streams.size(); ++i) {
+            uint64_t dec_cnt = decoders[i]->GetDecodedFrames();
+            uint64_t ren_cnt = streams[i]->rendered_count;
             std::printf("  -> Window %zu: Decoded=%llu frames | Rendered=%llu frames\n",
                         i,
-                        static_cast<unsigned long long>(decoders[i]->GetDecodedFrames()),
-                        static_cast<unsigned long long>(streams[i]->rendered_count));
+                        static_cast<unsigned long long>(dec_cnt),
+                        static_cast<unsigned long long>(ren_cnt));
+            SONIC_LOG_DEC(LOG_LEVEL_INFO, "[Summary] Stream %zu: Decoded=%llu | Rendered=%llu",
+                          i, static_cast<unsigned long long>(dec_cnt), static_cast<unsigned long long>(ren_cnt));
             if (streams[i]->nv12_texture) SDL_DestroyTexture(streams[i]->nv12_texture);
             if (streams[i]->renderer) SDL_DestroyRenderer(streams[i]->renderer);
             if (streams[i]->window) SDL_DestroyWindow(streams[i]->window);

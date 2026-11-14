@@ -88,7 +88,25 @@ public:
         CloseCurrentFile();
     }
 
+    void SetEnhancedLogging(bool enabled) {
+        bool prev = enhanced_logging_.exchange(enabled, std::memory_order_relaxed);
+        if (prev != enabled) {
+            Log(LogLevel::Info, "CORE ", __FILE__, __LINE__,
+                "Enhanced diagnostic logging %s", enabled ? "ENABLED (Verbose mode)" : "DISABLED (Standard mode)");
+        }
+    }
+
+    bool IsEnhancedLoggingEnabled() const {
+        return enhanced_logging_.load(std::memory_order_relaxed);
+    }
+
+    bool ShouldLog(LogLevel level) const {
+        return level != LogLevel::Debug || enhanced_logging_.load(std::memory_order_relaxed);
+    }
+
     void Log(LogLevel level, const char* category, const char* file, int line, const char* fmt, ...) {
+        if (!ShouldLog(level)) return;
+
         char msg_buf[2048] = {};
         va_list args;
         va_start(args, fmt);
@@ -278,6 +296,7 @@ private:
     std::vector<std::string> pending_lines_;
     std::thread writer_thread_;
     std::atomic<bool> writer_running_{false};
+    std::atomic<bool> enhanced_logging_{false};
     FILE* file_ = nullptr;
     size_t current_file_bytes_ = 0;
     std::string app_name_;
@@ -291,18 +310,18 @@ private:
 #define LOG_LEVEL_WARN  ::sonic::common::LogLevel::Warn
 #define LOG_LEVEL_ERROR ::sonic::common::LogLevel::Error
 
-// Categorized logging macros
-#define SONIC_LOG_CORE(level, fmt, ...)   ::sonic::common::Logger::Instance().Log(level, "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define SONIC_LOG_NET(level, fmt, ...)    ::sonic::common::Logger::Instance().Log(level, "NET  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define SONIC_LOG_CAP(level, fmt, ...)    ::sonic::common::Logger::Instance().Log(level, "CAP  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define SONIC_LOG_ENC(level, fmt, ...)    ::sonic::common::Logger::Instance().Log(level, "ENC  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define SONIC_LOG_DEC(level, fmt, ...)    ::sonic::common::Logger::Instance().Log(level, "DEC  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define SONIC_LOG_INPUT(level, fmt, ...)  ::sonic::common::Logger::Instance().Log(level, "INPUT", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define SONIC_LOG_VDD(level, fmt, ...)    ::sonic::common::Logger::Instance().Log(level, "VDD  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define SONIC_LOG_SYS(level, fmt, ...)    ::sonic::common::Logger::Instance().Log(level, "SYS  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+// Categorized logging macros (zero formatting/queue overhead for LOG_LEVEL_DEBUG when enhanced logging is off)
+#define SONIC_LOG_CORE(level, fmt, ...)   do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define SONIC_LOG_NET(level, fmt, ...)    do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "NET  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define SONIC_LOG_CAP(level, fmt, ...)    do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "CAP  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define SONIC_LOG_ENC(level, fmt, ...)    do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "ENC  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define SONIC_LOG_DEC(level, fmt, ...)    do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "DEC  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define SONIC_LOG_INPUT(level, fmt, ...)  do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "INPUT", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define SONIC_LOG_VDD(level, fmt, ...)    do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "VDD  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define SONIC_LOG_SYS(level, fmt, ...)    do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "SYS  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
 
 // General logging macros
 #define SONIC_LOG_INFO(fmt, ...)  ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Info,  "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
 #define SONIC_LOG_WARN(fmt, ...)  ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Warn,  "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
 #define SONIC_LOG_ERROR(fmt, ...) ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Error, "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define SONIC_LOG_DEBUG(fmt, ...) ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Debug, "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define SONIC_LOG_DEBUG(fmt, ...) do { if (::sonic::common::Logger::Instance().ShouldLog(::sonic::common::LogLevel::Debug)) ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Debug, "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)

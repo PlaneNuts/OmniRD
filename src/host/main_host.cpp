@@ -64,6 +64,7 @@ static HWND g_lbl_status = nullptr;
 static HWND g_lbl_stats = nullptr;
 static HWND g_chk_console = nullptr;
 static HWND g_chk_startup = nullptr;
+static HWND g_chk_enhanced_log = nullptr;
 static UINT g_wm_taskbar_created = 0;
 static NOTIFYICONDATAA g_tray_nid = {};
 static bool g_tray_added = false;
@@ -173,12 +174,15 @@ struct HostStreamPipeline {
         }
 
         static auto last_ensure_attempt = std::chrono::steady_clock::time_point{};
+        static size_t last_attempted_target = 0;
         auto now = std::chrono::steady_clock::now();
-        if (capturers.size() > 0 && last_ensure_attempt.time_since_epoch().count() != 0 &&
-            std::chrono::duration_cast<std::chrono::seconds>(now - last_ensure_attempt).count() < 5) {
-            return; // Rate-limit retries so keepalive CLIENT_HELLO never stalls InputReceiveLoop
+        if (capturers.size() > 0 && target_count <= last_attempted_target &&
+            last_ensure_attempt.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::seconds>(now - last_ensure_attempt).count() < 3) {
+            return; // Rate-limit keepalive retries without blocking when client requests MORE monitors
         }
         last_ensure_attempt = now;
+        last_attempted_target = target_count;
 
         SwitchThreadToInputDesktop();
 
@@ -200,7 +204,11 @@ struct HostStreamPipeline {
                            outputs[o].desktop_coords.right, outputs[o].desktop_coords.bottom);
         }
         size_t available = std::min<size_t>(outputs.size(), target_count);
-        if (available <= capturers.size()) return;
+        if (available <= capturers.size()) {
+            SONIC_LOG_WARN("[Pipeline] Cannot add more streams yet: outputs=%zu, target=%zu, active_capturers=%zu",
+                           outputs.size(), target_count, capturers.size());
+            return;
+        }
 
         bool added_any = false;
         for (size_t i = 0; i < available && capturers.size() < target_count; ++i) {
@@ -228,7 +236,11 @@ struct HostStreamPipeline {
             if (net_engine) {
                 cap->SetActiveClientFlag(net_engine->ActiveClientFlag());
             }
-            if (!cap->Initialize()) continue;
+            if (!cap->Initialize()) {
+                SONIC_LOG_ERROR("[Pipeline] Failed to initialize capturer for Stream %u ('%S')",
+                                sid, outputs[i].device_name.c_str());
+                continue;
+            }
 
             uint32_t stream_bitrate = bitrate_mbps;
             if (target_count >= 3) {
@@ -301,6 +313,8 @@ struct HostStreamPipeline {
 
                 encoders.push_back(std::move(enc));
             } else {
+                SONIC_LOG_ERROR("[Pipeline] Failed to initialize encoder for Stream %u (%ux%u)",
+                                sid, cap->GetWidth(), cap->GetHeight());
                 continue;
             }
 
@@ -325,6 +339,13 @@ struct HostStreamPipeline {
             added_any = true;
             std::printf("[Pipeline] Streaming Monitor %u (%dx%d at %d,%d) to Client!\n",
                         sid, md.width, md.height, md.desktop_left, md.desktop_top);
+            SONIC_LOG_INFO("[Pipeline] Started Monitor Stream %u ('%S', %dx%d at %d,%d, total_active=%zu)",
+                           sid, info.device_name.c_str(), md.width, md.height, md.desktop_left, md.desktop_top, capturers.size());
+        }
+
+        if (capturers.size() < target_count) {
+            SONIC_LOG_WARN("[Pipeline] Active streams (%zu) < requested (%zu) after EnsureStreams!",
+                           capturers.size(), target_count);
         }
 
         if (added_any && net_engine) {
@@ -506,9 +527,17 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                                             350, 354, 140, 28, hwnd, reinterpret_cast<HMENU>(1001), nullptr, nullptr);
             SendMessageA(btn_stop, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
 
+            // Toggleable Enhanced Diagnostic Logging Checkbox (Off by default for max FPS performance)
+            g_chk_enhanced_log = CreateWindowExA(0, "BUTTON", "Enable Enhanced Diagnostic Logging (Verbose)",
+                                                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                                 22, 386, 320, 24, hwnd, reinterpret_cast<HMENU>(1006), nullptr, nullptr);
+            SendMessageA(g_chk_enhanced_log, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            SendMessageA(g_chk_enhanced_log, BM_SETCHECK,
+                         sonic::common::Logger::Instance().IsEnhancedLoggingEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+
             HWND btn_logs = CreateWindowExA(0, "BUTTON", "Open Logs Folder",
                                             WS_CHILD | WS_VISIBLE,
-                                            22, 386, 160, 26, hwnd, reinterpret_cast<HMENU>(1005), nullptr, nullptr);
+                                            22, 416, 160, 26, hwnd, reinterpret_cast<HMENU>(1005), nullptr, nullptr);
             SendMessageA(btn_logs, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
 
             AddOrUpdateTrayIcon(hwnd);
@@ -574,6 +603,18 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                 HostStartupManager::SetStartupEnabled(enable, exe_path);
             } else if (LOWORD(wparam) == 1005 || LOWORD(wparam) == ID_TRAY_LOGS) {
                 sonic::common::OpenLogsFolderInExplorer();
+            } else if (LOWORD(wparam) == 1006) {
+                bool enable = (SendMessageA(g_chk_enhanced_log, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                sonic::common::Logger::Instance().SetEnhancedLogging(enable);
+                if (enable) {
+                    ParsecVddManager::Instance().LogDiagnostics("EnhancedLogEnabled", LOG_LEVEL_INFO);
+                    if (g_pipeline_ptr) {
+                        SONIC_LOG_INFO("[Diagnostics] Pipeline desired=%zu, active_streams=%zu, gpu='%s'",
+                                       g_pipeline_ptr->GetDesiredMonitors(),
+                                       g_pipeline_ptr->GetActiveStreamsCount(),
+                                       g_pipeline_ptr->GetGpuName().c_str());
+                    }
+                }
             }
             return 0;
 
@@ -599,9 +640,6 @@ int main(int argc, char* argv[]) {
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
 
-    sonic::common::Logger::Instance().Init("sonic_host");
-    SONIC_LOG_INFO("=== Sonic_VD Host Server v%s (PID: %lu) Started ===", SONIC_VD_VERSION_STR, GetCurrentProcessId());
-
     std::string client_ip = "127.0.0.1";
     uint16_t video_port = DEFAULT_VIDEO_UDP_PORT;
     uint16_t input_port = DEFAULT_INPUT_UDP_PORT;
@@ -612,6 +650,7 @@ int main(int argc, char* argv[]) {
     bool is_service_mode = false;
     bool is_agent_mode = false;
     bool start_console_visible = false;
+    bool start_verbose_log = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -636,6 +675,8 @@ int main(int argc, char* argv[]) {
             is_agent_mode = true;
         } else if (arg == "--show-console") {
             start_console_visible = true;
+        } else if (arg == "--verbose-log") {
+            start_verbose_log = true;
         }
     }
 
@@ -676,6 +717,14 @@ int main(int argc, char* argv[]) {
             hSingleInstanceMutex = HostStartupManager::CreateAgentSingleInstanceMutex(already_running);
         }
     }
+
+    // Initialize file logger ONLY for the actual active Host instance (never for short-lived tray wake helpers)
+    sonic::common::Logger::Instance().Init("sonic_host");
+    if (start_verbose_log) {
+        sonic::common::Logger::Instance().SetEnhancedLogging(true);
+    }
+    SONIC_LOG_INFO("=== Sonic_VD Host Server v%s (PID: %lu, agent=%d, gui=%d) Started ===",
+                   SONIC_VD_VERSION_STR, GetCurrentProcessId(), is_agent_mode ? 1 : 0, show_gui ? 1 : 0);
 
     g_show_dash_event = HostStartupManager::CreateOrOpenGlobalEvent(
         HostStartupManager::kShowDashEventName, FALSE, FALSE);
@@ -815,7 +864,7 @@ int main(int argc, char* argv[]) {
                 wc.lpszClassName,
                 "Sonic_VD Host Server Dashboard v" SONIC_VD_VERSION_STR,
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                CW_USEDEFAULT, CW_USEDEFAULT, 525, 465,
+                CW_USEDEFAULT, CW_USEDEFAULT, 525, 495,
                 nullptr, nullptr, wc.hInstance, nullptr);
 
             // If a remote client is already connected or `--tray` was requested, start minimized in the System Tray

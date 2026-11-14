@@ -45,6 +45,7 @@ struct ClientConnectionConfig {
     bool        enable_webcam = false;
     bool        show_debug_console = false;
     bool        show_fps_hud = false;
+    bool        enhanced_logging = false;
     bool        rdp_user_logon = false;
     std::string win_username;
     std::string win_password;
@@ -93,7 +94,7 @@ public:
             wc.lpszClassName,
             "Sonic_VD Client v" SONIC_VD_VERSION_STR " - Connect to Remote Host",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-            CW_USEDEFAULT, CW_USEDEFAULT, 595, 675,
+            CW_USEDEFAULT, CW_USEDEFAULT, 595, 702,
             nullptr, nullptr, wc.hInstance, nullptr);
 
         ShowWindow(hwnd, SW_SHOW);
@@ -177,6 +178,7 @@ private:
     static constexpr int IDC_EDIT_PASS   = 316;
     static constexpr int IDC_CHK_FPS     = 317;
     static constexpr int IDC_BTN_LOGS    = 318;
+    static constexpr int IDC_CHK_ENHANCED_LOG = 319;
 
     static void SendDiscoveryProbe() {
         if (s_disc_sock_ == INVALID_SOCKET) return;
@@ -366,7 +368,7 @@ private:
 
                 // 4. Display, Peripheral & Developer Options
                 HWND grp_disp = CreateWindowExA(0, "BUTTON", "4. Display, Peripherals && Developer Options",
-                                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 20, 392, 540, 180, hwnd, nullptr, nullptr, nullptr);
+                                                WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 20, 392, 540, 208, hwnd, nullptr, nullptr, nullptr);
                 SendMessageA(grp_disp, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
 
                 HWND lbl_mons = CreateWindowExA(0, "STATIC", "Monitors to Open:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 420, 120, 22, hwnd, nullptr, nullptr, nullptr);
@@ -406,12 +408,16 @@ private:
                 s_chk_console_ = CreateWindowExA(0, "BUTTON", "Developer: Show Debug Console Window (CMD Output / F12)",
                                                  WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                                  36, 536, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_CONSOLE), nullptr, nullptr);
+                s_chk_enhanced_log_ = CreateWindowExA(0, "BUTTON", "Developer: Enable Enhanced Diagnostic Logging (Verbose)",
+                                                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                                      36, 564, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_ENHANCED_LOG), nullptr, nullptr);
 
                 SendMessageA(s_chk_border_, BM_SETCHECK, s_config_.borderless ? BST_CHECKED : BST_UNCHECKED, 0);
                 SendMessageA(s_chk_mic_, BM_SETCHECK, s_config_.enable_mic ? BST_CHECKED : BST_UNCHECKED, 0);
                 SendMessageA(s_chk_webcam_, BM_SETCHECK, s_config_.enable_webcam ? BST_CHECKED : BST_UNCHECKED, 0);
                 SendMessageA(s_chk_fps_, BM_SETCHECK, s_config_.show_fps_hud ? BST_CHECKED : BST_UNCHECKED, 0);
                 SendMessageA(s_chk_console_, BM_SETCHECK, s_config_.show_debug_console ? BST_CHECKED : BST_UNCHECKED, 0);
+                SendMessageA(s_chk_enhanced_log_, BM_SETCHECK, s_config_.enhanced_logging ? BST_CHECKED : BST_UNCHECKED, 0);
 
                 SendMessageA(lbl_mons, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 SendMessageA(s_cmb_mons_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
@@ -422,17 +428,18 @@ private:
                 SendMessageA(s_chk_webcam_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 SendMessageA(s_chk_fps_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 SendMessageA(s_chk_console_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+                SendMessageA(s_chk_enhanced_log_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
 
                 // Logs / Connect / Cancel Buttons
                 HWND btn_logs    = CreateWindowExA(0, "BUTTON", "Open Logs Folder",
                                                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                                   34, 586, 150, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_LOGS), nullptr, nullptr);
+                                                   34, 614, 150, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_LOGS), nullptr, nullptr);
                 HWND btn_connect = CreateWindowExA(0, "BUTTON", "Connect to Host",
                                                    WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                                                   315, 586, 130, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CONNECT), nullptr, nullptr);
+                                                   315, 614, 130, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CONNECT), nullptr, nullptr);
                 HWND btn_cancel  = CreateWindowExA(0, "BUTTON", "Cancel",
                                                    WS_CHILD | WS_VISIBLE,
-                                                   455, 586, 100, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CANCEL), nullptr, nullptr);
+                                                   455, 614, 100, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CANCEL), nullptr, nullptr);
                 SendMessageA(btn_logs, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 SendMessageA(btn_connect, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 SendMessageA(btn_cancel, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
@@ -468,6 +475,10 @@ private:
                     bool show = (SendMessageA(s_chk_console_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     s_config_.show_debug_console = show;
                     DebugConsole::SetVisible(show);
+                } else if (id == IDC_CHK_ENHANCED_LOG) {
+                    bool enh = (SendMessageA(s_chk_enhanced_log_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s_config_.enhanced_logging = enh;
+                    sonic::common::Logger::Instance().SetEnhancedLogging(enh);
                 } else if (id == IDC_BTN_SCAN) {
                     s_hosts_.clear();
                     SendMessageA(s_list_hosts_, LB_RESETCONTENT, 0, 0);
@@ -523,6 +534,8 @@ private:
                     s_config_.enable_webcam = (SendMessageA(s_chk_webcam_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     s_config_.show_fps_hud = (SendMessageA(s_chk_fps_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     s_config_.show_debug_console = (SendMessageA(s_chk_console_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s_config_.enhanced_logging = (SendMessageA(s_chk_enhanced_log_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    sonic::common::Logger::Instance().SetEnhancedLogging(s_config_.enhanced_logging);
                     s_config_.accepted = true;
                     DestroyWindow(hwnd);
                 }
@@ -558,6 +571,7 @@ private:
     static inline HWND s_chk_webcam_ = nullptr;
     static inline HWND s_chk_fps_ = nullptr;
     static inline HWND s_chk_console_ = nullptr;
+    static inline HWND s_chk_enhanced_log_ = nullptr;
     static inline HFONT s_font_title_ = nullptr;
     static inline HFONT s_font_ui_ = nullptr;
 };

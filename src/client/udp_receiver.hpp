@@ -129,7 +129,8 @@ public:
 
     bool Initialize(const std::string& host_ip = "127.0.0.1",
                     uint16_t listen_video_port = DEFAULT_VIDEO_UDP_PORT,
-                    uint16_t host_input_port = DEFAULT_INPUT_UDP_PORT) {
+                    uint16_t host_input_port = DEFAULT_INPUT_UDP_PORT,
+                    uint8_t initial_monitors = 1) {
         WSADATA wsa_data;
         if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) {
             return false;
@@ -173,8 +174,8 @@ public:
             ReceiveLoop();
         });
 
-        // Send initial CLIENT_HELLO so the Host starts streaming to us and forces an IDR keyframe
-        SendControlMessage(INPUT_MSG_CLIENT_HELLO);
+        // Send initial CLIENT_HELLO with requested monitor count so the Host prepares monitors & IDR immediately
+        SendControlMessage(INPUT_MSG_CLIENT_HELLO, std::max<uint8_t>(1, initial_monitors));
         return true;
     }
 

@@ -879,6 +879,10 @@ private:
 inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_primary_gpu_name = nullptr) {
     SwitchThreadToInputDesktop();
 
+    if (out_primary_gpu_name) {
+        out_primary_gpu_name->clear();
+    }
+
     std::vector<DisplayTargetInfo> targets;
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf())))) {
@@ -1030,16 +1034,29 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
 
     // If Parsec Virtual Displays are active, use ONLY the Parsec Virtual Displays (up to 3)
     // as requested by the user, completely ignoring host basic/physical monitors to avoid mixing display types!
+    auto contains_ci_w = [](const wchar_t* hay, const wchar_t* needle) -> bool {
+        if (!hay || !needle || !*needle) return false;
+        size_t nlen = std::wcslen(needle);
+        for (const wchar_t* p = hay; *p; ++p) {
+            if (_wcsnicmp(p, needle, nlen) == 0) return true;
+        }
+        return false;
+    };
+
     std::vector<DisplayTargetInfo> parsec_targets;
     for (const auto& t : targets) {
         bool is_parsec = false;
-        DISPLAY_DEVICEW dd_mon = {};
-        dd_mon.cb = sizeof(dd_mon);
-        if (EnumDisplayDevicesW(t.device_name.c_str(), 0, &dd_mon, 0)) {
-            if (std::wcsstr(dd_mon.DeviceString, L"Parsec") != nullptr ||
-                std::wcsstr(dd_mon.DeviceID, L"PSCCDD0") != nullptr ||
-                std::wcsstr(dd_mon.DeviceID, L"Parsec") != nullptr) {
-                is_parsec = true;
+        const DWORD probe_flags[] = { 0, EDD_GET_DEVICE_INTERFACE_NAME };
+        for (DWORD flags : probe_flags) {
+            for (DWORD j = 0; j < 8 && !is_parsec; ++j) {
+                DISPLAY_DEVICEW dd_mon = {};
+                dd_mon.cb = sizeof(dd_mon);
+                if (!EnumDisplayDevicesW(t.device_name.c_str(), j, &dd_mon, flags)) break;
+                if (contains_ci_w(dd_mon.DeviceString, L"Parsec") ||
+                    contains_ci_w(dd_mon.DeviceID, L"PSCCDD0") ||
+                    contains_ci_w(dd_mon.DeviceID, L"Parsec")) {
+                    is_parsec = true;
+                }
             }
         }
         if (!is_parsec) {
@@ -1047,7 +1064,8 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
             dd_adap.cb = sizeof(dd_adap);
             for (DWORD d = 0; EnumDisplayDevicesW(nullptr, d, &dd_adap, 0); ++d) {
                 if (_wcsicmp(dd_adap.DeviceName, t.device_name.c_str()) == 0) {
-                    if (std::wcsstr(dd_adap.DeviceString, L"Parsec") != nullptr) {
+                    if (contains_ci_w(dd_adap.DeviceString, L"Parsec") ||
+                        contains_ci_w(dd_adap.DeviceID, L"Parsec")) {
                         is_parsec = true;
                     }
                     break;
@@ -1056,6 +1074,11 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
                 dd_adap.cb = sizeof(dd_adap);
             }
         }
+        SONIC_LOG_CAP(LOG_LEVEL_DEBUG, "[Display] Enumerated target '%S' coords=(%ld,%ld,%ld,%ld) is_parsec=%d",
+                      t.device_name.c_str(),
+                      t.desktop_coords.left, t.desktop_coords.top,
+                      t.desktop_coords.right, t.desktop_coords.bottom,
+                      is_parsec ? 1 : 0);
         if (is_parsec) {
             parsec_targets.push_back(t);
         }
@@ -1064,7 +1087,12 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
     if (!parsec_targets.empty()) {
         std::printf("[Display] Using %zu dedicated Parsec Virtual Display(s) exclusively (ignoring native host displays).\n",
                     parsec_targets.size());
+        SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Display] Filtering exclusively to %zu Parsec Virtual Display(s) out of %zu total attached",
+                      parsec_targets.size(), targets.size());
         targets = std::move(parsec_targets);
+    } else {
+        SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Display] No attached Parsec Virtual Displays found; using %zu native output(s)",
+                      targets.size());
     }
 
     // Sort targets left-to-right by desktop_coords.left so Monitor 0, 1, 2 match physical layout

@@ -38,7 +38,7 @@ if (-not $hostReady) {
 }
 
 Write-Host "[SmokeTest] Starting Client -> 127.0.0.1:$VideoPort/$InputPort (duration 4s)..." -ForegroundColor Cyan
-$clientProc = Start-Process -FilePath $clientExe -ArgumentList "--host-ip 127.0.0.1 --port $VideoPort --input-port $InputPort --monitors 1 --duration 4 --no-mic" -PassThru -WindowStyle Hidden
+$clientProc = Start-Process -FilePath $clientExe -ArgumentList "--host-ip 127.0.0.1 --port $VideoPort --input-port $InputPort --monitors 1 --duration 4 --no-mic --verbose-log" -PassThru -WindowStyle Hidden
 
 $clientExited = $clientProc.WaitForExit(15000)
 if (-not $clientExited) {
