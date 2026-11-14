@@ -1,4 +1,4 @@
-# Sonic_VD v1.8.9 — Feature & QA Verification Checklist
+# Sonic_VD v1.8.10 — Feature & QA Verification Checklist
 
 Use this checklist to verify every Sonic_VD feature end-to-end across Host and Client builds.
 
@@ -6,7 +6,7 @@ Use this checklist to verify every Sonic_VD feature end-to-end across Host and C
 
 ## 1. Installer, Drivers & Uninstaller ([`main_installer.cpp`](src/installer/main_installer.cpp))
 
-- [ ] **Role & Path Selection**: Run `Sonic_VD_Setup_v1.8.9.exe` and verify **Full Suite (Host & Client)**, **Host Only**, **Client Only**, custom install directory (`C:\Program Files\Sonic_VD`), and **Desktop Shortcuts** options work.
+- [ ] **Role & Path Selection**: Run `Sonic_VD_Setup_v1.8.10.exe` and verify **Full Suite (Host & Client)**, **Host Only**, **Client Only**, custom install directory (`C:\Program Files\Sonic_VD`), and **Desktop Shortcuts** options work.
 - [ ] **Driver Provisioning**:
   - [ ] Virtual Display Driver (**Parsec VDD**) installs cleanly on Host.
   - [ ] **ViGEmBus** (virtual Xbox 360 controller bus) installs without errors when selected.
@@ -114,3 +114,4 @@ Use this checklist to verify every Sonic_VD feature end-to-end across Host and C
 - [ ] **Developer FPS & Latency HUD (`F7`)**: Confirm **`FPS`**, **`Frame Latency (ms)`**, **`Bitrate (Mbps)`**, **`Host -> Display`**, **`Frames Rendered`**, and **`FEC Recovered`** update in real time, and confirm the HUD overlay can be dragged and resized with the mouse.
 - [ ] **Debug Console (`F12`)**: Toggle Client (`F12` / launcher checkbox) and Host (dashboard checkbox) debug console windows without extra taskbar icons.
 - [ ] **Enhanced Diagnostic Logging**: Enable verbose logging on Host & Client, run a brief session, and confirm `sonic_host.log` and `sonic_client.log` log clean diagnostics with `0` unexpected `[ERROR]` entries.
+- [ ] **System & App Resource Telemetry (`[SYS  ] [Resource]`)**: Run an active streaming session for at least 5 seconds and confirm periodic `[SYS  ] [Resource]` entries appear in both `sonic_host*.log` and `sonic_client*.log` showing **CPU** (system + process), **RAM** (system + process), **GPU / VRAM**, **NIC** (`Rx`/`Tx` Mbps), and **`SonicTx`/`SonicRx`** throughput & packet rate (`pps`, `FEC`).

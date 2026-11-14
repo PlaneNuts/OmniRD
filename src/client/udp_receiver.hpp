@@ -264,6 +264,7 @@ public:
 
     uint64_t GetFecRecoveredCount() const { return fec_recovered_.load(); }
     uint64_t GetBytesReceived() const { return bytes_received_.load(std::memory_order_relaxed); }
+    uint64_t GetPacketsReceived() const { return packets_received_.load(std::memory_order_relaxed); }
 
 private:
     void ReceiveLoop() {
@@ -276,6 +277,7 @@ private:
                 continue;
             }
             bytes_received_.fetch_add(static_cast<uint64_t>(bytes), std::memory_order_relaxed);
+            packets_received_.fetch_add(1, std::memory_order_relaxed);
 
             const VideoPacketHeader* hdr = reinterpret_cast<const VideoPacketHeader*>(buffer);
             const uint8_t* payload = buffer + sizeof(VideoPacketHeader);
@@ -554,6 +556,7 @@ private:
     std::thread recv_thread_;
     std::atomic<uint64_t> fec_recovered_{0};
     std::atomic<uint64_t> bytes_received_{0};
+    std::atomic<uint64_t> packets_received_{0};
 
     std::atomic<int64_t> clock_offset_us_{0};
     std::atomic<bool> clock_offset_initialized_{false};

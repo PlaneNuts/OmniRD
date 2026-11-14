@@ -29,6 +29,7 @@
 #include "connection_dialog.hpp"
 #include "debug_console.hpp"
 #include "hw_decoder.hpp"
+#include "sys_metrics.hpp"
 #include "input_mapper.hpp"
 #include "peripheral_passthrough.hpp"
 #include "protocol.h"
@@ -909,6 +910,11 @@ int main(int argc, char* argv[]) {
         auto last_bitrate_time = start_time;
         uint64_t last_bytes_received = net_engine.GetBytesReceived();
         double measured_bitrate_mbps = 0.0;
+        sonic::common::SystemMetricsSampler perf_sampler;
+        auto last_perf_log = start_time;
+        bool logged_first_perf = false;
+        uint64_t last_perf_bytes = net_engine.GetBytesReceived();
+        uint64_t last_perf_pkts = net_engine.GetPacketsReceived();
 
         auto find_stream_by_window_id = [&streams](SDL_WindowID wid) -> int {
             for (size_t i = 0; i < streams.size(); ++i) {
@@ -1301,6 +1307,30 @@ int main(int argc, char* argv[]) {
                 last_bytes_received = cur_bytes;
                 last_bitrate_time = now_tp;
                 net_engine.SendPing();
+            }
+
+            // Periodically log CPU, RAM, GPU, and network utilization
+            auto perf_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_perf_log).count();
+            int64_t perf_interval_ms = logged_first_perf ? 5000 : 3000;
+            if (perf_elapsed_ms >= perf_interval_ms) {
+                uint64_t cur_bytes = net_engine.GetBytesReceived();
+                uint64_t cur_pkts = net_engine.GetPacketsReceived();
+                uint64_t delta_bytes = (cur_bytes >= last_perf_bytes) ? (cur_bytes - last_perf_bytes) : 0;
+                uint64_t delta_pkts = (cur_pkts >= last_perf_pkts) ? (cur_pkts - last_perf_pkts) : 0;
+                double secs = static_cast<double>(perf_elapsed_ms) / 1000.0;
+                double sonic_rx_mbps = (secs > 0.0) ? ((static_cast<double>(delta_bytes) * 8.0) / (secs * 1000000.0)) : 0.0;
+                double sonic_pps = (secs > 0.0) ? (static_cast<double>(delta_pkts) / secs) : 0.0;
+
+                auto snap = perf_sampler.Sample();
+                std::string sys_summary = sonic::common::SystemMetricsSampler::FormatSummary(snap);
+                SONIC_LOG_SYS(LOG_LEVEL_INFO, "[Resource] %s | SonicRx=%.2f Mbps (%.0f pps, FEC=%llu)",
+                              sys_summary.c_str(), sonic_rx_mbps, sonic_pps,
+                              static_cast<unsigned long long>(net_engine.GetFecRecoveredCount()));
+
+                last_perf_bytes = cur_bytes;
+                last_perf_pkts = cur_pkts;
+                last_perf_log = now_tp;
+                logged_first_perf = true;
             }
 
             // Poll & transmit peripheral streams (Gamepad state, 10ms Mic PCM audio, Webcam frames)

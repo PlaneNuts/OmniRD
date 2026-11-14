@@ -31,6 +31,7 @@
 #include "host_audio_capturer.hpp"
 #include "nvenc_encoder.hpp"
 #include "protocol.h"
+#include "sys_metrics.hpp"
 #include "time_utils.h"
 #include "udp_streamer.hpp"
 #include "vdd_manager.hpp"
@@ -1087,6 +1088,40 @@ int main(int argc, char* argv[]) {
         }
     };
 
+    sonic::common::SystemMetricsSampler perf_sampler;
+    auto last_perf_log = std::chrono::steady_clock::now();
+    bool logged_first_perf = false;
+    uint64_t last_perf_bytes = net_engine.GetBytesSent();
+    uint64_t last_perf_pkts = net_engine.GetPacketsSent();
+    auto log_periodic_perf = [&]() {
+        auto now_tp = std::chrono::steady_clock::now();
+        int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_perf_log).count();
+        bool active_client = net_engine.HasActiveClient();
+        int64_t interval_ms = active_client ? (logged_first_perf ? 5000 : 3000) : 30000;
+        if (elapsed_ms < interval_ms) return;
+
+        uint64_t cur_bytes = net_engine.GetBytesSent();
+        uint64_t cur_pkts = net_engine.GetPacketsSent();
+        double sec = static_cast<double>(elapsed_ms) / 1000.0;
+        double sonic_tx_mbps = (cur_bytes >= last_perf_bytes && sec > 0.01)
+            ? (static_cast<double>(cur_bytes - last_perf_bytes) * 8.0) / (sec * 1'000'000.0)
+            : 0.0;
+        double sonic_pps = (cur_pkts >= last_perf_pkts && sec > 0.01)
+            ? static_cast<double>(cur_pkts - last_perf_pkts) / sec
+            : 0.0;
+
+        last_perf_bytes = cur_bytes;
+        last_perf_pkts = cur_pkts;
+        last_perf_log = now_tp;
+        if (active_client) logged_first_perf = true;
+
+        auto snap = perf_sampler.Sample();
+        std::string sys_summary = sonic::common::SystemMetricsSampler::FormatSummary(snap);
+        SONIC_LOG_SYS(LOG_LEVEL_INFO, "[Resource] %s | SonicTx=%.2f Mbps (%.0f pps, FEC=%llu)",
+                      sys_summary.c_str(), sonic_tx_mbps, sonic_pps,
+                      static_cast<unsigned long long>(net_engine.GetFecPacketsSent()));
+    };
+
     if (show_gui) {
         // If started at cold boot or locked workstation (active desktop is "Winlogon"),
         // keep streaming & broadcasting the LAN beacon on Winlogon until a user unlocks "Default" desktop!
@@ -1097,6 +1132,7 @@ int main(int argc, char* argv[]) {
                 break;
             }
             check_rdp_session_guard();
+            log_periodic_perf();
             if (pipeline.GetActiveStreamsCount() == 0) {
                 pipeline.EnsureStreams(pipeline.GetDesiredMonitors(), false);
                 size_t cur_mon = pipeline.GetActiveStreamsCount();
@@ -1165,6 +1201,7 @@ int main(int argc, char* argv[]) {
                         continue;
                     }
                     check_rdp_session_guard();
+                    log_periodic_perf();
                     // 1. Check if user double-clicked Desktop shortcut to bring Dashboard up from Tray
                     if (g_show_dash_event && WaitForSingleObject(g_show_dash_event, 0) == WAIT_OBJECT_0) {
                         RestoreHostFromTray(g_host_hwnd);
@@ -1256,6 +1293,7 @@ int main(int argc, char* argv[]) {
                 break;
             }
             check_rdp_session_guard();
+            log_periodic_perf();
             std::this_thread::sleep_for(100ms);
             if (duration_seconds > 0) {
                 auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
