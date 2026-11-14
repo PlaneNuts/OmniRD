@@ -1,4 +1,4 @@
-# Sonic_VD v1.8.11 — Feature & QA Verification Checklist
+# Sonic_VD v1.8.12 — Feature & QA Verification Checklist
 
 Use this checklist to verify every Sonic_VD feature end-to-end across Host and Client builds.
 
@@ -6,7 +6,7 @@ Use this checklist to verify every Sonic_VD feature end-to-end across Host and C
 
 ## 1. Installer, Drivers & Uninstaller ([`main_installer.cpp`](src/installer/main_installer.cpp))
 
-- [ ] **Role & Path Selection**: Run `Sonic_VD_Setup_v1.8.11.exe` and verify **Full Suite (Host & Client)**, **Host Only**, **Client Only**, custom install directory (`C:\Program Files\Sonic_VD`), and **Desktop Shortcuts** options work.
+- [ ] **Role & Path Selection**: Run `Sonic_VD_Setup_v1.8.12.exe` and verify **Full Suite (Host & Client)**, **Host Only**, **Client Only**, custom install directory (`C:\Program Files\Sonic_VD`), and **Desktop Shortcuts** options work.
 - [ ] **Driver Provisioning**:
   - [ ] Virtual Display Driver (**Parsec VDD**) installs cleanly on Host.
   - [ ] **ViGEmBus** (virtual Xbox 360 controller bus) installs without errors when selected.
@@ -54,7 +54,9 @@ Use this checklist to verify every Sonic_VD feature end-to-end across Host and C
 ## 5. Windows / AD User Logon (`SESSION_MODE_RDP_LOGON`, [`session_auth.hpp`](src/host/session_auth.hpp))
 
 - [ ] **Supported Credential Formats**: Test valid logins with local `username`, `DOMAIN\user`, or `user@domain.com` (member of Administrators, Domain Admins, or Remote Desktop Users); confirm invalid credentials or unauthorized groups are rejected cleanly.
-- [ ] **Host Locking & Isolation on Connect**: Connect in **Windows / AD User Logon** mode while Host is unlocked → confirm the Host locks locally (`Winlogon`) and/or hides any non-detachable physical displays behind the capture-excluded privacy curtain (`LocalPrivacyCurtain`) while Client sees pure virtual display(s).
+- [ ] **Host Locking & Isolation on Connect**: Connect in **Windows / AD User Logon** mode while Host is unlocked:
+  - [ ] When Host runs under `SonicVDHostService` (`LocalSystem` / `Winlogon` desktop access), confirm the Host locks immediately to the native Windows Lock/Sign-in screen (`Winlogon`) before starting the Virtual-Only multi-monitor stream (`HostSessionLockOnRdpLogon` logged).
+  - [ ] When Host runs interactively as a standard non-SYSTEM user without `Winlogon` access, confirm any remaining non-overlapping physical displays are hidden behind the capture-excluded privacy curtain (`LocalPrivacyCurtain`) while Client receives clean Parsec Virtual Display stream(s).
 - [ ] **Pure Virtual Displays**: Confirm Client receives Parsec Virtual Display stream(s) (`1`–`4` monitors) cleanly without local-only overlays appearing in the stream.
 - [ ] **Open Window Migration & Primary Assignment**:
   - [ ] **Single Host Monitor → Windows Logon**: Confirm open Host windows move onto **Virtual Monitor 0** and **Virtual Monitor 0** is set as the **Windows Primary Display**.
@@ -70,6 +72,7 @@ Use this checklist to verify every Sonic_VD feature end-to-end across Host and C
 - [ ] **Multi-Monitor Spawn (`1` to `4` Displays)**:
   - [ ] Connect with **1**, **2**, **3**, and **4** monitors selected → confirm all requested Client windows receive active video streams simultaneously (no monitor stuck waiting).
   - [ ] Confirm Host virtual display arrangement aligns cleanly so dragging windows and moving the cursor across monitors matches window order.
+  - [ ] **Cross-Monitor Window Drag**: Grab an open application window titlebar on Client Monitor 0 and drag it across onto Client Monitor 1 (`CrossWindowDragReroute` logged) → confirm the cursor and dragged window cross smoothly onto Monitor 1 without sticking at Monitor 0's edge.
 - [ ] **Display & Resolution Modes**:
   - [ ] **Match Host Native (1:1)** renders Host resolution directly.
   - [ ] Windowed presets (`1366 x 768`, `1280 x 720`, `1600 x 900`, `1920 x 1080`) smart-size cleanly inside Client windows.

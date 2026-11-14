@@ -1120,7 +1120,7 @@ public:
         bool trigger_idr = false;
         {
             std::lock_guard<std::mutex> lock(mailbox_mutex_);
-            if (queue_.size() > 4) {
+            if (queue_.size() > 2) {
                 for (size_t i = queue_.size(); i > 0; --i) {
                     if (IsIdrFrame(queue_[i - 1].data)) {
                         size_t drop_n = i - 1;
@@ -1132,7 +1132,7 @@ public:
                     }
                 }
             }
-            if (queue_.size() >= 8) {
+            if (queue_.size() >= 4) {
                 dropped_queue_.fetch_add(queue_.size(), std::memory_order_relaxed);
                 queue_.clear();
                 decoder_.MarkAwaitingIdr();

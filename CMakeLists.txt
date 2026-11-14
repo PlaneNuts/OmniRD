@@ -99,10 +99,34 @@ target_link_libraries(Sonic_VD_Setup PRIVATE
     advapi32
 )
 
+# ============================================================================
+# 4. Unit Test Executable (sonic_vd_tests)
+# ============================================================================
+add_executable(sonic_vd_tests
+    tests/test_rdp_lock_policy.cpp
+)
+
+target_include_directories(sonic_vd_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/common
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/host
+    ${CMAKE_CURRENT_SOURCE_DIR}/parsec-vdd-main/parsec-vdd/core
+)
+
+target_link_libraries(sonic_vd_tests PRIVATE
+    d3d11
+    dxgi
+    user32
+    setupapi
+    cfgmgr32
+    ws2_32
+    ole32
+)
+
 if(MSVC)
     target_compile_options(sonic_host PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
     target_compile_options(sonic_client PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
     target_compile_options(Sonic_VD_Setup PRIVATE /W4 /MP /EHsc /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
+    target_compile_options(sonic_vd_tests PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
 
     # Build Host and Client as Windows GUI Subsystem (/SUBSYSTEM:WINDOWS) so Windows
     # does not automatically spawn a CMD / Windows Terminal window or taskbar icon on launch.

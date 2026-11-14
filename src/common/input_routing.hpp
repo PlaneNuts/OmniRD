@@ -1,0 +1,127 @@
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace sonic::common {
+
+struct ClientStreamWindowRect {
+    int stream_id = 0;
+    int left = 0;
+    int top = 0;
+    int width = 0;
+    int height = 0;
+};
+
+struct ResolvedClientMouseTarget {
+    int stream_id = 0;
+    float local_x = 0.0f;
+    float local_y = 0.0f;
+    int win_w = 1;
+    int win_h = 1;
+    bool rerouted = false;
+};
+
+// Routes window-relative SDL mouse coordinates across multiple Sonic_VD Client windows.
+// During a mouse drag (button held), Windows/SDL captures motion events to the origin window,
+// causing local_x/local_y to exceed [0..win_w, 0..win_h] as the cursor enters another monitor window.
+// Mapping via global Client desktop coordinates allows dragging windows smoothly across streams.
+inline ResolvedClientMouseTarget ResolveClientMouseTarget(
+    int source_stream_id,
+    float source_local_x,
+    float source_local_y,
+    bool allow_cross_window,
+    const std::vector<ClientStreamWindowRect>& windows) {
+    ResolvedClientMouseTarget out{};
+    out.stream_id = source_stream_id;
+    out.local_x = source_local_x;
+    out.local_y = source_local_y;
+
+    const ClientStreamWindowRect* src = nullptr;
+    for (const auto& w : windows) {
+        if (w.stream_id == source_stream_id) {
+            src = &w;
+            break;
+        }
+    }
+    if (!src || src->width <= 0 || src->height <= 0) {
+        return out;
+    }
+
+    out.win_w = src->width;
+    out.win_h = src->height;
+
+    const bool inside_source =
+        (source_local_x >= 0.0f && source_local_x < static_cast<float>(src->width) &&
+         source_local_y >= 0.0f && source_local_y < static_cast<float>(src->height));
+    if (!allow_cross_window || inside_source || windows.size() <= 1) {
+        return out;
+    }
+
+    const float gx = static_cast<float>(src->left) + source_local_x;
+    const float gy = static_cast<float>(src->top) + source_local_y;
+
+    // 1. Direct hit test against all open Sonic_VD monitor windows in Client desktop coordinates
+    for (const auto& w : windows) {
+        if (w.width <= 0 || w.height <= 0) continue;
+        const float wl = static_cast<float>(w.left);
+        const float wt = static_cast<float>(w.top);
+        const float wr = wl + static_cast<float>(w.width);
+        const float wb = wt + static_cast<float>(w.height);
+        if (gx >= wl && gx < wr && gy >= wt && gy < wb) {
+            out.stream_id = w.stream_id;
+            out.local_x = gx - wl;
+            out.local_y = gy - wt;
+            out.win_w = w.width;
+            out.win_h = w.height;
+            out.rerouted = (w.stream_id != source_stream_id);
+            return out;
+        }
+    }
+
+    // 2. While dragging across a gap between windowed Client monitors, snap to the nearest monitor window
+    const ClientStreamWindowRect* best = src;
+    double best_dist2 = (std::numeric_limits<double>::max)();
+    for (const auto& w : windows) {
+        if (w.width <= 0 || w.height <= 0) continue;
+        const double wl = static_cast<double>(w.left);
+        const double wt = static_cast<double>(w.top);
+        const double wr = wl + static_cast<double>(w.width - 1);
+        const double wb = wt + static_cast<double>(w.height - 1);
+        const double cx = std::clamp(static_cast<double>(gx), wl, wr);
+        const double cy = std::clamp(static_cast<double>(gy), wt, wb);
+        const double dx = static_cast<double>(gx) - cx;
+        const double dy = static_cast<double>(gy) - cy;
+        const double d2 = dx * dx + dy * dy;
+        if (d2 < best_dist2) {
+            best_dist2 = d2;
+            best = &w;
+        }
+    }
+
+    if (best && best->stream_id != source_stream_id) {
+        out.stream_id = best->stream_id;
+        out.local_x = std::clamp(gx - static_cast<float>(best->left), 0.0f, static_cast<float>(best->width - 1));
+        out.local_y = std::clamp(gy - static_cast<float>(best->top), 0.0f, static_cast<float>(best->height - 1));
+        out.win_w = best->width;
+        out.win_h = best->height;
+        out.rerouted = true;
+    }
+    return out;
+}
+
+// Minimum interval between sustained dirty frame captures matching the monitor's refresh cadence.
+// Prevents >60 Hz bursts on 60 Hz displays from flooding software encode/decode & WARP rendering.
+inline int64_t ComputeCaptureMinIntervalUs(uint32_t refresh_hz) {
+    uint32_t clamped_hz = std::clamp<uint32_t>(refresh_hz, 60, 240);
+    return std::max<int64_t>(3'500, (1'000'000 / static_cast<int64_t>(clamped_hz)) - 800);
+}
+
+// Adaptive idle heartbeat interval: keeps 60 FPS for 100ms tail after activity, then relaxes to 4 FPS.
+inline int64_t ComputeIdleFloorIntervalUs(int64_t us_since_last_dirty) {
+    return (us_since_last_dirty < 100'000) ? 16'000 : 250'000;
+}
+
+} // namespace sonic::common

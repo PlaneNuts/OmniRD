@@ -576,8 +576,13 @@ private:
 
             VARIANT v_qvs = {};
             v_qvs.vt = VT_UI4;
-            v_qvs.ulVal = 10; // Bias towards encoding speed over exhaustive RDO on software CPU fallback
+            v_qvs.ulVal = 0; // Maximum encode speed / lowest CPU latency on software CPU fallback
             mf_codec_api_->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);
+
+            VARIANT v_threads = {};
+            v_threads.vt = VT_UI4;
+            v_threads.ulVal = 4; // Multi-thread software H.264 encode slices across VM/host cores
+            mf_codec_api_->SetValue(&CODECAPI_AVEncNumWorkerThreads, &v_threads);
 
             // Peak-constrained VBR + tight VBV buffer: keeps static desktops low-bandwidth (<1 Mbps)
             // while capping IDR bursts so keyframes never explode into 1.2 MB UDP storms.
@@ -604,7 +609,7 @@ private:
 
             VARIANT v_cabac = {};
             v_cabac.vt = VT_BOOL;
-            v_cabac.boolVal = VARIANT_TRUE;
+            v_cabac.boolVal = VARIANT_FALSE; // CAVLC reduces both Host encode & Client SW decode CPU latency
             mf_codec_api_->SetValue(&CODECAPI_AVEncH264CABACEnable, &v_cabac);
         }
 

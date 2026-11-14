@@ -186,6 +186,31 @@ public:
         return locked;
     }
 
+    // Returns true when this Host process runs under NT AUTHORITY\SYSTEM (required for WinSta0\Winlogon access).
+    static bool IsRunningAsSystem() {
+        SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
+        PSID sys_sid = nullptr;
+        if (!AllocateAndInitializeSid(&nt_auth, 1, SECURITY_LOCAL_SYSTEM_RID,
+                                      0, 0, 0, 0, 0, 0, 0, &sys_sid)) {
+            return false;
+        }
+        BOOL is_sys = FALSE;
+        bool ok = (CheckTokenMembership(nullptr, sys_sid, &is_sys) != FALSE && is_sys != FALSE);
+        FreeSid(sys_sid);
+        return ok;
+    }
+
+    // Returns true when this Host process can capture and inject input on the WinSta0\Winlogon desktop.
+    static bool CanAccessWinlogonDesktop() {
+        if (IsRunningAsSystem()) return true;
+        HDESK hWinlogon = OpenDesktopA("Winlogon", 0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
+        if (hWinlogon) {
+            CloseDesktop(hWinlogon);
+            return true;
+        }
+        return false;
+    }
+
     // Locks the active console user's workstation reliably even when the Host Agent runs as SYSTEM in Session 1.
     static bool LockConsoleWorkStation() {
         DWORD sid = GetCurrentSessionId();

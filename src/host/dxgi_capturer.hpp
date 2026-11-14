@@ -38,6 +38,7 @@
 
 #include "time_utils.h"
 #include "desktop_utils.hpp"
+#include "../common/input_routing.hpp"
 #include "../common/logger.hpp"
 
 #pragma comment(lib, "windowsapp.lib")
@@ -777,8 +778,9 @@ private:
             }
 
             bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
-            bool in_active_window = content_changed || is_first || ((start_us - last_dirty_us_) < 500'000);
-            bool due_for_idle_heartbeat = ((start_us - last_capture_us_) >= 200'000);
+            int64_t idle_floor_us = sonic::common::ComputeIdleFloorIntervalUs(start_us - last_dirty_us_);
+            bool in_active_window = content_changed || is_first || ((start_us - last_dirty_us_) < 100'000);
+            bool due_for_idle_heartbeat = ((start_us - last_capture_us_) >= idle_floor_us);
 
             if (in_active_window || due_for_idle_heartbeat) {
                 UINT w = tex_desc_.Width;
@@ -884,6 +886,26 @@ private:
         }
     }
 
+    void EmitIdleKeepaliveIfDue(int64_t now_us) {
+        if (frame_counter_.load(std::memory_order_relaxed) == 0 || !frame_callback_) return;
+        int64_t floor_us = sonic::common::ComputeIdleFloorIntervalUs(now_us - last_dirty_us_);
+        if (now_us - last_capture_us_ < floor_us) return;
+        std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+        last_capture_us_ = now_us;
+        uint64_t count = ++frame_counter_;
+        frame_callback_(
+            info_.stream_id,
+            d3d_device_.Get(),
+            d3d_context_.Get(),
+            target_texture_.Get(),
+            tex_desc_.Width,
+            tex_desc_.Height,
+            count,
+            static_cast<uint64_t>(now_us));
+        perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
+        perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
+    }
+
     void RunWgcLoop(std::atomic<bool>& running_flag) {
         last_capture_us_ = QpcClock::NowMicroseconds();
         last_dirty_us_ = last_capture_us_;
@@ -905,7 +927,7 @@ private:
                     CaptureDesktopViaGdiToTexture(&changed);
                     if (changed) last_dirty_us_ = now_us;
                     bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
-                    int64_t floor_us = (changed || is_first || (now_us - last_dirty_us_) < 500'000) ? 15'500 : 200'000;
+                    int64_t floor_us = sonic::common::ComputeIdleFloorIntervalUs(now_us - last_dirty_us_);
                     if (changed || is_first || (now_us - last_capture_us_) >= floor_us) {
                         std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                         last_capture_us_ = now_us;
@@ -926,24 +948,8 @@ private:
                         else perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
-            } else if (frame_counter_.load(std::memory_order_relaxed) > 0 && frame_callback_) {
-                int64_t floor_us = ((now_us - last_dirty_us_) < 500'000) ? 16'000 : 200'000;
-                if (now_us - last_capture_us_ >= floor_us) {
-                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                    last_capture_us_ = now_us;
-                    uint64_t count = ++frame_counter_;
-                    frame_callback_(
-                        info_.stream_id,
-                        d3d_device_.Get(),
-                        d3d_context_.Get(),
-                        target_texture_.Get(),
-                        tex_desc_.Width,
-                        tex_desc_.Height,
-                        count,
-                        static_cast<uint64_t>(now_us));
-                    perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
-                    perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
-                }
+            } else {
+                EmitIdleKeepaliveIfDue(now_us);
             }
         }
         StopWgc();
@@ -955,7 +961,9 @@ private:
         last_present_qpc_ = 0;
         int64_t last_reinit_attempt_us = 0;
         int64_t last_dxgi_err_log_us = 0;
+        int64_t last_dirty_dispatch_us = 0;
         int consec_dxgi_errors = 0;
+        int consec_rapid_dirty = 0;
 
         while (running_flag.load(std::memory_order_relaxed)) {
             if (!IsClientActive()) {
@@ -1024,26 +1032,10 @@ private:
                     }
                     perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
                     perf_dirty_frames_.fetch_add(1, std::memory_order_relaxed);
-                } else if (frame_callback_) {
-                    // Maintain 60 FPS floor for 500ms after last desktop activity, then relax to 5 FPS keepalive
-                    // so static secondary monitors do not steal CPU/GPU/network from active video!
-                    int64_t floor_us = ((now_us - last_dirty_us_) < 500'000) ? 16'000 : 200'000;
-                    if (now_us - last_capture_us_ >= floor_us) {
-                        std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                        last_capture_us_ = now_us;
-                        uint64_t count = ++frame_counter_;
-                        frame_callback_(
-                            info_.stream_id,
-                            d3d_device_.Get(),
-                            d3d_context_.Get(),
-                            target_texture_.Get(),
-                            tex_desc_.Width,
-                            tex_desc_.Height,
-                            count,
-                            static_cast<uint64_t>(now_us));
-                        perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
-                        perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
-                    }
+                } else {
+                    // Maintain brief active floor after real pixel activity, then relax to low keepalive
+                    // so static/pointer-only monitors never steal CPU/GPU/network from active video.
+                    EmitIdleKeepaliveIfDue(now_us);
                 }
                 continue;
             }
@@ -1075,8 +1067,12 @@ private:
             }
 
             consec_dxgi_errors = 0;
+            bool desktop_pixels_updated =
+                (frame_info.LastPresentTime.QuadPart != 0 ||
+                 frame_info.TotalMetadataBufferSize > 0 ||
+                 frame_info.AccumulatedFrames > 0);
             bool has_desktop_image = false;
-            if (desktop_resource) {
+            if ((desktop_pixels_updated || frame_counter_.load(std::memory_order_relaxed) == 0) && desktop_resource) {
                 ComPtr<ID3D11Texture2D> acquired_texture;
                 if (SUCCEEDED(desktop_resource.As(&acquired_texture))) {
                     D3D11_TEXTURE2D_DESC acq_desc = {};
@@ -1095,36 +1091,35 @@ private:
             }
 
             // Release the DXGI frame lock immediately after the <0.05ms GPU CopyResource
-            // so Windows DWM is never blocked while NVENC encodes and Winsock sends packets!
+            // so Windows DWM is never blocked while NVENC/SW MFT encodes and Winsock sends packets!
             duplication_->ReleaseFrame();
 
             if (has_desktop_image) {
+                if (desktop_pixels_updated) {
+                    int64_t now_us = QpcClock::NowMicroseconds();
+                    int64_t min_interval_us = sonic::common::ComputeCaptureMinIntervalUs(info_.refresh_hz);
+                    int64_t elapsed_us = (last_dirty_dispatch_us > 0) ? (now_us - last_dirty_dispatch_us) : min_interval_us;
+                    if (elapsed_us < min_interval_us) {
+                        // Let initial 2 frames burst immediately from idle, then pace sustained bursts
+                        // to monitor refresh so 75+ FPS spikes don't saturate SW MFT decode/render.
+                        if (++consec_rapid_dirty >= 3) {
+                            std::this_thread::sleep_for(std::chrono::microseconds(min_interval_us - elapsed_us));
+                        }
+                    } else {
+                        consec_rapid_dirty = 0;
+                    }
+                    last_dirty_dispatch_us = QpcClock::NowMicroseconds();
+                } else {
+                    consec_rapid_dirty = 0;
+                }
                 std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                 DispatchCopiedGpuTexture(
                     frame_info.LastPresentTime.QuadPart,
                     frame_info.TotalMetadataBufferSize);
-            } else if (frame_counter_.load(std::memory_order_relaxed) > 0 && frame_callback_) {
-                int64_t now_us = QpcClock::NowMicroseconds();
-                if (frame_info.LastMouseUpdateTime.QuadPart != 0) {
-                    last_dirty_us_ = now_us;
-                }
-                int64_t floor_us = ((now_us - last_dirty_us_) < 500'000) ? 16'000 : 200'000;
-                if (now_us - last_capture_us_ >= floor_us) {
-                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                    last_capture_us_ = now_us;
-                    uint64_t count = ++frame_counter_;
-                    frame_callback_(
-                        info_.stream_id,
-                        d3d_device_.Get(),
-                        d3d_context_.Get(),
-                        target_texture_.Get(),
-                        tex_desc_.Width,
-                        tex_desc_.Height,
-                        count,
-                        static_cast<uint64_t>(now_us));
-                    perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
-                    perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
-                }
+            } else {
+                consec_rapid_dirty = 0;
+                // Ignore pure LastMouseUpdateTime ticks as dirty frames so cursor jiggle stays at idle floor.
+                EmitIdleKeepaliveIfDue(QpcClock::NowMicroseconds());
             }
         }
     }

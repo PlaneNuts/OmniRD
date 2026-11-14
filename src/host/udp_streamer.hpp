@@ -741,6 +741,33 @@ private:
 
                             is_rdp_session_active_.store(true, std::memory_order_release);
                             HostSessionManager::SetLocalLockScreenCurtain(false, req.username);
+
+                            // Lock the active Host session to the Windows Login screen (Winlogon) on RDP_LOGON connect
+                            // when running under the SYSTEM service agent so the Host console cannot remain exposed unlocked.
+                            bool can_winlogon = HostStartupManager::CanAccessWinlogonDesktop();
+                            bool is_default_desk = IsInputDesktopDefault();
+                            auto lock_policy = ParsecVddManager::ComputeRdpConnectPolicy(can_winlogon, is_default_desk);
+                            if (lock_policy.should_lock_workstation) {
+                                bool lock_ok = HostStartupManager::LockConsoleWorkStation();
+                                SONIC_LOG_ACT("HostSessionLockOnRdpLogon: user='%s' locked=%d can_winlogon=1",
+                                              req.username, lock_ok ? 1 : 0);
+                                if (lock_ok && lock_policy.wait_for_winlogon_desktop) {
+                                    auto lock_deadline = std::chrono::steady_clock::now() + 450ms;
+                                    while (IsInputDesktopDefault() && std::chrono::steady_clock::now() < lock_deadline) {
+                                        std::this_thread::sleep_for(25ms);
+                                    }
+                                    SONIC_LOG_NET(LOG_LEVEL_INFO, "Winlogon desktop transition check: active_default=%d",
+                                                  IsInputDesktopDefault() ? 1 : 0);
+                                }
+                            } else if (!is_default_desk) {
+                                SONIC_LOG_ACT("HostSessionLockOnRdpLogon: user='%s' already_on_winlogon=1", req.username);
+                            } else {
+                                SONIC_LOG_WARN("[Security] Host process lacks SYSTEM Winlogon access (can_winlogon=%d); enforcing virtual-only privacy isolation for '%s'.",
+                                               can_winlogon ? 1 : 0, req.username);
+                                SONIC_LOG_ACT("HostSessionLockOnRdpLogon: user='%s' locked=0 can_winlogon=0 (virtual_only_isolation=1)",
+                                              req.username);
+                            }
+
                             if (session_mode_cb_) {
                                 session_mode_cb_(true, req_mons);
                             }
@@ -888,7 +915,11 @@ private:
                 // Arm active streaming, topology, cursor & IDR immediately (<1ms) so Monitor 0 starts rendering without waiting for VDD hot-plug!
                 has_active_client_.store(true, std::memory_order_release);
                 if (req_monitors >= 1) {
-                    HostStartupManager::SaveActiveClientSession(ip_buf, vport, req_monitors);
+                    HostStartupManager::SaveActiveClientSession(
+                        ip_buf,
+                        vport,
+                        req_monitors,
+                        is_rdp_session_active_.load(std::memory_order_acquire) ? SESSION_MODE_RDP_LOGON : 0xFF);
                 }
                 BroadcastTopology();
                 CheckAndSendCursorUpdate(true);

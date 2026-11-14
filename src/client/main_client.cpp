@@ -31,6 +31,7 @@
 #include "hw_decoder.hpp"
 #include "sys_metrics.hpp"
 #include "input_mapper.hpp"
+#include "input_routing.hpp"
 #include "peripheral_passthrough.hpp"
 #include "protocol.h"
 #include "time_utils.h"
@@ -769,14 +770,16 @@ int main(int argc, char* argv[]) {
             size_t size,
             uint16_t frame_id,
             uint64_t capture_qpc_us) {
-            int64_t recv_time_us = QpcClock::NowMicroseconds();
-            double latency_ms = 0.0;
-            if (net_engine.HasClockOffset()) {
-                int64_t host_cap_client_time = static_cast<int64_t>(capture_qpc_us) - net_engine.GetClockOffsetUs();
-                latency_ms = static_cast<double>(recv_time_us - host_cap_client_time) / 1000.0;
+            if (frame_id <= 5 || frame_id % 120 == 0) {
+                int64_t recv_time_us = QpcClock::NowMicroseconds();
+                double latency_ms = 0.0;
+                if (net_engine.HasClockOffset()) {
+                    int64_t host_cap_client_time = static_cast<int64_t>(capture_qpc_us) - net_engine.GetClockOffsetUs();
+                    latency_ms = static_cast<double>(recv_time_us - host_cap_client_time) / 1000.0;
+                }
+                SONIC_LOG_DEC(LOG_LEVEL_DEBUG, "[Stream %u] Frame #%u received: size=%zu bytes, latency=%.2f ms",
+                              stream_id, frame_id, size, latency_ms);
             }
-            SONIC_LOG_DEC(LOG_LEVEL_DEBUG, "[Stream %u] Frame #%u received: size=%zu bytes, latency=%.2f ms",
-                          stream_id, frame_id, size, latency_ms);
             if (stream_id < decoders.size() && decoders[stream_id]) {
                 decoders[stream_id]->PushAccessUnit(data, size, capture_qpc_us);
             }
@@ -785,7 +788,7 @@ int main(int argc, char* argv[]) {
         SONIC_LOG_NET(LOG_LEVEL_INFO, "Connecting to Host %s (Video Port: %u, Input Port: %u, Mode: %s)",
                       host_ip.c_str(), video_port, input_port, rdp_user_logon ? "RDP_LOGON" : "MIRROR");
 
-        if (!net_engine.Initialize(host_ip, video_port, input_port, static_cast<uint8_t>(num_windows))) {
+        if (!net_engine.Initialize(host_ip, video_port, input_port, static_cast<uint8_t>(num_windows), !rdp_user_logon)) {
             std::printf("[Client] Failed to initialize UDP Receiver on port %u\n", video_port);
             SONIC_LOG_NET(LOG_LEVEL_ERROR, "Failed to initialize UDP Receiver on port %u", video_port);
             break;
@@ -833,7 +836,8 @@ int main(int argc, char* argv[]) {
             }
 
             if (!got_resp) {
-                net_engine.Shutdown();
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        net_engine.Shutdown();
                 SONIC_LOG_NET(LOG_LEVEL_ERROR, "Timed out waiting for Host authentication response from %s", host_ip.c_str());
                 MessageBoxA(nullptr,
                             "Timed out waiting for Host authentication response.\nVerify the Host IP address and ensure Sonic_VD Host Server is running.",
@@ -844,7 +848,8 @@ int main(int argc, char* argv[]) {
             }
 
             if (resp_copy.status != AUTH_STATUS_OK) {
-                net_engine.Shutdown();
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        net_engine.Shutdown();
                 SONIC_LOG_NET(LOG_LEVEL_ERROR, "Host authentication denied: %s", resp_copy.message);
                 MessageBoxA(nullptr,
                             resp_copy.message,
@@ -855,6 +860,7 @@ int main(int argc, char* argv[]) {
             }
             std::printf("[Auth] %s\n", resp_copy.message);
             SONIC_LOG_NET(LOG_LEVEL_INFO, "Host authentication accepted: %s", resp_copy.message);
+            net_engine.SendControlMessage(INPUT_MSG_CLIENT_HELLO, static_cast<uint8_t>(num_windows));
         }
 
         // 3. Spawn Independent SDL3 Windows & D3D11 Hardware Renderers per Monitor Stream
@@ -1008,6 +1014,22 @@ int main(int argc, char* argv[]) {
             return 0;
         };
 
+        auto build_stream_window_rects = [&streams]() -> std::vector<sonic::common::ClientStreamWindowRect> {
+            std::vector<sonic::common::ClientStreamWindowRect> rects;
+            rects.reserve(streams.size());
+            for (const auto& s : streams) {
+                sonic::common::ClientStreamWindowRect r{};
+                r.stream_id = static_cast<int>(s->stream_id);
+                SDL_GetWindowPosition(s->window, &r.left, &r.top);
+                SDL_GetWindowSize(s->window, &r.width, &r.height);
+                rects.push_back(r);
+            }
+            return rects;
+        };
+
+        int last_drag_reroute_pair = -1;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
         auto toggle_borderless_all = [&streams, &borderless]() {
             borderless = !borderless;
             for (auto& s : streams) {
@@ -1085,10 +1107,11 @@ int main(int argc, char* argv[]) {
                 }
             };
 
-            SDL_Event ev;
-            while (SDL_PollEvent(&ev)) {
-                peripherals.HandleSdlEvent(ev);
-                switch (ev.type) {
+            auto pump_sdl_events = [&]() {
+                SDL_Event ev;
+                while (SDL_PollEvent(&ev)) {
+                    peripherals.HandleSdlEvent(ev);
+                    switch (ev.type) {
                     case SDL_EVENT_QUIT:
                         SONIC_LOG_ACT("SessionDisconnect: reason=sdl_quit");
                         net_engine.SendDisconnect();
@@ -1269,12 +1292,44 @@ int main(int argc, char* argv[]) {
                                 pending_rel_dy += ev.motion.yrel;
                                 has_pending_rel_move = true;
                             } else {
-                                pending_move_stream = stream_idx;
-                                pending_move_x = ev.motion.x;
-                                pending_move_y = ev.motion.y;
-                                pending_move_w = cur_w;
-                                pending_move_h = cur_h;
-                                has_pending_abs_move = true;
+                                bool out_of_src = (ev.motion.x < 0.0f || ev.motion.x >= static_cast<float>(cur_w) ||
+                                                   ev.motion.y < 0.0f || ev.motion.y >= static_cast<float>(cur_h));
+                                bool allow_cross = (ev.motion.state != 0) || out_of_src;
+                                int target_stream = stream_idx;
+                                float target_x = ev.motion.x;
+                                float target_y = ev.motion.y;
+                                int target_w = cur_w;
+                                int target_h = cur_h;
+
+                                if (allow_cross && out_of_src && streams.size() > 1) {
+                                    auto resolved = sonic::common::ResolveClientMouseTarget(
+                                        stream_idx, ev.motion.x, ev.motion.y, true, build_stream_window_rects());
+                                    target_stream = resolved.stream_id;
+                                    target_x = resolved.local_x;
+                                    target_y = resolved.local_y;
+                                    target_w = resolved.win_w;
+                                    target_h = resolved.win_h;
+                                    if (resolved.rerouted) {
+                                        int pair_key = (stream_idx << 8) | target_stream;
+                                        if (last_drag_reroute_pair != pair_key) {
+                                            last_drag_reroute_pair = pair_key;
+                                            SONIC_LOG_ACT("CrossWindowDragReroute: from_stream=%d to_stream=%d global_rel=(%.0f,%.0f) target_local=(%.0f,%.0f)",
+                                                          stream_idx, target_stream, ev.motion.x, ev.motion.y, target_x, target_y);
+                                        }
+                                    }
+                                } else if (!out_of_src) {
+                                    last_drag_reroute_pair = -1;
+                                }
+
+                                if (target_stream >= 0 && static_cast<size_t>(target_stream) < streams.size() &&
+                                    !streams[target_stream]->input_locked) {
+                                    pending_move_stream = target_stream;
+                                    pending_move_x = target_x;
+                                    pending_move_y = target_y;
+                                    pending_move_w = target_w;
+                                    pending_move_h = target_h;
+                                    has_pending_abs_move = true;
+                                }
                             }
                         }
                         break;
@@ -1376,13 +1431,35 @@ int main(int argc, char* argv[]) {
                         }
 
                         if (!st->input_locked) {
-                            ClientInputPacket pkt = {};
-                            pkt.msg_type = INPUT_MSG_MOUSE_BUTTON;
-                            pkt.stream_id = static_cast<uint8_t>(stream_idx);
-                            pkt.button_or_state = static_cast<uint8_t>((down ? 0x80 : 0x00) | (ev.button.button & 0x7F));
-                            pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
-                            encode_abs_mouse_pkt(pkt, ev.button.x, ev.button.y, cur_w, cur_h);
-                            net_engine.SendInputPacket(pkt);
+                            int target_stream = stream_idx;
+                            float target_x = ev.button.x;
+                            float target_y = ev.button.y;
+                            int target_w = cur_w;
+                            int target_h = cur_h;
+                            bool out_of_src = (ev.button.x < 0.0f || ev.button.x >= static_cast<float>(cur_w) ||
+                                               ev.button.y < 0.0f || ev.button.y >= static_cast<float>(cur_h));
+                            if ((!down || out_of_src) && out_of_src && streams.size() > 1) {
+                                auto resolved = sonic::common::ResolveClientMouseTarget(
+                                    stream_idx, ev.button.x, ev.button.y, true, build_stream_window_rects());
+                                target_stream = resolved.stream_id;
+                                target_x = resolved.local_x;
+                                target_y = resolved.local_y;
+                                target_w = resolved.win_w;
+                                target_h = resolved.win_h;
+                            }
+                            if (!down) {
+                                last_drag_reroute_pair = -1;
+                            }
+                            if (target_stream >= 0 && static_cast<size_t>(target_stream) < streams.size() &&
+                                !streams[target_stream]->input_locked) {
+                                ClientInputPacket pkt = {};
+                                pkt.msg_type = INPUT_MSG_MOUSE_BUTTON;
+                                pkt.stream_id = static_cast<uint8_t>(target_stream);
+                                pkt.button_or_state = static_cast<uint8_t>((down ? 0x80 : 0x00) | (ev.button.button & 0x7F));
+                                pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+                                encode_abs_mouse_pkt(pkt, target_x, target_y, target_w, target_h);
+                                net_engine.SendInputPacket(pkt);
+                            }
                         }
                         break;
                     }
@@ -1403,10 +1480,12 @@ int main(int argc, char* argv[]) {
 
                     default:
                         break;
+                    }
                 }
-            }
+                flush_pending_mouse_move();
+            };
 
-            flush_pending_mouse_move();
+            pump_sdl_events();
             if (!running) break;
 
             // Update network bitrate & ping host every 500ms for Developer HUD true latency calculation
@@ -1622,6 +1701,12 @@ int main(int argc, char* argv[]) {
                     RenderStreamWindow(s.get(), host_ip, show_fps_hud);
                     s->last_present_time = std::chrono::steady_clock::now();
                 }
+
+                // Drain & transmit input between multi-monitor presents so one stream never stalls mouse drags
+                if ((got_frame || force_ui_present) && streams.size() > 1) {
+                    pump_sdl_events();
+                    if (!running) break;
+                }
             }
 
             auto now = std::chrono::steady_clock::now();
@@ -1667,6 +1752,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         net_engine.Shutdown();
 
         std::printf("\n====================================================================\n");

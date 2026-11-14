@@ -139,6 +139,100 @@ public:
         bool is_primary = false;
     };
 
+    struct RdpLockPolicyDecision {
+        bool should_lock_workstation = false;
+        bool wait_for_winlogon_desktop = false;
+        bool allow_virtual_only_now = false;
+        bool enable_privacy_curtain = false;
+    };
+
+    // Pure geometry check: true if two display rectangles have non-zero overlapping area.
+    static bool DoRectsIntersect(const RECT& a, const RECT& b) {
+        LONG left = std::max(a.left, b.left);
+        LONG top = std::max(a.top, b.top);
+        LONG right = std::min(a.right, b.right);
+        LONG bottom = std::min(a.bottom, b.bottom);
+        return (right > left) && (bottom > top);
+    }
+
+    // Removes any native display rect that intersects an active Parsec Virtual Display rect
+    // so LocalPrivacyCurtain never renders on top of a streamed Virtual Display.
+    static std::vector<NativeDisplayRect> FilterNonOverlappingNativeRects(
+        const std::vector<NativeDisplayRect>& native_rects,
+        const std::vector<RECT>& virtual_rects) {
+        std::vector<NativeDisplayRect> filtered;
+        filtered.reserve(native_rects.size());
+        for (const auto& nr : native_rects) {
+            bool overlaps_virtual = false;
+            for (const auto& vr : virtual_rects) {
+                if (DoRectsIntersect(nr.rect, vr)) {
+                    overlaps_virtual = true;
+                    break;
+                }
+            }
+            if (!overlaps_virtual) {
+                filtered.push_back(nr);
+            }
+        }
+        return filtered;
+    }
+
+    // Determines Host locking & virtual-only behavior when authenticating a Windows Logon session.
+    static RdpLockPolicyDecision ComputeRdpConnectPolicy(bool can_access_winlogon,
+                                                         bool is_desktop_default) {
+        RdpLockPolicyDecision decision;
+        if (can_access_winlogon && is_desktop_default) {
+            decision.should_lock_workstation = true;
+            decision.wait_for_winlogon_desktop = true;
+            decision.allow_virtual_only_now = false;
+            decision.enable_privacy_curtain = false;
+        } else if (!is_desktop_default) {
+            decision.should_lock_workstation = false;
+            decision.wait_for_winlogon_desktop = false;
+            decision.allow_virtual_only_now = false;
+            decision.enable_privacy_curtain = false;
+        } else {
+            decision.should_lock_workstation = false;
+            decision.wait_for_winlogon_desktop = false;
+            decision.allow_virtual_only_now = true;
+            decision.enable_privacy_curtain = true;
+        }
+        return decision;
+    }
+
+    static std::vector<RECT> GetAttachedVirtualDisplayRects() {
+        std::vector<RECT> rects;
+        for (const auto& pdev : FindAllParsecDisplayNames(true)) {
+            DEVMODEA dm = {};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsA(pdev.c_str(), ENUM_CURRENT_SETTINGS, &dm) &&
+                dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480) {
+                RECT r = {
+                    dm.dmPosition.x,
+                    dm.dmPosition.y,
+                    dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth),
+                    dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight)
+                };
+                rects.push_back(r);
+            }
+        }
+        return rects;
+    }
+
+    void ApplyPrivacyCurtainForNativeRectsLocked(const std::vector<NativeDisplayRect>& native_rects) {
+        auto safe_rects = FilterNonOverlappingNativeRects(native_rects, GetAttachedVirtualDisplayRects());
+        if (safe_rects.size() < native_rects.size()) {
+            SONIC_LOG_VDD(LOG_LEVEL_WARN,
+                          "Skipped %zu native rect(s) overlapping Parsec Virtual Displays from LocalPrivacyCurtain.",
+                          native_rects.size() - safe_rects.size());
+        }
+        if (safe_rects.empty()) {
+            local_curtain_.Clear();
+        } else {
+            local_curtain_.Show(safe_rects);
+        }
+    }
+
     static std::vector<NativeDisplayRect> FindNativeAttachedDisplayRects() {
         std::vector<NativeDisplayRect> res;
         DISPLAY_DEVICEA dd = {};
@@ -196,11 +290,7 @@ public:
         std::lock_guard<std::mutex> lock(vdd_mutex_);
         if (!physical_displays_detached_.load(std::memory_order_acquire)) return;
         auto remaining_native = FindNativeAttachedDisplayRects();
-        if (remaining_native.empty()) {
-            local_curtain_.Clear();
-        } else {
-            local_curtain_.Show(remaining_native);
-        }
+        ApplyPrivacyCurtainForNativeRectsLocked(remaining_native);
     }
 
     bool RestorePhysicalDisplays(bool remove_virtual_after = true) {
@@ -429,8 +519,7 @@ public:
                 EnsureExtendedDesktopLayout(width, height, hz, needed_parsec, virtual_only);
                 if (virtual_only && already_detached) {
                     auto cur_nat = FindNativeAttachedDisplayRects();
-                    if (!cur_nat.empty()) local_curtain_.Show(cur_nat);
-                    else local_curtain_.Clear();
+                    ApplyPrivacyCurtainForNativeRectsLocked(cur_nat);
                 }
             }
             // Poll briefly for DWM/CCD mode switch to finish attaching displays
@@ -447,11 +536,7 @@ public:
             }
             changed = changed || (attached_after != attached_before) || need_detach;
         } else if (virtual_only && already_detached) {
-            if (native_count > 0) {
-                local_curtain_.Show(native_rects);
-            } else {
-                local_curtain_.Clear();
-            }
+            ApplyPrivacyCurtainForNativeRectsLocked(native_rects);
         }
         return changed;
     }
@@ -1681,7 +1766,7 @@ private:
         // Verify all target Parsec Virtual Displays remain attached and have non-overlapping coordinates
         // (prevents Windows/Hyper-V from silently cloning displays after failed SetDisplayConfig/detach).
         {
-            std::vector<POINT> parsec_positions;
+            std::vector<RECT> parsec_rects;
             bool layout_broken = false;
             for (const auto& pdev : parsec_devs) {
                 DEVMODEA pdm = {};
@@ -1691,20 +1776,26 @@ private:
                     layout_broken = true;
                     break;
                 }
-                for (const auto& prev_pt : parsec_positions) {
-                    if (prev_pt.x == pdm.dmPosition.x && prev_pt.y == pdm.dmPosition.y) {
+                RECT pr = {
+                    pdm.dmPosition.x,
+                    pdm.dmPosition.y,
+                    pdm.dmPosition.x + static_cast<LONG>(pdm.dmPelsWidth),
+                    pdm.dmPosition.y + static_cast<LONG>(pdm.dmPelsHeight)
+                };
+                for (const auto& prev_pr : parsec_rects) {
+                    if (DoRectsIntersect(prev_pr, pr)) {
                         layout_broken = true;
                         break;
                     }
                 }
                 for (const auto& nr : remaining_native) {
-                    if (nr.rect.left == pdm.dmPosition.x && nr.rect.top == pdm.dmPosition.y) {
+                    if (DoRectsIntersect(nr.rect, pr)) {
                         layout_broken = true;
                         break;
                     }
                 }
                 if (layout_broken) break;
-                parsec_positions.push_back({ pdm.dmPosition.x, pdm.dmPosition.y });
+                parsec_rects.push_back(pr);
             }
             if (layout_broken) {
                 SONIC_LOG_VDD(LOG_LEVEL_WARN, "Detected missing/overlapping Parsec display coordinates after detach attempt; repairing extended non-overlapping layout...");
@@ -1733,9 +1824,9 @@ private:
         }
 
         // Hypervisor / console adapters (such as Microsoft Hyper-V Video) often refuse OS-level detach;
-        // shield any remaining local outputs with a capture-excluded, input-transparent privacy curtain
+        // shield any non-overlapping local outputs with a capture-excluded, input-transparent privacy curtain
         // while HostStreamPipeline streams exclusively from Parsec Virtual Displays to the Client.
-        local_curtain_.Show(remaining_native);
+        ApplyPrivacyCurtainForNativeRectsLocked(remaining_native);
         physical_displays_detached_.store(true, std::memory_order_release);
         SONIC_LOG_VDD(LOG_LEVEL_WARN, "Host display adapter kept %zu native output(s) attached; activated local privacy curtain and streaming ONLY Parsec Virtual Displays.",
                       remaining_native.size());

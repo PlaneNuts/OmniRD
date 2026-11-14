@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "protocol.h"
+#include "../common/logger.hpp"
 
 #pragma comment(lib, "advapi32.lib")
 

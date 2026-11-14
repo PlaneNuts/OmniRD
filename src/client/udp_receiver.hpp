@@ -140,7 +140,8 @@ public:
     bool Initialize(const std::string& host_ip = "127.0.0.1",
                     uint16_t listen_video_port = DEFAULT_VIDEO_UDP_PORT,
                     uint16_t host_input_port = DEFAULT_INPUT_UDP_PORT,
-                    uint8_t initial_monitors = 1) {
+                    uint8_t initial_monitors = 1,
+                    bool send_hello_immediately = true) {
         WSADATA wsa_data;
         if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0) {
             return false;
@@ -185,8 +186,10 @@ public:
             ReceiveLoop();
         });
 
-        // Send initial CLIENT_HELLO with requested monitor count so the Host prepares monitors & IDR immediately
-        SendControlMessage(INPUT_MSG_CLIENT_HELLO, std::max<uint8_t>(1, initial_monitors));
+        // Send initial CLIENT_HELLO with requested monitor count unless caller defers until AUTH_STATUS_OK
+        if (send_hello_immediately) {
+            SendControlMessage(INPUT_MSG_CLIENT_HELLO, std::max<uint8_t>(1, initial_monitors));
+        }
         return true;
     }
 
