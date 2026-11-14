@@ -246,6 +246,42 @@ public:
         return stats;
     }
 
+    // Reads up to max_bytes from the end of the active log file (CRLF-normalized for Win32 EDIT preview).
+    std::string ReadRecentLogTail(size_t max_bytes = 24576) const {
+        std::string path = GetCurrentLogPath();
+        if (path.empty()) return "Log session not initialized yet.";
+        FILE* fp = _fsopen(path.c_str(), "rb", _SH_DENYNO);
+        if (!fp) return "Unable to open log file: " + path;
+
+        _fseeki64(fp, 0, SEEK_END);
+        long long total = _ftelli64(fp);
+        long long offset = (total > static_cast<long long>(max_bytes))
+                               ? (total - static_cast<long long>(max_bytes))
+                               : 0LL;
+        _fseeki64(fp, offset, SEEK_SET);
+
+        std::string raw;
+        if (total > offset) {
+            raw.resize(static_cast<size_t>(total - offset));
+            size_t got = std::fread(raw.data(), 1, raw.size(), fp);
+            raw.resize(got);
+        }
+        std::fclose(fp);
+
+        if (offset > 0) {
+            size_t nl = raw.find('\n');
+            if (nl != std::string::npos) raw.erase(0, nl + 1);
+        }
+
+        std::string crlf;
+        crlf.reserve(raw.size() + 256);
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (raw[i] == '\n' && (i == 0 || raw[i - 1] != '\r')) crlf.push_back('\r');
+            crlf.push_back(raw[i]);
+        }
+        return crlf;
+    }
+
 private:
     Logger() = default;
 

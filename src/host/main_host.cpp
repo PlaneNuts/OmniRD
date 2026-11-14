@@ -36,6 +36,8 @@
 #include "udp_streamer.hpp"
 #include "vdd_manager.hpp"
 #include "startup_manager.hpp"
+#include "theme_manager.hpp"
+#include "themed_ui.hpp"
 #include "version.h"
 #include "../common/logger.hpp"
 
@@ -140,9 +142,31 @@ struct HostDashboardInfo {
 };
 
 static HostDashboardInfo g_dash_info;
+static HWND g_lbl_pin = nullptr;
 static HFONT g_font_header = nullptr;
+static HFONT g_font_card = nullptr;
 static HFONT g_font_code = nullptr;
 static HFONT g_font_body = nullptr;
+static HFONT g_font_small = nullptr;
+static sonic::common::ThemePreference g_host_theme_pref = sonic::common::ThemePreference::System;
+static sonic::common::ThemePalette g_host_palette{};
+static sonic::common::ThemedBrushSet g_host_brushes{};
+static sonic::common::TopBarBtn g_host_hovered_top = sonic::common::TopBarBtn::None;
+
+static void ApplyHostTheme(HWND hwnd, sonic::common::ThemePreference pref, bool persist) {
+    g_host_theme_pref = pref;
+    if (persist) {
+        sonic::common::SaveThemePreference(pref);
+    }
+    g_host_palette = sonic::common::ResolveThemePalette(pref, sonic::common::DetectOsLightTheme());
+    g_host_brushes.Rebuild(g_host_palette);
+    if (hwnd) {
+        sonic::common::ApplyModernWindowChrome(hwnd, g_host_palette, 14, true);
+        sonic::common::ApplyControlThemeRecursive(hwnd, g_host_palette.is_dark);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        UpdateWindow(hwnd);
+    }
+}
 
 static sonic::host::HostNetworkEngine* g_net_engine_ptr = nullptr;
 
@@ -679,10 +703,15 @@ static void MinimizeHostToTray(HWND hwnd) {
 // Restores the Host Dashboard window from the System Tray onto the desktop
 static void RestoreHostFromTray(HWND hwnd) {
     if (!hwnd) return;
+    ApplyHostTheme(hwnd, sonic::common::LoadThemePreference(), false);
     ShowWindow(hwnd, SW_SHOW);
     ShowWindow(hwnd, SW_RESTORE);
     SetForegroundWindow(hwnd);
 }
+
+constexpr int kHostWinW    = 580;
+constexpr int kHostWinH    = 542;
+constexpr int kHostTopBarH = 42;
 
 static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (g_wm_taskbar_created != 0 && msg == g_wm_taskbar_created) {
@@ -691,71 +720,60 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
         return 0;
     }
 
+    sonic::common::TopBarLayout top_lay = sonic::common::ComputeTopBarLayout(kHostWinW, kHostTopBarH, true);
+
     switch (msg) {
         case WM_CREATE: {
-            g_font_header = CreateFontA(22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            g_font_header = CreateFontA(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-            g_font_code   = CreateFontA(28, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Consolas");
+            g_font_card   = CreateFontA(14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+            g_font_code   = CreateFontA(30, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH, "Consolas");
             g_font_body   = CreateFontA(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+            g_font_small  = CreateFontA(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
 
-            HWND title = CreateWindowExA(0, "STATIC", "Sonic_VD Host Server v" SONIC_VD_VERSION_STR " - Ready for Connections",
-                                         WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 22, 16, 470, 28, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(title, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_header), TRUE);
-
-            HWND grp_conn = CreateWindowExA(0, "BUTTON", "Host Connection Details (Share with Client or Auto-Discover on LAN)",
-                                            WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 20, 52, 470, 155, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(grp_conn, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            auto add_lbl = [&](const char* txt, int x, int y, int w, int h, HFONT f) {
+                HWND ctl = CreateWindowExA(0, "STATIC", txt, WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                                           x, y, w, h, hwnd, nullptr, nullptr, nullptr);
+                SendMessageA(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
+                sonic::common::TagControlSurface(ctl, 1);
+                return ctl;
+            };
 
             std::string line1 = "Host Computer Name:   " + g_dash_info.hostname;
             std::string line2 = "Host LAN IP Address:  " + g_dash_info.lan_ip + "  (Port " + std::to_string(g_dash_info.input_port) + ")";
             std::string line3 = "Display & Encoder:    " + std::to_string(g_dash_info.monitor_count) + " Display(s) on " + g_dash_info.gpu_name;
 
-            HWND l1 = CreateWindowExA(0, "STATIC", line1.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 78, 435, 20, hwnd, nullptr, nullptr, nullptr);
-            HWND l2 = CreateWindowExA(0, "STATIC", line2.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 102, 435, 20, hwnd, nullptr, nullptr, nullptr);
-            g_lbl_displays = CreateWindowExA(0, "STATIC", line3.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 126, 435, 20, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(l1, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
-            SendMessageA(l2, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
-            SendMessageA(g_lbl_displays, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            add_lbl(line1.c_str(), 34, 90, 512, 20, g_font_body);
+            add_lbl(line2.c_str(), 34, 114, 512, 20, g_font_body);
+            g_lbl_displays = add_lbl(line3.c_str(), 34, 138, 512, 22, g_font_body);
 
-            HWND lbl_pin_title = CreateWindowExA(0, "STATIC", "Session Access PIN:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 162, 150, 24, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(lbl_pin_title, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            add_lbl("Session Access PIN:", 34, 182, 155, 24, g_font_body);
+            g_lbl_pin = add_lbl(g_dash_info.access_code.c_str(), 196, 174, 240, 36, g_font_code);
 
-            HWND lbl_pin = CreateWindowExA(0, "STATIC", g_dash_info.access_code.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 195, 155, 200, 34, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(lbl_pin, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_code), TRUE);
+            // Live Telemetry Card labels (2-line tall status so long RDP/monitor hints never clip!)
+            g_lbl_status = add_lbl("Status: Listening for Client on UDP :48011 (Broadcasting LAN Beacon on :48012)...",
+                                   34, 280, 512, 38, g_font_body);
+            g_lbl_stats  = add_lbl("Frames Encoded: 0  |  Network Sent: 0.00 MB  |  Peripherals Active: Ready",
+                                   34, 326, 512, 28, g_font_body);
 
-            // Live Telemetry Group
-            HWND grp_stat = CreateWindowExA(0, "BUTTON", "Live Streaming && Peripheral Status",
-                                            WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 20, 218, 470, 96, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(grp_stat, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
-
-            g_lbl_status = CreateWindowExA(0, "STATIC", "Status: Listening for Client on UDP :48011 (Broadcasting LAN Beacon on :48012)...",
-                                           WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 244, 440, 22, hwnd, nullptr, nullptr, nullptr);
-            g_lbl_stats  = CreateWindowExA(0, "STATIC", "Frames Encoded: 0  |  Network Sent: 0.00 MB  |  Peripherals Active: Ready",
-                                           WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 36, 272, 440, 22, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(g_lbl_status, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
-            SendMessageA(g_lbl_stats, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
-
-            // Startup Checkbox (Boot before login)
+            // Server Controls & Diagnostics Card
             g_chk_startup = CreateWindowExA(0, "BUTTON", "Run Host at Windows Startup (Boot before login)",
                                              WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                             22, 326, 320, 24, hwnd, reinterpret_cast<HMENU>(1004), nullptr, nullptr);
+                                             34, 412, 340, 22, hwnd, reinterpret_cast<HMENU>(1004), nullptr, nullptr);
             SendMessageA(g_chk_startup, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
             SendMessageA(g_chk_startup, BM_SETCHECK, HostStartupManager::IsStartupEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+            sonic::common::TagControlSurface(g_chk_startup, 1);
 
-            // Disconnect Remote Client Button (keeps local user unlocked on desktop)
-            HWND btn_disconnect = CreateWindowExA(0, "BUTTON", "Disconnect Client",
-                                                  WS_CHILD | WS_VISIBLE,
-                                                  350, 324, 140, 26, hwnd, reinterpret_cast<HMENU>(1003), nullptr, nullptr);
-            SendMessage(btn_disconnect, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
-
-            // Toggleable Debug Console (CMD) Checkbox (No Taskbar Icon)
             g_chk_console = CreateWindowExA(0, "BUTTON", "Show Debug Console Window (CMD Output)",
                                             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                            22, 356, 320, 24, hwnd, reinterpret_cast<HMENU>(1002), nullptr, nullptr);
+                                            34, 440, 340, 22, hwnd, reinterpret_cast<HMENU>(1002), nullptr, nullptr);
             SendMessageA(g_chk_console, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
             SendMessageA(g_chk_console, BM_SETCHECK, DebugConsole::IsVisible() ? BST_CHECKED : BST_UNCHECKED, 0);
+            sonic::common::TagControlSurface(g_chk_console, 1);
 
             DebugConsole::SetCloseCallback([](bool visible) {
                 if (g_chk_console) {
@@ -763,31 +781,133 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                 }
             });
 
-            HWND btn_stop = CreateWindowExA(0, "BUTTON", "Stop Host Server",
-                                            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                                            350, 354, 140, 28, hwnd, reinterpret_cast<HMENU>(1001), nullptr, nullptr);
-            SendMessageA(btn_stop, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
-
-            // Toggleable Enhanced Diagnostic Logging Checkbox (Off by default for max FPS performance)
             g_chk_enhanced_log = CreateWindowExA(0, "BUTTON", "Enable Enhanced Diagnostic Logging (Verbose)",
                                                  WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                                 22, 386, 320, 24, hwnd, reinterpret_cast<HMENU>(1006), nullptr, nullptr);
+                                                 34, 468, 340, 22, hwnd, reinterpret_cast<HMENU>(1006), nullptr, nullptr);
             SendMessageA(g_chk_enhanced_log, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
             SendMessageA(g_chk_enhanced_log, BM_SETCHECK,
                          sonic::common::Logger::Instance().IsEnhancedLoggingEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+            sonic::common::TagControlSurface(g_chk_enhanced_log, 1);
+
+            HWND btn_disconnect = CreateWindowExA(0, "BUTTON", "Disconnect Client",
+                                                  WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                                  390, 412, 156, 30, hwnd, reinterpret_cast<HMENU>(1003), nullptr, nullptr);
+            SendMessageA(btn_disconnect, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+
+            HWND btn_stop = CreateWindowExA(0, "BUTTON", "Stop Host Server",
+                                            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                            390, 450, 156, 30, hwnd, reinterpret_cast<HMENU>(1001), nullptr, nullptr);
+            SendMessageA(btn_stop, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
 
             HWND btn_logs = CreateWindowExA(0, "BUTTON", "Open Logs Folder",
-                                            WS_CHILD | WS_VISIBLE,
-                                            22, 416, 160, 26, hwnd, reinterpret_cast<HMENU>(1005), nullptr, nullptr);
-            SendMessageA(btn_logs, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+                                            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                            34, 496, 155, 28, hwnd, reinterpret_cast<HMENU>(1005), nullptr, nullptr);
+            SendMessageA(btn_logs, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_small), TRUE);
 
             HWND btn_clear_logs = CreateWindowExA(0, "BUTTON", "Clear Logs",
-                                                  WS_CHILD | WS_VISIBLE,
-                                                  192, 416, 130, 26, hwnd, reinterpret_cast<HMENU>(1007), nullptr, nullptr);
-            SendMessageA(btn_clear_logs, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+                                                  WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                                  200, 496, 125, 28, hwnd, reinterpret_cast<HMENU>(1007), nullptr, nullptr);
+            SendMessageA(btn_clear_logs, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_small), TRUE);
 
             AddOrUpdateTrayIcon(hwnd);
             return 0;
+        }
+
+        case WM_NCHITTEST: {
+            POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+            ScreenToClient(hwnd, &pt);
+            if (pt.y >= 0 && pt.y < kHostTopBarH &&
+                sonic::common::HitTestTopBarButtons(top_lay, pt) == sonic::common::TopBarBtn::None) {
+                return HTCAPTION;
+            }
+            return HTCLIENT;
+        }
+
+        case WM_NCMOUSEMOVE:
+            if (g_host_hovered_top != sonic::common::TopBarBtn::None) {
+                g_host_hovered_top = sonic::common::TopBarBtn::None;
+                RECT bar_rc = { 0, 0, kHostWinW, kHostTopBarH };
+                InvalidateRect(hwnd, &bar_rc, FALSE);
+            }
+            return 0;
+
+        case WM_MOUSEMOVE: {
+            POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+            auto h = sonic::common::HitTestTopBarButtons(top_lay, pt);
+            if (h != g_host_hovered_top) {
+                g_host_hovered_top = h;
+                RECT bar_rc = { 0, 0, kHostWinW, kHostTopBarH };
+                InvalidateRect(hwnd, &bar_rc, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+            auto hit = sonic::common::HitTestTopBarButtons(top_lay, pt);
+            if (hit == sonic::common::TopBarBtn::Close) {
+                SONIC_LOG_ACT("HostDashboardMinimized: trigger=close_x");
+                MinimizeHostToTray(hwnd);
+            } else if (hit == sonic::common::TopBarBtn::Minimize) {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            } else if (hit == sonic::common::TopBarBtn::Theme) {
+                auto next = sonic::common::CycleThemePreference(g_host_theme_pref);
+                ApplyHostTheme(hwnd, next, true);
+                SONIC_LOG_ACT("HostThemeChanged: %s", sonic::common::ThemePrefToString(next));
+            }
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc_client;
+            GetClientRect(hwnd, &rc_client);
+
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = CreateCompatibleBitmap(hdc, rc_client.right, rc_client.bottom);
+            HGDIOBJ old_bmp = SelectObject(mem, bmp);
+
+            sonic::common::DrawWindowChromeAndTopBar(
+                mem, rc_client.right, rc_client.bottom, 0,
+                top_lay, g_host_palette, g_host_theme_pref,
+                "SONIC_VD  //  HOST SERVER DASHBOARD  v" SONIC_VD_VERSION_STR,
+                g_host_hovered_top, g_font_header, g_font_small);
+
+            sonic::common::DrawTechCard(mem, { 18, 56,  kHostWinW - 18, 234 }, g_host_palette, "HOST CONNECTION DETAILS (LAN BEACON ACTIVE)", g_font_card);
+            sonic::common::DrawTechCard(mem, { 18, 246, kHostWinW - 18, 366 }, g_host_palette, "LIVE STREAMING && PERIPHERAL TELEMETRY", g_font_card);
+            sonic::common::DrawTechCard(mem, { 18, 378, kHostWinW - 18, kHostWinH - 14 }, g_host_palette, "SERVER CONTROLS && DIAGNOSTICS", g_font_card);
+
+            BitBlt(hdc, 0, 0, rc_client.right, rc_client.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old_bmp);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN: {
+            LRESULT r = 0;
+            if (sonic::common::HandleThemedCtlColor(msg, wparam, lparam, g_host_brushes, g_host_palette, r)) {
+                if (reinterpret_cast<HWND>(lparam) == g_lbl_pin) {
+                    SetTextColor(reinterpret_cast<HDC>(wparam), g_host_palette.accent);
+                }
+                return r;
+            }
+            break;
+        }
+
+        case WM_DRAWITEM: {
+            const DRAWITEMSTRUCT* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+            int id = static_cast<int>(wparam);
+            auto kind = (id == 1001) ? sonic::common::ThemedBtnKind::Danger : sonic::common::ThemedBtnKind::Secondary;
+            HFONT f = (id == 1005 || id == 1007) ? g_font_small : g_font_body;
+            sonic::common::DrawOwnerButton(dis, g_host_palette, kind, f);
+            return TRUE;
         }
 
         case WM_TRAYICON: {
@@ -898,6 +1018,12 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
 
         case WM_DESTROY:
             RemoveTrayIcon();
+            g_host_brushes.Release();
+            if (g_font_header) { DeleteObject(g_font_header); g_font_header = nullptr; }
+            if (g_font_card)   { DeleteObject(g_font_card);   g_font_card   = nullptr; }
+            if (g_font_code)   { DeleteObject(g_font_code);   g_font_code   = nullptr; }
+            if (g_font_body)   { DeleteObject(g_font_body);   g_font_body   = nullptr; }
+            if (g_font_small)  { DeleteObject(g_font_small);  g_font_small  = nullptr; }
             g_running.store(false);
             PostQuitMessage(0);
             return 0;
@@ -1239,17 +1365,26 @@ int main(int argc, char* argv[]) {
             wc.hInstance = GetModuleHandleA(nullptr);
             wc.hIcon = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(1));
             wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-            wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW);
-            wc.lpszClassName = "SonicVDHostDashboard";
+            wc.hbrBackground = nullptr;
+            wc.lpszClassName = "SonicVDHostDashboardV2";
             RegisterClassExA(&wc);
+
+            g_host_theme_pref = sonic::common::LoadThemePreference();
+            g_host_palette = sonic::common::ResolveThemePalette(g_host_theme_pref, sonic::common::DetectOsLightTheme());
+            g_host_brushes.Rebuild(g_host_palette);
+
+            int sx = std::max(0, (GetSystemMetrics(SM_CXSCREEN) - kHostWinW) / 2);
+            int sy = std::max(0, (GetSystemMetrics(SM_CYSCREEN) - kHostWinH) / 2);
 
             g_host_hwnd = CreateWindowExA(
                 WS_EX_APPWINDOW,
                 wc.lpszClassName,
                 "Sonic_VD Host Server Dashboard v" SONIC_VD_VERSION_STR,
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                CW_USEDEFAULT, CW_USEDEFAULT, 525, 495,
+                WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
+                sx, sy, kHostWinW, kHostWinH,
                 nullptr, nullptr, wc.hInstance, nullptr);
+            sonic::common::ApplyModernWindowChrome(g_host_hwnd, g_host_palette, 14, true);
+            sonic::common::ApplyControlThemeRecursive(g_host_hwnd, g_host_palette.is_dark);
 
             // If a remote client is already connected or `--tray` was requested, start minimized in the System Tray
             bool initially_connected = !net_engine.GetConnectedClientIp().empty();

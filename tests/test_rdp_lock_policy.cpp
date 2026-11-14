@@ -5,10 +5,12 @@
 #include <string>
 #include <vector>
 
+#include "client_profiles.hpp"
 #include "input_routing.hpp"
 #include "protocol.h"
 #include "session_auth.hpp"
 #include "startup_manager.hpp"
+#include "theme_manager.hpp"
 #include "vdd_manager.hpp"
 
 namespace {
@@ -193,6 +195,90 @@ void TestCapturePacingIntervals() {
     SONIC_CHECK(ComputeIdleFloorIntervalUs(150'000) == 250'000, "Idle desktop (>=100ms) relaxes to 4 FPS (250ms)");
 }
 
+void TestThemeResolutionAndPersistence() {
+    using namespace sonic::common;
+
+    auto sys_dark  = ResolveThemePalette(ThemePreference::System, false);
+    auto sys_light = ResolveThemePalette(ThemePreference::System, true);
+    SONIC_CHECK(sys_dark.is_dark == true, "System pref must follow OS Dark");
+    SONIC_CHECK(sys_light.is_dark == false, "System pref must follow OS Light");
+    SONIC_CHECK(ColorG(sys_dark.accent) == 255 && ColorR(sys_dark.accent) < 80, "Dark theme must use neon green accent");
+
+    auto force_dark  = ResolveThemePalette(ThemePreference::Dark, true);
+    auto force_light = ResolveThemePalette(ThemePreference::Light, false);
+    SONIC_CHECK(force_dark.is_dark == true, "Explicit Dark overrides OS Light");
+    SONIC_CHECK(force_light.is_dark == false, "Explicit Light overrides OS Dark");
+
+    SONIC_CHECK(CycleThemePreference(ThemePreference::System) == ThemePreference::Dark, "Cycle System->Dark");
+    SONIC_CHECK(CycleThemePreference(ThemePreference::Dark)   == ThemePreference::Light, "Cycle Dark->Light");
+    SONIC_CHECK(CycleThemePreference(ThemePreference::Light)  == ThemePreference::System, "Cycle Light->System");
+
+    char tmp_dir[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, tmp_dir);
+    std::string test_ini = std::string(tmp_dir) + "sonic_vd_theme_test.ini";
+    SONIC_CHECK(SaveThemePreferenceToPath(ThemePreference::Light, test_ini), "Theme INI write must succeed");
+    SONIC_CHECK(LoadThemePreferenceFromPath(test_ini) == ThemePreference::Light, "Theme INI read must roundtrip Light");
+    DeleteFileA(test_ini.c_str());
+}
+
+void TestMultiHostProfilePersistence() {
+    using namespace sonic::common;
+
+    ClientProfileStore store;
+    store.app_settings.theme = ThemePreference::Dark;
+    store.app_settings.show_fps_hud = true;
+    store.app_settings.default_monitors = 2;
+
+    SavedHostProfile h1;
+    h1.custom_name = "Workstation RTX";
+    h1.host_ip = "192.168.1.101";
+    h1.access_code = "123456";
+    h1.num_monitors = 3;
+    ApplyResPresetToProfile(h1, kResPreset1920x1080);
+    h1.borderless = true;
+    h1.enable_mic = true;
+    h1.enable_webcam = true;
+    h1.rdp_user_logon = true;
+    h1.win_username = "CORP\\terrell";
+    std::string id1 = UpsertHostProfile(store.hosts, h1);
+    SONIC_CHECK(store.hosts.size() == 1 && store.hosts[0].is_default, "First saved host becomes default");
+
+    SavedHostProfile h2;
+    h2.custom_name = "Home Dev VM";
+    h2.host_ip = "192.168.1.205";
+    h2.num_monitors = 2;
+    h2.enable_mic = false;
+    h2.enable_webcam = false;
+    std::string id2 = UpsertHostProfile(store.hosts, h2);
+    SONIC_CHECK(store.hosts.size() == 2 && id1 != id2, "Multiple distinct host profiles supported");
+    SONIC_CHECK(SetDefaultHostProfile(store.hosts, id2), "SetDefaultHostProfile must succeed");
+    SONIC_CHECK(!store.hosts[0].is_default && store.hosts[1].is_default, "Default flag transfers cleanly");
+
+    char tmp_dir[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, tmp_dir);
+    std::string test_ini = std::string(tmp_dir) + "sonic_vd_profiles_test.ini";
+    SONIC_CHECK(SaveClientProfilesToPath(store, test_ini), "Profile store write must succeed");
+
+    ClientProfileStore loaded = LoadClientProfilesFromPath(test_ini);
+    DeleteFileA(test_ini.c_str());
+
+    SONIC_CHECK(loaded.app_settings.theme == ThemePreference::Dark, "Loaded app theme matches");
+    SONIC_CHECK(loaded.app_settings.show_fps_hud == true, "Loaded FPS HUD setting matches");
+    SONIC_CHECK(loaded.hosts.size() == 2, "Loaded host count == 2");
+    if (loaded.hosts.size() == 2) {
+        SONIC_CHECK(loaded.hosts[0].custom_name == "Workstation RTX", "Host 1 custom name preserved");
+        SONIC_CHECK(loaded.hosts[0].num_monitors == 3 && loaded.hosts[0].win_width == 1920 && loaded.hosts[0].borderless,
+                    "Host 1 custom display options preserved");
+        SONIC_CHECK(loaded.hosts[0].enable_mic && loaded.hosts[0].enable_webcam && loaded.hosts[0].win_username == "CORP\\terrell",
+                    "Host 1 peripheral & username options preserved");
+        SONIC_CHECK(loaded.hosts[1].custom_name == "Home Dev VM" && loaded.hosts[1].is_default && !loaded.hosts[1].enable_mic,
+                    "Host 2 custom name, default flag & peripheral options preserved");
+    }
+
+    SONIC_CHECK(DeleteHostProfile(loaded.hosts, id2), "Delete default host transfers default cleanly");
+    SONIC_CHECK(loaded.hosts.size() == 1 && loaded.hosts[0].is_default, "Remaining host promoted to default");
+}
+
 } // namespace
 
 int main() {
@@ -205,11 +291,13 @@ int main() {
     TestProtocolPacketSizes();
     TestResolveClientMouseTarget();
     TestCapturePacingIntervals();
+    TestThemeResolutionAndPersistence();
+    TestMultiHostProfilePersistence();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;
         return 1;
     }
-    std::cout << "[RESULT] ALL C++ RDP-Lock & Privacy unit tests PASSED!" << std::endl;
+    std::cout << "[RESULT] ALL C++ RDP-Lock, Theme, Multi-Host & Routing unit tests PASSED!" << std::endl;
     return 0;
 }

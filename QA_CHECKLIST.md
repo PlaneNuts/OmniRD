@@ -1,12 +1,19 @@
-# Sonic_VD v1.8.12 — Feature & QA Verification Checklist
+# Sonic_VD v2.0.0 — Feature & QA Verification Checklist
 
-Use this checklist to verify every Sonic_VD feature end-to-end across Host and Client builds.
+Use this checklist to verify every Sonic_VD feature end-to-end across Host, Client, and Installer builds.
+
+---
+
+## 0. Theme, Chrome & Visual System (`v2.0.0`, [`theme_manager.hpp`](src/common/theme_manager.hpp), [`themed_ui.hpp`](src/common/themed_ui.hpp))
+
+- [ ] **Windows OS Theme Match + Dark/Light Override**: Verify default `Match Windows OS` follows Windows Light/Dark mode (`AppsUseLightTheme`), and cycling the top bar **`THEME`** pill (`AUTO` / `DARK` / `LIGHT`) or changing the Client **Settings** theme radio updates the neon-green geometric theme consistently across Client, Host Dashboard, and Installer without any alien face/creature artwork.
+- [ ] **Rounded Modern Windows & Custom Top Menu Bar**: Verify Client Launcher, Host Dashboard, Installer, and Client stream windows feature Windows 11 rounded corners and the themed top menu bar (minimize, close, and `THEME` toggle pill, plus draggable move on custom title bars).
 
 ---
 
 ## 1. Installer, Drivers & Uninstaller ([`main_installer.cpp`](src/installer/main_installer.cpp))
 
-- [ ] **Role & Path Selection**: Run `Sonic_VD_Setup_v1.8.12.exe` and verify **Full Suite (Host & Client)**, **Host Only**, **Client Only**, custom install directory (`C:\Program Files\Sonic_VD`), and **Desktop Shortcuts** options work.
+- [ ] **Role & Path Selection**: Run `Sonic_VD_Setup_v2.0.0.exe` and verify **Full Suite (Host & Client)**, **Host Only**, **Client Only**, custom install directory (`C:\Program Files\Sonic_VD`), and **Desktop Shortcuts** options work.
 - [ ] **Driver Provisioning**:
   - [ ] Virtual Display Driver (**Parsec VDD**) installs cleanly on Host.
   - [ ] **ViGEmBus** (virtual Xbox 360 controller bus) installs without errors when selected.
@@ -30,13 +37,14 @@ Use this checklist to verify every Sonic_VD feature end-to-end across Host and C
 
 ---
 
-## 3. Client Launcher, LAN Auto-Discovery & PIN Auth ([`connection_dialog.hpp`](src/client/connection_dialog.hpp))
+## 3. Client Navigation, Multi-Host Profiles & Connecting Stage ([`connection_dialog.hpp`](src/client/connection_dialog.hpp), [`client_profiles.hpp`](src/common/client_profiles.hpp))
 
-- [ ] **LAN Discovery (`UDP 48012`)**: Open Client and verify running LAN Hosts populate automatically in **1. Discovered Hosts on Local Network** with hostname, IP, display count, PIN, and GPU name (clicking **Scan LAN** refreshes cleanly without duplicate entries).
-- [ ] **Host Selection**: Clicking a discovered Host populates **Host IP Address**, **Access PIN**, and **Monitors to Open** (`1`–`4`).
-- [ ] **Keyboard Tab Order**: `Tab` / `Shift+Tab` navigates cleanly through `Host IP` ↔ `Access PIN` ↔ `User / Domain` ↔ `Password` ↔ `Monitors`.
-- [ ] **PIN Validation (Mirror Mode)**: Wrong PIN is rejected with an auth error; correct PIN connects.
-- [ ] **Log Management**: **Open Logs Folder** and **Clear Logs** work from the Client launcher.
+- [ ] **Left Navigation Rail**: Switch cleanly between **`[01] Hosts`**, **`[02] Settings`**, and **`[03] Logs`** in the themed left vertical menu bar.
+- [ ] **Multi-Host Saved Connections**: Create, rename (`Custom Name`), edit, set default (`★ Set Default`), and delete multiple saved Hosts; confirm profiles persist in `%LocalAppData%\Sonic_VD\client_profiles.ini` across restarts (with Windows logon passwords never saved to disk).
+- [ ] **Per-Host Display & Peripheral Defaults**: Customize Monitors (`1`–`4`), Resolution preset, Borderless/Fullscreen, Microphone passthrough, Webcam/Gamepad passthrough, and Auth Mode independently per saved Host and confirm switching Hosts loads that Host's saved defaults.
+- [ ] **LAN Discovery (`UDP 48012`)**: Verify running LAN Hosts populate automatically in Discovered LAN Hosts with hostname, IP, display count, PIN, and GPU name (clicking **Scan LAN** refreshes cleanly without duplicate entries, and **Save Host** bookmarks discovered Hosts).
+- [ ] **PIN Validation & Animated Laser Connecting Screen**: Wrong PIN is rejected cleanly; on connect, confirm the themed Client stream window displays the animated neon-green **Client → Host laser beam & staggered fast signal pulses** while establishing the stream before the first video frame arrives.
+- [ ] **Settings & In-App Logs Tabs**: Confirm **Settings** persists Light/Dark/OS theme and default options for new Hosts, and **`[03] Logs`** displays live log tail + **Refresh**, **Open Logs Folder**, and **Clear Logs**.
 
 ---
 

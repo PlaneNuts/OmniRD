@@ -28,18 +28,17 @@ target_include_directories(sonic_host PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/parsec-vdd-main/parsec-vdd/core
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvenc
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vigem
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvenc
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vigem
 )
 
 target_link_libraries(sonic_host PRIVATE
     d3d11
     dxgi
     user32
+    gdi32
+    dwmapi
+    uxtheme
     setupapi
     cfgmgr32
-    ws2_32
-    ole32
     ws2_32
     ole32
 )
@@ -69,6 +68,11 @@ target_link_libraries(sonic_client PRIVATE
     strmiids
     ws2_32
     user32
+    gdi32
+    dwmapi
+    uxtheme
+    comctl32
+    ole32
 )
 
 # ============================================================================
@@ -89,6 +93,7 @@ set_source_files_properties(src/installer/installer_resources.rc PROPERTIES
 
 target_include_directories(Sonic_VD_Setup PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/installer
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/common
 )
 
 target_link_libraries(Sonic_VD_Setup PRIVATE
@@ -97,6 +102,9 @@ target_link_libraries(Sonic_VD_Setup PRIVATE
     shell32
     ole32
     advapi32
+    gdi32
+    dwmapi
+    uxtheme
 )
 
 # ============================================================================
@@ -116,6 +124,8 @@ target_link_libraries(sonic_vd_tests PRIVATE
     d3d11
     dxgi
     user32
+    gdi32
+    dwmapi
     setupapi
     cfgmgr32
     ws2_32

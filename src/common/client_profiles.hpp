@@ -1,0 +1,323 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "protocol.h"
+#include "theme_manager.hpp"
+
+namespace sonic::common {
+
+// Resolution preset IDs aligned with Client Launcher display mode dropdown
+constexpr int kResPresetMatchNative = 0;
+constexpr int kResPresetFullscreen  = 1;
+constexpr int kResPreset1366x768    = 2;
+constexpr int kResPreset1280x720    = 3;
+constexpr int kResPreset1600x900    = 4;
+constexpr int kResPreset1920x1080   = 5;
+
+struct SavedHostProfile {
+    std::string id;
+    std::string custom_name;
+    std::string host_ip = "127.0.0.1";
+    uint16_t    video_port = DEFAULT_VIDEO_UDP_PORT;
+    uint16_t    input_port = DEFAULT_INPUT_UDP_PORT;
+    std::string access_code;
+    bool        rdp_user_logon = false;
+    std::string win_username;
+    int         num_monitors = 1;
+    int         res_preset = kResPresetMatchNative;
+    int         win_width = 1366;
+    int         win_height = 768;
+    bool        match_host_native = true;
+    bool        start_fullscreen = false;
+    bool        borderless = false;
+    bool        enable_mic = true;
+    bool        enable_webcam = false;
+    bool        is_default = false;
+};
+
+struct ClientAppSettings {
+    ThemePreference theme = ThemePreference::System;
+    bool show_fps_hud = false;
+    bool show_debug_console = false;
+    bool enhanced_logging = false;
+    int  default_monitors = 1;
+    int  default_res_preset = kResPresetMatchNative;
+    bool default_borderless = false;
+    bool default_enable_mic = true;
+    bool default_enable_webcam = false;
+};
+
+struct ClientProfileStore {
+    ClientAppSettings app_settings;
+    std::vector<SavedHostProfile> hosts;
+};
+
+inline void ApplyResPresetToProfile(SavedHostProfile& p, int preset_idx) {
+    p.res_preset = std::clamp(preset_idx, 0, 5);
+    p.match_host_native = (p.res_preset == kResPresetMatchNative);
+    p.start_fullscreen  = (p.res_preset == kResPresetFullscreen);
+    switch (p.res_preset) {
+        case kResPresetFullscreen:
+            p.win_width = 1920; p.win_height = 1080; p.borderless = true; break;
+        case kResPreset1280x720:
+            p.win_width = 1280; p.win_height = 720; break;
+        case kResPreset1600x900:
+            p.win_width = 1600; p.win_height = 900; break;
+        case kResPreset1920x1080:
+            p.win_width = 1920; p.win_height = 1080; break;
+        default:
+            p.win_width = 1366; p.win_height = 768; break;
+    }
+}
+
+inline SavedHostProfile MakeDefaultProfileFromSettings(const ClientAppSettings& s) {
+    SavedHostProfile p;
+    p.num_monitors = std::clamp(s.default_monitors, 1, 4);
+    p.borderless = s.default_borderless;
+    p.enable_mic = s.default_enable_mic;
+    p.enable_webcam = s.default_enable_webcam;
+    ApplyResPresetToProfile(p, s.default_res_preset);
+    if (s.default_res_preset != kResPresetFullscreen) {
+        p.borderless = s.default_borderless;
+    }
+    return p;
+}
+
+inline std::string SanitizeIniValue(std::string val) {
+    val.erase(std::remove_if(val.begin(), val.end(), [](unsigned char c) {
+        return c == '\r' || c == '\n';
+    }), val.end());
+    return val;
+}
+
+inline std::string GenerateProfileId(const std::vector<SavedHostProfile>& existing,
+                                     const std::string& hint) {
+    std::string slug;
+    for (unsigned char c : hint) {
+        if (std::isalnum(c)) slug.push_back(static_cast<char>(std::tolower(c)));
+        else if (!slug.empty() && slug.back() != '_') slug.push_back('_');
+    }
+    while (!slug.empty() && slug.back() == '_') slug.pop_back();
+    if (slug.empty()) slug = "host";
+
+    for (int n = 1; n < 10000; ++n) {
+        std::string cand = (n == 1) ? slug : (slug + "_" + std::to_string(n));
+        bool clash = false;
+        for (const auto& h : existing) {
+            if (_stricmp(h.id.c_str(), cand.c_str()) == 0) {
+                clash = true;
+                break;
+            }
+        }
+        if (!clash) return cand;
+    }
+    return slug + "_x";
+}
+
+inline int FindHostIndexById(const std::vector<SavedHostProfile>& hosts, const std::string& id) {
+    if (id.empty()) return -1;
+    for (size_t i = 0; i < hosts.size(); ++i) {
+        if (_stricmp(hosts[i].id.c_str(), id.c_str()) == 0) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+inline int FindDefaultHostIndex(const std::vector<SavedHostProfile>& hosts) {
+    for (size_t i = 0; i < hosts.size(); ++i) {
+        if (hosts[i].is_default) return static_cast<int>(i);
+    }
+    return hosts.empty() ? -1 : 0;
+}
+
+inline std::string UpsertHostProfile(std::vector<SavedHostProfile>& hosts, SavedHostProfile profile) {
+    if (profile.custom_name.empty()) {
+        profile.custom_name = profile.host_ip.empty() ? "Unnamed Host" : profile.host_ip;
+    }
+    if (profile.id.empty()) {
+        profile.id = GenerateProfileId(hosts, profile.custom_name);
+    }
+    profile.num_monitors = std::clamp(profile.num_monitors, 1, 4);
+
+    if (profile.is_default || hosts.empty()) {
+        profile.is_default = true;
+        for (auto& h : hosts) h.is_default = false;
+    }
+
+    int idx = FindHostIndexById(hosts, profile.id);
+    if (idx >= 0) {
+        hosts[static_cast<size_t>(idx)] = profile;
+    } else {
+        hosts.push_back(profile);
+    }
+    return profile.id;
+}
+
+inline bool SetDefaultHostProfile(std::vector<SavedHostProfile>& hosts, const std::string& host_id) {
+    int target = FindHostIndexById(hosts, host_id);
+    if (target < 0) return false;
+    for (size_t i = 0; i < hosts.size(); ++i) {
+        hosts[i].is_default = (static_cast<int>(i) == target);
+    }
+    return true;
+}
+
+inline bool DeleteHostProfile(std::vector<SavedHostProfile>& hosts, const std::string& host_id) {
+    int idx = FindHostIndexById(hosts, host_id);
+    if (idx < 0) return false;
+    bool was_default = hosts[static_cast<size_t>(idx)].is_default;
+    hosts.erase(hosts.begin() + idx);
+    if (was_default && !hosts.empty()) {
+        hosts[0].is_default = true;
+    }
+    return true;
+}
+
+inline std::string GetDefaultClientProfilesPath() {
+    return GetSonicUserConfigDir() + "\\client_profiles.ini";
+}
+
+inline ClientProfileStore LoadClientProfilesFromPath(const std::string& ini_path) {
+    ClientProfileStore store;
+    store.app_settings.theme = LoadThemePreference();
+
+    std::ifstream in(ini_path);
+    if (!in.is_open()) return store;
+
+    enum class Sec { None, App, Host };
+    Sec cur_sec = Sec::None;
+    SavedHostProfile cur_host;
+    bool has_host = false;
+
+    auto flush_host = [&]() {
+        if (has_host && (!cur_host.host_ip.empty() || !cur_host.custom_name.empty())) {
+            if (cur_host.id.empty()) cur_host.id = GenerateProfileId(store.hosts, cur_host.custom_name);
+            cur_host.num_monitors = std::clamp(cur_host.num_monitors, 1, 4);
+            store.hosts.push_back(cur_host);
+        }
+        cur_host = SavedHostProfile{};
+        has_host = false;
+    };
+
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+
+        if (line.front() == '[' && line.back() == ']') {
+            flush_host();
+            std::string sec = line.substr(1, line.size() - 2);
+            if (_stricmp(sec.c_str(), "app") == 0) {
+                cur_sec = Sec::App;
+            } else if (_strnicmp(sec.c_str(), "host.", 5) == 0) {
+                cur_sec = Sec::Host;
+                cur_host = MakeDefaultProfileFromSettings(store.app_settings);
+                cur_host.id = SanitizeIniValue(sec.substr(5));
+                has_host = true;
+            } else {
+                cur_sec = Sec::None;
+            }
+            continue;
+        }
+
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq);
+        std::string v = line.substr(eq + 1);
+
+        auto to_bool = [](const std::string& s) {
+            return (s == "1" || _stricmp(s.c_str(), "true") == 0);
+        };
+
+        if (cur_sec == Sec::App) {
+            if (k == "theme")              store.app_settings.theme = ParseThemePreference(v);
+            else if (k == "show_fps_hud")  store.app_settings.show_fps_hud = to_bool(v);
+            else if (k == "show_console")  store.app_settings.show_debug_console = to_bool(v);
+            else if (k == "enhanced_log")  store.app_settings.enhanced_logging = to_bool(v);
+            else if (k == "def_monitors")  store.app_settings.default_monitors = std::clamp(std::atoi(v.c_str()), 1, 4);
+            else if (k == "def_preset")    store.app_settings.default_res_preset = std::clamp(std::atoi(v.c_str()), 0, 5);
+            else if (k == "def_borderless") store.app_settings.default_borderless = to_bool(v);
+            else if (k == "def_mic")       store.app_settings.default_enable_mic = to_bool(v);
+            else if (k == "def_webcam")    store.app_settings.default_enable_webcam = to_bool(v);
+        } else if (cur_sec == Sec::Host && has_host) {
+            if (k == "custom_name")        cur_host.custom_name = v;
+            else if (k == "host_ip")       cur_host.host_ip = v;
+            else if (k == "video_port")    cur_host.video_port = static_cast<uint16_t>(std::atoi(v.c_str()));
+            else if (k == "input_port")    cur_host.input_port = static_cast<uint16_t>(std::atoi(v.c_str()));
+            else if (k == "access_code")   cur_host.access_code = v;
+            else if (k == "rdp_user_logon") cur_host.rdp_user_logon = to_bool(v);
+            else if (k == "win_username")  cur_host.win_username = v;
+            else if (k == "num_monitors")  cur_host.num_monitors = std::clamp(std::atoi(v.c_str()), 1, 4);
+            else if (k == "res_preset")    ApplyResPresetToProfile(cur_host, std::atoi(v.c_str()));
+            else if (k == "win_width")     cur_host.win_width = std::max(640, std::atoi(v.c_str()));
+            else if (k == "win_height")    cur_host.win_height = std::max(480, std::atoi(v.c_str()));
+            else if (k == "match_native")  cur_host.match_host_native = to_bool(v);
+            else if (k == "fullscreen")    cur_host.start_fullscreen = to_bool(v);
+            else if (k == "borderless")    cur_host.borderless = to_bool(v);
+            else if (k == "enable_mic")    cur_host.enable_mic = to_bool(v);
+            else if (k == "enable_webcam") cur_host.enable_webcam = to_bool(v);
+            else if (k == "is_default")    cur_host.is_default = to_bool(v);
+        }
+    }
+    flush_host();
+    return store;
+}
+
+inline bool SaveClientProfilesToPath(const ClientProfileStore& store, const std::string& ini_path) {
+    std::ofstream out(ini_path, std::ios::trunc);
+    if (!out.is_open()) return false;
+
+    const auto& s = store.app_settings;
+    out << "[app]\n";
+    out << "theme=" << ThemePrefToString(s.theme) << "\n";
+    out << "show_fps_hud=" << (s.show_fps_hud ? 1 : 0) << "\n";
+    out << "show_console=" << (s.show_debug_console ? 1 : 0) << "\n";
+    out << "enhanced_log=" << (s.enhanced_logging ? 1 : 0) << "\n";
+    out << "def_monitors=" << std::clamp(s.default_monitors, 1, 4) << "\n";
+    out << "def_preset=" << std::clamp(s.default_res_preset, 0, 5) << "\n";
+    out << "def_borderless=" << (s.default_borderless ? 1 : 0) << "\n";
+    out << "def_mic=" << (s.default_enable_mic ? 1 : 0) << "\n";
+    out << "def_webcam=" << (s.default_enable_webcam ? 1 : 0) << "\n\n";
+
+    for (const auto& h : store.hosts) {
+        std::string id = h.id.empty() ? "host" : SanitizeIniValue(h.id);
+        out << "[host." << id << "]\n";
+        out << "custom_name=" << SanitizeIniValue(h.custom_name) << "\n";
+        out << "host_ip=" << SanitizeIniValue(h.host_ip) << "\n";
+        out << "video_port=" << h.video_port << "\n";
+        out << "input_port=" << h.input_port << "\n";
+        out << "access_code=" << SanitizeIniValue(h.access_code) << "\n";
+        out << "rdp_user_logon=" << (h.rdp_user_logon ? 1 : 0) << "\n";
+        out << "win_username=" << SanitizeIniValue(h.win_username) << "\n";
+        out << "num_monitors=" << std::clamp(h.num_monitors, 1, 4) << "\n";
+        out << "res_preset=" << std::clamp(h.res_preset, 0, 5) << "\n";
+        out << "win_width=" << h.win_width << "\n";
+        out << "win_height=" << h.win_height << "\n";
+        out << "match_native=" << (h.match_host_native ? 1 : 0) << "\n";
+        out << "fullscreen=" << (h.start_fullscreen ? 1 : 0) << "\n";
+        out << "borderless=" << (h.borderless ? 1 : 0) << "\n";
+        out << "enable_mic=" << (h.enable_mic ? 1 : 0) << "\n";
+        out << "enable_webcam=" << (h.enable_webcam ? 1 : 0) << "\n";
+        out << "is_default=" << (h.is_default ? 1 : 0) << "\n\n";
+    }
+    return out.good();
+}
+
+} // namespace sonic::common

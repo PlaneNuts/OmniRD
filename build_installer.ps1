@@ -21,11 +21,14 @@ if (-not (Test-Path $cmake)) { $cmake = "cmake.exe" }
 
 Write-Host ("[1/3] Building Sonic_VD v{0} Host & Client Release binaries..." -f $version) -ForegroundColor Cyan
 & $cmake -B "$root\build" -S $root
+if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
 & $cmake --build "$root\build" --config Release --target sonic_host sonic_client
+if ($LASTEXITCODE -ne 0) { throw "sonic_host / sonic_client build failed with exit code $LASTEXITCODE" }
 
 if (-not $SkipSmokeTest) {
     Write-Host "[1.5/3] Running automated 127.0.0.1 loopback smoke test..." -ForegroundColor Cyan
     & (Join-Path $root "test_loopback.ps1") -BinDir (Join-Path $root "build\Release")
+    if ($LASTEXITCODE -ne 0) { throw "Loopback smoke test failed with exit code $LASTEXITCODE" }
 }
 
 # Touch installer_resources.rc so the newly built Host & Client binaries are always embedded into Sonic_VD_Setup.exe
@@ -33,6 +36,7 @@ if (-not $SkipSmokeTest) {
 
 Write-Host ("[2/3] Packaging embedded All-In-One Setup Wizard (v{0})..." -f $version) -ForegroundColor Cyan
 & $cmake --build "$root\build" --config Release --target Sonic_VD_Setup
+if ($LASTEXITCODE -ne 0) { throw "Sonic_VD_Setup build failed with exit code $LASTEXITCODE" }
 
 $setupExe = Join-Path $root "build\Release\Sonic_VD_Setup.exe"
 $distExe = Join-Path $distDir "Sonic_VD_Setup.exe"

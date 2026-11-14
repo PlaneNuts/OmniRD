@@ -34,6 +34,7 @@
 #include "input_routing.hpp"
 #include "peripheral_passthrough.hpp"
 #include "protocol.h"
+#include "theme_manager.hpp"
 #include "time_utils.h"
 #include "udp_receiver.hpp"
 #include "version.h"
@@ -298,8 +299,198 @@ static void ToggleStreamFullscreen(StreamRenderState* s, bool global_borderless,
     }
 }
 
+inline void SetSdlColor(SDL_Renderer* r, COLORREF c, uint8_t alpha = 255) {
+    SDL_SetRenderDrawColor(r,
+                           sonic::common::ColorR(c),
+                           sonic::common::ColorG(c),
+                           sonic::common::ColorB(c),
+                           alpha);
+}
+
+static void DrawSdlCornerBrackets(SDL_Renderer* r, float x, float y, float w, float h, float len, COLORREF c, uint8_t a) {
+    SetSdlColor(r, c, a);
+    // Top-left
+    SDL_RenderLine(r, x, y + len, x, y); SDL_RenderLine(r, x, y, x + len, y);
+    // Top-right
+    SDL_RenderLine(r, x + w - len, y, x + w, y); SDL_RenderLine(r, x + w, y, x + w, y + len);
+    // Bottom-left
+    SDL_RenderLine(r, x, y + h - len, x, y + h); SDL_RenderLine(r, x, y + h, x + len, y + h);
+    // Bottom-right
+    SDL_RenderLine(r, x + w - len, y + h, x + w, y + h); SDL_RenderLine(r, x + w, y + h, x + w, y + h - len);
+}
+
+// Animated laser conduit + high-speed data pulses bridging Client and Host before first frame arrives
+static void RenderConnectingLaserStage(SDL_Renderer* ren,
+                                       int win_w,
+                                       int win_h,
+                                       uint32_t stream_id,
+                                       const std::string& host_label,
+                                       const sonic::common::ThemePalette& pal) {
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SetSdlColor(ren, pal.bg_window, 255);
+    SDL_RenderClear(ren);
+
+    // Subtle geometric tech grid backdrop
+    SetSdlColor(ren, pal.border, pal.is_dark ? 55 : 90);
+    for (int gx = 0; gx < win_w; gx += 48) {
+        SDL_RenderLine(ren, static_cast<float>(gx), 0.0f, static_cast<float>(gx), static_cast<float>(win_h));
+    }
+    for (int gy = 0; gy < win_h; gy += 48) {
+        SDL_RenderLine(ren, 0.0f, static_cast<float>(gy), static_cast<float>(win_w), static_cast<float>(gy));
+    }
+
+    float stage_w = std::clamp(static_cast<float>(win_w) - 80.0f, 380.0f, 700.0f);
+    float stage_h = std::clamp(static_cast<float>(win_h) - 80.0f, 220.0f, 290.0f);
+    float sx = (static_cast<float>(win_w) - stage_w) * 0.5f;
+    float sy = (static_cast<float>(win_h) - stage_h) * 0.5f;
+
+    SDL_FRect card = { sx, sy, stage_w, stage_h };
+    SetSdlColor(ren, pal.bg_card, 240);
+    SDL_RenderFillRect(ren, &card);
+    SetSdlColor(ren, pal.border, 255);
+    SDL_RenderRect(ren, &card);
+    DrawSdlCornerBrackets(ren, sx, sy, stage_w, stage_h, 14.0f, pal.accent, 255);
+
+    double t_sec = static_cast<double>(SDL_GetTicks()) * 0.001;
+
+    // Header strip inside connecting card
+    SDL_FRect hdr = { sx + 1.0f, sy + 1.0f, stage_w - 2.0f, 30.0f };
+    SetSdlColor(ren, pal.bg_nav, 255);
+    SDL_RenderFillRect(ren, &hdr);
+    SetSdlColor(ren, pal.accent, 255);
+    SDL_RenderDebugText(ren, sx + 16.0f, sy + 10.0f, "SONIC_VD // LASER UPLINK HANDSHAKE");
+
+    char mon_badge[64];
+    std::snprintf(mon_badge, sizeof(mon_badge), "STREAM %u", stream_id);
+    SetSdlColor(ren, pal.text_secondary, 255);
+    SDL_RenderDebugText(ren, sx + stage_w - 92.0f, sy + 10.0f, mon_badge);
+
+    // Client node (left) & Host node (right)
+    float node_w = 118.0f;
+    float node_h = 84.0f;
+    float left_x  = sx + 32.0f;
+    float right_x = sx + stage_w - 32.0f - node_w;
+    float node_y  = sy + 72.0f;
+    float beam_x1 = left_x + node_w + 8.0f;
+    float beam_x2 = right_x - 8.0f;
+    float beam_y  = node_y + node_h * 0.5f;
+    float beam_len = std::max(40.0f, beam_x2 - beam_x1);
+
+    // Pulsing aura around endpoints synced with laser burst phase
+    float pulse_glow = 0.5f + 0.5f * static_cast<float>(std::sin(t_sec * 6.0));
+    uint8_t aura_alpha = static_cast<uint8_t>(40 + pulse_glow * 75.0f);
+    SDL_FRect c_aura = { left_x - 4.0f, node_y - 4.0f, node_w + 8.0f, node_h + 8.0f };
+    SDL_FRect h_aura = { right_x - 4.0f, node_y - 4.0f, node_w + 8.0f, node_h + 8.0f };
+    SetSdlColor(ren, pal.accent, aura_alpha);
+    SDL_RenderRect(ren, &c_aura);
+    SDL_RenderRect(ren, &h_aura);
+
+    // Client box + terminal bezel geometry
+    SDL_FRect c_box = { left_x, node_y, node_w, node_h };
+    SetSdlColor(ren, pal.bg_card_alt, 255);
+    SDL_RenderFillRect(ren, &c_box);
+    SetSdlColor(ren, pal.accent_dim, 255);
+    SDL_RenderRect(ren, &c_box);
+    SDL_FRect c_scr = { left_x + 14.0f, node_y + 14.0f, node_w - 28.0f, 38.0f };
+    SetSdlColor(ren, pal.accent_soft, 255);
+    SDL_RenderFillRect(ren, &c_scr);
+    SetSdlColor(ren, pal.accent, 230);
+    SDL_RenderRect(ren, &c_scr);
+    SDL_RenderDebugText(ren, left_x + 32.0f, node_y + 62.0f, "CLIENT");
+
+    // Host box + parallel rack bars geometry
+    SDL_FRect h_box = { right_x, node_y, node_w, node_h };
+    SetSdlColor(ren, pal.bg_card_alt, 255);
+    SDL_RenderFillRect(ren, &h_box);
+    SetSdlColor(ren, pal.accent_dim, 255);
+    SDL_RenderRect(ren, &h_box);
+    for (int bar = 0; bar < 3; ++bar) {
+        float by = node_y + 16.0f + static_cast<float>(bar) * 13.0f;
+        SDL_FRect led_bar = { right_x + 16.0f, by, node_w - 32.0f, 7.0f };
+        SetSdlColor(ren, pal.accent_soft, 255);
+        SDL_RenderFillRect(ren, &led_bar);
+        SDL_FRect led_dot = { right_x + 20.0f, by + 2.0f, 10.0f, 3.0f };
+        SetSdlColor(ren, pal.accent, static_cast<uint8_t>(160 + (bar == static_cast<int>(t_sec * 5.0) % 3 ? 95 : 0)));
+        SDL_RenderFillRect(ren, &led_dot);
+    }
+    SDL_RenderDebugText(ren, right_x + 40.0f, node_y + 62.0f, "HOST");
+
+    // Multi-layer glowing laser beam core (Client -> Host)
+    SDL_FRect outer_beam = { beam_x1, beam_y - 6.0f, beam_len, 12.0f };
+    SetSdlColor(ren, pal.accent, pal.is_dark ? 32 : 45);
+    SDL_RenderFillRect(ren, &outer_beam);
+
+    SDL_FRect mid_beam = { beam_x1, beam_y - 2.0f, beam_len, 4.0f };
+    SetSdlColor(ren, pal.accent_dim, 150);
+    SDL_RenderFillRect(ren, &mid_beam);
+
+    SetSdlColor(ren, pal.accent, 230);
+    SDL_RenderLine(ren, beam_x1, beam_y, beam_x2, beam_y);
+
+    // Subtle secondary return telemetry track (Host -> Client)
+    SetSdlColor(ren, pal.accent_dim, 110);
+    SDL_RenderLine(ren, beam_x1, beam_y + 14.0f, beam_x2, beam_y + 14.0f);
+
+    // High-speed forward laser pulses + trailing photon tails (Client -> Host)
+    static constexpr double kPulseOffsets[] = { 0.00, 0.17, 0.31, 0.49, 0.64, 0.78, 0.91 };
+    static constexpr double kPulseSpeeds[]  = { 1.85, 2.35, 1.65, 2.60, 2.10, 2.45, 1.95 };
+    for (int i = 0; i < 7; ++i) {
+        double phase = std::fmod(t_sec * kPulseSpeeds[i] + kPulseOffsets[i], 1.0);
+        float px = beam_x1 + static_cast<float>(phase) * (beam_len - 22.0f);
+        // Trailing bloom
+        SDL_FRect tail = { std::max(beam_x1, px - 24.0f), beam_y - 3.0f, 26.0f, 6.0f };
+        SetSdlColor(ren, pal.accent, 115);
+        SDL_RenderFillRect(ren, &tail);
+        // Bright laser bolt core
+        SDL_FRect head = { px, beam_y - 4.0f, 18.0f, 8.0f };
+        SetSdlColor(ren, pal.is_dark ? RGB(205, 255, 210) : pal.accent, 255);
+        SDL_RenderFillRect(ren, &head);
+
+        // Impact spark flash at Host node when a pulse arrives
+        if (phase > 0.90) {
+            SDL_FRect spark = { beam_x2 - 2.0f, beam_y - 16.0f, 5.0f, 32.0f };
+            SetSdlColor(ren, pal.accent, 210);
+            SDL_RenderFillRect(ren, &spark);
+        }
+    }
+
+    // Fast return ACK blips (Host -> Client)
+    for (int j = 0; j < 3; ++j) {
+        double phase = std::fmod(t_sec * (1.45 + 0.35 * j) + j * 0.33, 1.0);
+        float rx = beam_x2 - static_cast<float>(phase) * (beam_len - 14.0f);
+        SDL_FRect ack = { rx - 12.0f, beam_y + 12.0f, 14.0f, 4.0f };
+        SetSdlColor(ren, pal.accent, 210);
+        SDL_RenderFillRect(ren, &ack);
+    }
+
+    // Live connection status copy below stage beam
+    int dots = static_cast<int>(t_sec * 3.0) % 4;
+    std::string dot_str(static_cast<size_t>(dots), '.');
+    char wait_msg[192];
+    if (stream_id > 0) {
+        std::snprintf(wait_msg, sizeof(wait_msg),
+                      "Target: %s  |  Syncing Virtual Display %u%s",
+                      host_label.c_str(), stream_id, dot_str.c_str());
+    } else {
+        std::snprintf(wait_msg, sizeof(wait_msg),
+                      "Target: %s  |  Transmitting Uplink & Waiting for Video Stream%s",
+                      host_label.c_str(), dot_str.c_str());
+    }
+    SetSdlColor(ren, pal.text_primary, 255);
+    SDL_RenderDebugText(ren, sx + 28.0f, sy + stage_h - 68.0f, wait_msg);
+
+    SetSdlColor(ren, pal.text_secondary, 255);
+    const char* tip = (stream_id > 0)
+                          ? "Establishing multi-monitor channel (Host must be on Local Console / Winlogon)."
+                          : "Authenticating encrypted UDP telemetry, audio/mic, and input channels...";
+    SDL_RenderDebugText(ren, sx + 28.0f, sy + stage_h - 42.0f, tip);
+}
+
 // Renders the smart-sized NV12 desktop texture + Developer FPS/Latency HUD + Top Session Control Bar
-static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip, bool show_fps_hud) {
+static void RenderStreamWindow(StreamRenderState* s,
+                               const std::string& host_label,
+                               bool show_fps_hud,
+                               const sonic::common::ThemePalette& pal) {
     if (!s || !s->renderer || !s->window) return;
 
     int win_w = 1280, win_h = 720;
@@ -318,53 +509,33 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip,
 
         SDL_RenderTexture(s->renderer, s->nv12_texture, nullptr, nullptr);
     } else {
-        SDL_SetRenderDrawColor(s->renderer, 18, 24, 38, 255);
-        SDL_RenderClear(s->renderer);
-        SDL_SetRenderDrawColor(s->renderer, 140, 175, 220, 255);
-        char wait_msg[160];
-        if (s->stream_id > 0) {
-            std::snprintf(wait_msg, sizeof(wait_msg), "Monitor %u: Waiting for Host Virtual Display stream...", s->stream_id);
-        } else {
-            std::snprintf(wait_msg, sizeof(wait_msg), "Connecting to Host %s - Waiting for video stream...", host_ip.c_str());
-        }
-        SDL_RenderDebugText(s->renderer, std::max(20.0f, (win_w - 440.0f) * 0.5f), win_h * 0.5f, wait_msg);
-        if (s->stream_id > 0) {
-            SDL_SetRenderDrawColor(s->renderer, 148, 163, 184, 255);
-            SDL_RenderDebugText(s->renderer, std::max(20.0f, (win_w - 540.0f) * 0.5f), win_h * 0.5f + 22.0f,
-                                "Tip: Ensure Host is on Local Console / Basic Session (not RDP/Enhanced Session).");
-        }
+        RenderConnectingLaserStage(s->renderer, win_w, win_h, s->stream_id, host_label, pal);
     }
 
     // Draw Developer FPS & Latency Overlay HUD (toggled via F7 or Top Bar "STATS (F7)")
-    // Fully movable and resizable so it never blocks desktop interaction
     if (show_fps_hud) {
         SDL_SetRenderDrawBlendMode(s->renderer, SDL_BLENDMODE_BLEND);
         float hw = std::max(s->hud_w, 580.0f);
         float hh = std::max(s->hud_h, 76.0f);
         SDL_FRect hud_bg = { s->hud_x, s->hud_y, hw, hh };
 
-        // Background box
-        SDL_SetRenderDrawColor(s->renderer, 10, 15, 28, 235);
+        SetSdlColor(s->renderer, pal.bg_card, 236);
         SDL_RenderFillRect(s->renderer, &hud_bg);
 
-        // Header drag-bar
         SDL_FRect header_bg = { s->hud_x, s->hud_y, hw, 18.0f };
-        SDL_SetRenderDrawColor(s->renderer, 24, 34, 56, 245);
+        SetSdlColor(s->renderer, pal.bg_nav, 245);
         SDL_RenderFillRect(s->renderer, &header_bg);
 
-        // Header title & close button
-        SDL_SetRenderDrawColor(s->renderer, 148, 163, 184, 255);
+        SetSdlColor(s->renderer, pal.accent, 255);
         SDL_RenderDebugText(s->renderer, s->hud_x + 8.0f, s->hud_y + 3.0f, "::: STATS HUD (DRAG TO MOVE) :::");
-        SDL_SetRenderDrawColor(s->renderer, 248, 113, 113, 255);
+        SetSdlColor(s->renderer, pal.danger, 255);
         SDL_RenderDebugText(s->renderer, s->hud_x + hw - 22.0f, s->hud_y + 3.0f, "[X]");
 
-        // Outer border
-        SDL_SetRenderDrawColor(s->renderer, 56, 189, 248, 220);
+        SetSdlColor(s->renderer, pal.accent_dim, 225);
         SDL_RenderRect(s->renderer, &hud_bg);
 
-        // Resize grip handle at bottom-right corner
         SDL_FRect resize_grip = { s->hud_x + hw - 14.0f, s->hud_y + hh - 14.0f, 12.0f, 12.0f };
-        SDL_SetRenderDrawColor(s->renderer, 56, 189, 248, 200);
+        SetSdlColor(s->renderer, pal.accent, 200);
         SDL_RenderRect(s->renderer, &resize_grip);
 
         char line1[160];
@@ -384,15 +555,15 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip,
                       static_cast<unsigned long long>(s->rendered_count),
                       static_cast<unsigned long long>(s->fec_recovered));
 
-        SDL_SetRenderDrawColor(s->renderer, 110, 231, 183, 255);
+        SetSdlColor(s->renderer, pal.accent, 255);
         SDL_RenderDebugText(s->renderer, s->hud_x + 10.0f, s->hud_y + 22.0f, line1);
-        SDL_SetRenderDrawColor(s->renderer, 226, 232, 240, 255);
+        SetSdlColor(s->renderer, pal.text_primary, 255);
         SDL_RenderDebugText(s->renderer, s->hud_x + 10.0f, s->hud_y + 38.0f, line2);
-        SDL_SetRenderDrawColor(s->renderer, 148, 163, 184, 255);
+        SetSdlColor(s->renderer, pal.text_secondary, 255);
         SDL_RenderDebugText(s->renderer, s->hud_x + 10.0f, s->hud_y + 54.0f, line3);
     }
 
-    // Draw Top-Center Floating Session Control Bar
+    // Draw Top-Center Floating Session Control Bar following active Light/Dark Neon-Green theme
     float bar_x = (static_cast<float>(win_w) - kToolbarWidth) * 0.5f;
     bool hover_bar = (!s->relative_mouse_mode &&
                       s->mouse_y <= 38.0f &&
@@ -402,73 +573,44 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip,
     if (hover_bar) {
         SDL_SetRenderDrawBlendMode(s->renderer, SDL_BLENDMODE_BLEND);
         SDL_FRect bg = { bar_x, 0.0f, kToolbarWidth, kToolbarHeight };
-        SDL_SetRenderDrawColor(s->renderer, 15, 20, 32, 242);
+        SetSdlColor(s->renderer, pal.bg_nav, 244);
         SDL_RenderFillRect(s->renderer, &bg);
+        SetSdlColor(s->renderer, pal.accent_dim, 255);
+        SDL_RenderRect(s->renderer, &bg);
+
+        auto draw_tb_btn = [&](float bx, float bw, bool active_accent, bool danger_btn, const char* txt, float txt_dx) {
+            SDL_FRect r = { bar_x + bx, 3.0f, bw, 24.0f };
+            if (danger_btn)        SetSdlColor(s->renderer, pal.danger, 255);
+            else if (active_accent) SetSdlColor(s->renderer, pal.accent, 255);
+            else                   SetSdlColor(s->renderer, pal.bg_btn, 255);
+            SDL_RenderFillRect(s->renderer, &r);
+            SetSdlColor(s->renderer, danger_btn ? pal.danger : pal.border, 255);
+            SDL_RenderRect(s->renderer, &r);
+            SetSdlColor(s->renderer,
+                        danger_btn ? RGB(255, 255, 255)
+                                   : (active_accent ? pal.text_on_accent : pal.text_primary),
+                        255);
+            SDL_RenderDebugText(s->renderer, bar_x + bx + txt_dx, 11.0f, txt);
+        };
 
         // 1. Drag Grip Zone (0..138)
         SDL_FRect grip_rect = { bar_x + 3.0f, 3.0f, 135.0f, 24.0f };
-        SDL_SetRenderDrawColor(s->renderer, 35, 50, 78, 255);
+        SetSdlColor(s->renderer, pal.accent_soft, 255);
         SDL_RenderFillRect(s->renderer, &grip_rect);
-        SDL_SetRenderDrawColor(s->renderer, 120, 210, 255, 255);
+        SetSdlColor(s->renderer, pal.accent, 255);
         SDL_RenderDebugText(s->renderer, bar_x + 8.0f, 11.0f, ":: DRAG WINDOW ::");
 
-        // 2. Full Screen Toggle Button (142..240)
-        SDL_FRect fs_rect = { bar_x + 142.0f, 3.0f, 98.0f, 24.0f };
-        SDL_SetRenderDrawColor(s->renderer, s->is_fullscreen ? 28 : 45, s->is_fullscreen ? 115 : 62, 105, 255);
-        SDL_RenderFillRect(s->renderer, &fs_rect);
-        SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 150.0f, 11.0f, s->is_fullscreen ? "EXIT FULL" : "FULLSCREEN");
-
-        // 3. Borderless / Windowed Toggle Button (244..340)
-        SDL_FRect bdr_rect = { bar_x + 244.0f, 3.0f, 96.0f, 24.0f };
-        SDL_SetRenderDrawColor(s->renderer, 45, 62, 92, 255);
-        SDL_RenderFillRect(s->renderer, &bdr_rect);
-        SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 250.0f, 11.0f, "BORDER (F11)");
-
-        // 4. Developer FPS & Latency HUD Toggle Button (344..424)
-        SDL_FRect fps_rect = { bar_x + 344.0f, 3.0f, 80.0f, 24.0f };
-        SDL_SetRenderDrawColor(s->renderer, show_fps_hud ? 35 : 45, show_fps_hud ? 110 : 62, 92, 255);
-        SDL_RenderFillRect(s->renderer, &fps_rect);
-        SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 350.0f, 11.0f, "STATS (F7)");
-
-        // 5. Input Lock / Unlock Toggle Button (428..538)
-        SDL_FRect lock_rect = { bar_x + 428.0f, 3.0f, 110.0f, 24.0f };
-        if (s->input_locked) {
-            SDL_SetRenderDrawColor(s->renderer, 185, 28, 28, 255); // Crimson Red when input is locked
-        } else {
-            SDL_SetRenderDrawColor(s->renderer, 13, 148, 136, 255); // Teal when input is active
-        }
-        SDL_RenderFillRect(s->renderer, &lock_rect);
-        SDL_SetRenderDrawColor(s->renderer, 255, 255, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 434.0f, 11.0f, s->input_locked ? "INPUT: LOCKED" : "INPUT: ACTIVE");
-
-        // 6. Debug Console (CMD) Toggle Button (542..618)
-        SDL_FRect cmd_rect = { bar_x + 542.0f, 3.0f, 76.0f, 24.0f };
-        SDL_SetRenderDrawColor(s->renderer, DebugConsole::IsVisible() ? 35 : 45, DebugConsole::IsVisible() ? 110 : 62, 92, 255);
-        SDL_RenderFillRect(s->renderer, &cmd_rect);
-        SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 548.0f, 11.0f, "CMD (F12)");
-
-        // 7. Open Logs Folder Button (622..702)
-        SDL_FRect logs_rect = { bar_x + 622.0f, 3.0f, 80.0f, 24.0f };
-        SDL_SetRenderDrawColor(s->renderer, 30, 64, 115, 255);
-        SDL_RenderFillRect(s->renderer, &logs_rect);
-        SDL_SetRenderDrawColor(s->renderer, 240, 245, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 628.0f, 11.0f, "LOGS (F9)");
-
-        // 8. Disconnect Button (706..814)
-        SDL_FRect disc_rect = { bar_x + 706.0f, 3.0f, 108.0f, 24.0f };
-        SDL_SetRenderDrawColor(s->renderer, 185, 38, 48, 255);
-        SDL_RenderFillRect(s->renderer, &disc_rect);
-        SDL_SetRenderDrawColor(s->renderer, 255, 255, 255, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 714.0f, 11.0f, "DISCONNECT");
+        draw_tb_btn(142.0f, 98.0f,  s->is_fullscreen,          false, s->is_fullscreen ? "EXIT FULL" : "FULLSCREEN", 8.0f);
+        draw_tb_btn(244.0f, 96.0f,  false,                     false, "BORDER (F11)", 6.0f);
+        draw_tb_btn(344.0f, 80.0f,  show_fps_hud,              false, "STATS (F7)", 6.0f);
+        draw_tb_btn(428.0f, 110.0f, !s->input_locked,          s->input_locked, s->input_locked ? "INPUT: LOCKED" : "INPUT: ACTIVE", 6.0f);
+        draw_tb_btn(542.0f, 76.0f,  DebugConsole::IsVisible(), false, "CMD (F12)", 6.0f);
+        draw_tb_btn(622.0f, 80.0f,  false,                     false, "LOGS (F9)", 6.0f);
+        draw_tb_btn(706.0f, 108.0f, false,                     true,  "DISCONNECT", 8.0f);
     } else if (!s->relative_mouse_mode) {
-        // Subtle compact top-center tab handle when mouse is away from top bar
-        float pill_w = 130.0f;
+        float pill_w = 136.0f;
         SDL_FRect pill = { (static_cast<float>(win_w) - pill_w) * 0.5f, 0.0f, pill_w, 5.0f };
-        SDL_SetRenderDrawColor(s->renderer, 56, 189, 248, 180);
+        SetSdlColor(s->renderer, pal.accent, 210);
         SDL_RenderFillRect(s->renderer, &pill);
     }
 
@@ -648,6 +790,7 @@ int main(int argc, char* argv[]) {
 
     // Outer session loop so clicking "DISCONNECT" cleanly returns to the Connection Dialog
     while (true) {
+        std::string host_display_label = host_ip;
         if (show_launcher_gui) {
             ClientConnectionConfig cfg;
             cfg.host_ip = host_ip;
@@ -673,6 +816,9 @@ int main(int argc, char* argv[]) {
             }
 
             host_ip = cfg.host_ip;
+            host_display_label = cfg.host_custom_name.empty()
+                                     ? cfg.host_ip
+                                     : (cfg.host_custom_name + " (" + cfg.host_ip + ")");
             num_windows = cfg.num_monitors;
             win_width = cfg.win_width;
             win_height = cfg.win_height;
@@ -687,6 +833,8 @@ int main(int argc, char* argv[]) {
             win_password = cfg.win_password;
             DebugConsole::SetVisible(cfg.show_debug_console);
         }
+
+        const sonic::common::ThemePalette session_palette = sonic::common::GetActiveThemePalette();
 
         std::printf("====================================================================\n");
         std::printf("  Sonic_VD v%s SDL3 Client: Multi-Window Hardware Decode & Input Sync\n", SONIC_VD_VERSION_STR);
@@ -887,6 +1035,12 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
 
+            if (HWND sdl_hwnd = static_cast<HWND>(SDL_GetPointerProperty(
+                    SDL_GetWindowProperties(state->window),
+                    SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr))) {
+                sonic::common::ApplyModernWindowChrome(sdl_hwnd, session_palette, 12, false);
+            }
+
             // Enable custom hit-testing for borderless window moving & 8-way edge/corner resizing
             if (borderless) {
                 SDL_SetWindowHitTest(state->window, BorderlessWindowHitTest, state.get());
@@ -912,7 +1066,7 @@ int main(int argc, char* argv[]) {
                 ToggleStreamFullscreen(state.get(), borderless, net_engine);
             }
 
-            RenderStreamWindow(state.get(), host_ip, show_fps_hud);
+            RenderStreamWindow(state.get(), host_display_label, show_fps_hud, session_palette);
 
             StreamRenderState* state_ptr = state.get();
             auto dec = std::make_unique<AsyncStreamDecoder>(static_cast<uint32_t>(i));
@@ -1670,7 +1824,7 @@ int main(int argc, char* argv[]) {
                     s->current_bitrate_mbps = measured_bitrate_mbps;
                     s->fec_recovered = net_engine.GetFecRecoveredCount();
 
-                    RenderStreamWindow(s.get(), host_ip, show_fps_hud);
+                    RenderStreamWindow(s.get(), host_display_label, show_fps_hud, session_palette);
                     s->last_present_time = std::chrono::steady_clock::now();
                     uint64_t ren_elapsed_us = static_cast<uint64_t>(
                         std::chrono::duration_cast<std::chrono::microseconds>(s->last_present_time - ren_t0).count());
@@ -1679,7 +1833,7 @@ int main(int argc, char* argv[]) {
                     rendered_any = true;
 
                     if (s->rendered_count == 1) {
-                        UpdateStreamWindowTitle(s.get(), host_ip);
+                        UpdateStreamWindowTitle(s.get(), host_display_label);
                     }
 
                     if (s->rendered_count <= 5 || s->rendered_count % 300 == 0) {
@@ -1698,7 +1852,7 @@ int main(int argc, char* argv[]) {
                                       static_cast<unsigned long long>(s->fec_recovered));
                     }
                 } else if (force_ui_present) {
-                    RenderStreamWindow(s.get(), host_ip, show_fps_hud);
+                    RenderStreamWindow(s.get(), host_display_label, show_fps_hud, session_palette);
                     s->last_present_time = std::chrono::steady_clock::now();
                 }
 
@@ -1710,16 +1864,22 @@ int main(int argc, char* argv[]) {
             }
 
             auto now = std::chrono::steady_clock::now();
-            // Only redraw idle overlay/waiting windows when no video frame was presented recently,
-            // avoiding redundant 1080p full-frame redraws during 60 FPS video playback.
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ui_redraw).count() >= 250) {
+            // Drive smooth ~40 FPS laser/pulse connecting animation ONLY while a stream has no video frame yet;
+            // keep already-streaming idle windows on a lightweight 250ms UI redraw budget.
+            bool any_connecting = false;
+            for (const auto& s : streams) {
+                if (!s->nv12_texture) { any_connecting = true; break; }
+            }
+            int64_t ui_redraw_ms = any_connecting ? 25 : 250;
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ui_redraw).count() >= ui_redraw_ms) {
                 last_ui_redraw = now;
                 for (auto& s : streams) {
-                    if ((s->mouse_y <= 40.0f || s->rendered_count == 0 || show_fps_hud) &&
-                        std::chrono::duration_cast<std::chrono::milliseconds>(now - s->last_present_time).count() >= 250) {
+                    int64_t per_stream_ms = (!s->nv12_texture) ? 25 : 250;
+                    if ((s->mouse_y <= 40.0f || !s->nv12_texture || show_fps_hud) &&
+                        std::chrono::duration_cast<std::chrono::milliseconds>(now - s->last_present_time).count() >= per_stream_ms) {
                         s->current_bitrate_mbps = measured_bitrate_mbps;
                         s->fec_recovered = net_engine.GetFecRecoveredCount();
-                        RenderStreamWindow(s.get(), host_ip, show_fps_hud);
+                        RenderStreamWindow(s.get(), host_display_label, show_fps_hud, session_palette);
                         s->last_present_time = now;
                     }
                 }

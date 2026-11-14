@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "installer_resources.h"
+#include "../common/theme_manager.hpp"
+#include "../common/themed_ui.hpp"
 #include "../common/version.h"
 #include "../host/startup_manager.hpp"
 
@@ -65,8 +67,38 @@ static HWND g_status = nullptr;
 static HWND g_btn_install = nullptr;
 static HWND g_btn_uninstall = nullptr;
 static HFONT g_font_title = nullptr;
+static HFONT g_font_card = nullptr;
 static HFONT g_font_ui = nullptr;
+static HFONT g_font_small = nullptr;
 static std::string g_installed_dir = "C:\\Program Files\\Sonic_VD";
+
+constexpr int kInstW       = 600;
+constexpr int kInstH       = 636;
+constexpr int kInstTopBarH = 42;
+static sonic::common::ThemePreference g_inst_theme_pref = sonic::common::ThemePreference::System;
+static sonic::common::ThemePalette g_inst_palette{};
+static sonic::common::ThemedBrushSet g_inst_brushes{};
+static sonic::common::TopBarBtn g_inst_hovered_top = sonic::common::TopBarBtn::None;
+
+static void ApplyInstallerTheme(HWND hwnd, sonic::common::ThemePreference pref, bool persist) {
+    g_inst_theme_pref = pref;
+    if (persist) {
+        sonic::common::SaveThemePreference(pref);
+    }
+    g_inst_palette = sonic::common::ResolveThemePalette(pref, sonic::common::DetectOsLightTheme());
+    g_inst_brushes.Rebuild(g_inst_palette);
+    if (hwnd) {
+        sonic::common::ApplyModernWindowChrome(hwnd, g_inst_palette, 14, true);
+        sonic::common::ApplyControlThemeRecursive(hwnd, g_inst_palette.is_dark);
+        if (g_progress) {
+            SetWindowTheme(g_progress, L"", L"");
+            SendMessageA(g_progress, PBM_SETBARCOLOR, 0, static_cast<LPARAM>(g_inst_palette.accent));
+            SendMessageA(g_progress, PBM_SETBKCOLOR, 0, static_cast<LPARAM>(g_inst_palette.bg_input));
+        }
+        InvalidateRect(hwnd, nullptr, TRUE);
+        UpdateWindow(hwnd);
+    }
+}
 
 struct InstallOptions {
     bool install_host = true;
@@ -554,127 +586,197 @@ static void PerformInstallationThread(InstallOptions opts) {
 }
 
 static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    sonic::common::TopBarLayout top_lay = sonic::common::ComputeTopBarLayout(kInstW, kInstTopBarH, true);
+
     switch (msg) {
         case WM_CREATE: {
-            g_font_title = CreateFontA(22, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            g_font_title = CreateFontA(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-            g_font_ui = CreateFontA(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+            g_font_card  = CreateFontA(14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+            g_font_ui    = CreateFontA(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+            g_font_small = CreateFontA(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
 
-            HWND lbl_title = CreateWindowExA(0, "STATIC", "Sonic_VD v" SONIC_VD_VERSION_STR " - All-In-One Setup Wizard",
-                                             WS_CHILD | WS_VISIBLE, 24, 18, 480, 30, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(lbl_title, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_title), TRUE);
+            auto add_rad = [&](const char* txt, int x, int y, int w, int id, bool group) {
+                HWND h = CreateWindowExA(0, "BUTTON", txt,
+                                         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | (group ? WS_GROUP : 0),
+                                         x, y, w, 22, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
+                SendMessageA(h, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+                sonic::common::TagControlSurface(h, 1);
+                return h;
+            };
+            auto add_chk = [&](const char* txt, int x, int y, int w, int id) {
+                HWND h = CreateWindowExA(0, "BUTTON", txt, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                         x, y, w, 22, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
+                SendMessageA(h, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+                SendMessageA(h, BM_SETCHECK, BST_CHECKED, 0);
+                sonic::common::TagControlSurface(h, 1);
+                return h;
+            };
 
-            HWND lbl_sub = CreateWindowExA(0, "STATIC", "Ultra-Low-Latency Multi-Monitor Remote Desktop & Peripheral Suite",
-                                           WS_CHILD | WS_VISIBLE, 24, 46, 480, 20, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(lbl_sub, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-
-            // Role Selection Group
-            HWND grp_role = CreateWindowExA(0, "BUTTON", "1. Select Deployment Role",
-                                            WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 24, 76, 490, 98, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(grp_role, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-
-            g_radio_both = CreateWindowExA(0, "BUTTON", "Full Suite (Install Both Host Server & Client Viewer)",
-                                           WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP,
-                                           40, 100, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_RADIO_BOTH), nullptr, nullptr);
-            g_radio_host = CreateWindowExA(0, "BUTTON", "Host PC Only (Remote PC being streamed + Virtual Drivers)",
-                                           WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-                                           40, 124, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_RADIO_HOST), nullptr, nullptr);
-            g_radio_client = CreateWindowExA(0, "BUTTON", "Client PC Only (Local PC viewing monitors & sending peripherals)",
-                                             WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-                                             40, 148, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_RADIO_CLIENT), nullptr, nullptr);
+            // Card 1: Deployment Role
+            g_radio_both   = add_rad("Full Suite (Install Both Host Server && Client Viewer)",          36, 88,  520, IDC_RADIO_BOTH, true);
+            g_radio_host   = add_rad("Host PC Only (Remote PC being streamed + Virtual Drivers)",    36, 114, 520, IDC_RADIO_HOST, false);
+            g_radio_client = add_rad("Client PC Only (Local PC viewing monitors && sending input)",  36, 140, 520, IDC_RADIO_CLIENT, false);
             SendMessageA(g_radio_both, BM_SETCHECK, BST_CHECKED, 0);
-            SendMessageA(g_radio_both, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-            SendMessageA(g_radio_host, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-            SendMessageA(g_radio_client, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
-            // Drivers & Components Group
-            HWND grp_drv = CreateWindowExA(0, "BUTTON", "2. Automated Driver & System Provisioning",
-                                           WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 24, 182, 490, 172, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(grp_drv, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            // Card 2: Automated Driver & System Provisioning
+            g_chk_vdd       = add_chk("Install Parsec Virtual Display Driver v0.45 (Virtual Monitors)",       36, 214, 520, IDC_CHK_VDD);
+            g_chk_vigem     = add_chk("Install ViGEmBus Kernel Driver v1.22 (Virtual Xbox 360 Gamepads)",     36, 240, 520, IDC_CHK_VIGEM);
+            g_chk_vbcable   = add_chk("Install VB-Audio Virtual Cable (Virtual Microphone Passthrough)",      36, 266, 520, IDC_CHK_VBCABLE);
+            g_chk_startup   = add_chk("Launch Host at Windows Boot (Pre-logon startup before user logs in)",  36, 292, 520, IDC_CHK_STARTUP);
+            g_chk_firewall  = add_chk("Automatically configure Windows Firewall UDP ports (48010 & 48011)",   36, 318, 520, IDC_CHK_FIREWALL);
+            g_chk_shortcuts = add_chk("Create Desktop Shortcuts for one-click launch",                        36, 344, 520, IDC_CHK_SHORTCUTS);
 
-            g_chk_vdd = CreateWindowExA(0, "BUTTON", "Install Parsec Virtual Display Driver v0.45 (Virtual Monitors)",
-                                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                        40, 204, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_VDD), nullptr, nullptr);
-            g_chk_vigem = CreateWindowExA(0, "BUTTON", "Install ViGEmBus Kernel Driver v1.22 (Virtual Xbox 360 Gamepads)",
-                                          WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                          40, 226, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_VIGEM), nullptr, nullptr);
-            g_chk_vbcable = CreateWindowExA(0, "BUTTON", "Install VB-Audio Virtual Cable (Virtual Microphone Passthrough)",
-                                            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                            40, 248, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_VBCABLE), nullptr, nullptr);
-            g_chk_startup = CreateWindowExA(0, "BUTTON", "Launch Host at Windows Boot (Pre-logon startup before user logs in)",
-                                            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                            40, 270, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_STARTUP), nullptr, nullptr);
-            g_chk_firewall = CreateWindowExA(0, "BUTTON", "Automatically configure Windows Firewall UDP ports (48010 & 48011)",
-                                             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                             40, 292, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_FIREWALL), nullptr, nullptr);
-            g_chk_shortcuts = CreateWindowExA(0, "BUTTON", "Create Desktop Shortcuts for one-click launch",
-                                              WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                              40, 314, 450, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_SHORTCUTS), nullptr, nullptr);
-
-            SendMessageA(g_chk_vdd, BM_SETCHECK, BST_CHECKED, 0);
-            SendMessageA(g_chk_vigem, BM_SETCHECK, BST_CHECKED, 0);
-            SendMessageA(g_chk_vbcable, BM_SETCHECK, BST_CHECKED, 0);
-            SendMessageA(g_chk_startup, BM_SETCHECK, BST_CHECKED, 0);
-            SendMessageA(g_chk_firewall, BM_SETCHECK, BST_CHECKED, 0);
-            SendMessageA(g_chk_shortcuts, BM_SETCHECK, BST_CHECKED, 0);
-
-            SendMessageA(g_chk_vdd, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-            SendMessageA(g_chk_vigem, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-            SendMessageA(g_chk_vbcable, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-            SendMessageA(g_chk_startup, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-            SendMessageA(g_chk_firewall, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-            SendMessageA(g_chk_shortcuts, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-
-            // Installation Directory Group
-            HWND grp_dir = CreateWindowExA(0, "BUTTON", "3. Installation Directory",
-                                           WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 24, 360, 490, 64, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(grp_dir, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            // Card 3: Installation Directory & Default Host IP
+            HWND lbl_dir = CreateWindowExA(0, "STATIC", "Install Folder:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                                           36, 420, 100, 20, hwnd, nullptr, nullptr, nullptr);
+            SendMessageA(lbl_dir, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            sonic::common::TagControlSurface(lbl_dir, 1);
 
             g_edit_dir = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "C:\\Program Files\\Sonic_VD",
                                          WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                         40, 386, 368, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_INSTALL_DIR), nullptr, nullptr);
+                                         142, 417, 340, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_INSTALL_DIR), nullptr, nullptr);
             SendMessageA(g_edit_dir, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
             g_btn_browse = CreateWindowExA(0, "BUTTON", "Browse...",
-                                           WS_CHILD | WS_VISIBLE,
-                                           416, 385, 82, 26, hwnd, reinterpret_cast<HMENU>(IDC_BTN_BROWSE_DIR), nullptr, nullptr);
-            SendMessageA(g_btn_browse, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+                                           WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                           490, 415, 76, 28, hwnd, reinterpret_cast<HMENU>(IDC_BTN_BROWSE_DIR), nullptr, nullptr);
+            SendMessageA(g_btn_browse, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_small), TRUE);
 
-            // Default Host IP Box for Client Shortcut
-            HWND lbl_ip = CreateWindowExA(0, "STATIC", "Default Host IP (for Client shortcut):",
-                                          WS_CHILD | WS_VISIBLE, 24, 432, 240, 22, hwnd, nullptr, nullptr, nullptr);
+            HWND lbl_ip = CreateWindowExA(0, "STATIC", "Default Host IP (Client shortcut):", WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                                          36, 460, 226, 22, hwnd, nullptr, nullptr, nullptr);
             SendMessageA(lbl_ip, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            sonic::common::TagControlSurface(lbl_ip, 1);
 
             g_edit_ip = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "127.0.0.1",
                                         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                        265, 430, 249, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_HOST_IP), nullptr, nullptr);
+                                        268, 457, 298, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_HOST_IP), nullptr, nullptr);
             SendMessageA(g_edit_ip, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
 
             // Progress Bar & Status
             g_progress = CreateWindowExA(0, PROGRESS_CLASSA, nullptr,
                                          WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-                                         24, 464, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_PROGRESS), nullptr, nullptr);
+                                         20, 514, kInstW - 40, 18, hwnd, reinterpret_cast<HMENU>(IDC_PROGRESS), nullptr, nullptr);
             SendMessageA(g_progress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
-            g_status = CreateWindowExA(0, "STATIC", "Ready to install Sonic_VD.",
-                                       WS_CHILD | WS_VISIBLE, 24, 492, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_STATUS_TEXT), nullptr, nullptr);
+            g_status = CreateWindowExA(0, "STATIC", "Ready to install Sonic_VD v" SONIC_VD_VERSION_STR ".",
+                                       WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 20, 540, kInstW - 40, 22, hwnd,
+                                       reinterpret_cast<HMENU>(IDC_STATUS_TEXT), nullptr, nullptr);
             SendMessageA(g_status, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            sonic::common::TagControlSurface(g_status, 0);
 
-            // Buttons
+            // Footer Buttons
             g_btn_uninstall = CreateWindowExA(0, "BUTTON", "Full Uninstall",
-                                              WS_CHILD | WS_VISIBLE,
-                                              24, 520, 125, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_UNINSTALL), nullptr, nullptr);
+                                              WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                              20, 578, 136, 36, hwnd, reinterpret_cast<HMENU>(IDC_BTN_UNINSTALL), nullptr, nullptr);
             g_btn_install = CreateWindowExA(0, "BUTTON", "Install Now",
-                                            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                                            294, 520, 110, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_INSTALL), nullptr, nullptr);
+                                            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                            328, 578, 138, 36, hwnd, reinterpret_cast<HMENU>(IDC_BTN_INSTALL), nullptr, nullptr);
             HWND btn_exit = CreateWindowExA(0, "BUTTON", "Close",
-                                            WS_CHILD | WS_VISIBLE,
-                                            414, 520, 100, 32, hwnd, reinterpret_cast<HMENU>(IDC_BTN_EXIT), nullptr, nullptr);
+                                            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                            476, 578, 104, 36, hwnd, reinterpret_cast<HMENU>(IDC_BTN_EXIT), nullptr, nullptr);
             SendMessageA(g_btn_uninstall, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-            SendMessageA(g_btn_install, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            SendMessageA(g_btn_install, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_title), TRUE);
             SendMessageA(btn_exit, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
             return 0;
+        }
+
+        case WM_NCHITTEST: {
+            POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+            ScreenToClient(hwnd, &pt);
+            if (pt.y >= 0 && pt.y < kInstTopBarH &&
+                sonic::common::HitTestTopBarButtons(top_lay, pt) == sonic::common::TopBarBtn::None) {
+                return HTCAPTION;
+            }
+            return HTCLIENT;
+        }
+
+        case WM_NCMOUSEMOVE:
+            if (g_inst_hovered_top != sonic::common::TopBarBtn::None) {
+                g_inst_hovered_top = sonic::common::TopBarBtn::None;
+                RECT bar_rc = { 0, 0, kInstW, kInstTopBarH };
+                InvalidateRect(hwnd, &bar_rc, FALSE);
+            }
+            return 0;
+
+        case WM_MOUSEMOVE: {
+            POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+            auto h = sonic::common::HitTestTopBarButtons(top_lay, pt);
+            if (h != g_inst_hovered_top) {
+                g_inst_hovered_top = h;
+                RECT bar_rc = { 0, 0, kInstW, kInstTopBarH };
+                InvalidateRect(hwnd, &bar_rc, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+            auto hit = sonic::common::HitTestTopBarButtons(top_lay, pt);
+            if (hit == sonic::common::TopBarBtn::Close) {
+                PostQuitMessage(0);
+            } else if (hit == sonic::common::TopBarBtn::Minimize) {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            } else if (hit == sonic::common::TopBarBtn::Theme) {
+                auto next = sonic::common::CycleThemePreference(g_inst_theme_pref);
+                ApplyInstallerTheme(hwnd, next, true);
+            }
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc_client;
+            GetClientRect(hwnd, &rc_client);
+
+            HDC mem = CreateCompatibleDC(hdc);
+            HBITMAP bmp = CreateCompatibleBitmap(hdc, rc_client.right, rc_client.bottom);
+            HGDIOBJ old_bmp = SelectObject(mem, bmp);
+
+            sonic::common::DrawWindowChromeAndTopBar(
+                mem, rc_client.right, rc_client.bottom, 0,
+                top_lay, g_inst_palette, g_inst_theme_pref,
+                "SONIC_VD  //  ALL-IN-ONE SETUP WIZARD  v" SONIC_VD_VERSION_STR,
+                g_inst_hovered_top, g_font_title, g_font_small);
+
+            sonic::common::DrawTechCard(mem, { 20, 56,  kInstW - 20, 174 }, g_inst_palette, "1. SELECT DEPLOYMENT ROLE", g_font_card);
+            sonic::common::DrawTechCard(mem, { 20, 184, kInstW - 20, 376 }, g_inst_palette, "2. AUTOMATED DRIVER && SYSTEM PROVISIONING", g_font_card);
+            sonic::common::DrawTechCard(mem, { 20, 386, kInstW - 20, 498 }, g_inst_palette, "3. INSTALLATION DIRECTORY && TARGET", g_font_card);
+
+            BitBlt(hdc, 0, 0, rc_client.right, rc_client.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old_bmp);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN:
+        case WM_CTLCOLOREDIT: {
+            LRESULT r = 0;
+            if (sonic::common::HandleThemedCtlColor(msg, wparam, lparam, g_inst_brushes, g_inst_palette, r)) {
+                return r;
+            }
+            break;
+        }
+
+        case WM_DRAWITEM: {
+            const DRAWITEMSTRUCT* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+            int id = static_cast<int>(wparam);
+            auto kind = sonic::common::ThemedBtnKind::Secondary;
+            if (id == IDC_BTN_INSTALL) kind = sonic::common::ThemedBtnKind::Primary;
+            else if (id == IDC_BTN_UNINSTALL) kind = sonic::common::ThemedBtnKind::Danger;
+            HFONT f = (id == IDC_BTN_INSTALL) ? g_font_title : ((id == IDC_BTN_BROWSE_DIR) ? g_font_small : g_font_ui);
+            sonic::common::DrawOwnerButton(dis, g_inst_palette, kind, f);
+            return TRUE;
         }
 
         case WM_COMMAND: {
@@ -800,6 +902,11 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         }
 
         case WM_DESTROY:
+            g_inst_brushes.Release();
+            if (g_font_title) { DeleteObject(g_font_title); g_font_title = nullptr; }
+            if (g_font_card)  { DeleteObject(g_font_card);  g_font_card  = nullptr; }
+            if (g_font_ui)    { DeleteObject(g_font_ui);    g_font_ui    = nullptr; }
+            if (g_font_small) { DeleteObject(g_font_small); g_font_small = nullptr; }
             PostQuitMessage(0);
             return 0;
     }
@@ -895,18 +1002,22 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     wc.hInstance = hInstance;
     wc.hIcon = LoadIconA(hInstance, MAKEINTRESOURCEA(1));
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW);
-    wc.lpszClassName = "SonicVDInstallerWnd";
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = "SonicVDInstallerWndV2";
     RegisterClassExA(&wc);
+
+    int sx = (std::max)(0, (GetSystemMetrics(SM_CXSCREEN) - kInstW) / 2);
+    int sy = (std::max)(0, (GetSystemMetrics(SM_CYSCREEN) - kInstH) / 2);
 
     g_hwnd = CreateWindowExA(
         WS_EX_APPWINDOW,
         wc.lpszClassName,
         "Sonic_VD All-In-One Installer v" SONIC_VD_VERSION_STR " (Host & Client)",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 550, 600,
+        WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
+        sx, sy, kInstW, kInstH,
         nullptr, nullptr, hInstance, nullptr);
 
+    ApplyInstallerTheme(g_hwnd, sonic::common::LoadThemePreference(), false);
     ShowWindow(g_hwnd, nCmdShow);
     UpdateWindow(g_hwnd);
 
