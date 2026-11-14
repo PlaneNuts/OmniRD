@@ -143,14 +143,10 @@ struct HostDashboardInfo {
 
 static HostDashboardInfo g_dash_info;
 static HWND g_lbl_pin = nullptr;
-static HFONT g_font_header = nullptr;
-static HFONT g_font_card = nullptr;
-static HFONT g_font_code = nullptr;
-static HFONT g_font_body = nullptr;
-static HFONT g_font_small = nullptr;
 static sonic::common::ThemePreference g_host_theme_pref = sonic::common::ThemePreference::System;
 static sonic::common::ThemePalette g_host_palette{};
 static sonic::common::ThemedBrushSet g_host_brushes{};
+static sonic::common::UiFontSet g_host_fonts{};
 static sonic::common::TopBarBtn g_host_hovered_top = sonic::common::TopBarBtn::None;
 
 static void ApplyHostTheme(HWND hwnd, sonic::common::ThemePreference pref, bool persist) {
@@ -160,8 +156,10 @@ static void ApplyHostTheme(HWND hwnd, sonic::common::ThemePreference pref, bool 
     }
     g_host_palette = sonic::common::ResolveThemePalette(pref, sonic::common::DetectOsLightTheme());
     g_host_brushes.Rebuild(g_host_palette);
+    g_host_fonts.Rebuild(g_host_palette.is_dark);
     if (hwnd) {
         sonic::common::ApplyModernWindowChrome(hwnd, g_host_palette, 14, true);
+        sonic::common::ApplyFontsRecursive(hwnd, g_host_fonts);
         sonic::common::ApplyControlThemeRecursive(hwnd, g_host_palette.is_dark);
         InvalidateRect(hwnd, nullptr, TRUE);
         UpdateWindow(hwnd);
@@ -724,21 +722,15 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
 
     switch (msg) {
         case WM_CREATE: {
-            g_font_header = CreateFontA(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-            g_font_card   = CreateFontA(14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-            g_font_code   = CreateFontA(30, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH, "Consolas");
-            g_font_body   = CreateFontA(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-            g_font_small  = CreateFontA(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+            g_host_theme_pref = sonic::common::LoadThemePreference();
+            g_host_palette = sonic::common::ResolveThemePalette(g_host_theme_pref, sonic::common::DetectOsLightTheme());
+            g_host_brushes.Rebuild(g_host_palette);
+            g_host_fonts.Rebuild(g_host_palette.is_dark);
 
-            auto add_lbl = [&](const char* txt, int x, int y, int w, int h, HFONT f) {
+            auto add_lbl = [&](const char* txt, int x, int y, int w, int h, sonic::common::UiFontRole role) {
                 HWND ctl = CreateWindowExA(0, "STATIC", txt, WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                                            x, y, w, h, hwnd, nullptr, nullptr, nullptr);
-                SendMessageA(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
+                sonic::common::SetCtrlFont(ctl, g_host_fonts, role);
                 sonic::common::TagControlSurface(ctl, 1);
                 return ctl;
             };
@@ -747,31 +739,31 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             std::string line2 = "Host LAN IP Address:  " + g_dash_info.lan_ip + "  (Port " + std::to_string(g_dash_info.input_port) + ")";
             std::string line3 = "Display & Encoder:    " + std::to_string(g_dash_info.monitor_count) + " Display(s) on " + g_dash_info.gpu_name;
 
-            add_lbl(line1.c_str(), 34, 90, 512, 20, g_font_body);
-            add_lbl(line2.c_str(), 34, 114, 512, 20, g_font_body);
-            g_lbl_displays = add_lbl(line3.c_str(), 34, 138, 512, 22, g_font_body);
+            add_lbl(line1.c_str(), 34, 90, 512, 20, sonic::common::UiFontRole::Body);
+            add_lbl(line2.c_str(), 34, 114, 512, 20, sonic::common::UiFontRole::Body);
+            g_lbl_displays = add_lbl(line3.c_str(), 34, 138, 512, 22, sonic::common::UiFontRole::Body);
 
-            add_lbl("Session Access PIN:", 34, 182, 155, 24, g_font_body);
-            g_lbl_pin = add_lbl(g_dash_info.access_code.c_str(), 196, 174, 240, 36, g_font_code);
+            add_lbl("Session Access PIN:", 34, 182, 155, 24, sonic::common::UiFontRole::Body);
+            g_lbl_pin = add_lbl(g_dash_info.access_code.c_str(), 196, 174, 240, 36, sonic::common::UiFontRole::Code);
 
             // Live Telemetry Card labels (2-line tall status so long RDP/monitor hints never clip!)
             g_lbl_status = add_lbl("Status: Listening for Client on UDP :48011 (Broadcasting LAN Beacon on :48012)...",
-                                   34, 280, 512, 38, g_font_body);
+                                   34, 280, 512, 38, sonic::common::UiFontRole::Body);
             g_lbl_stats  = add_lbl("Frames Encoded: 0  |  Network Sent: 0.00 MB  |  Peripherals Active: Ready",
-                                   34, 326, 512, 28, g_font_body);
+                                   34, 326, 512, 28, sonic::common::UiFontRole::Body);
 
             // Server Controls & Diagnostics Card
             g_chk_startup = CreateWindowExA(0, "BUTTON", "Run Host at Windows Startup (Boot before login)",
                                              WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                              34, 412, 340, 22, hwnd, reinterpret_cast<HMENU>(1004), nullptr, nullptr);
-            SendMessageA(g_chk_startup, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            sonic::common::SetCtrlFont(g_chk_startup, g_host_fonts, sonic::common::UiFontRole::Body);
             SendMessageA(g_chk_startup, BM_SETCHECK, HostStartupManager::IsStartupEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
             sonic::common::TagControlSurface(g_chk_startup, 1);
 
             g_chk_console = CreateWindowExA(0, "BUTTON", "Show Debug Console Window (CMD Output)",
                                             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                             34, 440, 340, 22, hwnd, reinterpret_cast<HMENU>(1002), nullptr, nullptr);
-            SendMessageA(g_chk_console, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            sonic::common::SetCtrlFont(g_chk_console, g_host_fonts, sonic::common::UiFontRole::Body);
             SendMessageA(g_chk_console, BM_SETCHECK, DebugConsole::IsVisible() ? BST_CHECKED : BST_UNCHECKED, 0);
             sonic::common::TagControlSurface(g_chk_console, 1);
 
@@ -784,7 +776,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             g_chk_enhanced_log = CreateWindowExA(0, "BUTTON", "Enable Enhanced Diagnostic Logging (Verbose)",
                                                  WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                                  34, 468, 340, 22, hwnd, reinterpret_cast<HMENU>(1006), nullptr, nullptr);
-            SendMessageA(g_chk_enhanced_log, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            sonic::common::SetCtrlFont(g_chk_enhanced_log, g_host_fonts, sonic::common::UiFontRole::Body);
             SendMessageA(g_chk_enhanced_log, BM_SETCHECK,
                          sonic::common::Logger::Instance().IsEnhancedLoggingEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
             sonic::common::TagControlSurface(g_chk_enhanced_log, 1);
@@ -792,22 +784,22 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             HWND btn_disconnect = CreateWindowExA(0, "BUTTON", "Disconnect Client",
                                                   WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                                   390, 412, 156, 30, hwnd, reinterpret_cast<HMENU>(1003), nullptr, nullptr);
-            SendMessageA(btn_disconnect, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            sonic::common::SetCtrlFont(btn_disconnect, g_host_fonts, sonic::common::UiFontRole::Body);
 
             HWND btn_stop = CreateWindowExA(0, "BUTTON", "Stop Host Server",
                                             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                             390, 450, 156, 30, hwnd, reinterpret_cast<HMENU>(1001), nullptr, nullptr);
-            SendMessageA(btn_stop, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+            sonic::common::SetCtrlFont(btn_stop, g_host_fonts, sonic::common::UiFontRole::Body);
 
             HWND btn_logs = CreateWindowExA(0, "BUTTON", "Open Logs Folder",
                                             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                             34, 496, 155, 28, hwnd, reinterpret_cast<HMENU>(1005), nullptr, nullptr);
-            SendMessageA(btn_logs, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_small), TRUE);
+            sonic::common::SetCtrlFont(btn_logs, g_host_fonts, sonic::common::UiFontRole::Small);
 
             HWND btn_clear_logs = CreateWindowExA(0, "BUTTON", "Clear Logs",
                                                   WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                                   200, 496, 125, 28, hwnd, reinterpret_cast<HMENU>(1007), nullptr, nullptr);
-            SendMessageA(btn_clear_logs, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_small), TRUE);
+            sonic::common::SetCtrlFont(btn_clear_logs, g_host_fonts, sonic::common::UiFontRole::Small);
 
             AddOrUpdateTrayIcon(hwnd);
             return 0;
@@ -875,11 +867,11 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                 mem, rc_client.right, rc_client.bottom, 0,
                 top_lay, g_host_palette, g_host_theme_pref,
                 "SONIC_VD  //  HOST SERVER DASHBOARD  v" SONIC_VD_VERSION_STR,
-                g_host_hovered_top, g_font_header, g_font_small);
+                g_host_hovered_top, g_host_fonts.title, g_host_fonts.hint);
 
-            sonic::common::DrawTechCard(mem, { 18, 56,  kHostWinW - 18, 234 }, g_host_palette, "HOST CONNECTION DETAILS (LAN BEACON ACTIVE)", g_font_card);
-            sonic::common::DrawTechCard(mem, { 18, 246, kHostWinW - 18, 366 }, g_host_palette, "LIVE STREAMING && PERIPHERAL TELEMETRY", g_font_card);
-            sonic::common::DrawTechCard(mem, { 18, 378, kHostWinW - 18, kHostWinH - 14 }, g_host_palette, "SERVER CONTROLS && DIAGNOSTICS", g_font_card);
+            sonic::common::DrawTechCard(mem, { 18, 56,  kHostWinW - 18, 234 }, g_host_palette, "HOST CONNECTION DETAILS (LAN BEACON ACTIVE)", g_host_fonts.card);
+            sonic::common::DrawTechCard(mem, { 18, 246, kHostWinW - 18, 366 }, g_host_palette, "LIVE STREAMING & PERIPHERAL TELEMETRY", g_host_fonts.card);
+            sonic::common::DrawTechCard(mem, { 18, 378, kHostWinW - 18, kHostWinH - 14 }, g_host_palette, "SERVER CONTROLS & DIAGNOSTICS", g_host_fonts.card);
 
             BitBlt(hdc, 0, 0, rc_client.right, rc_client.bottom, mem, 0, 0, SRCCOPY);
             SelectObject(mem, old_bmp);
@@ -894,7 +886,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             LRESULT r = 0;
             if (sonic::common::HandleThemedCtlColor(msg, wparam, lparam, g_host_brushes, g_host_palette, r)) {
                 if (reinterpret_cast<HWND>(lparam) == g_lbl_pin) {
-                    SetTextColor(reinterpret_cast<HDC>(wparam), g_host_palette.accent);
+                    SetTextColor(reinterpret_cast<HDC>(wparam), g_host_palette.text_accent);
                 }
                 return r;
             }
@@ -905,7 +897,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             const DRAWITEMSTRUCT* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
             int id = static_cast<int>(wparam);
             auto kind = (id == 1001) ? sonic::common::ThemedBtnKind::Danger : sonic::common::ThemedBtnKind::Secondary;
-            HFONT f = (id == 1005 || id == 1007) ? g_font_small : g_font_body;
+            HFONT f = (id == 1005 || id == 1007) ? g_host_fonts.hint : g_host_fonts.body;
             sonic::common::DrawOwnerButton(dis, g_host_palette, kind, f);
             return TRUE;
         }
@@ -1019,11 +1011,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
         case WM_DESTROY:
             RemoveTrayIcon();
             g_host_brushes.Release();
-            if (g_font_header) { DeleteObject(g_font_header); g_font_header = nullptr; }
-            if (g_font_card)   { DeleteObject(g_font_card);   g_font_card   = nullptr; }
-            if (g_font_code)   { DeleteObject(g_font_code);   g_font_code   = nullptr; }
-            if (g_font_body)   { DeleteObject(g_font_body);   g_font_body   = nullptr; }
-            if (g_font_small)  { DeleteObject(g_font_small);  g_font_small  = nullptr; }
+            g_host_fonts.Release();
             g_running.store(false);
             PostQuitMessage(0);
             return 0;

@@ -269,19 +269,20 @@ private:
     }
 
     static HWND AddLabel(HWND parent, const char* text, int x, int y, int w, int h,
-                         int surface_kind = 1, HFONT font = nullptr) {
+                         int surface_kind = 1,
+                         sonic::common::UiFontRole role = sonic::common::UiFontRole::Body) {
         HWND ctl = CreateWindowExA(0, "STATIC", text, WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                                    x, y, w, h, parent, nullptr, nullptr, nullptr);
-        SendMessageA(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(ctl, s_fonts_, role);
         sonic::common::TagControlSurface(ctl, surface_kind);
         return ctl;
     }
 
     static HWND AddOwnerBtn(HWND parent, const char* text, int id, int x, int y, int w, int h,
-                            HFONT font = nullptr) {
+                            sonic::common::UiFontRole role = sonic::common::UiFontRole::Body) {
         HWND ctl = CreateWindowExA(0, "BUTTON", text, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
                                    x, y, w, h, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
-        SendMessageA(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(ctl, s_fonts_, role);
         return ctl;
     }
 
@@ -422,7 +423,9 @@ private:
 
         s_palette_ = sonic::common::ResolveThemePalette(pref, sonic::common::DetectOsLightTheme());
         s_brushes_.Rebuild(s_palette_);
+        s_fonts_.Rebuild(s_palette_.is_dark);
         sonic::common::ApplyModernWindowChrome(hwnd, s_palette_, 14, true);
+        sonic::common::ApplyFontsRecursive(hwnd, s_fonts_);
         sonic::common::ApplyControlThemeRecursive(hwnd, s_palette_.is_dark);
 
         if (s_rad_theme_sys_) {
@@ -536,27 +539,27 @@ private:
         s_list_saved_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", nullptr,
                                             WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
                                             206, 86, 294, 72, hwnd, reinterpret_cast<HMENU>(IDC_SAVED_LIST), nullptr, nullptr));
-        SendMessageA(s_list_saved_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(s_list_saved_, s_fonts_, sonic::common::UiFontRole::Body);
 
-        reg(AddOwnerBtn(hwnd, "+ New",      IDC_BTN_NEW_HOST,  206, 165, 66, 28, s_font_small_));
-        reg(AddOwnerBtn(hwnd, "Save Host",  IDC_BTN_SAVE_HOST, 276, 165, 84, 28, s_font_small_));
-        reg(AddOwnerBtn(hwnd, "Set Default",IDC_BTN_DEF_HOST,  364, 165, 76, 28, s_font_small_));
-        reg(AddOwnerBtn(hwnd, "Delete",     IDC_BTN_DEL_HOST,  444, 165, 56, 28, s_font_small_));
+        reg(AddOwnerBtn(hwnd, "+ New",      IDC_BTN_NEW_HOST,  206, 165, 66, 28, sonic::common::UiFontRole::Small));
+        reg(AddOwnerBtn(hwnd, "Save Host",  IDC_BTN_SAVE_HOST, 276, 165, 84, 28, sonic::common::UiFontRole::Small));
+        reg(AddOwnerBtn(hwnd, "Set Default",IDC_BTN_DEF_HOST,  364, 165, 76, 28, sonic::common::UiFontRole::Small));
+        reg(AddOwnerBtn(hwnd, "Delete",     IDC_BTN_DEL_HOST,  444, 165, 56, 28, sonic::common::UiFontRole::Small));
 
         // Card 1R: LAN Discovery
         s_list_hosts_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", nullptr,
                                             WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
                                             536, 86, 294, 72, hwnd, reinterpret_cast<HMENU>(IDC_LAN_LIST), nullptr, nullptr));
-        SendMessageA(s_list_hosts_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(s_list_hosts_, s_fonts_, sonic::common::UiFontRole::Body);
 
-        reg(AddOwnerBtn(hwnd, "Scan LAN",          IDC_BTN_SCAN,       536, 165, 118, 28, s_font_small_));
-        reg(AddOwnerBtn(hwnd, "+ Import to Saved", IDC_BTN_IMPORT_LAN, 660, 165, 170, 28, s_font_small_));
+        reg(AddOwnerBtn(hwnd, "Scan LAN",          IDC_BTN_SCAN,       536, 165, 118, 28, sonic::common::UiFontRole::Small));
+        reg(AddOwnerBtn(hwnd, "+ Import to Saved", IDC_BTN_IMPORT_LAN, 660, 165, 170, 28, sonic::common::UiFontRole::Small));
 
         // Card 2: Target Connection & Authentication
-        reg(AddLabel(hwnd, "Custom Name:", 206, 250, 92, 20));
+        reg(AddLabel(hwnd, "Custom Name:", 206, 250, 96, 20));
         s_edit_name_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.host_custom_name.c_str(),
                                            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
-                                           300, 248, 170, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_NAME), nullptr, nullptr));
+                                           304, 248, 166, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_NAME), nullptr, nullptr));
         reg(AddLabel(hwnd, "Host IP:", 482, 250, 56, 20));
         s_edit_ip_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.host_ip.c_str(),
                                          WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
@@ -565,9 +568,9 @@ private:
         s_edit_pin_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.access_code.c_str(),
                                           WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                                           722, 248, 106, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_PIN), nullptr, nullptr));
-        SendMessageA(s_edit_name_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
-        SendMessageA(s_edit_ip_,   WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
-        SendMessageA(s_edit_pin_,  WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(s_edit_name_, s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_edit_ip_,   s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_edit_pin_,  s_fonts_, sonic::common::UiFontRole::Body);
 
         s_rad_mirror_ = reg(CreateWindowExA(0, "BUTTON", "Mirror Active Console Session",
                                             WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP,
@@ -575,36 +578,36 @@ private:
         s_rad_rdp_ = reg(CreateWindowExA(0, "BUTTON", "Windows / AD User Logon (Virtual Displays + Native Lock)",
                                          WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
                                          474, 286, 360, 22, hwnd, reinterpret_cast<HMENU>(IDC_RAD_RDP), nullptr, nullptr));
-        SendMessageA(s_rad_mirror_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
-        SendMessageA(s_rad_rdp_,    WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(s_rad_mirror_, s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_rad_rdp_,    s_fonts_, sonic::common::UiFontRole::Body);
         sonic::common::TagControlSurface(s_rad_mirror_, 1);
         sonic::common::TagControlSurface(s_rad_rdp_, 1);
 
-        reg(AddLabel(hwnd, "User / Domain:", 206, 320, 96, 20));
+        reg(AddLabel(hwnd, "User / Domain:", 206, 320, 100, 20));
         s_edit_user_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.win_username.c_str(),
                                            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
-                                           304, 318, 205, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_USER), nullptr, nullptr));
+                                           308, 318, 201, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_USER), nullptr, nullptr));
         reg(AddLabel(hwnd, "Password:", 522, 320, 68, 20));
         s_edit_pass_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
                                            WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP,
                                            592, 318, 236, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_PASS), nullptr, nullptr));
-        SendMessageA(s_edit_user_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
-        SendMessageA(s_edit_pass_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(s_edit_user_, s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_edit_pass_, s_fonts_, sonic::common::UiFontRole::Body);
 
         reg(AddLabel(hwnd, "Saves custom name, IP, PIN, mode & username per host (passwords are prompted securely at connect).",
-                     206, 352, 624, 18, 1, s_font_small_));
+                     206, 352, 624, 20, 1, sonic::common::UiFontRole::Small));
 
         // Card 3: Per-Host Display & Peripheral Defaults
         reg(AddLabel(hwnd, "Monitors to Open:", 206, 434, 122, 20));
         s_cmb_mons_ = reg(CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
                                           332, 430, 128, 120, hwnd, reinterpret_cast<HMENU>(IDC_CMB_MONS), nullptr, nullptr));
-        SendMessageA(s_cmb_mons_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(s_cmb_mons_, s_fonts_, sonic::common::UiFontRole::Body);
         PopulateMonitorsCombo(s_cmb_mons_, s_config_.num_monitors);
 
         reg(AddLabel(hwnd, "Display Mode:", 480, 434, 96, 20));
         s_cmb_res_ = reg(CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
                                          580, 430, 248, 160, hwnd, reinterpret_cast<HMENU>(IDC_CMB_RES), nullptr, nullptr));
-        SendMessageA(s_cmb_res_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(s_cmb_res_, s_fonts_, sonic::common::UiFontRole::Body);
         PopulatePresetCombo(s_cmb_res_, 0);
 
         s_chk_border_ = reg(CreateWindowExA(0, "BUTTON", "Borderless Windows",
@@ -616,19 +619,19 @@ private:
         s_chk_webcam_ = reg(CreateWindowExA(0, "BUTTON", "Pass Through Local Webcam + Gamepads",
                                             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                             206, 500, 340, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_WEBCAM), nullptr, nullptr));
-        SendMessageA(s_chk_border_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
-        SendMessageA(s_chk_mic_,    WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
-        SendMessageA(s_chk_webcam_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(s_chk_border_, s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_chk_mic_,    s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_chk_webcam_, s_fonts_, sonic::common::UiFontRole::Body);
         sonic::common::TagControlSurface(s_chk_border_, 1);
         sonic::common::TagControlSurface(s_chk_mic_, 1);
         sonic::common::TagControlSurface(s_chk_webcam_, 1);
 
         s_lbl_host_hint_ = reg(AddLabel(hwnd, "Tip: Click 'Save Host' above to store these display & peripheral options for this host.",
-                                        206, 540, 620, 20, 1, s_font_small_));
+                                        206, 540, 620, 20, 1, sonic::common::UiFontRole::Small));
 
         // Footer
-        reg(AddOwnerBtn(hwnd, "CONNECT TO HOST", IDC_BTN_CONNECT, 566, 606, 170, 40, s_font_title_));
-        reg(AddOwnerBtn(hwnd, "Cancel",          IDC_BTN_CANCEL,  746, 606, 98,  40, s_font_ui_));
+        reg(AddOwnerBtn(hwnd, "CONNECT TO HOST", IDC_BTN_CONNECT, 566, 606, 170, 40, sonic::common::UiFontRole::Title));
+        reg(AddOwnerBtn(hwnd, "Cancel",          IDC_BTN_CANCEL,  746, 606, 98,  40, sonic::common::UiFontRole::Body));
 
         // Populate initial form values from default/first profile
         int def_idx = sonic::common::FindHostIndexById(s_store_.hosts, s_selected_host_id_);
@@ -655,9 +658,9 @@ private:
         s_rad_theme_light_ = reg(CreateWindowExA(0, "BUTTON", "Light Theme (Crisp Mint & Emerald)",
                                                  WS_CHILD | BS_AUTORADIOBUTTON,
                                                  208, 152, 340, 24, hwnd, reinterpret_cast<HMENU>(IDC_RAD_THEME_LIGHT), nullptr, nullptr));
-        SendMessageA(s_rad_theme_sys_,   WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
-        SendMessageA(s_rad_theme_dark_,  WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
-        SendMessageA(s_rad_theme_light_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(s_rad_theme_sys_,   s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_rad_theme_dark_,  s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_rad_theme_light_, s_fonts_, sonic::common::UiFontRole::Body);
         sonic::common::TagControlSurface(s_rad_theme_sys_, 1);
         sonic::common::TagControlSurface(s_rad_theme_dark_, 1);
         sonic::common::TagControlSurface(s_rad_theme_light_, 1);
@@ -667,19 +670,19 @@ private:
         SendMessageA(s_rad_theme_light_, BM_SETCHECK, s_theme_pref_ == sonic::common::ThemePreference::Light ? BST_CHECKED : BST_UNCHECKED, 0);
 
         reg(AddLabel(hwnd, "Applies rounded theme styling across Client, Host Dashboard, Installer, and stream HUD.",
-                     208, 186, 615, 20, 1, s_font_small_));
+                     208, 186, 615, 20, 1, sonic::common::UiFontRole::Small));
 
         // Card 2: Defaults for Newly Added Hosts
         reg(AddLabel(hwnd, "Default Monitors:", 208, 282, 118, 20));
         s_cmb_def_mons_ = reg(CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | CBS_DROPDOWNLIST,
                                               330, 278, 130, 120, hwnd, reinterpret_cast<HMENU>(IDC_CMB_DEF_MONS), nullptr, nullptr));
-        SendMessageA(s_cmb_def_mons_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(s_cmb_def_mons_, s_fonts_, sonic::common::UiFontRole::Body);
         PopulateMonitorsCombo(s_cmb_def_mons_, s_store_.app_settings.default_monitors);
 
         reg(AddLabel(hwnd, "Default Mode:", 482, 282, 92, 20));
         s_cmb_def_res_ = reg(CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | CBS_DROPDOWNLIST,
                                              578, 278, 248, 160, hwnd, reinterpret_cast<HMENU>(IDC_CMB_DEF_RES), nullptr, nullptr));
-        SendMessageA(s_cmb_def_res_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(s_cmb_def_res_, s_fonts_, sonic::common::UiFontRole::Body);
         PopulatePresetCombo(s_cmb_def_res_, s_store_.app_settings.default_res_preset);
 
         s_chk_def_border_ = reg(CreateWindowExA(0, "BUTTON", "Borderless Windows by default",
@@ -691,9 +694,9 @@ private:
         s_chk_def_webcam_ = reg(CreateWindowExA(0, "BUTTON", "Pass Through Local Webcam + Gamepads by default",
                                                 WS_CHILD | BS_AUTOCHECKBOX,
                                                 208, 350, 360, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_DEF_WEBCAM), nullptr, nullptr));
-        SendMessageA(s_chk_def_border_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
-        SendMessageA(s_chk_def_mic_,    WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
-        SendMessageA(s_chk_def_webcam_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(s_chk_def_border_, s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_chk_def_mic_,    s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_chk_def_webcam_, s_fonts_, sonic::common::UiFontRole::Body);
         SendMessageA(s_chk_def_border_, BM_SETCHECK, s_store_.app_settings.default_borderless ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageA(s_chk_def_mic_,    BM_SETCHECK, s_store_.app_settings.default_enable_mic ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageA(s_chk_def_webcam_, BM_SETCHECK, s_store_.app_settings.default_enable_webcam ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -711,9 +714,9 @@ private:
         s_chk_enhanced_log_ = reg(CreateWindowExA(0, "BUTTON", "Enable Enhanced Diagnostic Logging (Verbose)",
                                                   WS_CHILD | BS_AUTOCHECKBOX,
                                                   208, 522, 520, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_ENH_LOG), nullptr, nullptr));
-        SendMessageA(s_chk_fps_,          WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
-        SendMessageA(s_chk_console_,      WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
-        SendMessageA(s_chk_enhanced_log_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+        sonic::common::SetCtrlFont(s_chk_fps_,          s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_chk_console_,      s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_chk_enhanced_log_, s_fonts_, sonic::common::UiFontRole::Body);
         SendMessageA(s_chk_fps_,          BM_SETCHECK, s_config_.show_fps_hud ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageA(s_chk_console_,      BM_SETCHECK, s_config_.show_debug_console ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageA(s_chk_enhanced_log_, BM_SETCHECK, s_config_.enhanced_logging ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -721,18 +724,18 @@ private:
         sonic::common::TagControlSurface(s_chk_console_, 1);
         sonic::common::TagControlSurface(s_chk_enhanced_log_, 1);
 
-        s_lbl_set_status_ = reg(AddLabel(hwnd, "", 208, 616, 400, 22, 0, s_font_small_));
-        reg(AddOwnerBtn(hwnd, "Save Settings", IDC_BTN_SAVE_SET, 654, 606, 188, 38, s_font_title_));
+        s_lbl_set_status_ = reg(AddLabel(hwnd, "", 208, 616, 400, 22, 0, sonic::common::UiFontRole::Small));
+        reg(AddOwnerBtn(hwnd, "Save Settings", IDC_BTN_SAVE_SET, 654, 606, 188, 38, sonic::common::UiFontRole::Title));
     }
 
     static void CreateLogsControls(HWND hwnd) {
         auto reg = [](HWND h) { s_tab_logs_ctrls_.push_back(h); return h; };
 
-        s_lbl_log_path_ = reg(AddLabel(hwnd, "Active Log: Initializing...", 206, 86, 622, 18, 1, s_font_small_));
+        s_lbl_log_path_ = reg(AddLabel(hwnd, "Active Log: Initializing...", 206, 86, 622, 20, 1, sonic::common::UiFontRole::Small));
         s_edit_log_view_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
                                                WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | ES_AUTOHSCROLL,
                                                206, 110, 622, 460, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_LOG_VIEW), nullptr, nullptr));
-        SendMessageA(s_edit_log_view_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_mono_), TRUE);
+        sonic::common::SetCtrlFont(s_edit_log_view_, s_fonts_, sonic::common::UiFontRole::Mono);
 
         reg(AddOwnerBtn(hwnd, "Refresh Preview", IDC_BTN_REFRESH_LOG, 194, 606, 150, 38));
         reg(AddOwnerBtn(hwnd, "Open Logs Folder", IDC_BTN_LOGS_DIR,   354, 606, 165, 38));
@@ -768,20 +771,11 @@ private:
 
         switch (msg) {
             case WM_CREATE: {
-                s_font_title_ = CreateFontA(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-                s_font_card_  = CreateFontA(14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-                s_font_ui_    = CreateFontA(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-                s_font_small_ = CreateFontA(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-                s_font_mono_  = CreateFontA(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH, "Consolas");
+                s_fonts_.Rebuild(s_palette_.is_dark);
 
-                s_btn_nav_hosts_    = AddOwnerBtn(hwnd, "[01]  Hosts",    IDC_NAV_HOSTS,    12, 62,  152, 42, s_font_ui_);
-                s_btn_nav_settings_ = AddOwnerBtn(hwnd, "[02]  Settings", IDC_NAV_SETTINGS, 12, 112, 152, 42, s_font_ui_);
-                s_btn_nav_logs_     = AddOwnerBtn(hwnd, "[03]  Logs",     IDC_NAV_LOGS,     12, 162, 152, 42, s_font_ui_);
+                s_btn_nav_hosts_    = AddOwnerBtn(hwnd, "Hosts",    IDC_NAV_HOSTS,    12, 62,  152, 42, sonic::common::UiFontRole::Body);
+                s_btn_nav_settings_ = AddOwnerBtn(hwnd, "Settings", IDC_NAV_SETTINGS, 12, 112, 152, 42, sonic::common::UiFontRole::Body);
+                s_btn_nav_logs_     = AddOwnerBtn(hwnd, "Logs",     IDC_NAV_LOGS,     12, 162, 152, 42, sonic::common::UiFontRole::Body);
 
                 CreateHostsControls(hwnd);
                 CreateSettingsControls(hwnd);
@@ -853,14 +847,14 @@ private:
                     mem, rc_client.right, rc_client.bottom, kSidebarW,
                     top_lay, s_palette_, s_theme_pref_,
                     "SONIC_VD  //  REMOTE DESKTOP CLIENT  v" SONIC_VD_VERSION_STR,
-                    s_hovered_top_, s_font_title_, s_font_small_);
+                    s_hovered_top_, s_fonts_.title, s_fonts_.hint);
 
                 // Sidebar bottom info block
                 RECT side_card = { 12, 548, kSidebarW - 12, kWinH - 14 };
-                sonic::common::DrawTechCard(mem, side_card, s_palette_, "UPLINK SPEC", s_font_card_);
+                sonic::common::DrawTechCard(mem, side_card, s_palette_, "UPLINK SPEC", s_fonts_.card);
                 SetBkMode(mem, TRANSPARENT);
                 SetTextColor(mem, s_palette_.text_secondary);
-                HGDIOBJ old_sf = SelectObject(mem, s_font_small_);
+                HGDIOBJ old_sf = SelectObject(mem, s_fonts_.hint);
                 std::string info_txt = "Default Host:\n" +
                                        (s_config_.host_custom_name.empty() ? s_config_.host_ip : s_config_.host_custom_name) +
                                        "\n\nColor Mode:\n" +
@@ -870,16 +864,16 @@ private:
                 SelectObject(mem, old_sf);
 
                 if (s_active_tab_ == Tab::Hosts) {
-                    sonic::common::DrawTechCard(mem, { 192, 56, 514, 204 }, s_palette_, "SAVED HOST PROFILES", s_font_card_);
-                    sonic::common::DrawTechCard(mem, { 524, 56, 844, 204 }, s_palette_, "LAN AUTO-DISCOVERY", s_font_card_);
-                    sonic::common::DrawTechCard(mem, { 192, 216, 844, 384 }, s_palette_, "TARGET IDENTITY && AUTHENTICATION", s_font_card_);
-                    sonic::common::DrawTechCard(mem, { 192, 396, 844, 584 }, s_palette_, "PER-HOST DISPLAY && PERIPHERAL DEFAULTS", s_font_card_);
+                    sonic::common::DrawTechCard(mem, { 192, 56, 514, 204 }, s_palette_, "SAVED HOST PROFILES", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, { 524, 56, 844, 204 }, s_palette_, "LAN AUTO-DISCOVERY", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, { 192, 216, 844, 384 }, s_palette_, "TARGET IDENTITY & AUTHENTICATION", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, { 192, 396, 844, 584 }, s_palette_, "PER-HOST DISPLAY & PERIPHERAL DEFAULTS", s_fonts_.card);
                 } else if (s_active_tab_ == Tab::Settings) {
-                    sonic::common::DrawTechCard(mem, { 192, 56, 844, 224 }, s_palette_, "APPEARANCE && THEME", s_font_card_);
-                    sonic::common::DrawTechCard(mem, { 192, 238, 844, 404 }, s_palette_, "DEFAULTS FOR NEW HOSTS", s_font_card_);
-                    sonic::common::DrawTechCard(mem, { 192, 418, 844, 584 }, s_palette_, "DEVELOPER && TELEMETRY OPTIONS", s_font_card_);
+                    sonic::common::DrawTechCard(mem, { 192, 56, 844, 224 }, s_palette_, "APPEARANCE & THEME", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, { 192, 238, 844, 404 }, s_palette_, "DEFAULTS FOR NEW HOSTS", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, { 192, 418, 844, 584 }, s_palette_, "DEVELOPER & TELEMETRY OPTIONS", s_fonts_.card);
                 } else {
-                    sonic::common::DrawTechCard(mem, { 192, 56, 844, 584 }, s_palette_, "LIVE DIAGNOSTIC LOGS", s_font_card_);
+                    sonic::common::DrawTechCard(mem, { 192, 56, 844, 584 }, s_palette_, "LIVE DIAGNOSTIC LOGS", s_fonts_.card);
                 }
 
                 BitBlt(hdc, 0, 0, rc_client.right, rc_client.bottom, mem, 0, 0, SRCCOPY);
@@ -916,7 +910,7 @@ private:
                 } else if (id == IDC_BTN_DEL_HOST) {
                     kind = sonic::common::ThemedBtnKind::Danger;
                 }
-                HFONT f = (id == IDC_BTN_CONNECT || id == IDC_BTN_SAVE_SET) ? s_font_title_ : s_font_ui_;
+                HFONT f = (id == IDC_BTN_CONNECT || id == IDC_BTN_SAVE_SET) ? s_fonts_.title : s_fonts_.body;
                 sonic::common::DrawOwnerButton(dis, s_palette_, kind, f);
                 return TRUE;
             }
@@ -1143,11 +1137,7 @@ private:
                 s_tab_settings_ctrls_.clear();
                 s_tab_logs_ctrls_.clear();
                 s_brushes_.Release();
-                if (s_font_title_) { DeleteObject(s_font_title_); s_font_title_ = nullptr; }
-                if (s_font_card_)  { DeleteObject(s_font_card_);  s_font_card_  = nullptr; }
-                if (s_font_ui_)    { DeleteObject(s_font_ui_);    s_font_ui_    = nullptr; }
-                if (s_font_small_) { DeleteObject(s_font_small_); s_font_small_ = nullptr; }
-                if (s_font_mono_)  { DeleteObject(s_font_mono_);  s_font_mono_  = nullptr; }
+                s_fonts_.Release();
                 PostQuitMessage(0);
                 return 0;
         }
@@ -1210,11 +1200,7 @@ private:
     static inline HWND s_btn_clear_logs_ = nullptr;
     static inline int s_clear_feedback_ticks_ = 0;
 
-    static inline HFONT s_font_title_ = nullptr;
-    static inline HFONT s_font_card_  = nullptr;
-    static inline HFONT s_font_ui_    = nullptr;
-    static inline HFONT s_font_small_ = nullptr;
-    static inline HFONT s_font_mono_  = nullptr;
+    static inline sonic::common::UiFontSet s_fonts_{};
 };
 
 } // namespace sonic::client

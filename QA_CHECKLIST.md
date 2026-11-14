@@ -39,12 +39,12 @@ Use this checklist to verify every Sonic_VD feature end-to-end across Host, Clie
 
 ## 3. Client Navigation, Multi-Host Profiles & Connecting Stage ([`connection_dialog.hpp`](src/client/connection_dialog.hpp), [`client_profiles.hpp`](src/common/client_profiles.hpp))
 
-- [ ] **Left Navigation Rail**: Switch cleanly between **`[01] Hosts`**, **`[02] Settings`**, and **`[03] Logs`** in the themed left vertical menu bar.
+- [ ] **Left Navigation Rail**: Switch cleanly between **`Hosts`**, **`Settings`**, and **`Logs`** in the themed left vertical menu bar.
 - [ ] **Multi-Host Saved Connections**: Create, rename (`Custom Name`), edit, set default (`★ Set Default`), and delete multiple saved Hosts; confirm profiles persist in `%LocalAppData%\Sonic_VD\client_profiles.ini` across restarts (with Windows logon passwords never saved to disk).
 - [ ] **Per-Host Display & Peripheral Defaults**: Customize Monitors (`1`–`4`), Resolution preset, Borderless/Fullscreen, Microphone passthrough, Webcam/Gamepad passthrough, and Auth Mode independently per saved Host and confirm switching Hosts loads that Host's saved defaults.
 - [ ] **LAN Discovery (`UDP 48012`)**: Verify running LAN Hosts populate automatically in Discovered LAN Hosts with hostname, IP, display count, PIN, and GPU name (clicking **Scan LAN** refreshes cleanly without duplicate entries, and **Save Host** bookmarks discovered Hosts).
 - [ ] **PIN Validation & Animated Laser Connecting Screen**: Wrong PIN is rejected cleanly; on connect, confirm the themed Client stream window displays the animated neon-green **Client → Host laser beam & staggered fast signal pulses** while establishing the stream before the first video frame arrives.
-- [ ] **Settings & In-App Logs Tabs**: Confirm **Settings** persists Light/Dark/OS theme and default options for new Hosts, and **`[03] Logs`** displays live log tail + **Refresh**, **Open Logs Folder**, and **Clear Logs**.
+- [ ] **Settings & In-App Logs Tabs**: Confirm **Settings** persists Light/Dark/OS theme and default options for new Hosts, and **`Logs`** displays live log tail + **Refresh Preview**, **Open Logs Folder**, and **Clear Logs**.
 
 ---
 

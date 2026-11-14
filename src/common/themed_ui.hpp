@@ -51,6 +51,98 @@ inline void TagControlSurface(HWND ctrl, int surface_kind) {
     }
 }
 
+enum class UiFontRole : int {
+    Body  = 1,
+    Small = 2,
+    Title = 3,
+    Card  = 4,
+    Mono  = 5,
+    Code  = 6,
+};
+
+inline void TagControlFontRole(HWND ctrl, UiFontRole role) {
+    if (ctrl) {
+        SetPropA(ctrl, "SonicFontRole", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(role)));
+    }
+}
+
+struct UiFontSet {
+    HFONT title = nullptr;
+    HFONT card  = nullptr;
+    HFONT body  = nullptr;
+    HFONT hint  = nullptr;
+    HFONT mono  = nullptr;
+    HFONT code  = nullptr;
+
+    ~UiFontSet() { Release(); }
+
+    void Release() {
+        if (title) { DeleteObject(title); title = nullptr; }
+        if (card)  { DeleteObject(card);  card  = nullptr; }
+        if (body)  { DeleteObject(body);  body  = nullptr; }
+        if (hint)  { DeleteObject(hint);  hint  = nullptr; }
+        if (mono)  { DeleteObject(mono);  mono  = nullptr; }
+        if (code)  { DeleteObject(code);  code  = nullptr; }
+    }
+
+    HFONT ForRole(UiFontRole role) const {
+        switch (role) {
+            case UiFontRole::Small: return hint;
+            case UiFontRole::Title: return title;
+            case UiFontRole::Card:  return card;
+            case UiFontRole::Mono:  return mono;
+            case UiFontRole::Code:  return code;
+            case UiFontRole::Body:
+            default:                return body;
+        }
+    }
+
+    void Rebuild(bool is_dark) {
+        Release();
+        // Grayscale AA avoids Windows GDI ClearType dark-on-light RGB subpixel fringes on dark backgrounds
+        // while ClearType Natural keeps light-mode dark ink razor-sharp with symmetrical metrics.
+        DWORD q = is_dark ? ANTIALIASED_QUALITY : CLEARTYPE_NATURAL_QUALITY;
+        title = CreateFontA(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, q, DEFAULT_PITCH, "Segoe UI");
+        card  = CreateFontA(-13, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, q, DEFAULT_PITCH, "Segoe UI");
+        body  = CreateFontA(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, q, DEFAULT_PITCH, "Segoe UI");
+        hint  = CreateFontA(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, q, DEFAULT_PITCH, "Segoe UI");
+        mono  = CreateFontA(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, q, FIXED_PITCH, "Consolas");
+        code  = CreateFontA(-28, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, q, FIXED_PITCH, "Consolas");
+    }
+};
+
+inline void SetCtrlFont(HWND ctrl, const UiFontSet& fonts, UiFontRole role) {
+    if (!ctrl) return;
+    TagControlFontRole(ctrl, role);
+    if (HFONT f = fonts.ForRole(role)) {
+        SendMessageA(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(f), FALSE);
+    }
+}
+
+inline BOOL CALLBACK FontChildEnumProc(HWND child, LPARAM lparam) {
+    const auto* fonts = reinterpret_cast<const UiFontSet*>(lparam);
+    if (!fonts) return FALSE;
+    INT_PTR raw = reinterpret_cast<INT_PTR>(GetPropA(child, "SonicFontRole"));
+    if (raw > 0) {
+        if (HFONT f = fonts->ForRole(static_cast<UiFontRole>(raw))) {
+            SendMessageA(child, WM_SETFONT, reinterpret_cast<WPARAM>(f), FALSE);
+        }
+    }
+    return TRUE;
+}
+
+inline void ApplyFontsRecursive(HWND parent, const UiFontSet& fonts) {
+    if (parent) {
+        EnumChildWindows(parent, FontChildEnumProc, reinterpret_cast<LPARAM>(&fonts));
+    }
+}
+
 struct ThemedBrushSet {
     HBRUSH br_window = nullptr;
     HBRUSH br_nav    = nullptr;
@@ -141,7 +233,7 @@ inline void DrawTechCard(HDC hdc, const RECT& rc, const ThemePalette& pal, const
     DrawCornerTicks(hdc, rc, pal.accent_dim, 6);
     if (header_text && header_text[0] != '\0') {
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, pal.accent);
+        SetTextColor(hdc, pal.text_accent);
         HGDIOBJ old_f = SelectObject(hdc, font_header);
         RECT trc = { rc.left + 14, rc.top + 8, rc.right - 12, rc.top + 28 };
         DrawTextA(hdc, header_text, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -226,7 +318,7 @@ inline void DrawWindowChromeAndTopBar(HDC hdc,
                             hov ? pal.bg_btn_hover : pal.accent_soft,
                             hov ? pal.accent : pal.accent_dim);
         HGDIOBJ old_sf = SelectObject(hdc, font_small);
-        SetTextColor(hdc, pal.is_dark ? pal.accent : pal.text_primary);
+        SetTextColor(hdc, pal.is_dark ? pal.text_accent : pal.text_primary);
         DrawTextA(hdc, ThemePrefShortLabel(pref), -1,
                   const_cast<RECT*>(&top_lay.theme_rc),
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -304,7 +396,7 @@ inline void DrawOwnerButton(const DRAWITEMSTRUCT* dis,
     } else if (kind == ThemedBtnKind::NavTabActive) {
         fill   = pal.accent_soft;
         border = pal.accent_dim;
-        txt    = pal.is_dark ? pal.accent : pal.text_primary;
+        txt    = pal.is_dark ? pal.text_accent : pal.text_primary;
     } else if (kind == ThemedBtnKind::NavTabIdle) {
         fill   = pressed ? pal.bg_btn_hover : pal.bg_nav;
         border = pal.bg_nav;

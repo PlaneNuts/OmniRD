@@ -66,10 +66,6 @@ static HWND g_progress = nullptr;
 static HWND g_status = nullptr;
 static HWND g_btn_install = nullptr;
 static HWND g_btn_uninstall = nullptr;
-static HFONT g_font_title = nullptr;
-static HFONT g_font_card = nullptr;
-static HFONT g_font_ui = nullptr;
-static HFONT g_font_small = nullptr;
 static std::string g_installed_dir = "C:\\Program Files\\Sonic_VD";
 
 constexpr int kInstW       = 600;
@@ -78,6 +74,7 @@ constexpr int kInstTopBarH = 42;
 static sonic::common::ThemePreference g_inst_theme_pref = sonic::common::ThemePreference::System;
 static sonic::common::ThemePalette g_inst_palette{};
 static sonic::common::ThemedBrushSet g_inst_brushes{};
+static sonic::common::UiFontSet g_inst_fonts{};
 static sonic::common::TopBarBtn g_inst_hovered_top = sonic::common::TopBarBtn::None;
 
 static void ApplyInstallerTheme(HWND hwnd, sonic::common::ThemePreference pref, bool persist) {
@@ -87,8 +84,10 @@ static void ApplyInstallerTheme(HWND hwnd, sonic::common::ThemePreference pref, 
     }
     g_inst_palette = sonic::common::ResolveThemePalette(pref, sonic::common::DetectOsLightTheme());
     g_inst_brushes.Rebuild(g_inst_palette);
+    g_inst_fonts.Rebuild(g_inst_palette.is_dark);
     if (hwnd) {
         sonic::common::ApplyModernWindowChrome(hwnd, g_inst_palette, 14, true);
+        sonic::common::ApplyFontsRecursive(hwnd, g_inst_fonts);
         sonic::common::ApplyControlThemeRecursive(hwnd, g_inst_palette.is_dark);
         if (g_progress) {
             SetWindowTheme(g_progress, L"", L"");
@@ -590,27 +589,23 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
 
     switch (msg) {
         case WM_CREATE: {
-            g_font_title = CreateFontA(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-            g_font_card  = CreateFontA(14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-            g_font_ui    = CreateFontA(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-            g_font_small = CreateFontA(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
+            g_inst_theme_pref = sonic::common::LoadThemePreference();
+            g_inst_palette = sonic::common::ResolveThemePalette(g_inst_theme_pref, sonic::common::DetectOsLightTheme());
+            g_inst_brushes.Rebuild(g_inst_palette);
+            g_inst_fonts.Rebuild(g_inst_palette.is_dark);
 
             auto add_rad = [&](const char* txt, int x, int y, int w, int id, bool group) {
                 HWND h = CreateWindowExA(0, "BUTTON", txt,
                                          WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | (group ? WS_GROUP : 0),
                                          x, y, w, 22, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
-                SendMessageA(h, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+                sonic::common::SetCtrlFont(h, g_inst_fonts, sonic::common::UiFontRole::Body);
                 sonic::common::TagControlSurface(h, 1);
                 return h;
             };
             auto add_chk = [&](const char* txt, int x, int y, int w, int id) {
                 HWND h = CreateWindowExA(0, "BUTTON", txt, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                          x, y, w, 22, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
-                SendMessageA(h, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+                sonic::common::SetCtrlFont(h, g_inst_fonts, sonic::common::UiFontRole::Body);
                 SendMessageA(h, BM_SETCHECK, BST_CHECKED, 0);
                 sonic::common::TagControlSurface(h, 1);
                 return h;
@@ -627,34 +622,34 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             g_chk_vigem     = add_chk("Install ViGEmBus Kernel Driver v1.22 (Virtual Xbox 360 Gamepads)",     36, 240, 520, IDC_CHK_VIGEM);
             g_chk_vbcable   = add_chk("Install VB-Audio Virtual Cable (Virtual Microphone Passthrough)",      36, 266, 520, IDC_CHK_VBCABLE);
             g_chk_startup   = add_chk("Launch Host at Windows Boot (Pre-logon startup before user logs in)",  36, 292, 520, IDC_CHK_STARTUP);
-            g_chk_firewall  = add_chk("Automatically configure Windows Firewall UDP ports (48010 & 48011)",   36, 318, 520, IDC_CHK_FIREWALL);
+            g_chk_firewall  = add_chk("Automatically configure Windows Firewall UDP ports (48010 && 48011)",  36, 318, 520, IDC_CHK_FIREWALL);
             g_chk_shortcuts = add_chk("Create Desktop Shortcuts for one-click launch",                        36, 344, 520, IDC_CHK_SHORTCUTS);
 
             // Card 3: Installation Directory & Default Host IP
             HWND lbl_dir = CreateWindowExA(0, "STATIC", "Install Folder:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
-                                           36, 420, 100, 20, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(lbl_dir, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+                                           36, 420, 102, 20, hwnd, nullptr, nullptr, nullptr);
+            sonic::common::SetCtrlFont(lbl_dir, g_inst_fonts, sonic::common::UiFontRole::Body);
             sonic::common::TagControlSurface(lbl_dir, 1);
 
             g_edit_dir = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "C:\\Program Files\\Sonic_VD",
                                          WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
                                          142, 417, 340, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_INSTALL_DIR), nullptr, nullptr);
-            SendMessageA(g_edit_dir, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            sonic::common::SetCtrlFont(g_edit_dir, g_inst_fonts, sonic::common::UiFontRole::Body);
 
             g_btn_browse = CreateWindowExA(0, "BUTTON", "Browse...",
                                            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                            490, 415, 76, 28, hwnd, reinterpret_cast<HMENU>(IDC_BTN_BROWSE_DIR), nullptr, nullptr);
-            SendMessageA(g_btn_browse, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_small), TRUE);
+            sonic::common::SetCtrlFont(g_btn_browse, g_inst_fonts, sonic::common::UiFontRole::Small);
 
             HWND lbl_ip = CreateWindowExA(0, "STATIC", "Default Host IP (Client shortcut):", WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                                           36, 460, 226, 22, hwnd, nullptr, nullptr, nullptr);
-            SendMessageA(lbl_ip, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            sonic::common::SetCtrlFont(lbl_ip, g_inst_fonts, sonic::common::UiFontRole::Body);
             sonic::common::TagControlSurface(lbl_ip, 1);
 
             g_edit_ip = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "127.0.0.1",
                                         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
                                         268, 457, 298, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_HOST_IP), nullptr, nullptr);
-            SendMessageA(g_edit_ip, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            sonic::common::SetCtrlFont(g_edit_ip, g_inst_fonts, sonic::common::UiFontRole::Body);
 
             // Progress Bar & Status
             g_progress = CreateWindowExA(0, PROGRESS_CLASSA, nullptr,
@@ -665,7 +660,7 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             g_status = CreateWindowExA(0, "STATIC", "Ready to install Sonic_VD v" SONIC_VD_VERSION_STR ".",
                                        WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 20, 540, kInstW - 40, 22, hwnd,
                                        reinterpret_cast<HMENU>(IDC_STATUS_TEXT), nullptr, nullptr);
-            SendMessageA(g_status, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            sonic::common::SetCtrlFont(g_status, g_inst_fonts, sonic::common::UiFontRole::Body);
             sonic::common::TagControlSurface(g_status, 0);
 
             // Footer Buttons
@@ -678,9 +673,9 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             HWND btn_exit = CreateWindowExA(0, "BUTTON", "Close",
                                             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                             476, 578, 104, 36, hwnd, reinterpret_cast<HMENU>(IDC_BTN_EXIT), nullptr, nullptr);
-            SendMessageA(g_btn_uninstall, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
-            SendMessageA(g_btn_install, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_title), TRUE);
-            SendMessageA(btn_exit, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_ui), TRUE);
+            sonic::common::SetCtrlFont(g_btn_uninstall, g_inst_fonts, sonic::common::UiFontRole::Body);
+            sonic::common::SetCtrlFont(g_btn_install, g_inst_fonts, sonic::common::UiFontRole::Title);
+            sonic::common::SetCtrlFont(btn_exit, g_inst_fonts, sonic::common::UiFontRole::Body);
             return 0;
         }
 
@@ -744,11 +739,11 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 mem, rc_client.right, rc_client.bottom, 0,
                 top_lay, g_inst_palette, g_inst_theme_pref,
                 "SONIC_VD  //  ALL-IN-ONE SETUP WIZARD  v" SONIC_VD_VERSION_STR,
-                g_inst_hovered_top, g_font_title, g_font_small);
+                g_inst_hovered_top, g_inst_fonts.title, g_inst_fonts.hint);
 
-            sonic::common::DrawTechCard(mem, { 20, 56,  kInstW - 20, 174 }, g_inst_palette, "1. SELECT DEPLOYMENT ROLE", g_font_card);
-            sonic::common::DrawTechCard(mem, { 20, 184, kInstW - 20, 376 }, g_inst_palette, "2. AUTOMATED DRIVER && SYSTEM PROVISIONING", g_font_card);
-            sonic::common::DrawTechCard(mem, { 20, 386, kInstW - 20, 498 }, g_inst_palette, "3. INSTALLATION DIRECTORY && TARGET", g_font_card);
+            sonic::common::DrawTechCard(mem, { 20, 56,  kInstW - 20, 174 }, g_inst_palette, "1. SELECT DEPLOYMENT ROLE", g_inst_fonts.card);
+            sonic::common::DrawTechCard(mem, { 20, 184, kInstW - 20, 376 }, g_inst_palette, "2. AUTOMATED DRIVER & SYSTEM PROVISIONING", g_inst_fonts.card);
+            sonic::common::DrawTechCard(mem, { 20, 386, kInstW - 20, 498 }, g_inst_palette, "3. INSTALLATION DIRECTORY & TARGET", g_inst_fonts.card);
 
             BitBlt(hdc, 0, 0, rc_client.right, rc_client.bottom, mem, 0, 0, SRCCOPY);
             SelectObject(mem, old_bmp);
@@ -774,7 +769,7 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             auto kind = sonic::common::ThemedBtnKind::Secondary;
             if (id == IDC_BTN_INSTALL) kind = sonic::common::ThemedBtnKind::Primary;
             else if (id == IDC_BTN_UNINSTALL) kind = sonic::common::ThemedBtnKind::Danger;
-            HFONT f = (id == IDC_BTN_INSTALL) ? g_font_title : ((id == IDC_BTN_BROWSE_DIR) ? g_font_small : g_font_ui);
+            HFONT f = (id == IDC_BTN_INSTALL) ? g_inst_fonts.title : ((id == IDC_BTN_BROWSE_DIR) ? g_inst_fonts.hint : g_inst_fonts.body);
             sonic::common::DrawOwnerButton(dis, g_inst_palette, kind, f);
             return TRUE;
         }
@@ -903,10 +898,7 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
 
         case WM_DESTROY:
             g_inst_brushes.Release();
-            if (g_font_title) { DeleteObject(g_font_title); g_font_title = nullptr; }
-            if (g_font_card)  { DeleteObject(g_font_card);  g_font_card  = nullptr; }
-            if (g_font_ui)    { DeleteObject(g_font_ui);    g_font_ui    = nullptr; }
-            if (g_font_small) { DeleteObject(g_font_small); g_font_small = nullptr; }
+            g_inst_fonts.Release();
             PostQuitMessage(0);
             return 0;
     }
@@ -932,6 +924,7 @@ static bool EnsureElevated(const char* cmd_args) {
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // Support unattended silent CLI installation:
     //   sonic_setup.exe --silent-all [--install-dir "D:\Sonic_VD"]
     //   sonic_setup.exe --silent-host [--install-dir "D:\Sonic_VD"]
