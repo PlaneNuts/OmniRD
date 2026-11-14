@@ -2,6 +2,8 @@
 
 **Sonic_VD** is a high-performance, zero-copy multi-monitor remote desktop streaming and peripheral passthrough system written in C++20 for Windows.
 
+> 📋 **[Feature & QA Verification Checklist](./QA_CHECKLIST.md)** — Full interactive checkbox list covering Installer, Host Service/Tray, LAN Discovery, Mirror & Windows/AD Logon, Multi-Monitor, Input, Audio, and Peripherals.
+
 ## Architecture & Completed Phases
 
 1. **Phase 1 — Multi-Monitor Zero-Copy Capture (`src/host/dxgi_capturer.hpp`, `src/host/vdd_manager.hpp`)**:
