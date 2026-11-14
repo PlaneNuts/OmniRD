@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "logger.hpp"
 #include "protocol.h"
 #include "time_utils.h"
 #include "udp_receiver.hpp"
@@ -31,6 +32,7 @@ public:
 
     void Initialize(bool enable_gamepad = true, bool enable_mic = true, bool enable_webcam = false,
                     const std::string& usbip_bus_id = "") {
+        InitHostAudioPlayback();
         if (enable_gamepad) {
             InitGamepads();
         }
@@ -60,6 +62,32 @@ public:
         PollGamepads();
         PollMicrophone();
         PollWebcam();
+    }
+
+    // Render low-latency Host System Audio PCM packets via SDL3 AudioStream
+    void OnHostAudioPacket(const HostAudioPacket& pkt) {
+        if (pkt.sample_count == 0 || pkt.sample_count > HOST_AUDIO_FRAMES_PER_PACKET ||
+            pkt.channels != HOST_AUDIO_CHANNELS) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(playback_mutex_);
+        if (!playback_stream_) return;
+
+        // Keep jitter buffer tight (<60ms) so remote audio stays synchronized with 60-240 FPS video
+        constexpr int kMaxQueuedBytes = static_cast<int>(HOST_AUDIO_SAMPLE_RATE * HOST_AUDIO_CHANNELS * sizeof(int16_t) * 60 / 1000);
+        int queued = SDL_GetAudioStreamQueued(playback_stream_);
+        if (queued > kMaxQueuedBytes) {
+            SDL_ClearAudioStream(playback_stream_);
+        }
+
+        int bytes = static_cast<int>(pkt.sample_count) * static_cast<int>(pkt.channels) * static_cast<int>(sizeof(int16_t));
+        if (SDL_PutAudioStreamData(playback_stream_, pkt.pcm_samples, bytes)) {
+            uint64_t cnt = host_audio_packets_received_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (cnt == 1) {
+                SONIC_LOG_INFO("[Audio] Receiving Host System Audio (%u Hz, %u ch, %u frames/pkt)",
+                               pkt.sample_rate, pkt.channels, pkt.sample_count);
+            }
+        }
     }
 
     // Trigger force-feedback rumble on the physical client controller when Host sends a rumble packet
@@ -106,6 +134,13 @@ public:
             SDL_DestroyAudioStream(mic_stream_);
             mic_stream_ = nullptr;
         }
+        {
+            std::lock_guard<std::mutex> plk(playback_mutex_);
+            if (playback_stream_) {
+                SDL_DestroyAudioStream(playback_stream_);
+                playback_stream_ = nullptr;
+            }
+        }
         std::lock_guard<std::mutex> lock(gamepad_mutex_);
         for (auto* gp : gamepads_) {
             if (gp) SDL_CloseGamepad(gp);
@@ -114,10 +149,35 @@ public:
     }
 
     uint64_t GetMicPacketsSent() const { return mic_packets_sent_; }
+    uint64_t GetHostAudioPacketsReceived() const { return host_audio_packets_received_.load(std::memory_order_relaxed); }
     uint64_t GetGamepadPacketsSent() const { return gamepad_packets_sent_; }
     uint64_t GetWebcamFramesSent() const { return webcam_frames_sent_; }
 
 private:
+    void InitHostAudioPlayback() {
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+            std::printf("[Audio] SDL_INIT_AUDIO playback warning: %s\n", SDL_GetError());
+            SONIC_LOG_WARN("[Audio] SDL_INIT_AUDIO failed for Host audio playback: %s", SDL_GetError());
+            return;
+        }
+
+        SDL_AudioSpec spec = {};
+        spec.format = SDL_AUDIO_S16;
+        spec.channels = HOST_AUDIO_CHANNELS;
+        spec.freq = HOST_AUDIO_SAMPLE_RATE;
+
+        std::lock_guard<std::mutex> lock(playback_mutex_);
+        playback_stream_ = SDL_OpenAudioDeviceStream(
+            SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+        if (playback_stream_) {
+            SDL_ResumeAudioStreamDevice(playback_stream_);
+            std::printf("[Audio] Remote Host Audio Playback active (48kHz Stereo 16-bit PCM).\n");
+            SONIC_LOG_INFO("[Audio] Client Host Audio Playback ready (48kHz Stereo 16-bit PCM -> Default Output)");
+        } else {
+            std::printf("[Audio] Playback output unavailable (%s).\n", SDL_GetError());
+            SONIC_LOG_WARN("[Audio] Failed to open default audio playback device: %s", SDL_GetError());
+        }
+    }
     void InitGamepads() {
         if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
             std::printf("[Peripherals] SDL_INIT_GAMEPAD warning: %s\n", SDL_GetError());
@@ -328,6 +388,10 @@ private:
 
     SDL_AudioStream* mic_stream_ = nullptr;
     uint16_t mic_seq_ = 0;
+
+    std::mutex playback_mutex_;
+    SDL_AudioStream* playback_stream_ = nullptr;
+    std::atomic<uint64_t> host_audio_packets_received_{0};
 
     SDL_Camera* camera_ = nullptr;
     uint16_t webcam_frame_id_ = 0;

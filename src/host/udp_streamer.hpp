@@ -231,6 +231,35 @@ public:
                reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
     }
 
+    void SendHostAudioPacket(const HostAudioPacket& audio) {
+        if (!has_active_client_.load(std::memory_order_acquire)) return;
+        sockaddr_in dst = {};
+        SOCKET sock = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> lock(send_mutex_);
+            if (video_sock_ == INVALID_SOCKET || connected_client_ip_.empty()) return;
+            dst = client_video_addr_;
+            sock = video_sock_;
+        }
+
+        uint8_t packet[sizeof(VideoPacketHeader) + sizeof(HostAudioPacket)];
+        VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
+        hdr->stream_id = STREAM_ID_HOST_AUDIO;
+        hdr->flags = FLAG_END_OF_FRAME;
+        hdr->frame_id = audio.sequence;
+        hdr->fragment_idx = 0;
+        hdr->total_fragments = 1;
+        hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+
+        std::memcpy(packet + sizeof(VideoPacketHeader), &audio, sizeof(HostAudioPacket));
+        int sent = sendto(sock, reinterpret_cast<const char*>(packet), sizeof(packet), 0,
+                          reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+        if (sent > 0) {
+            packets_sent_.fetch_add(1, std::memory_order_relaxed);
+            bytes_sent_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
+        }
+    }
+
     // Fragments an encoded NALU bitstream frame into MTU-sized UDP packets + 1 XOR FEC parity packet
     void SendVideoFrame(uint32_t stream_id, const uint8_t* data, size_t size,
                         uint64_t /*frame_id*/, uint64_t capture_qpc_us, bool is_keyframe) {

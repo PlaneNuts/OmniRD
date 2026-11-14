@@ -28,6 +28,7 @@
 #include "debug_console.hpp"
 #include "desktop_utils.hpp"
 #include "dxgi_capturer.hpp"
+#include "host_audio_capturer.hpp"
 #include "nvenc_encoder.hpp"
 #include "protocol.h"
 #include "time_utils.h"
@@ -851,6 +852,14 @@ int main(int argc, char* argv[]) {
         net_engine.RestoreActiveClient(saved_client_ip, saved_video_port);
     }
 
+    // 5.5 Initialize Low-Latency Host -> Client WASAPI System Audio Loopback
+    HostAudioCapturer audio_capturer;
+    audio_capturer.SetActiveClientFlag(net_engine.ActiveClientFlag());
+    audio_capturer.SetAudioPacketCallback([&net_engine](const HostAudioPacket& pkt) {
+        net_engine.SendHostAudioPacket(pkt);
+    });
+    audio_capturer.Start(g_running);
+
     // 6. Initialize Dynamic Stream Capture & Hardware NVENC Pipeline across ALL connected displays
     std::string gpu_name;
     auto initial_outputs = EnumerateActiveOutputs(&gpu_name);
@@ -1059,6 +1068,7 @@ int main(int argc, char* argv[]) {
     }
 
     g_running.store(false);
+    audio_capturer.Shutdown();
     net_engine.Shutdown();
     pipeline.StopAll();
     if (g_show_dash_event) {
@@ -1072,9 +1082,10 @@ int main(int argc, char* argv[]) {
                 static_cast<unsigned long long>(net_engine.GetPacketsSent()),
                 static_cast<unsigned long long>(net_engine.GetFecPacketsSent()),
                 static_cast<double>(net_engine.GetBytesSent()) / (1024.0 * 1024.0));
-    std::printf("  -> Peripherals: Gamepad=%llu pkts | Mic Audio=%llu pkts | Webcam=%llu frames\n",
+    std::printf("  -> Peripherals: Gamepad=%llu pkts | Mic Audio=%llu pkts | Host Audio=%llu pkts | Webcam=%llu frames\n",
                 static_cast<unsigned long long>(peripheral_mgr.GetGamepadPackets()),
                 static_cast<unsigned long long>(peripheral_mgr.GetMicPackets()),
+                static_cast<unsigned long long>(audio_capturer.GetPacketsSent()),
                 static_cast<unsigned long long>(peripheral_mgr.GetWebcamFrames()));
     std::printf("====================================================================\n");
 

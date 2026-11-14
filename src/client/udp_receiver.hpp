@@ -38,6 +38,7 @@ using CompleteFrameCallback = std::function<void(
 using TopologyUpdateCallback = std::function<void(const TopologyPacket&)>;
 using RumbleUpdateCallback = std::function<void(const GamepadRumblePacket&)>;
 using AuthResultCallback = std::function<void(const SessionAuthResponsePacket&)>;
+using HostAudioCallback = std::function<void(const HostAudioPacket&)>;
 
 // Per-Stream Reassembly Slot + Striped XOR FEC (1 parity packet per <=16 data fragments)
 struct FrameReassemblySlot {
@@ -116,6 +117,10 @@ public:
 
     void SetRumbleCallback(RumbleUpdateCallback cb) {
         rumble_cb_ = std::move(cb);
+    }
+
+    void SetHostAudioCallback(HostAudioCallback cb) {
+        host_audio_cb_ = std::move(cb);
     }
 
     void SetAuthResultCallback(AuthResultCallback cb) {
@@ -297,6 +302,16 @@ private:
                     GamepadRumblePacket rumble = {};
                     std::memcpy(&rumble, payload, sizeof(GamepadRumblePacket));
                     rumble_cb_(rumble);
+                }
+                continue;
+            }
+
+            // Handle Host -> Client System Audio Loopback Packet
+            if (hdr->stream_id == STREAM_ID_HOST_AUDIO) {
+                if (payload_len >= sizeof(HostAudioPacket) && host_audio_cb_) {
+                    HostAudioPacket audio = {};
+                    std::memcpy(&audio, payload, sizeof(HostAudioPacket));
+                    host_audio_cb_(audio);
                 }
                 continue;
             }
@@ -533,6 +548,7 @@ private:
     RumbleUpdateCallback rumble_cb_;
     AuthResultCallback auth_cb_;
     CursorShapeCallback cursor_cb_;
+    HostAudioCallback host_audio_cb_;
 };
 
 } // namespace sonic::client

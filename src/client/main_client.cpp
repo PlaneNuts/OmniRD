@@ -874,6 +874,9 @@ int main(int argc, char* argv[]) {
         net_engine.SetRumbleCallback([&peripherals](const GamepadRumblePacket& rumble) {
             peripherals.OnHostRumblePacket(rumble);
         });
+        net_engine.SetHostAudioCallback([&peripherals](const HostAudioPacket& audio) {
+            peripherals.OnHostAudioPacket(audio);
+        });
 
         std::printf("[Client] Listening on UDP :%u | Connected to Host %s:%u\n", video_port, host_ip.c_str(), input_port);
         std::printf("[Client] Hotkeys: F6=FullScreen | F7=FPS/Latency HUD | F8=Mouse Lock | F9=Force Keyframe | F11=Borderless | F12=Debug Console\n\n");
@@ -1459,9 +1462,10 @@ int main(int argc, char* argv[]) {
         }
         std::printf("  -> FEC Parity Recoveries: %llu frame(s)\n",
                     static_cast<unsigned long long>(net_engine.GetFecRecoveredCount()));
-        std::printf("  -> Peripherals Sent: Gamepad=%llu pkts | Mic Audio=%llu pkts | Webcam=%llu frames\n",
+        std::printf("  -> Peripherals: Gamepad=%llu pkts | Mic Sent=%llu pkts | Host Audio=%llu pkts | Webcam=%llu frames\n",
                     static_cast<unsigned long long>(peripherals.GetGamepadPacketsSent()),
                     static_cast<unsigned long long>(peripherals.GetMicPacketsSent()),
+                    static_cast<unsigned long long>(peripherals.GetHostAudioPacketsReceived()),
                     static_cast<unsigned long long>(peripherals.GetWebcamFramesSent()));
         std::printf("====================================================================\n");
 

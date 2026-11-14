@@ -235,6 +235,21 @@ struct UsbIpControlPacket {
     char     bus_id[32];      // e.g. "1-4" or "2-1" exported by Client usbipd
 };
 
+// 5. Host -> Client System Audio Loopback Packet (sent with VideoPacketHeader stream_id = STREAM_ID_HOST_AUDIO)
+// 5ms frame @ 48,000 Hz Stereo 16-bit PCM = 240 stereo frames (960 bytes PCM, fits in 1 single UDP datagram!)
+constexpr uint32_t HOST_AUDIO_SAMPLE_RATE       = 48000;
+constexpr uint32_t HOST_AUDIO_CHANNELS          = 2;
+constexpr uint32_t HOST_AUDIO_FRAMES_PER_PACKET = 240; // 5ms stereo chunk
+
+struct HostAudioPacket {
+    uint16_t sequence;        // Rolling audio packet counter
+    uint16_t sample_count;    // Stereo frames per packet (240 = 5ms @ 48kHz)
+    uint32_t sample_rate;     // 48000 Hz
+    uint8_t  channels;        // 2 = Stereo
+    uint8_t  reserved[3];
+    int16_t  pcm_samples[HOST_AUDIO_FRAMES_PER_PACKET * HOST_AUDIO_CHANNELS]; // Interleaved L, R int16
+};
+
 #pragma pack(pop)
 
 } // namespace sonic
