@@ -225,6 +225,9 @@ struct HostStreamPipeline {
             }
 
             auto cap = std::make_unique<DxgiDisplayCapturer>(outputs[i]);
+            if (net_engine) {
+                cap->SetActiveClientFlag(net_engine->ActiveClientFlag());
+            }
             if (!cap->Initialize()) continue;
 
             uint32_t stream_bitrate = bitrate_mbps;
@@ -256,9 +259,10 @@ struct HostStreamPipeline {
                     }
                 });
 
-                cap->SetFrameCallback([enc_ptr](
+                cap->SetFrameCallback([this, enc_ptr](
                     uint32_t, ID3D11Device*, ID3D11DeviceContext*, ID3D11Texture2D*,
                     uint32_t, uint32_t, uint64_t frame_id, uint64_t capture_qpc_us) {
+                    if (net_engine && !net_engine->HasActiveClient()) return;
                     enc_ptr->EncodeFrame(frame_id, capture_qpc_us);
                 });
 

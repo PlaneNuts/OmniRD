@@ -235,6 +235,7 @@ public:
 
     void Shutdown() {
         if (!running_.exchange(false)) return;
+        SendDisconnect();
         if (recv_thread_.joinable()) {
             recv_thread_.join();
         }

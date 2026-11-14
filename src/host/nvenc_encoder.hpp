@@ -63,7 +63,7 @@ public:
     }
 
     void ForceIdr() {
-        force_idr_ = true;
+        force_idr_.store(true, std::memory_order_release);
     }
 
     bool Initialize(ID3D11Device* d3d_device, ID3D11Texture2D* shared_gpu_texture,
@@ -255,9 +255,8 @@ public:
         pic_params.inputTimeStamp = capture_qpc_us;
 
         // Force IDR on first frame or on-demand/periodic sync (~every 300 frames; missed packets trigger instant IDR)
-        if (frame_id == 1 || force_idr_ || (frame_id % 300 == 0)) {
+        if (frame_id == 1 || force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 300 == 0)) {
             pic_params.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
-            force_idr_ = false;
         }
 
         status = fn_.nvEncEncodePicture(encoder_, &pic_params);
@@ -603,8 +602,7 @@ private:
         d3d_context_->Unmap(staging_texture_.Get(), 0);
 
         // Honor ForceIdr() or periodic 300-frame IDR sync (missed UDP frames trigger instant ForceIdr)
-        if (frame_id == 1 || force_idr_ || (frame_id % 300 == 0)) {
-            force_idr_ = false;
+        if (frame_id == 1 || force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 300 == 0)) {
             if (mf_codec_api_) {
                 VARIANT v_idr = {};
                 v_idr.vt = VT_UI4;
@@ -641,7 +639,7 @@ private:
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     bool initialized_ = false;
-    bool force_idr_ = false;
+    std::atomic<bool> force_idr_{false};
     bool use_mf_fallback_ = false;
 
     ID3D11Device* d3d_device_ = nullptr;

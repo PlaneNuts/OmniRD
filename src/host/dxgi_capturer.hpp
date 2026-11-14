@@ -197,6 +197,11 @@ public:
         return false;
     }
 
+    void SetActiveClientFlag(const std::atomic<bool>* flag) { active_client_flag_ = flag; }
+    bool IsClientActive() const {
+        return !active_client_flag_ || active_client_flag_->load(std::memory_order_relaxed);
+    }
+
     void RunCaptureLoop(std::atomic<bool>& running_flag) {
         if (use_gdi_) {
             RunGdiLoop(running_flag);
@@ -367,7 +372,7 @@ private:
                 winrt::auto_revoke,
                 [this](auto&& sender, auto&&) {
                     auto frame = sender.TryGetNextFrame();
-                    if (!frame) return;
+                    if (!frame || !IsClientActive()) return;
 
                     auto surface = frame.Surface();
                     auto access = surface.as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
@@ -555,6 +560,10 @@ private:
         int64_t frame_interval_us = 1'000'000 / std::clamp<int64_t>(info_.refresh_hz, 60, 240);
 
         while (running_flag.load(std::memory_order_relaxed)) {
+            if (!IsClientActive()) {
+                std::this_thread::sleep_for(50ms);
+                continue;
+            }
             int64_t start_us = QpcClock::NowMicroseconds();
             CaptureDesktopViaGdiToTexture();
             UINT w = tex_desc_.Width;
@@ -650,6 +659,10 @@ private:
     void RunWgcLoop(std::atomic<bool>& running_flag) {
         last_capture_us_ = QpcClock::NowMicroseconds();
         while (running_flag.load(std::memory_order_relaxed)) {
+            if (!IsClientActive()) {
+                std::this_thread::sleep_for(50ms);
+                continue;
+            }
             std::this_thread::sleep_for(5ms);
             int64_t now_us = QpcClock::NowMicroseconds();
             int64_t last_wgc = last_wgc_event_us_.load(std::memory_order_relaxed);
@@ -702,6 +715,10 @@ private:
         int64_t last_reinit_attempt_us = 0;
 
         while (running_flag.load(std::memory_order_relaxed)) {
+            if (!IsClientActive()) {
+                std::this_thread::sleep_for(50ms);
+                continue;
+            }
             if (!duplication_) {
                 int64_t now_us = QpcClock::NowMicroseconds();
                 if (now_us - last_reinit_attempt_us >= 500'000) {
@@ -829,6 +846,7 @@ private:
     ComPtr<ID3D11Device> d3d_device_;
     ComPtr<ID3D11DeviceContext> d3d_context_;
     mutable std::mutex ctx_mutex_;
+    const std::atomic<bool>* active_client_flag_ = nullptr;
     ComPtr<IDXGIOutputDuplication> duplication_;
     ComPtr<ID3D11Texture2D> target_texture_;
     D3D11_TEXTURE2D_DESC tex_desc_{};

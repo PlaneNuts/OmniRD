@@ -52,6 +52,7 @@ public:
 
     void DisconnectCurrentClient(const char* reason = "Session taken over by local host console") {
         std::printf("[Host] Disconnecting client: %s\n", reason);
+        has_active_client_.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(send_mutex_);
             connected_client_ip_.clear();
@@ -59,6 +60,14 @@ public:
         }
         HostStartupManager::ClearActiveClientSession();
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
+    }
+
+    bool HasActiveClient() const {
+        return has_active_client_.load(std::memory_order_acquire);
+    }
+
+    const std::atomic<bool>* ActiveClientFlag() const {
+        return &has_active_client_;
     }
 
     void SetPeripheralManager(HostPeripheralManager* mgr) {
@@ -175,6 +184,7 @@ public:
             client_video_addr_.sin_port = htons(video_port);
         }
         connected_client_ip_ = client_ip;
+        has_active_client_.store(true, std::memory_order_release);
     }
 
     void UpdateTopology(const TopologyPacket& topo) {
@@ -184,8 +194,9 @@ public:
     }
 
     void BroadcastTopology() {
+        if (!has_active_client_.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lock(send_mutex_);
-        if (!has_topology_ || video_sock_ == INVALID_SOCKET) return;
+        if (!has_topology_ || video_sock_ == INVALID_SOCKET || connected_client_ip_.empty()) return;
 
         uint8_t packet[sizeof(VideoPacketHeader) + sizeof(TopologyPacket)];
         VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
@@ -202,8 +213,9 @@ public:
     }
 
     void SendGamepadRumble(const GamepadRumblePacket& rumble) {
+        if (!has_active_client_.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lock(send_mutex_);
-        if (video_sock_ == INVALID_SOCKET) return;
+        if (video_sock_ == INVALID_SOCKET || connected_client_ip_.empty()) return;
 
         uint8_t packet[sizeof(VideoPacketHeader) + sizeof(GamepadRumblePacket)];
         VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
@@ -223,8 +235,10 @@ public:
     void SendVideoFrame(uint32_t stream_id, const uint8_t* data, size_t size,
                         uint64_t /*frame_id*/, uint64_t capture_qpc_us, bool is_keyframe) {
         if (video_sock_ == INVALID_SOCKET || size == 0 || !data) return;
+        if (!has_active_client_.load(std::memory_order_acquire)) return;
 
         std::lock_guard<std::mutex> lock(send_mutex_);
+        if (connected_client_ip_.empty()) return;
 
         uint16_t wire_fid = stream_wire_seq_[stream_id & 3].fetch_add(1, std::memory_order_relaxed);
 
@@ -372,8 +386,9 @@ public:
     }
 
     void SendCursorShape(RemoteCursorType type, bool is_visible) {
+        if (!has_active_client_.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lock(send_mutex_);
-        if (video_sock_ == INVALID_SOCKET) return;
+        if (video_sock_ == INVALID_SOCKET || connected_client_ip_.empty()) return;
 
         uint8_t packet[sizeof(VideoPacketHeader) + sizeof(CursorShapePacket)];
         VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
@@ -394,6 +409,7 @@ public:
     }
 
     void CheckAndSendCursorUpdate(bool force = false) {
+        if (!has_active_client_.load(std::memory_order_relaxed)) return;
         bool visible = true;
         RemoteCursorType cur = cursor_tracker_.QueryCurrentCursor(visible);
         if (force || cur != last_cursor_type_ || visible != last_cursor_visible_) {
@@ -451,14 +467,23 @@ private:
                 CheckAndSendCursorUpdate();
             }
 
-            // Inactivity watchdog: if client drops without clean disconnect, securely lock workstation
-            if (is_rdp_session_active_.load() &&
+            // Inactivity watchdog: if client drops without clean disconnect, pause streaming (and lock if RDP)
+            if (has_active_client_.load(std::memory_order_relaxed) &&
                 std::chrono::duration_cast<std::chrono::seconds>(now - last_client_activity).count() >= 20) {
+                has_active_client_.store(false, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(send_mutex_);
+                    connected_client_ip_.clear();
+                }
+                HostStartupManager::ClearActiveClientSession();
                 if (is_rdp_session_active_.exchange(false)) {
                     HostSessionManager::SetLocalLockScreenCurtain(false, "");
                     LockWorkStation();
                     std::printf("[Host] Remote client inactive/disconnected; Windows workstation locked securely.\n");
+                } else {
+                    std::printf("[Host] Remote client timed out after 20s inactivity; stream paused.\n");
                 }
+                SONIC_LOG_NET(LOG_LEVEL_INFO, "Client timed out after 20s inactivity; paused capture & streaming.");
             }
 
             sender_len = sizeof(sender_addr);
@@ -513,6 +538,7 @@ private:
                                 std::lock_guard<std::mutex> lock(send_mutex_);
                                 connected_client_ip_ = std::string(ip_buf) + " (RDP User: " + req.username + ")";
                             }
+                            has_active_client_.store(true, std::memory_order_release);
                             HostStartupManager::SaveActiveClientSession(ip_buf, vport, resp.active_monitors);
                             std::printf("[Auth] %s\n", auth_msg.c_str());
                             SONIC_LOG_NET(LOG_LEVEL_INFO, "Authentication succeeded for %s: %s", req.username, auth_msg.c_str());
@@ -532,6 +558,7 @@ private:
                             std::lock_guard<std::mutex> lock(send_mutex_);
                             connected_client_ip_ = ip_buf;
                         }
+                        has_active_client_.store(true, std::memory_order_release);
                         HostStartupManager::SaveActiveClientSession(ip_buf, vport, resp.active_monitors);
                         resp.status = AUTH_STATUS_OK;
                         strncpy_s(resp.message, sizeof(resp.message), "Direct Mirror Session Connected.", _TRUNCATE);
@@ -567,7 +594,8 @@ private:
 
             // Dispatch Clean Client Disconnect (Unlock local RDP Lock Screen Curtain & Lock Workstation)
             if (msg_type == INPUT_MSG_CLIENT_DISCONNECT) {
-                SONIC_LOG_NET(LOG_LEVEL_INFO, "Client disconnected cleanly; unlocking local display");
+                SONIC_LOG_NET(LOG_LEVEL_INFO, "Client disconnected cleanly; pausing stream & unlocking local display");
+                has_active_client_.store(false, std::memory_order_release);
                 HostSessionManager::SetLocalLockScreenCurtain(false, "");
                 if (is_rdp_session_active_.exchange(false)) {
                     LockWorkStation();
@@ -643,17 +671,19 @@ private:
                         client_video_addr_.sin_port = default_video_port_;
                     }
                 }
+                has_active_client_.store(true, std::memory_order_release);
                 HostStartupManager::SaveActiveClientSession(ip_buf, vport, req_monitors);
                 BroadcastTopology();
                 CheckAndSendCursorUpdate(true);
-                if (pkt.msg_type == INPUT_MSG_REQUEST_IDR || was_new_client || packets_sent_.load(std::memory_order_relaxed) < 5) {
+                if (pkt.msg_type == INPUT_MSG_REQUEST_IDR) {
                     auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now().time_since_epoch()).count();
                     int64_t prev_ms = last_idr_trigger_ms_.load(std::memory_order_relaxed);
-                    bool allow_idr = was_new_client || (now_ms - prev_ms >= 300);
-                    if (allow_idr && last_idr_trigger_ms_.compare_exchange_strong(prev_ms, now_ms)) {
+                    if ((now_ms - prev_ms >= 300) && last_idr_trigger_ms_.compare_exchange_strong(prev_ms, now_ms)) {
                         if (force_idr_cb_) force_idr_cb_();
                     }
+                } else if (was_new_client || packets_sent_.load(std::memory_order_relaxed) < 5) {
+                    if (force_idr_cb_) force_idr_cb_();
                 }
                 continue;
             }
@@ -667,6 +697,7 @@ private:
                     inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
                     client_video_addr_.sin_addr = sender_addr.sin_addr;
                     connected_client_ip_ = ip_buf;
+                    has_active_client_.store(true, std::memory_order_release);
                 }
             }
 
@@ -846,6 +877,7 @@ private:
     HostDiscoveryBeacon beacon_{};
     bool has_beacon_ = false;
     std::string connected_client_ip_;
+    std::atomic<bool> has_active_client_{false};
 
     std::atomic<bool> running_{false};
     std::thread input_thread_;

@@ -19,21 +19,22 @@ Write-Host "[SmokeTest] Starting Host on 127.0.0.1:$VideoPort/$InputPort (durati
 $hostProc = Start-Process -FilePath $hostExe -ArgumentList "--client-ip 127.0.0.1 --port $VideoPort --input-port $InputPort --duration 12" -PassThru -WindowStyle Hidden
 
 $hostReady = $false
-$pollDeadline = (Get-Date).AddSeconds(10)
+$pollDeadline = (Get-Date).AddSeconds(6)
 while ((Get-Date) -lt $pollDeadline) {
     if ($hostProc.HasExited) { break }
     $liveHostLog = Get-ChildItem $logDir -Filter "sonic_host_*.log" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $testStart.AddSeconds(-2) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($liveHostLog) {
         $liveContent = Get-Content $liveHostLog.FullName -Raw -ErrorAction SilentlyContinue
-        if ($liveContent -and ($liveContent -match "Frame #5 encoded")) {
+        if ($liveContent -and ($liveContent -match "EnumerateActiveOutputs|Started ===")) {
             $hostReady = $true
             break
         }
     }
-    Start-Sleep -Milliseconds 250
+    Start-Sleep -Milliseconds 150
 }
+Start-Sleep -Milliseconds 300
 if (-not $hostReady) {
-    Write-Host "[SmokeTest] Warning: Host did not reach Frame #5 within 10s poll; launching client anyway..." -ForegroundColor Yellow
+    Write-Host "[SmokeTest] Warning: Host did not log startup within 6s poll; launching client anyway..." -ForegroundColor Yellow
 }
 
 Write-Host "[SmokeTest] Starting Client -> 127.0.0.1:$VideoPort/$InputPort (duration 4s)..." -ForegroundColor Cyan

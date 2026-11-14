@@ -415,7 +415,7 @@ private:
     uint32_t aligned_height_ = 1088;
     int stride_ = 1920;
     bool initialized_ = false;
-    bool awaiting_idr_ = false;
+    bool awaiting_idr_ = true;
     uint64_t decoded_frames_ = 0;
 
     ComPtr<IMFTransform> decoder_;
