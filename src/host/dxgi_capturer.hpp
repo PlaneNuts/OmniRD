@@ -473,8 +473,13 @@ private:
             src_x = static_cast<int>(info_.stream_id * w);
         }
 
+        static thread_local uint64_t last_gdi_err_log_us = 0;
         HDC hdc_screen = GetDC(nullptr);
         if (!hdc_screen) {
+            if (now_us - last_gdi_err_log_us >= 5'000'000) {
+                last_gdi_err_log_us = now_us;
+                SONIC_LOG_CAP(LOG_LEVEL_WARN, "[Stream %u] GetDC(nullptr) failed (err=%lu)", info_.stream_id, GetLastError());
+            }
             SwitchThreadToInputDesktop();
             last_gdi_desktop_switch_us = now_us;
             return;
@@ -504,6 +509,11 @@ private:
             BOOL blt_ok = BitBlt(gdi_hdc_mem_, 0, 0, static_cast<int>(w), static_cast<int>(h),
                                  hdc_screen, src_x, src_y, SRCCOPY);
             if (!blt_ok) {
+                if (now_us - last_gdi_err_log_us >= 5'000'000) {
+                    last_gdi_err_log_us = now_us;
+                    SONIC_LOG_CAP(LOG_LEVEL_WARN, "[Stream %u] BitBlt failed (err=%lu, src=%d,%d %ux%u)",
+                                  info_.stream_id, GetLastError(), src_x, src_y, w, h);
+                }
                 // If BitBlt fails, desktop was locked or UAC prompt active: immediately re-attach desktop
                 SwitchThreadToInputDesktop();
                 last_gdi_desktop_switch_us = now_us;

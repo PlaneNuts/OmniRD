@@ -3,8 +3,8 @@
 #include <winres.h>
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,7,6,0
-PRODUCTVERSION  1,7,6,0
+FILEVERSION     1,7,7,0
+PRODUCTVERSION  1,7,7,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -17,12 +17,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Sonic_VD Project\0"
             VALUE "FileDescription",  "Sonic_VD High-Performance Remote Desktop Engine\0"
-            VALUE "FileVersion",      "1.7.6.0\0"
+            VALUE "FileVersion",      "1.7.7.0\0"
             VALUE "InternalName",     "Sonic_VD\0"
             VALUE "LegalCopyright",   "Copyright (C) 2026 Sonic_VD Project. All rights reserved.\0"
             VALUE "OriginalFilename", "sonic_vd.exe\0"
             VALUE "ProductName",      "Sonic_VD Remote Desktop Suite\0"
-            VALUE "ProductVersion",   "1.7.6.0\0"
+            VALUE "ProductVersion",   "1.7.7.0\0"
         END
     END
     BLOCK "VarFileInfo"

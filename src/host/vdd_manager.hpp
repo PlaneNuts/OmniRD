@@ -136,9 +136,8 @@ public:
         int idx = parsec_vdd::VddAddDisplay(vdd_handle_);
         if (idx >= 0) {
             added_displays_.push_back(idx);
-            std::printf("[VDD] Hot-plugged virtual display index %d. Waiting for Windows topology update...\n", idx);
-            std::this_thread::sleep_for(700ms);
-            EnsureExtendedDesktopLayout(width, height, hz);
+            std::printf("[VDD] Hot-plugged virtual display index %d.\n", idx);
+            std::this_thread::sleep_for(150ms);
         }
         return idx;
     }
@@ -146,14 +145,15 @@ public:
     // Ensures Parsec Virtual Displays are set as the exclusive Primary & Extended desktop monitors,
     // detaching any low-resolution host VM/basic monitors to prevent mixing display types and screen flashing!
     static void EnsureExtendedDesktopLayout(int width = 1920, int height = 1080, int hz = 60) {
-        // Collect all Parsec and non-Parsec display device names
+        // Collect all attached Parsec and non-Parsec display device names
         std::vector<std::string> parsec_devs;
         std::vector<std::string> host_devs;
 
         DISPLAY_DEVICEA dd = {};
         dd.cb = sizeof(dd);
         for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
-            if (dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) {
+            if ((dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) ||
+                !(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) {
                 ZeroMemory(&dd, sizeof(dd));
                 dd.cb = sizeof(dd);
                 continue;

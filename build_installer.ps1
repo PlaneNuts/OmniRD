@@ -1,3 +1,7 @@
+param(
+    [switch]$SkipSmokeTest
+)
+
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $distDir = Join-Path $root "dist"
@@ -18,6 +22,11 @@ if (-not (Test-Path $cmake)) { $cmake = "cmake.exe" }
 Write-Host ("[1/3] Building Sonic_VD v{0} Host & Client Release binaries..." -f $version) -ForegroundColor Cyan
 & $cmake -B "$root\build" -S $root
 & $cmake --build "$root\build" --config Release --target sonic_host sonic_client
+
+if (-not $SkipSmokeTest) {
+    Write-Host "[1.5/3] Running automated 127.0.0.1 loopback smoke test..." -ForegroundColor Cyan
+    & (Join-Path $root "test_loopback.ps1") -BinDir (Join-Path $root "build\Release")
+}
 
 # Touch installer_resources.rc so the newly built Host & Client binaries are always embedded into Sonic_VD_Setup.exe
 (Get-Item (Join-Path $root "src\installer\installer_resources.rc")).LastWriteTime = Get-Date

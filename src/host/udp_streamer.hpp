@@ -650,7 +650,40 @@ private:
             last_input_desktop_switch_us = now_us;
         }
 
+        static thread_local uint64_t input_count = 0;
+        static thread_local uint64_t last_input_err_us = 0;
+        input_count++;
+        if (input_count <= 5 || input_count % 300 == 0) {
+            SONIC_LOG_INPUT(LOG_LEVEL_INFO, "Input #%llu: type=%u stream=%u pos=(%d,%d) vk=%u btn=0x%02X",
+                            static_cast<unsigned long long>(input_count), pkt.msg_type, pkt.stream_id,
+                            pkt.virtual_x, pkt.virtual_y, pkt.vk_code, pkt.button_or_state);
+        }
+
         INPUT input = {};
+
+        auto move_cursor_abs = [&](int32_t vx, int32_t vy) {
+            if (!SetCursorPos(vx, vy)) {
+                SwitchThreadToInputDesktop();
+                last_input_desktop_switch_us = now_us;
+                if (!SetCursorPos(vx, vy)) {
+                    if (now_us - last_input_err_us >= 5'000'000) {
+                        last_input_err_us = now_us;
+                        SONIC_LOG_INPUT(LOG_LEVEL_WARN, "SetCursorPos(%d, %d) failed (err=%lu); falling back to SendInput",
+                                        vx, vy, GetLastError());
+                    }
+                    int vx_left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    int vy_top  = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    int v_width = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+                    int v_height = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+                    INPUT mi = {};
+                    mi.type = INPUT_MOUSE;
+                    mi.mi.dx = ((vx - vx_left) * 65535) / v_width;
+                    mi.mi.dy = ((vy - vy_top) * 65535) / v_height;
+                    mi.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                    SendInput(1, &mi, sizeof(INPUT));
+                }
+            }
+        };
 
         switch (pkt.msg_type) {
             case INPUT_MSG_MOUSE_MOVE: {
@@ -661,13 +694,13 @@ private:
                     input.mi.dwFlags = MOUSEEVENTF_MOVE;
                     SendInput(1, &input, sizeof(INPUT));
                 } else {
-                    SetCursorPos(pkt.virtual_x, pkt.virtual_y);
+                    move_cursor_abs(pkt.virtual_x, pkt.virtual_y);
                 }
                 break;
             }
             case INPUT_MSG_MOUSE_BUTTON: {
                 if (!pkt.is_relative) {
-                    SetCursorPos(pkt.virtual_x, pkt.virtual_y);
+                    move_cursor_abs(pkt.virtual_x, pkt.virtual_y);
                 }
                 input.type = INPUT_MOUSE;
                 bool down = (pkt.button_or_state & 0x80) != 0;
