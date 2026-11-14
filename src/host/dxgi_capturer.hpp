@@ -97,80 +97,15 @@ public:
     bool Initialize() {
         SwitchThreadToInputDesktop();
 
-        ComPtr<IDXGIFactory1> factory;
-        HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()));
-        if (FAILED(hr)) return false;
-
-        D3D_FEATURE_LEVEL feature_levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
-        D3D_FEATURE_LEVEL created_level;
-        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-
-        ComPtr<IDXGIAdapter1> adapter;
-        hr = E_FAIL;
-        if (SUCCEEDED(factory->EnumAdapters1(info_.adapter_index, adapter.GetAddressOf())) && adapter) {
-            DXGI_ADAPTER_DESC1 desc = {};
-            adapter->GetDesc1(&desc);
-            // Parsec Virtual Display Adapter is a display-only IddCx driver without a 3D engine;
-            // only create D3D11 directly on the adapter if it is not a display-only virtual adapter.
-            if ( std::wcsstr(desc.Description, L"Parsec") == nullptr) {
-                hr = D3D11CreateDevice(
-                    adapter.Get(),
-                    D3D_DRIVER_TYPE_UNKNOWN,
-                    nullptr,
-                    flags,
-                    feature_levels,
-                    ARRAYSIZE(feature_levels),
-                    D3D11_SDK_VERSION,
-                    d3d_device_.ReleaseAndGetAddressOf(),
-                    &created_level,
-                    d3d_context_.ReleaseAndGetAddressOf());
-            }
-        }
-
-        // Fallback 1: Default Hardware / Basic Render Driver D3D11 device
-        if (FAILED(hr) || !d3d_device_) {
-            hr = D3D11CreateDevice(
-                nullptr,
-                D3D_DRIVER_TYPE_HARDWARE,
-                nullptr,
-                flags,
-                feature_levels,
-                ARRAYSIZE(feature_levels),
-                D3D11_SDK_VERSION,
-                d3d_device_.ReleaseAndGetAddressOf(),
-                &created_level,
-                d3d_context_.ReleaseAndGetAddressOf());
-        }
-
-        // Fallback 2: High-speed WARP D3D11 device (guarantees D3D11 succeeds on all headless VMs & sessions)
-        if (FAILED(hr) || !d3d_device_) {
-            hr = D3D11CreateDevice(
-                nullptr,
-                D3D_DRIVER_TYPE_WARP,
-                nullptr,
-                flags,
-                feature_levels,
-                ARRAYSIZE(feature_levels),
-                D3D11_SDK_VERSION,
-                d3d_device_.ReleaseAndGetAddressOf(),
-                &created_level,
-                d3d_context_.ReleaseAndGetAddressOf());
-        }
-
-        if (FAILED(hr) || !d3d_device_) {
-            std::printf("[Stream %u] D3D11CreateDevice failed across all driver types: 0x%08X\n", info_.stream_id, hr);
+        if (!CreateD3D11Device()) {
             return false;
-        }
-
-        // Enable multithread protection on D3D11 device (needed for WGC & NVENC interop)
-        ComPtr<ID3D10Multithread> mt;
-        if (SUCCEEDED(d3d_device_.As(&mt))) {
-            mt->SetMultithreadProtected(TRUE);
         }
 
         if (InitDxgiDuplication()) {
             use_wgc_ = false;
             use_gdi_ = false;
+            SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] Capture backend: DXGI Desktop Duplication (%ux%u @ %u Hz)",
+                          info_.stream_id, tex_desc_.Width, tex_desc_.Height, info_.refresh_hz);
             return true;
         }
 
@@ -183,6 +118,8 @@ public:
             if (InitWgcCapture()) {
                 use_wgc_ = true;
                 use_gdi_ = false;
+                SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] Capture backend: Zero-Copy WGC + GDI safety net (%ux%u)",
+                              info_.stream_id, tex_desc_.Width, tex_desc_.Height);
                 return true;
             }
         }
@@ -191,6 +128,8 @@ public:
                     info_.stream_id);
         if (InitGdiFallback()) {
             use_gdi_ = true;
+            SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] Capture backend: Win32 Desktop GDI -> D3D11 Texture (%ux%u)",
+                          info_.stream_id, tex_desc_.Width, tex_desc_.Height);
             return true;
         }
 
@@ -222,6 +161,99 @@ public:
     const DisplayTargetInfo& GetInfo() const { return info_; }
 
 private:
+    bool CreateD3D11Device() {
+        ComPtr<IDXGIFactory1> factory;
+        HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()));
+        if (FAILED(hr)) return false;
+
+        D3D_FEATURE_LEVEL feature_levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
+        D3D_FEATURE_LEVEL created_level;
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+
+        ComPtr<IDXGIAdapter1> adapter;
+        hr = E_FAIL;
+        if (SUCCEEDED(factory->EnumAdapters1(info_.adapter_index, adapter.GetAddressOf())) && adapter) {
+            DXGI_ADAPTER_DESC1 desc = {};
+            adapter->GetDesc1(&desc);
+            // Parsec Virtual Display Adapter is a display-only IddCx driver without a 3D engine;
+            // only create D3D11 directly on the adapter if it is not a display-only virtual adapter.
+            if (std::wcsstr(desc.Description, L"Parsec") == nullptr) {
+                hr = D3D11CreateDevice(
+                    adapter.Get(),
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    nullptr,
+                    flags,
+                    feature_levels,
+                    ARRAYSIZE(feature_levels),
+                    D3D11_SDK_VERSION,
+                    d3d_device_.ReleaseAndGetAddressOf(),
+                    &created_level,
+                    d3d_context_.ReleaseAndGetAddressOf());
+            }
+        }
+
+        if (FAILED(hr) || !d3d_device_) {
+            hr = D3D11CreateDevice(
+                nullptr,
+                D3D_DRIVER_TYPE_HARDWARE,
+                nullptr,
+                flags,
+                feature_levels,
+                ARRAYSIZE(feature_levels),
+                D3D11_SDK_VERSION,
+                d3d_device_.ReleaseAndGetAddressOf(),
+                &created_level,
+                d3d_context_.ReleaseAndGetAddressOf());
+        }
+
+        if (FAILED(hr) || !d3d_device_) {
+            hr = D3D11CreateDevice(
+                nullptr,
+                D3D_DRIVER_TYPE_WARP,
+                nullptr,
+                flags,
+                feature_levels,
+                ARRAYSIZE(feature_levels),
+                D3D11_SDK_VERSION,
+                d3d_device_.ReleaseAndGetAddressOf(),
+                &created_level,
+                d3d_context_.ReleaseAndGetAddressOf());
+        }
+
+        if (FAILED(hr) || !d3d_device_) {
+            SONIC_LOG_CAP(LOG_LEVEL_ERROR, "[Stream %u] D3D11CreateDevice failed across all driver types: 0x%08X", info_.stream_id, hr);
+            return false;
+        }
+
+        ComPtr<ID3D10Multithread> mt;
+        if (SUCCEEDED(d3d_device_.As(&mt))) {
+            mt->SetMultithreadProtected(TRUE);
+        }
+        return true;
+    }
+
+    bool RecreateD3D11DeviceAndNotify() {
+        UINT w = tex_desc_.Width >= 640 ? tex_desc_.Width : 1920;
+        UINT h = tex_desc_.Height >= 480 ? tex_desc_.Height : 1080;
+        {
+            std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+            duplication_.Reset();
+            StopWgc();
+            FreeGdiResources();
+            target_texture_.Reset();
+            d3d_context_.Reset();
+            d3d_device_.Reset();
+            if (!CreateD3D11Device()) return false;
+            if (!AllocateTargetTexture(w, h)) return false;
+        }
+        SONIC_LOG_CAP(LOG_LEVEL_WARN, "[Stream %u] Recreated D3D11 device after device reset/removal (%ux%u)",
+                      info_.stream_id, w, h);
+        if (res_change_callback_) {
+            res_change_callback_(info_.stream_id, w, h);
+        }
+        return true;
+    }
+
     bool AllocateTargetTexture(UINT width, UINT height) {
         target_texture_.Reset();
         ZeroMemory(&tex_desc_, sizeof(tex_desc_));
@@ -305,9 +337,28 @@ private:
             info_.refresh_hz = std::clamp<uint32_t>(hz, 60, 240);
         }
 
-        if (tex_desc_.Width != dupl_desc.ModeDesc.Width || tex_desc_.Height != dupl_desc.ModeDesc.Height || !target_texture_) {
-            if (!AllocateTargetTexture(dupl_desc.ModeDesc.Width, dupl_desc.ModeDesc.Height)) {
-                return false;
+        bool res_changed = false;
+        UINT prev_w = tex_desc_.Width;
+        UINT prev_h = tex_desc_.Height;
+        {
+            std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+            if (tex_desc_.Width != dupl_desc.ModeDesc.Width || tex_desc_.Height != dupl_desc.ModeDesc.Height || !target_texture_) {
+                if (!AllocateTargetTexture(dupl_desc.ModeDesc.Width, dupl_desc.ModeDesc.Height)) {
+                    return false;
+                }
+                if (prev_w > 0 && prev_h > 0 &&
+                    (prev_w != dupl_desc.ModeDesc.Width || prev_h != dupl_desc.ModeDesc.Height)) {
+                    res_changed = true;
+                    FreeGdiResources();
+                }
+            }
+        }
+
+        if (res_changed) {
+            SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] DXGI display resolution changed from %ux%u to %ux%u. Adapting encoder...",
+                          info_.stream_id, prev_w, prev_h, tex_desc_.Width, tex_desc_.Height);
+            if (res_change_callback_) {
+                res_change_callback_(info_.stream_id, tex_desc_.Width, tex_desc_.Height);
             }
         }
 
@@ -361,6 +412,9 @@ private:
                 winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
 
             wgc_item_ = item;
+            wgc_winrt_device_ = winrt_d3d_device;
+            wgc_pool_w_ = static_cast<UINT>(size.Width);
+            wgc_pool_h_ = static_cast<UINT>(size.Height);
             wgc_frame_pool_ = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
                 winrt_d3d_device,
                 winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -379,12 +433,58 @@ private:
                     ComPtr<ID3D11Texture2D> acquired_tex;
                     if (SUCCEEDED(access->GetInterface(__uuidof(ID3D11Texture2D),
                                                        reinterpret_cast<void**>(acquired_tex.GetAddressOf())))) {
+                        D3D11_TEXTURE2D_DESC src_desc = {};
+                        acquired_tex->GetDesc(&src_desc);
+
+                        UINT prev_w = tex_desc_.Width;
+                        UINT prev_h = tex_desc_.Height;
+                        bool res_changed = false;
+                        if (src_desc.Width >= 640 && src_desc.Height >= 480 &&
+                            (src_desc.Width != prev_w || src_desc.Height != prev_h)) {
+                            std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                            if (src_desc.Width != tex_desc_.Width || src_desc.Height != tex_desc_.Height) {
+                                if (AllocateTargetTexture(src_desc.Width, src_desc.Height)) {
+                                    FreeGdiResources();
+                                    res_changed = true;
+                                }
+                            }
+                        }
+
+                        if (res_changed) {
+                            RefreshDesktopCoords();
+                            SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] WGC resolution changed from %ux%u to %ux%u. Adapting encoder...",
+                                          info_.stream_id, prev_w, prev_h, src_desc.Width, src_desc.Height);
+                            try {
+                                if (wgc_frame_pool_ && wgc_winrt_device_ &&
+                                    (src_desc.Width != wgc_pool_w_ || src_desc.Height != wgc_pool_h_)) {
+                                    winrt::Windows::Graphics::SizeInt32 new_sz{
+                                        static_cast<int32_t>(src_desc.Width),
+                                        static_cast<int32_t>(src_desc.Height)
+                                    };
+                                    wgc_frame_pool_.Recreate(
+                                        wgc_winrt_device_,
+                                        winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                        2,
+                                        new_sz);
+                                    wgc_pool_w_ = src_desc.Width;
+                                    wgc_pool_h_ = src_desc.Height;
+                                }
+                            } catch (...) {}
+                            if (res_change_callback_) {
+                                res_change_callback_(info_.stream_id, src_desc.Width, src_desc.Height);
+                            }
+                        }
+
                         int64_t sys_qpc = frame.SystemRelativeTime().count(); // 100ns units
                         last_wgc_event_us_.store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
                         {
                             std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                            d3d_context_->CopyResource(target_texture_.Get(), acquired_tex.Get());
-                            DispatchCopiedGpuTexture(sys_qpc, 0);
+                            if (target_texture_ &&
+                                src_desc.Width == tex_desc_.Width &&
+                                src_desc.Height == tex_desc_.Height) {
+                                d3d_context_->CopyResource(target_texture_.Get(), acquired_tex.Get());
+                                DispatchCopiedGpuTexture(sys_qpc, 0);
+                            }
                         }
                     }
                 });
@@ -433,7 +533,24 @@ private:
         gdi_h_ = 0;
     }
 
+    void RefreshDesktopCoords() {
+        if (!info_.device_name.empty() && info_.device_name.find(L"DISPLAY_VIRTUAL_") == std::wstring::npos) {
+            DEVMODEW dm = {};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(info_.device_name.c_str(), ENUM_CURRENT_SETTINGS, &dm) &&
+                dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480) {
+                info_.desktop_coords.left   = dm.dmPosition.x;
+                info_.desktop_coords.top    = dm.dmPosition.y;
+                info_.desktop_coords.right  = dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth);
+                info_.desktop_coords.bottom = dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight);
+            }
+        }
+    }
+
     void CaptureDesktopViaGdiToTexture() {
+        if (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason())) {
+            RecreateD3D11DeviceAndNotify();
+        }
         UINT w = tex_desc_.Width;
         UINT h = tex_desc_.Height;
         if (w == 0 || h == 0) return;
@@ -461,13 +578,34 @@ private:
                 if (dm.dmPelsWidth != tex_desc_.Width || dm.dmPelsHeight != tex_desc_.Height) {
                     SONIC_LOG_INFO("[Stream %u] Host display resolution changed from %ux%u to %ux%u. Re-allocating capture & encoder...",
                                    info_.stream_id, tex_desc_.Width, tex_desc_.Height, dm.dmPelsWidth, dm.dmPelsHeight);
-                    std::lock_guard<std::mutex> lock(console_mutex_);
-                    std::printf("[Stream %u] Host display resolution changed from %ux%u to %ux%u. Re-allocating capture & encoder buffers...\n",
-                                info_.stream_id, tex_desc_.Width, tex_desc_.Height, dm.dmPelsWidth, dm.dmPelsHeight);
-                    AllocateTargetTexture(dm.dmPelsWidth, dm.dmPelsHeight);
-                    FreeGdiResources();
-                    w = tex_desc_.Width;
-                    h = tex_desc_.Height;
+                    {
+                        std::lock_guard<std::mutex> lock(console_mutex_);
+                        std::printf("[Stream %u] Host display resolution changed from %ux%u to %ux%u. Re-allocating capture & encoder buffers...\n",
+                                    info_.stream_id, tex_desc_.Width, tex_desc_.Height, dm.dmPelsWidth, dm.dmPelsHeight);
+                    }
+                    {
+                        std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                        AllocateTargetTexture(dm.dmPelsWidth, dm.dmPelsHeight);
+                        FreeGdiResources();
+                        w = tex_desc_.Width;
+                        h = tex_desc_.Height;
+                    }
+                    if (use_wgc_ && wgc_frame_pool_ && wgc_winrt_device_ &&
+                        (w != wgc_pool_w_ || h != wgc_pool_h_)) {
+                        try {
+                            winrt::Windows::Graphics::SizeInt32 new_sz{
+                                static_cast<int32_t>(w),
+                                static_cast<int32_t>(h)
+                            };
+                            wgc_frame_pool_.Recreate(
+                                wgc_winrt_device_,
+                                winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                2,
+                                new_sz);
+                            wgc_pool_w_ = w;
+                            wgc_pool_h_ = h;
+                        } catch (...) {}
+                    }
                     if (res_change_callback_) {
                         res_change_callback_(info_.stream_id, dm.dmPelsWidth, dm.dmPelsHeight);
                     }
@@ -608,7 +746,9 @@ private:
                 wgc_frame_pool_.Close();
                 wgc_frame_pool_ = nullptr;
             }
+            wgc_winrt_device_ = nullptr;
             wgc_item_ = nullptr;
+            last_wgc_event_us_.store(0, std::memory_order_relaxed);
         } catch (...) {}
     }
 
@@ -713,6 +853,8 @@ private:
         last_capture_us_ = QpcClock::NowMicroseconds();
         last_present_qpc_ = 0;
         int64_t last_reinit_attempt_us = 0;
+        int64_t last_dxgi_err_log_us = 0;
+        int consec_dxgi_errors = 0;
 
         while (running_flag.load(std::memory_order_relaxed)) {
             if (!IsClientActive()) {
@@ -725,23 +867,27 @@ private:
                     last_reinit_attempt_us = now_us;
                     SwitchThreadToInputDesktop();
                     if (InitDxgiDuplication()) {
+                        consec_dxgi_errors = 0;
                         continue;
                     }
                 }
-                // Stream active Secure Desktop (UAC / Winlogon) smoothly at 60 FPS via GDI while DXGI is transitioning
+                // Stream cleanly at 60 FPS via GDI while DXGI is transitioning/re-acquiring
                 CaptureDesktopViaGdiToTexture();
-                last_capture_us_ = now_us;
-                uint64_t count = ++frame_counter_;
-                if (frame_callback_) {
-                    frame_callback_(
-                        info_.stream_id,
-                        d3d_device_.Get(),
-                        d3d_context_.Get(),
-                        target_texture_.Get(),
-                        tex_desc_.Width,
-                        tex_desc_.Height,
-                        count,
-                        static_cast<uint64_t>(now_us));
+                {
+                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                    last_capture_us_ = now_us;
+                    uint64_t count = ++frame_counter_;
+                    if (frame_callback_) {
+                        frame_callback_(
+                            info_.stream_id,
+                            d3d_device_.Get(),
+                            d3d_context_.Get(),
+                            target_texture_.Get(),
+                            tex_desc_.Width,
+                            tex_desc_.Height,
+                            count,
+                            static_cast<uint64_t>(now_us));
+                    }
                 }
                 std::this_thread::sleep_for(15ms);
                 continue;
@@ -755,10 +901,12 @@ private:
             HRESULT hr = duplication_->AcquireNextFrame(8, &frame_info, desktop_resource.GetAddressOf());
 
             if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+                consec_dxgi_errors = 0;
                 int64_t now_us = QpcClock::NowMicroseconds();
                 if (frame_counter_.load(std::memory_order_relaxed) == 0) {
                     // Seed initial frame immediately even if the desktop is completely static at connect time
                     CaptureDesktopViaGdiToTexture();
+                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                     last_capture_us_ = now_us;
                     uint64_t count = ++frame_counter_;
                     if (frame_callback_) {
@@ -773,6 +921,7 @@ private:
                             static_cast<uint64_t>(now_us));
                     }
                 } else if (frame_callback_ && (now_us - last_capture_us_ >= 16'000)) {
+                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                     last_capture_us_ = now_us;
                     uint64_t count = ++frame_counter_;
                     frame_callback_(
@@ -790,26 +939,49 @@ private:
                 continue;
             }
 
-            if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
-                duplication_.Reset();
-                SwitchThreadToInputDesktop();
-                last_reinit_attempt_us = QpcClock::NowMicroseconds();
-                InitDxgiDuplication();
-                continue;
-            }
-
             if (FAILED(hr)) {
+                consec_dxgi_errors++;
+                int64_t now_us = QpcClock::NowMicroseconds();
+                if (now_us - last_dxgi_err_log_us >= 2'000'000) {
+                    last_dxgi_err_log_us = now_us;
+                    SONIC_LOG_CAP(LOG_LEVEL_WARN,
+                                  "[Stream %u] DXGI AcquireNextFrame failed (hr=0x%08X, consec=%d); resetting duplication...",
+                                  info_.stream_id, static_cast<uint32_t>(hr), consec_dxgi_errors);
+                }
+                if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL ||
+                    hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+                    hr == DXGI_ERROR_SESSION_DISCONNECTED || consec_dxgi_errors >= 3) {
+                    duplication_.Reset();
+                    SwitchThreadToInputDesktop();
+                    if (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason())) {
+                        RecreateD3D11DeviceAndNotify();
+                    }
+                    last_reinit_attempt_us = now_us;
+                    InitDxgiDuplication();
+                    consec_dxgi_errors = 0;
+                    continue;
+                }
                 std::this_thread::sleep_for(5ms);
                 continue;
             }
 
+            consec_dxgi_errors = 0;
             bool has_desktop_image = false;
             if (desktop_resource) {
                 ComPtr<ID3D11Texture2D> acquired_texture;
                 if (SUCCEEDED(desktop_resource.As(&acquired_texture))) {
-                    // Pure GPU-to-GPU copy into our dedicated NVENC-ready D3D11_USAGE_DEFAULT texture
-                    d3d_context_->CopyResource(target_texture_.Get(), acquired_texture.Get());
-                    has_desktop_image = true;
+                    D3D11_TEXTURE2D_DESC acq_desc = {};
+                    acquired_texture->GetDesc(&acq_desc);
+                    if (acq_desc.Width == tex_desc_.Width && acq_desc.Height == tex_desc_.Height && target_texture_) {
+                        std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                        d3d_context_->CopyResource(target_texture_.Get(), acquired_texture.Get());
+                        has_desktop_image = true;
+                    } else if (acq_desc.Width >= 640 && acq_desc.Height >= 480) {
+                        duplication_->ReleaseFrame();
+                        duplication_.Reset();
+                        CaptureDesktopViaGdiToTexture();
+                        continue;
+                    }
                 }
             }
 
@@ -818,12 +990,14 @@ private:
             duplication_->ReleaseFrame();
 
             if (has_desktop_image) {
+                std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                 DispatchCopiedGpuTexture(
                     frame_info.LastPresentTime.QuadPart,
                     frame_info.TotalMetadataBufferSize);
             } else if (frame_counter_.load(std::memory_order_relaxed) > 0 && frame_callback_) {
                 int64_t now_us = QpcClock::NowMicroseconds();
                 if (now_us - last_capture_us_ >= 16'000) {
+                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                     last_capture_us_ = now_us;
                     uint64_t count = ++frame_counter_;
                     frame_callback_(
@@ -861,9 +1035,12 @@ private:
 
     // WGC state
     winrt::Windows::Graphics::Capture::GraphicsCaptureItem wgc_item_{ nullptr };
+    winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice wgc_winrt_device_{ nullptr };
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool wgc_frame_pool_{ nullptr };
     winrt::Windows::Graphics::Capture::GraphicsCaptureSession wgc_session_{ nullptr };
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::FrameArrived_revoker wgc_frame_arrived_revoker_;
+    UINT wgc_pool_w_ = 0;
+    UINT wgc_pool_h_ = 0;
 
     int64_t last_capture_us_ = 0;
     int64_t last_present_qpc_ = 0;

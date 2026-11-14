@@ -177,8 +177,9 @@ private:
     static constexpr int IDC_EDIT_USER   = 315;
     static constexpr int IDC_EDIT_PASS   = 316;
     static constexpr int IDC_CHK_FPS     = 317;
-    static constexpr int IDC_BTN_LOGS    = 318;
+    static constexpr int IDC_BTN_LOGS       = 318;
     static constexpr int IDC_CHK_ENHANCED_LOG = 319;
+    static constexpr int IDC_BTN_CLEAR_LOGS = 320;
 
     static void SendDiscoveryProbe() {
         if (s_disc_sock_ == INVALID_SOCKET) return;
@@ -431,9 +432,12 @@ private:
                 SendMessageA(s_chk_enhanced_log_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
 
                 // Logs / Connect / Cancel Buttons
-                HWND btn_logs    = CreateWindowExA(0, "BUTTON", "Open Logs Folder",
-                                                   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                                   34, 614, 150, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_LOGS), nullptr, nullptr);
+                HWND btn_logs = CreateWindowExA(0, "BUTTON", "Open Logs Folder",
+                                                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                                34, 614, 134, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_LOGS), nullptr, nullptr);
+                s_btn_clear_logs_ = CreateWindowExA(0, "BUTTON", "Clear Logs",
+                                                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                                    176, 614, 118, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CLEAR_LOGS), nullptr, nullptr);
                 HWND btn_connect = CreateWindowExA(0, "BUTTON", "Connect to Host",
                                                    WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
                                                    315, 614, 130, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CONNECT), nullptr, nullptr);
@@ -441,6 +445,7 @@ private:
                                                    WS_CHILD | WS_VISIBLE,
                                                    455, 614, 100, 34, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CANCEL), nullptr, nullptr);
                 SendMessageA(btn_logs, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
+                SendMessageA(s_btn_clear_logs_, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 SendMessageA(btn_connect, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 SendMessageA(btn_cancel, WM_SETFONT, reinterpret_cast<WPARAM>(s_font_ui_), TRUE);
                 return 0;
@@ -448,6 +453,12 @@ private:
 
             case WM_TIMER:
                 PollDiscoveryBeacons();
+                if (s_clear_feedback_ticks_ > 0) {
+                    --s_clear_feedback_ticks_;
+                    if (s_clear_feedback_ticks_ == 0 && s_btn_clear_logs_) {
+                        SetWindowTextA(s_btn_clear_logs_, "Clear Logs");
+                    }
+                }
                 return 0;
 
             case WM_COMMAND: {
@@ -485,6 +496,12 @@ private:
                     SendDiscoveryProbe();
                 } else if (id == IDC_BTN_LOGS) {
                     sonic::common::OpenLogsFolderInExplorer();
+                } else if (id == IDC_BTN_CLEAR_LOGS) {
+                    sonic::common::ClearAllLogs();
+                    if (s_btn_clear_logs_) {
+                        SetWindowTextA(s_btn_clear_logs_, "Logs Cleared!");
+                        s_clear_feedback_ticks_ = 6; // Revert label after ~1.5s
+                    }
                 } else if (id == IDC_BTN_CANCEL) {
                     s_config_.accepted = false;
                     DestroyWindow(hwnd);
@@ -572,6 +589,8 @@ private:
     static inline HWND s_chk_fps_ = nullptr;
     static inline HWND s_chk_console_ = nullptr;
     static inline HWND s_chk_enhanced_log_ = nullptr;
+    static inline HWND s_btn_clear_logs_ = nullptr;
+    static inline int s_clear_feedback_ticks_ = 0;
     static inline HFONT s_font_title_ = nullptr;
     static inline HFONT s_font_ui_ = nullptr;
 };

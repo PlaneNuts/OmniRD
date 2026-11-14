@@ -52,10 +52,11 @@ using namespace sonic;
 using namespace sonic::host;
 
 constexpr UINT WM_TRAYICON       = WM_APP + 50;
-constexpr int  ID_TRAY_OPEN      = 2001;
+constexpr int  ID_TRAY_OPEN       = 2001;
 constexpr int  ID_TRAY_DISCONNECT = 2002;
-constexpr int  ID_TRAY_STOP      = 2003;
-constexpr int  ID_TRAY_LOGS      = 2004;
+constexpr int  ID_TRAY_STOP       = 2003;
+constexpr int  ID_TRAY_LOGS       = 2004;
+constexpr int  ID_TRAY_CLEAR_LOGS = 2005;
 
 static std::atomic<bool> g_running{true};
 static HWND g_host_hwnd = nullptr;
@@ -327,16 +328,19 @@ struct HostStreamPipeline {
                 cap->SetResolutionChangedCallback([this, cap_ptr, enc_ptr, sid, stream_bitrate](
                     uint32_t stream_id, uint32_t new_w, uint32_t new_h) {
                     std::lock_guard<std::mutex> lock(pipeline_mutex);
+                    SONIC_LOG_INFO("[Pipeline] Dynamically adapting Stream %u to %ux%u...", stream_id, new_w, new_h);
                     std::printf("[Pipeline] Dynamically adapting Stream %u to %ux%u...\n", stream_id, new_w, new_h);
 
                     enc_ptr->Shutdown();
-                    enc_ptr->Initialize(
-                        cap_ptr->GetDevice(),
-                        cap_ptr->GetTargetTexture(),
-                        new_w,
-                        new_h,
-                        240,
-                        stream_bitrate * 1'000'000);
+                    if (!enc_ptr->Initialize(
+                            cap_ptr->GetDevice(),
+                            cap_ptr->GetTargetTexture(),
+                            new_w,
+                            new_h,
+                            240,
+                            stream_bitrate * 1'000'000)) {
+                        SONIC_LOG_ERROR("[Pipeline] Failed to re-initialize encoder for Stream %u (%ux%u)", stream_id, new_w, new_h);
+                    }
 
                     for (uint8_t m = 0; m < topo.num_monitors; ++m) {
                         if (topo.monitors[m].stream_id == sid) {
@@ -607,6 +611,11 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                                             22, 416, 160, 26, hwnd, reinterpret_cast<HMENU>(1005), nullptr, nullptr);
             SendMessageA(btn_logs, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
 
+            HWND btn_clear_logs = CreateWindowExA(0, "BUTTON", "Clear Logs",
+                                                  WS_CHILD | WS_VISIBLE,
+                                                  192, 416, 130, 26, hwnd, reinterpret_cast<HMENU>(1007), nullptr, nullptr);
+            SendMessageA(btn_clear_logs, WM_SETFONT, reinterpret_cast<WPARAM>(g_font_body), TRUE);
+
             AddOrUpdateTrayIcon(hwnd);
             return 0;
         }
@@ -620,6 +629,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                 HMENU hMenu = CreatePopupMenu();
                 AppendMenuA(hMenu, MF_STRING, ID_TRAY_OPEN, "Open Host Server Dashboard");
                 AppendMenuA(hMenu, MF_STRING, ID_TRAY_LOGS, "Open Logs Folder");
+                AppendMenuA(hMenu, MF_STRING, ID_TRAY_CLEAR_LOGS, "Clear Logs");
                 AppendMenuA(hMenu, MF_STRING, ID_TRAY_DISCONNECT, "Disconnect Remote Client");
                 AppendMenuA(hMenu, MF_SEPARATOR, 0, nullptr);
                 AppendMenuA(hMenu, MF_STRING, ID_TRAY_STOP, "Stop Host Server");
@@ -670,6 +680,13 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                 HostStartupManager::SetStartupEnabled(enable, exe_path);
             } else if (LOWORD(wparam) == 1005 || LOWORD(wparam) == ID_TRAY_LOGS) {
                 sonic::common::OpenLogsFolderInExplorer();
+            } else if (LOWORD(wparam) == 1007 || LOWORD(wparam) == ID_TRAY_CLEAR_LOGS) {
+                auto stats = sonic::common::ClearAllLogs();
+                char msg_buf[128] = {};
+                std::snprintf(msg_buf, sizeof(msg_buf),
+                              "Status: Logs cleared (%zu old file(s) removed).",
+                              stats.deleted_files);
+                SetWindowTextA(g_lbl_status, msg_buf);
             } else if (LOWORD(wparam) == 1006) {
                 bool enable = (SendMessageA(g_chk_enhanced_log, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 sonic::common::Logger::Instance().SetEnhancedLogging(enable);

@@ -56,6 +56,11 @@ inline void OpenLogsFolderInExplorer() {
     ShellExecuteA(nullptr, "open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+struct ClearLogsStats {
+    size_t deleted_files = 0;
+    size_t locked_skipped = 0;
+};
+
 class Logger {
 public:
     static constexpr size_t kMaxFileBytes = 20 * 1024 * 1024; // 20 MB rotation limit
@@ -197,6 +202,45 @@ public:
         return current_log_path_;
     }
 
+    ClearLogsStats ClearAllLogs() {
+        ClearLogsStats stats;
+        {
+            std::lock_guard<std::mutex> qlock(queue_mutex_);
+            pending_lines_.clear();
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        bool had_app = !app_name_.empty();
+        if (file_) {
+            std::fclose(file_);
+            file_ = nullptr;
+            current_file_bytes_ = 0;
+        }
+        std::string dir = GetLogsDirectory();
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            if (entry.path().extension() == ".log") {
+                std::error_code rm_ec;
+                if (std::filesystem::remove(entry.path(), rm_ec)) {
+                    stats.deleted_files++;
+                } else {
+                    stats.locked_skipped++;
+                }
+            }
+        }
+        if (had_app) {
+            OpenNewTimestampedLogFile();
+            if (file_) {
+                char time_buf[64] = {};
+                GetTimestampString(time_buf, sizeof(time_buf));
+                std::fprintf(file_, "[%s] [CORE ] Logs cleared by user (%zu deleted, %zu locked by another process)\n",
+                             time_buf, stats.deleted_files, stats.locked_skipped);
+                std::fflush(file_);
+            }
+        }
+        return stats;
+    }
+
 private:
     Logger() = default;
 
@@ -302,6 +346,10 @@ private:
     std::string app_name_;
     std::string current_log_path_;
 };
+
+inline ClearLogsStats ClearAllLogs() {
+    return Logger::Instance().ClearAllLogs();
+}
 
 } // namespace sonic::common
 

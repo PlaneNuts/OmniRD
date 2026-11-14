@@ -68,8 +68,17 @@ public:
 
     bool Initialize(ID3D11Device* d3d_device, ID3D11Texture2D* shared_gpu_texture,
                     uint32_t width, uint32_t height, uint32_t fps = 240, uint32_t bitrate_bps = 35'000'000) {
+        std::lock_guard<std::mutex> lock(encode_mutex_);
+        ShutdownLocked();
+
+        if (!d3d_device || !shared_gpu_texture || width < 16 || height < 16) {
+            SONIC_LOG_ENC(LOG_LEVEL_ERROR, "[Encoder %u] Invalid Initialize params (%p, %p, %ux%u)",
+                          stream_id_, static_cast<void*>(d3d_device), static_cast<void*>(shared_gpu_texture), width, height);
+            return false;
+        }
+
         d3d_device_ = d3d_device;
-        d3d_device_->GetImmediateContext(d3d_context_.GetAddressOf());
+        d3d_device_->GetImmediateContext(d3d_context_.ReleaseAndGetAddressOf());
         shared_gpu_texture_ = shared_gpu_texture;
         width_ = width;
         height_ = height;
@@ -77,6 +86,8 @@ public:
         if (TryInitNvenc(fps, bitrate_bps)) {
             use_mf_fallback_ = false;
             initialized_ = true;
+            SONIC_LOG_ENC(LOG_LEVEL_INFO, "[NVENC Stream %u] Initialized Hardware H.264 Encoder (%ux%u @ %u fps, %u Mbps)",
+                          stream_id_, width_, height_, fps, bitrate_bps / 1'000'000);
             return true;
         }
 
@@ -85,9 +96,14 @@ public:
         if (InitMfSoftwareFallback(fps, bitrate_bps)) {
             use_mf_fallback_ = true;
             initialized_ = true;
+            SONIC_LOG_ENC(LOG_LEVEL_INFO, "[MF Stream %u] Initialized Media Foundation H.264 Encoder (%ux%u @ %u fps, %u Mbps)",
+                          stream_id_, enc_w_, enc_h_, fps, bitrate_bps / 1'000'000);
             return true;
         }
 
+        SONIC_LOG_ENC(LOG_LEVEL_ERROR, "[Encoder %u] Both NVENC and Media Foundation H.264 initialization failed (%ux%u)",
+                      stream_id_, width, height);
+        ShutdownLocked();
         return false;
     }
 
@@ -117,7 +133,7 @@ public:
         // 2. Open DirectX 11 Encode Session
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS session_params = {};
         session_params.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
-        session_params.device = d3d_device_;
+        session_params.device = d3d_device_.Get();
         session_params.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
         session_params.apiVersion = NVENCAPI_VERSION;
 
@@ -195,7 +211,7 @@ public:
         NV_ENC_REGISTER_RESOURCE reg_res = {};
         reg_res.version = NV_ENC_REGISTER_RESOURCE_VER;
         reg_res.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
-        reg_res.resourceToRegister = shared_gpu_texture_;
+        reg_res.resourceToRegister = shared_gpu_texture_.Get();
         reg_res.width = width_;
         reg_res.height = height_;
         reg_res.pitch = 0;
@@ -301,8 +317,17 @@ public:
     }
 
     void Shutdown() {
-        if (!initialized_) return;
+        std::lock_guard<std::mutex> lock(encode_mutex_);
+        ShutdownLocked();
+    }
+
+    uint64_t GetEncodedFrames() const { return encoded_frames_; }
+    uint64_t GetTotalBytes() const { return total_bytes_; }
+
+private:
+    void ShutdownLocked() {
         initialized_ = false;
+        use_mf_fallback_ = false;
 
         if (encoder_) {
             if (registered_resource_) {
@@ -320,22 +345,27 @@ public:
             FreeLibrary(nvenc_dll_);
             nvenc_dll_ = nullptr;
         }
+        mf_codec_api_.Reset();
         if (mf_encoder_) {
             mf_encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             mf_encoder_.Reset();
-            MFShutdown();
         }
+        if (mf_started_) {
+            MFShutdown();
+            mf_started_ = false;
+        }
+        sps_pps_header_.clear();
+        nv12_buf_.clear();
         staging_texture_.Reset();
+        shared_gpu_texture_.Reset();
         d3d_context_.Reset();
+        d3d_device_.Reset();
     }
 
-    uint64_t GetEncodedFrames() const { return encoded_frames_; }
-    uint64_t GetTotalBytes() const { return total_bytes_; }
-
-private:
     bool InitMfSoftwareFallback(uint32_t fps, uint32_t bitrate_bps) {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(MFStartup(MF_VERSION))) return false;
+        mf_started_ = true;
 
         // Windows Media Foundation H.264 software encoder (CLSID_CMSH264EncoderMFT) enforces
         // H.264 Level 5.1 MaxMBPS limits (max 60 FPS media type attribute at 1920x1080).
@@ -567,16 +597,23 @@ private:
     }
 
     bool EncodeFrameMf(uint64_t frame_id, uint64_t capture_qpc_us) {
-        if (!mf_encoder_ || !staging_texture_ || !d3d_context_) return false;
+        if (!mf_encoder_ || !staging_texture_ || !d3d_context_ || !shared_gpu_texture_) return false;
 
         if (enc_w_ == width_ && enc_h_ == height_) {
-            d3d_context_->CopyResource(staging_texture_.Get(), shared_gpu_texture_);
+            d3d_context_->CopyResource(staging_texture_.Get(), shared_gpu_texture_.Get());
         } else {
             D3D11_BOX src_box = { 0, 0, 0, enc_w_, enc_h_, 1 };
-            d3d_context_->CopySubresourceRegion(staging_texture_.Get(), 0, 0, 0, 0, shared_gpu_texture_, 0, &src_box);
+            d3d_context_->CopySubresourceRegion(staging_texture_.Get(), 0, 0, 0, 0, shared_gpu_texture_.Get(), 0, &src_box);
         }
         D3D11_MAPPED_SUBRESOURCE mapped = {};
-        if (FAILED(d3d_context_->Map(staging_texture_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+        HRESULT hr_map = d3d_context_->Map(staging_texture_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(hr_map)) {
+            if (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000) {
+                last_mf_err_log_us_ = capture_qpc_us;
+                HRESULT rem = d3d_device_ ? d3d_device_->GetDeviceRemovedReason() : S_OK;
+                SONIC_LOG_ENC(LOG_LEVEL_ERROR, "[MF Stream %u] D3D11 Map failed: hr=0x%08X (DeviceRemovedReason=0x%08X)",
+                              stream_id_, static_cast<uint32_t>(hr_map), static_cast<uint32_t>(rem));
+            }
             return false;
         }
 
@@ -639,7 +676,12 @@ private:
         HRESULT hr_in = mf_encoder_->ProcessInput(0, sample.Get(), 0);
         if (hr_in == MF_E_NOTACCEPTING) {
             DrainMfOutput(frame_id, capture_qpc_us);
-            mf_encoder_->ProcessInput(0, sample.Get(), 0);
+            hr_in = mf_encoder_->ProcessInput(0, sample.Get(), 0);
+        }
+        if (FAILED(hr_in) && (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000)) {
+            last_mf_err_log_us_ = capture_qpc_us;
+            SONIC_LOG_ENC(LOG_LEVEL_WARN, "[MF Stream %u] ProcessInput failed: hr=0x%08X",
+                          stream_id_, static_cast<uint32_t>(hr_in));
         }
         DrainMfOutput(frame_id, capture_qpc_us);
         return true;
@@ -653,9 +695,11 @@ private:
     bool initialized_ = false;
     std::atomic<bool> force_idr_{false};
     bool use_mf_fallback_ = false;
+    bool mf_started_ = false;
+    uint64_t last_mf_err_log_us_ = 0;
 
-    ID3D11Device* d3d_device_ = nullptr;
-    ID3D11Texture2D* shared_gpu_texture_ = nullptr;
+    ComPtr<ID3D11Device> d3d_device_;
+    ComPtr<ID3D11Texture2D> shared_gpu_texture_;
     ComPtr<ID3D11DeviceContext> d3d_context_;
     ComPtr<ID3D11Texture2D> staging_texture_;
     ComPtr<IMFTransform> mf_encoder_;
