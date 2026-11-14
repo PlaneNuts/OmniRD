@@ -159,17 +159,29 @@ struct HostStreamPipeline {
 
     void EnsureStreams(size_t requested_count) {
         std::lock_guard<std::mutex> lock(pipeline_mutex);
+        size_t target_count = std::clamp<size_t>(requested_count, 1, 3);
+        if (capturers.size() >= target_count) {
+            return; // Fast-path: requested streams are already active; do not block input thread!
+        }
+
+        static auto last_ensure_attempt = std::chrono::steady_clock::time_point{};
+        auto now = std::chrono::steady_clock::now();
+        if (capturers.size() > 0 && last_ensure_attempt.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::seconds>(now - last_ensure_attempt).count() < 5) {
+            return; // Rate-limit retries so keepalive CLIENT_HELLO never stalls InputReceiveLoop
+        }
+        last_ensure_attempt = now;
+
         SwitchThreadToInputDesktop();
 
         // Ensure dedicated Parsec Virtual Displays are provisioned (1 to 3) as requested by user,
         // completely ignoring native host basic/physical monitors to avoid mixing display types!
-        size_t target_count = std::clamp<size_t>(requested_count, 1, 3);
         SONIC_LOG_INFO("[Pipeline] Client requested %zu monitor(s). Active capturers: %zu. Ensuring dedicated Parsec VDD...",
                        requested_count, capturers.size());
         std::printf("[Pipeline] Client requested %zu monitor(s). Ensuring dedicated Parsec Virtual Displays...\n", target_count);
-        ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count));
-        std::this_thread::sleep_for(1200ms);
-        ParsecVddManager::EnsureExtendedDesktopLayout();
+        if (ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count))) {
+            std::this_thread::sleep_for(600ms);
+        }
 
         auto outputs = EnumerateActiveOutputs(&gpu_name);
         SONIC_LOG_INFO("[Pipeline] EnumerateActiveOutputs found %zu output(s) on GPU '%s'", outputs.size(), gpu_name.c_str());

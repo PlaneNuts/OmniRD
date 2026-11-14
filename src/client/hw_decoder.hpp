@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <vector>
 #include <thread>
@@ -381,11 +382,24 @@ public:
 
     void PushAccessUnit(const uint8_t* data, size_t size, uint64_t capture_qpc_us) {
         if (!running_.load(std::memory_order_relaxed) || !data || size == 0) return;
+        PendingFrame pf;
+        pf.data.assign(data, data + size);
+        pf.qpc_us = capture_qpc_us;
         {
             std::lock_guard<std::mutex> lock(mailbox_mutex_);
-            mailbox_data_.assign(data, data + size);
-            mailbox_qpc_us_ = capture_qpc_us;
-            has_new_frame_ = true;
+            // If decoder falls behind (> 12 frames), trim only up to the newest IDR keyframe so
+            // H.264 P-frame reference chains are NEVER broken mid-GOP.
+            if (queue_.size() > 12) {
+                for (size_t i = queue_.size(); i > 0; --i) {
+                    if (IsIdrFrame(queue_[i - 1].data)) {
+                        queue_.erase(queue_.begin(), queue_.begin() + static_cast<ptrdiff_t>(i - 1));
+                        break;
+                    }
+                }
+            }
+            if (queue_.size() < 45) {
+                queue_.push_back(std::move(pf));
+            }
         }
         mailbox_cv_.notify_one();
     }
@@ -402,24 +416,37 @@ public:
     uint64_t GetDecodedFrames() const { return decoder_.GetDecodedFrames(); }
 
 private:
+    struct PendingFrame {
+        std::vector<uint8_t> data;
+        uint64_t qpc_us = 0;
+    };
+
+    static bool IsIdrFrame(const std::vector<uint8_t>& buf) {
+        for (size_t i = 0; i + 4 < std::min<size_t>(buf.size(), 128); ++i) {
+            if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1) {
+                uint8_t nal = buf[i + 4] & 0x1F;
+                if (nal == 5 || nal == 7) return true;
+            }
+        }
+        return false;
+    }
+
     void RunWorker() {
-        std::vector<uint8_t> work_buf;
         while (running_.load(std::memory_order_relaxed)) {
-            uint64_t qpc_us = 0;
+            PendingFrame pf;
             {
                 std::unique_lock<std::mutex> lock(mailbox_mutex_);
                 mailbox_cv_.wait(lock, [this]() {
-                    return !running_.load(std::memory_order_relaxed) || has_new_frame_;
+                    return !running_.load(std::memory_order_relaxed) || !queue_.empty();
                 });
                 if (!running_.load(std::memory_order_relaxed)) break;
 
-                work_buf.swap(mailbox_data_);
-                qpc_us = mailbox_qpc_us_;
-                has_new_frame_ = false;
+                pf = std::move(queue_.front());
+                queue_.pop_front();
             }
 
-            if (!work_buf.empty()) {
-                decoder_.DecodeAccessUnit(work_buf.data(), work_buf.size(), qpc_us);
+            if (!pf.data.empty()) {
+                decoder_.DecodeAccessUnit(pf.data.data(), pf.data.size(), pf.qpc_us);
             }
         }
     }
@@ -430,9 +457,7 @@ private:
     std::atomic<bool> running_{false};
     std::mutex mailbox_mutex_;
     std::condition_variable mailbox_cv_;
-    std::vector<uint8_t> mailbox_data_;
-    uint64_t mailbox_qpc_us_ = 0;
-    bool has_new_frame_ = false;
+    std::deque<PendingFrame> queue_;
 };
 
 } // namespace sonic::client

@@ -48,12 +48,16 @@ public:
         // Always provision the requested count (1 to 3) of dedicated Parsec Virtual Displays
         // so we never mix host basic/physical monitors with virtual displays!
         int needed = std::clamp(target_total, 1, 3);
+        bool added_any = false;
         while (static_cast<int>(added_displays_.size()) < needed) {
             int idx = AddVirtualDisplay();
             if (idx < 0) break;
+            added_any = true;
         }
-        EnsureExtendedDesktopLayout();
-        return !added_displays_.empty();
+        if (added_any) {
+            EnsureExtendedDesktopLayout();
+        }
+        return added_any;
     }
 
     bool Initialize() {
@@ -209,15 +213,14 @@ public:
                                          CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
             }
 
-            // 3. Extend desktop topology without detaching native monitors to prevent DWM composition crashes
-            RunSilentCommand("DisplaySwitch.exe /extend");
+            // 3. Commit desktop display settings and extend topology without detaching native monitors
+            ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
             SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
             SONIC_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied with %zu Parsec Virtual Display(s)", parsec_devs.size());
             return;
         }
 
         // Fallback: If no Parsec displays are installed, arrange whatever native displays exist
-        RunSilentCommand("DisplaySwitch.exe /extend");
         SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
         SONIC_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied to native displays");
     }

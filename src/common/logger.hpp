@@ -12,11 +12,14 @@
 #include <share.h>
 #include <cstdarg>
 #include <cstdio>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <ctime>
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace sonic::common {
@@ -63,13 +66,24 @@ public:
     }
 
     void Init(const std::string& app_name) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        app_name_ = app_name;
-        OpenNewTimestampedLogFile();
-        LogWindowsSystemEvents();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            app_name_ = app_name;
+            OpenNewTimestampedLogFile();
+            LogWindowsSystemEvents();
+        }
+        if (!writer_running_.exchange(true)) {
+            writer_thread_ = std::thread([this]() { WriterLoop(); });
+        }
     }
 
     ~Logger() {
+        if (writer_running_.exchange(false)) {
+            queue_cv_.notify_all();
+            if (writer_thread_.joinable()) {
+                writer_thread_.join();
+            }
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         CloseCurrentFile();
     }
@@ -98,18 +112,21 @@ public:
         int written = snprintf(line_buf, sizeof(line_buf), "[%s] [TID %5lu] [%s] [%-5s] [%s:%d] %s\n",
                                time_buf, GetCurrentThreadId(), lvl_str, cat_str, base_file, line, msg_buf);
 
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (file_) {
-            std::fputs(line_buf, file_);
-            std::fflush(file_); // Immediate flush so nothing is lost if a crash occurs
-            if (written > 0) {
-                current_file_bytes_ += static_cast<size_t>(written);
-            }
-            if (current_file_bytes_ >= kMaxFileBytes) {
-                OpenNewTimestampedLogFile();
+        if (written > 0) {
+            if (writer_running_.load(std::memory_order_relaxed)) {
+                std::lock_guard<std::mutex> qlock(queue_mutex_);
+                if (pending_lines_.size() < 16384) {
+                    pending_lines_.emplace_back(line_buf, static_cast<size_t>(written));
+                }
+                queue_cv_.notify_one();
+            } else {
+                std::lock_guard<std::mutex> lock(mutex_);
+                WriteLineLocked(line_buf, static_cast<size_t>(written));
             }
         }
-        OutputDebugStringA(line_buf);
+        if (level != LogLevel::Debug) {
+            OutputDebugStringA(line_buf);
+        }
     }
 
     // Queries recent Windows System & Application event logs for warnings/errors related to display, DWM, or graphics
@@ -219,7 +236,48 @@ private:
                  static_cast<long long>(ms.count()));
     }
 
+    void WriteLineLocked(const char* line_str, size_t len) {
+        if (!file_) return;
+        std::fwrite(line_str, 1, len, file_);
+        current_file_bytes_ += len;
+        if (current_file_bytes_ >= kMaxFileBytes) {
+            OpenNewTimestampedLogFile();
+        }
+    }
+
+    void WriterLoop() {
+        std::vector<std::string> batch;
+        batch.reserve(256);
+        while (true) {
+            {
+                std::unique_lock<std::mutex> qlock(queue_mutex_);
+                queue_cv_.wait(qlock, [this]() {
+                    return !writer_running_.load(std::memory_order_relaxed) || !pending_lines_.empty();
+                });
+                if (pending_lines_.empty() && !writer_running_.load(std::memory_order_relaxed)) {
+                    break;
+                }
+                batch.swap(pending_lines_);
+            }
+            if (!batch.empty()) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (const auto& line : batch) {
+                    WriteLineLocked(line.data(), line.size());
+                }
+                if (file_) {
+                    std::fflush(file_);
+                }
+                batch.clear();
+            }
+        }
+    }
+
     mutable std::mutex mutex_;
+    std::mutex queue_mutex_;
+    std::condition_variable queue_cv_;
+    std::vector<std::string> pending_lines_;
+    std::thread writer_thread_;
+    std::atomic<bool> writer_running_{false};
     FILE* file_ = nullptr;
     size_t current_file_bytes_ = 0;
     std::string app_name_;
