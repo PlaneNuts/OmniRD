@@ -18,9 +18,12 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <emmintrin.h>
 #include <functional>
 #include <mutex>
 #include <vector>
@@ -279,6 +282,7 @@ public:
 
         // 3. Lock and extract encoded bitstream NALUs
         if (status == NV_ENC_SUCCESS) {
+            auto t0 = std::chrono::steady_clock::now();
             NV_ENC_LOCK_BITSTREAM lock_bs = {};
             lock_bs.version = NV_ENC_LOCK_BITSTREAM_VER;
             lock_bs.outputBitstream = bitstream_buffer_;
@@ -290,6 +294,11 @@ public:
 
                 encoded_frames_++;
                 total_bytes_ += lock_bs.bitstreamSizeInBytes;
+                perf_enc_frames_.fetch_add(1, std::memory_order_relaxed);
+                perf_enc_bytes_.fetch_add(lock_bs.bitstreamSizeInBytes, std::memory_order_relaxed);
+                uint64_t enc_us = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+                perf_enc_us_.fetch_add(enc_us, std::memory_order_relaxed);
 
                 if (encoded_frames_ <= 5 || encoded_frames_ % 300 == 0) {
                     SONIC_LOG_ENC(LOG_LEVEL_INFO, "[NVENC Stream %u] Frame #%llu encoded: size=%u bytes, IDR=%d",
@@ -323,6 +332,134 @@ public:
 
     uint64_t GetEncodedFrames() const { return encoded_frames_; }
     uint64_t GetTotalBytes() const { return total_bytes_; }
+    bool IsHardwareEncoder() const { return initialized_ && !use_mf_fallback_; }
+    const char* GetBackendName() const {
+        if (!initialized_) return "none";
+        return use_mf_fallback_ ? "MF_SW_H264" : "NVENC_D3D11";
+    }
+
+    void ConsumePerfWindow(uint64_t& out_frames, double& out_avg_enc_ms, double& out_avg_kb) {
+        out_frames = perf_enc_frames_.exchange(0, std::memory_order_relaxed);
+        uint64_t total_us = perf_enc_us_.exchange(0, std::memory_order_relaxed);
+        uint64_t total_b = perf_enc_bytes_.exchange(0, std::memory_order_relaxed);
+        out_avg_enc_ms = (out_frames > 0) ? (static_cast<double>(total_us) / (static_cast<double>(out_frames) * 1000.0)) : 0.0;
+        out_avg_kb = (out_frames > 0) ? (static_cast<double>(total_b) / (static_cast<double>(out_frames) * 1024.0)) : 0.0;
+    }
+
+    // Converts tightly-aligned or pitched BGRA32 surface directly to planar NV12 using SSE2 SIMD.
+    // Exposed for unit/benchmark verification as well as hot-path MF encoding.
+    static void ConvertBgraToNv12Sse2(
+        const uint8_t* src_bgra,
+        uint32_t src_pitch,
+        uint8_t* dst_nv12,
+        uint32_t width,
+        uint32_t height) {
+        uint8_t* y_plane = dst_nv12;
+        uint8_t* uv_plane = dst_nv12 + static_cast<size_t>(width) * height;
+
+        const __m128i mask_00ff_32 = _mm_set1_epi32(0x00FF00FF);
+        const __m128i mask_000000ff = _mm_set1_epi32(0x000000FF);
+        const __m128i y_br_coef = _mm_set_epi16(66, 25, 66, 25, 66, 25, 66, 25);
+        const __m128i y_g_coef = _mm_set_epi16(0, 129, 0, 129, 0, 129, 0, 129);
+        const __m128i y_bias = _mm_set1_epi32(128 + (16 << 8));
+        const __m128i u_br_coef = _mm_set_epi16(-38, 112, -38, 112, -38, 112, -38, 112);
+        const __m128i u_g_coef = _mm_set_epi16(0, -74, 0, -74, 0, -74, 0, -74);
+        const __m128i v_br_coef = _mm_set_epi16(112, -18, 112, -18, 112, -18, 112, -18);
+        const __m128i v_g_coef = _mm_set_epi16(0, -94, 0, -94, 0, -94, 0, -94);
+        const __m128i uv_bias = _mm_set1_epi32(128 + (128 << 8));
+        const __m128i two_16 = _mm_set1_epi16(2);
+
+        for (uint32_t y = 0; y + 1 < height; y += 2) {
+            const uint8_t* row0 = src_bgra + static_cast<size_t>(y) * src_pitch;
+            const uint8_t* row1 = row0 + src_pitch;
+            uint8_t* y_row0 = y_plane + static_cast<size_t>(y) * width;
+            uint8_t* y_row1 = y_row0 + width;
+            uint8_t* uv_row = uv_plane + static_cast<size_t>(y / 2) * width;
+
+            uint32_t x = 0;
+            for (; x + 8 <= width; x += 8) {
+                const __m128i p0_a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + x * 4));
+                const __m128i p0_b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row0 + (x + 4) * 4));
+                const __m128i p1_a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + x * 4));
+                const __m128i p1_b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row1 + (x + 4) * 4));
+
+                const __m128i br0_a = _mm_and_si128(p0_a, mask_00ff_32);
+                const __m128i br0_b = _mm_and_si128(p0_b, mask_00ff_32);
+                const __m128i br1_a = _mm_and_si128(p1_a, mask_00ff_32);
+                const __m128i br1_b = _mm_and_si128(p1_b, mask_00ff_32);
+
+                const __m128i ga0_a = _mm_srli_epi16(p0_a, 8);
+                const __m128i ga0_b = _mm_srli_epi16(p0_b, 8);
+                const __m128i ga1_a = _mm_srli_epi16(p1_a, 8);
+                const __m128i ga1_b = _mm_srli_epi16(p1_b, 8);
+
+                // Compute 8 Y pixels for row0 & row1
+                const __m128i y0_a32 = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(
+                    _mm_madd_epi16(br0_a, y_br_coef), _mm_madd_epi16(ga0_a, y_g_coef)), y_bias), 8);
+                const __m128i y0_b32 = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(
+                    _mm_madd_epi16(br0_b, y_br_coef), _mm_madd_epi16(ga0_b, y_g_coef)), y_bias), 8);
+                const __m128i y1_a32 = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(
+                    _mm_madd_epi16(br1_a, y_br_coef), _mm_madd_epi16(ga1_a, y_g_coef)), y_bias), 8);
+                const __m128i y1_b32 = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(
+                    _mm_madd_epi16(br1_b, y_br_coef), _mm_madd_epi16(ga1_b, y_g_coef)), y_bias), 8);
+
+                const __m128i y0_16 = _mm_packs_epi32(y0_a32, y0_b32);
+                const __m128i y1_16 = _mm_packs_epi32(y1_a32, y1_b32);
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(y_row0 + x), _mm_packus_epi16(y0_16, y0_16));
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(y_row1 + x), _mm_packus_epi16(y1_16, y1_16));
+
+                // 2x2 downsample B/G/R cleanly into four 16-bit averages per channel
+                const __m128i br_vsum_a = _mm_add_epi16(br0_a, br1_a);
+                const __m128i br_vsum_b = _mm_add_epi16(br0_b, br1_b);
+                const __m128i br_q_a = _mm_add_epi16(br_vsum_a, _mm_srli_si128(br_vsum_a, 4));
+                const __m128i br_q_b = _mm_add_epi16(br_vsum_b, _mm_srli_si128(br_vsum_b, 4));
+                const __m128i br_sum4 = _mm_castps_si128(_mm_shuffle_ps(
+                    _mm_castsi128_ps(br_q_a), _mm_castsi128_ps(br_q_b), _MM_SHUFFLE(2, 0, 2, 0)));
+                const __m128i br_avg = _mm_srli_epi16(_mm_add_epi16(br_sum4, two_16), 2);
+
+                const __m128i g0_a = _mm_and_si128(ga0_a, mask_000000ff);
+                const __m128i g0_b = _mm_and_si128(ga0_b, mask_000000ff);
+                const __m128i g1_a = _mm_and_si128(ga1_a, mask_000000ff);
+                const __m128i g1_b = _mm_and_si128(ga1_b, mask_000000ff);
+                const __m128i g_vsum_a = _mm_add_epi16(g0_a, g1_a);
+                const __m128i g_vsum_b = _mm_add_epi16(g0_b, g1_b);
+                const __m128i g_q_a = _mm_add_epi16(g_vsum_a, _mm_srli_si128(g_vsum_a, 4));
+                const __m128i g_q_b = _mm_add_epi16(g_vsum_b, _mm_srli_si128(g_vsum_b, 4));
+                const __m128i g_sum4 = _mm_castps_si128(_mm_shuffle_ps(
+                    _mm_castsi128_ps(g_q_a), _mm_castsi128_ps(g_q_b), _MM_SHUFFLE(2, 0, 2, 0)));
+                const __m128i g_avg = _mm_srli_epi16(_mm_add_epi16(g_sum4, two_16), 2);
+
+                const __m128i u32 = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(
+                    _mm_madd_epi16(br_avg, u_br_coef), _mm_madd_epi16(g_avg, u_g_coef)), uv_bias), 8);
+                const __m128i v32 = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(
+                    _mm_madd_epi16(br_avg, v_br_coef), _mm_madd_epi16(g_avg, v_g_coef)), uv_bias), 8);
+
+                const __m128i u16 = _mm_packs_epi32(u32, u32);
+                const __m128i v16 = _mm_packs_epi32(v32, v32);
+                const __m128i uv16 = _mm_or_si128(u16, _mm_slli_epi16(v16, 8));
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(uv_row + x), uv16);
+            }
+
+            // Scalar tail if width is not a multiple of 8
+            for (; x + 1 < width; x += 2) {
+                int b0 = row0[x * 4 + 0], g0 = row0[x * 4 + 1], r0 = row0[x * 4 + 2];
+                int b1 = row0[(x + 1) * 4 + 0], g1 = row0[(x + 1) * 4 + 1], r1 = row0[(x + 1) * 4 + 2];
+                int b2 = row1[x * 4 + 0], g2 = row1[x * 4 + 1], r2 = row1[x * 4 + 2];
+                int b3 = row1[(x + 1) * 4 + 0], g3 = row1[(x + 1) * 4 + 1], r3 = row1[(x + 1) * 4 + 2];
+
+                y_row0[x]     = static_cast<uint8_t>(((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16);
+                y_row0[x + 1] = static_cast<uint8_t>(((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16);
+                y_row1[x]     = static_cast<uint8_t>(((66 * r2 + 129 * g2 + 25 * b2 + 128) >> 8) + 16);
+                y_row1[x + 1] = static_cast<uint8_t>(((66 * r3 + 129 * g3 + 25 * b3 + 128) >> 8) + 16);
+
+                int r_avg = (r0 + r1 + r2 + r3 + 2) >> 2;
+                int g_avg = (g0 + g1 + g2 + g3 + 2) >> 2;
+                int b_avg = (b0 + b1 + b2 + b3 + 2) >> 2;
+                uv_row[x]     = static_cast<uint8_t>(((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128);
+                uv_row[x + 1] = static_cast<uint8_t>(((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128);
+            }
+        }
+    }
 
 private:
     void ShutdownLocked() {
@@ -346,6 +483,10 @@ private:
             nvenc_dll_ = nullptr;
         }
         mf_codec_api_.Reset();
+        mf_in_sample_.Reset();
+        mf_in_buf_.Reset();
+        mf_out_sample_.Reset();
+        mf_out_buf_.Reset();
         if (mf_encoder_) {
             mf_encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             mf_encoder_.Reset();
@@ -430,12 +571,17 @@ private:
 
             VARIANT v_gop = {};
             v_gop.vt = VT_UI4;
-            v_gop.ulVal = 300;
+            v_gop.ulVal = 1200; // Long GOP (20s @ 60fps); packet loss triggers instant on-demand ForceIdr
             mf_codec_api_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
+
+            VARIANT v_qvs = {};
+            v_qvs.vt = VT_UI4;
+            v_qvs.ulVal = 10; // Bias towards encoding speed over exhaustive RDO on software CPU fallback
+            mf_codec_api_->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);
 
             // Peak-constrained VBR + tight VBV buffer: keeps static desktops low-bandwidth (<1 Mbps)
             // while capping IDR bursts so keyframes never explode into 1.2 MB UDP storms.
-            uint32_t mf_bitrate = std::clamp<uint32_t>(bitrate_bps, 8'000'000, 24'000'000);
+            uint32_t mf_bitrate = std::clamp<uint32_t>(bitrate_bps, 6'000'000, 18'000'000);
             VARIANT v_rc = {};
             v_rc.vt = VT_UI4;
             v_rc.ulVal = 2; // eAVEncCommonRateControlMode_PeakConstrainedVBR
@@ -448,12 +594,12 @@ private:
 
             VARIANT v_max = {};
             v_max.vt = VT_UI4;
-            v_max.ulVal = mf_bitrate + mf_bitrate / 2;
+            v_max.ulVal = mf_bitrate + mf_bitrate / 4;
             mf_codec_api_->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
 
             VARIANT v_buf = {};
             v_buf.vt = VT_UI4;
-            v_buf.ulVal = mf_bitrate / 4; // 250ms VBV ceiling
+            v_buf.ulVal = mf_bitrate / 8; // 125ms tight VBV ceiling
             mf_codec_api_->SetValue(&CODECAPI_AVEncCommonBufferSize, &v_buf);
 
             VARIANT v_cabac = {};
@@ -462,7 +608,7 @@ private:
             mf_codec_api_->SetValue(&CODECAPI_AVEncH264CABACEnable, &v_cabac);
         }
 
-        uint32_t vm_bitrate = std::clamp<uint32_t>(bitrate_bps, 8'000'000, 24'000'000);
+        uint32_t vm_bitrate = std::clamp<uint32_t>(bitrate_bps, 6'000'000, 18'000'000);
 
         // Configure Output Type (H.264 High Profile with 0 B-frame delay for crisp desktop text)
         ComPtr<IMFMediaType> out_type;
@@ -474,7 +620,7 @@ private:
         MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, mf_fps, 1);
         out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 100); // eAVEncH264VProfile_High
-        out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, 300);
+        out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, 1200);
         if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) {
             out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 66); // Fallback to Baseline if High not supported
             if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) return false;
@@ -503,7 +649,24 @@ private:
         mf_encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         mf_encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
-        nv12_buf_.resize(static_cast<size_t>(enc_w_) * enc_h_ * 3 / 2);
+        DWORD nv12_bytes = static_cast<DWORD>(static_cast<size_t>(enc_w_) * enc_h_ * 3 / 2);
+        nv12_buf_.resize(nv12_bytes);
+        if (SUCCEEDED(MFCreateMemoryBuffer(nv12_bytes, mf_in_buf_.GetAddressOf())) && mf_in_buf_) {
+            if (SUCCEEDED(MFCreateSample(mf_in_sample_.GetAddressOf())) && mf_in_sample_) {
+                mf_in_sample_->AddBuffer(mf_in_buf_.Get());
+            }
+        }
+        MFT_OUTPUT_STREAM_INFO sinfo = {};
+        mf_encoder_->GetOutputStreamInfo(0, &sinfo);
+        if (!(sinfo.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))) {
+            DWORD out_sz = std::max<DWORD>(sinfo.cbSize, 512 * 1024);
+            if (SUCCEEDED(MFCreateMemoryBuffer(out_sz, mf_out_buf_.GetAddressOf())) && mf_out_buf_) {
+                if (SUCCEEDED(MFCreateSample(mf_out_sample_.GetAddressOf())) && mf_out_sample_) {
+                    mf_out_sample_->AddBuffer(mf_out_buf_.Get());
+                }
+            }
+        }
+
         std::printf("[Encoder %u] Initialized VM-Compatible Media Foundation H.264 Encoder (%ux%u @ %u fps)\n",
                     stream_id_, enc_w_, enc_h_, fps);
         return true;
@@ -514,17 +677,19 @@ private:
             MFT_OUTPUT_STREAM_INFO sinfo = {};
             mf_encoder_->GetOutputStreamInfo(0, &sinfo);
 
-            ComPtr<IMFSample> out_sample;
-            ComPtr<IMFMediaBuffer> out_buf;
             bool alloc = !(sinfo.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES));
+            MFT_OUTPUT_DATA_BUFFER out_data = {};
             if (alloc) {
-                MFCreateMemoryBuffer(std::max<DWORD>(sinfo.cbSize, 256 * 1024), out_buf.GetAddressOf());
-                MFCreateSample(out_sample.GetAddressOf());
-                out_sample->AddBuffer(out_buf.Get());
+                if (!mf_out_sample_ || !mf_out_buf_) {
+                    DWORD out_sz = std::max<DWORD>(sinfo.cbSize, 512 * 1024);
+                    MFCreateMemoryBuffer(out_sz, mf_out_buf_.GetAddressOf());
+                    MFCreateSample(mf_out_sample_.GetAddressOf());
+                    if (mf_out_sample_ && mf_out_buf_) mf_out_sample_->AddBuffer(mf_out_buf_.Get());
+                }
+                if (mf_out_buf_) mf_out_buf_->SetCurrentLength(0);
+                out_data.pSample = mf_out_sample_.Get();
             }
 
-            MFT_OUTPUT_DATA_BUFFER out_data = {};
-            out_data.pSample = out_sample.Get();
             DWORD status = 0;
             HRESULT hr = mf_encoder_->ProcessOutput(0, 1, &out_data, &status);
             if (out_data.pEvents) out_data.pEvents->Release();
@@ -554,6 +719,7 @@ private:
                         }
 
                         encoded_frames_++;
+                        perf_enc_frames_.fetch_add(1, std::memory_order_relaxed);
                         if (encoded_frames_ <= 5 || encoded_frames_ % 300 == 0) {
                             SONIC_LOG_ENC(LOG_LEVEL_INFO, "[MF Stream %u] Frame #%llu encoded: size=%lu bytes, IDR=%d",
                                           stream_id_, static_cast<unsigned long long>(frame_id),
@@ -575,6 +741,7 @@ private:
                                 combined.insert(combined.end(), sps_pps_header_.begin(), sps_pps_header_.end());
                                 combined.insert(combined.end(), ptr, ptr + len);
                                 total_bytes_ += combined.size();
+                                perf_enc_bytes_.fetch_add(combined.size(), std::memory_order_relaxed);
                                 if (packet_callback_) {
                                     packet_callback_(stream_id_, combined.data(), combined.size(), frame_id, capture_qpc_us, true);
                                 }
@@ -585,6 +752,7 @@ private:
                         }
 
                         total_bytes_ += len;
+                        perf_enc_bytes_.fetch_add(len, std::memory_order_relaxed);
                         if (packet_callback_) {
                             packet_callback_(stream_id_, ptr, len, frame_id, capture_qpc_us, is_idr);
                         }
@@ -598,6 +766,7 @@ private:
 
     bool EncodeFrameMf(uint64_t frame_id, uint64_t capture_qpc_us) {
         if (!mf_encoder_ || !staging_texture_ || !d3d_context_ || !shared_gpu_texture_) return false;
+        auto enc_t0 = std::chrono::steady_clock::now();
 
         if (enc_w_ == width_ && enc_h_ == height_) {
             d3d_context_->CopyResource(staging_texture_.Get(), shared_gpu_texture_.Get());
@@ -617,39 +786,27 @@ private:
             return false;
         }
 
-        // Fast BGRA32 -> NV12 conversion for VM software encoder fallback
-        const uint8_t* src_bgra = static_cast<const uint8_t*>(mapped.pData);
-        uint8_t* y_plane = nv12_buf_.data();
-        uint8_t* uv_plane = y_plane + static_cast<size_t>(enc_w_) * enc_h_;
+        // Convert BGRA32 directly into reusable MF input buffer using SSE2 SIMD (zero extra 3 MB memcpy)
+        DWORD nv12_bytes = static_cast<DWORD>(static_cast<size_t>(enc_w_) * enc_h_ * 3 / 2);
+        if (!mf_in_buf_ || !mf_in_sample_) {
+            MFCreateMemoryBuffer(nv12_bytes, mf_in_buf_.GetAddressOf());
+            MFCreateSample(mf_in_sample_.GetAddressOf());
+            if (mf_in_sample_ && mf_in_buf_) mf_in_sample_->AddBuffer(mf_in_buf_.Get());
+        }
 
-        for (uint32_t y = 0; y < enc_h_; ++y) {
-            const uint8_t* row = src_bgra + static_cast<size_t>(y) * mapped.RowPitch;
-            const uint8_t* next_row = (y + 1 < enc_h_) ? (row + mapped.RowPitch) : row;
-            uint8_t* y_row = y_plane + static_cast<size_t>(y) * enc_w_;
-            uint8_t* uv_row = uv_plane + static_cast<size_t>(y / 2) * enc_w_;
-
-            for (uint32_t x = 0; x + 1 < enc_w_; x += 2) {
-                int b0 = row[x * 4 + 0], g0 = row[x * 4 + 1], r0 = row[x * 4 + 2];
-                int b1 = row[(x + 1) * 4 + 0], g1 = row[(x + 1) * 4 + 1], r1 = row[(x + 1) * 4 + 2];
-
-                y_row[x]     = static_cast<uint8_t>(((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16);
-                y_row[x + 1] = static_cast<uint8_t>(((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16);
-
-                if ((y & 1) == 0) {
-                    int b2 = next_row[x * 4 + 0], g2 = next_row[x * 4 + 1], r2 = next_row[x * 4 + 2];
-                    int b3 = next_row[(x + 1) * 4 + 0], g3 = next_row[(x + 1) * 4 + 1], r3 = next_row[(x + 1) * 4 + 2];
-                    int r_avg = (r0 + r1 + r2 + r3 + 2) >> 2;
-                    int g_avg = (g0 + g1 + g2 + g3 + 2) >> 2;
-                    int b_avg = (b0 + b1 + b2 + b3 + 2) >> 2;
-                    uv_row[x]     = static_cast<uint8_t>(((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128);
-                    uv_row[x + 1] = static_cast<uint8_t>(((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128);
-                }
-            }
+        BYTE* mf_dst = nullptr;
+        bool wrote_direct = false;
+        if (mf_in_buf_ && SUCCEEDED(mf_in_buf_->Lock(&mf_dst, nullptr, nullptr)) && mf_dst) {
+            ConvertBgraToNv12Sse2(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, mf_dst, enc_w_, enc_h_);
+            mf_in_buf_->Unlock();
+            mf_in_buf_->SetCurrentLength(nv12_bytes);
+            wrote_direct = true;
         }
         d3d_context_->Unmap(staging_texture_.Get(), 0);
+        if (!wrote_direct) return false;
 
-        // Honor ForceIdr() or periodic 300-frame IDR sync (missed UDP frames trigger instant ForceIdr)
-        if (frame_id == 1 || force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 300 == 0)) {
+        // Honor ForceIdr() or periodic 1200-frame IDR sync (missed UDP frames trigger instant ForceIdr)
+        if (frame_id == 1 || force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 1200 == 0)) {
             if (mf_codec_api_) {
                 VARIANT v_idr = {};
                 v_idr.vt = VT_UI4;
@@ -658,25 +815,13 @@ private:
             }
         }
 
-        ComPtr<IMFMediaBuffer> in_buf;
-        MFCreateMemoryBuffer(static_cast<DWORD>(nv12_buf_.size()), in_buf.GetAddressOf());
-        BYTE* dst = nullptr;
-        if (SUCCEEDED(in_buf->Lock(&dst, nullptr, nullptr))) {
-            std::memcpy(dst, nv12_buf_.data(), nv12_buf_.size());
-            in_buf->Unlock();
-            in_buf->SetCurrentLength(static_cast<DWORD>(nv12_buf_.size()));
-        }
+        mf_in_sample_->SetSampleTime(static_cast<LONGLONG>(capture_qpc_us * 10));
+        mf_in_sample_->SetSampleDuration(166666);
 
-        ComPtr<IMFSample> sample;
-        MFCreateSample(sample.GetAddressOf());
-        sample->AddBuffer(in_buf.Get());
-        sample->SetSampleTime(static_cast<LONGLONG>(capture_qpc_us * 10));
-        sample->SetSampleDuration(166666);
-
-        HRESULT hr_in = mf_encoder_->ProcessInput(0, sample.Get(), 0);
+        HRESULT hr_in = mf_encoder_->ProcessInput(0, mf_in_sample_.Get(), 0);
         if (hr_in == MF_E_NOTACCEPTING) {
             DrainMfOutput(frame_id, capture_qpc_us);
-            hr_in = mf_encoder_->ProcessInput(0, sample.Get(), 0);
+            hr_in = mf_encoder_->ProcessInput(0, mf_in_sample_.Get(), 0);
         }
         if (FAILED(hr_in) && (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000)) {
             last_mf_err_log_us_ = capture_qpc_us;
@@ -684,6 +829,9 @@ private:
                           stream_id_, static_cast<uint32_t>(hr_in));
         }
         DrainMfOutput(frame_id, capture_qpc_us);
+        uint64_t enc_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - enc_t0).count());
+        perf_enc_us_.fetch_add(enc_us, std::memory_order_relaxed);
         return true;
     }
 
@@ -704,6 +852,10 @@ private:
     ComPtr<ID3D11Texture2D> staging_texture_;
     ComPtr<IMFTransform> mf_encoder_;
     ComPtr<ICodecAPI> mf_codec_api_;
+    ComPtr<IMFMediaBuffer> mf_in_buf_;
+    ComPtr<IMFSample> mf_in_sample_;
+    ComPtr<IMFMediaBuffer> mf_out_buf_;
+    ComPtr<IMFSample> mf_out_sample_;
     std::vector<uint8_t> nv12_buf_;
     std::vector<uint8_t> sps_pps_header_;
     HMODULE nvenc_dll_ = nullptr;
@@ -716,6 +868,9 @@ private:
 
     uint64_t encoded_frames_ = 0;
     uint64_t total_bytes_ = 0;
+    std::atomic<uint64_t> perf_enc_frames_{0};
+    std::atomic<uint64_t> perf_enc_us_{0};
+    std::atomic<uint64_t> perf_enc_bytes_{0};
     std::mutex encode_mutex_;
     EncodedPacketCallback packet_callback_;
 };

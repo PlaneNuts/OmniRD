@@ -372,6 +372,8 @@ inline ClearLogsStats ClearAllLogs() {
 #define SONIC_LOG_INPUT(level, fmt, ...)  do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "INPUT", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
 #define SONIC_LOG_VDD(level, fmt, ...)    do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "VDD  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
 #define SONIC_LOG_SYS(level, fmt, ...)    do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "SYS  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define SONIC_LOG_PERF(level, fmt, ...)   do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "PERF ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define SONIC_LOG_ACT(fmt, ...)           ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Info, "ACTN ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
 
 // General logging macros
 #define SONIC_LOG_INFO(fmt, ...)  ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Info,  "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)

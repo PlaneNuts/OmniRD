@@ -409,7 +409,7 @@ public:
         uint16_t group_count = 0;
 
         LARGE_INTEGER qpc_freq = {}, burst_start = {};
-        bool pace_burst = (total_fragments > 24);
+        bool pace_burst = (total_fragments > 40);
         if (pace_burst) {
             QueryPerformanceFrequency(&qpc_freq);
             QueryPerformanceCounter(&burst_start);
@@ -482,14 +482,14 @@ public:
                 group_count = 0;
             }
 
-            // Sub-millisecond QPC pacing on multi-packet IDR bursts (~60 us per 8 packets)
-            // Prevents kernel/VM/Wi-Fi RX ring exhaustion without adding >1-2ms latency.
-            if (pace_burst && qpc_freq.QuadPart > 0 && ((frag & 7) == 7)) {
+            // Sub-millisecond QPC pacing on large multi-packet IDR bursts (~25 us per 12 packets)
+            // Prevents kernel/VM/Wi-Fi RX ring exhaustion with minimal lock hold time.
+            if (pace_burst && qpc_freq.QuadPart > 0 && ((frag % 12) == 11)) {
                 LARGE_INTEGER now_qpc = {};
                 do {
                     YieldProcessor();
                     QueryPerformanceCounter(&now_qpc);
-                } while (((now_qpc.QuadPart - burst_start.QuadPart) * 1'000'000LL) / qpc_freq.QuadPart < 60);
+                } while (((now_qpc.QuadPart - burst_start.QuadPart) * 1'000'000LL) / qpc_freq.QuadPart < 25);
                 burst_start = now_qpc;
             }
         }
@@ -782,6 +782,8 @@ private:
             if (msg_type == INPUT_MSG_SET_RESOLUTION) {
                 if (recvd >= static_cast<int>(sizeof(ResolutionChangePacket))) {
                     const auto& res_pkt = *reinterpret_cast<const ResolutionChangePacket*>(buf);
+                    SONIC_LOG_ACT("ClientResolutionRequest: stream=%u requested=%ux%u",
+                                  res_pkt.stream_id, res_pkt.width, res_pkt.height);
                     HostSessionManager::TryMatchClientResolution(res_pkt.width, res_pkt.height, res_pkt.stream_id);
                     if (force_idr_cb_) force_idr_cb_();
                 }
@@ -800,6 +802,7 @@ private:
             // Dispatch Clean Client Disconnect (Restore physical displays & Lock Workstation natively if RDP session)
             if (msg_type == INPUT_MSG_CLIENT_DISCONNECT) {
                 SONIC_LOG_NET(LOG_LEVEL_INFO, "Client disconnected cleanly; pausing stream & restoring host state");
+                SONIC_LOG_ACT("ClientDisconnected: clean_disconnect=1");
                 has_active_client_.store(false, std::memory_order_release);
                 HostSessionManager::SetLocalLockScreenCurtain(false, "");
                 {

@@ -479,6 +479,7 @@ private:
                     s_config_.rdp_user_logon = rdp;
                     EnableWindow(s_edit_user_, rdp ? TRUE : FALSE);
                     EnableWindow(s_edit_pass_, rdp ? TRUE : FALSE);
+                    SONIC_LOG_ACT("LauncherSessionMode: %s", rdp ? "RDP_LOGON" : "MIRROR");
                     if (rdp) {
                         SetFocus(s_edit_user_);
                     }
@@ -486,23 +487,29 @@ private:
                     bool show = (SendMessageA(s_chk_console_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     s_config_.show_debug_console = show;
                     DebugConsole::SetVisible(show);
+                    SONIC_LOG_ACT("LauncherDebugConsole: %s", show ? "ON" : "OFF");
                 } else if (id == IDC_CHK_ENHANCED_LOG) {
                     bool enh = (SendMessageA(s_chk_enhanced_log_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     s_config_.enhanced_logging = enh;
                     sonic::common::Logger::Instance().SetEnhancedLogging(enh);
+                    SONIC_LOG_ACT("LauncherEnhancedLog: %s", enh ? "ON" : "OFF");
                 } else if (id == IDC_BTN_SCAN) {
                     s_hosts_.clear();
                     SendMessageA(s_list_hosts_, LB_RESETCONTENT, 0, 0);
                     SendDiscoveryProbe();
+                    SONIC_LOG_ACT("LauncherScanNetwork");
                 } else if (id == IDC_BTN_LOGS) {
+                    SONIC_LOG_ACT("LauncherOpenLogsFolder");
                     sonic::common::OpenLogsFolderInExplorer();
                 } else if (id == IDC_BTN_CLEAR_LOGS) {
                     sonic::common::ClearAllLogs();
+                    SONIC_LOG_ACT("LauncherClearLogs");
                     if (s_btn_clear_logs_) {
                         SetWindowTextA(s_btn_clear_logs_, "Logs Cleared!");
                         s_clear_feedback_ticks_ = 6; // Revert label after ~1.5s
                     }
                 } else if (id == IDC_BTN_CANCEL) {
+                    SONIC_LOG_ACT("LauncherCancel");
                     s_config_.accepted = false;
                     DestroyWindow(hwnd);
                 } else if (id == IDC_BTN_CONNECT) {
@@ -553,6 +560,18 @@ private:
                     s_config_.show_debug_console = (SendMessageA(s_chk_console_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     s_config_.enhanced_logging = (SendMessageA(s_chk_enhanced_log_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     sonic::common::Logger::Instance().SetEnhancedLogging(s_config_.enhanced_logging);
+                    SONIC_LOG_ACT("LauncherConnect: host=%s monitors=%d res=%dx%d match_native=%s fullscreen=%s borderless=%s mic=%s webcam=%s hud=%s console=%s enhanced_log=%s mode=%s",
+                                  s_config_.host_ip.c_str(), s_config_.num_monitors,
+                                  s_config_.win_width, s_config_.win_height,
+                                  s_config_.match_host_native ? "ON" : "OFF",
+                                  s_config_.start_fullscreen ? "ON" : "OFF",
+                                  s_config_.borderless ? "ON" : "OFF",
+                                  s_config_.enable_mic ? "ON" : "OFF",
+                                  s_config_.enable_webcam ? "ON" : "OFF",
+                                  s_config_.show_fps_hud ? "ON" : "OFF",
+                                  s_config_.show_debug_console ? "ON" : "OFF",
+                                  s_config_.enhanced_logging ? "ON" : "OFF",
+                                  s_config_.rdp_user_logon ? "RDP_LOGON" : "MIRROR");
                     s_config_.accepted = true;
                     DestroyWindow(hwnd);
                 }

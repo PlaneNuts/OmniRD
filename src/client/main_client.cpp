@@ -90,9 +90,51 @@ struct StreamRenderState {
     int uv_pitch = 1920;
     uint64_t capture_qpc_us = 0;
     uint64_t rendered_count = 0;
-    std::vector<uint8_t> y_data;
-    std::vector<uint8_t> uv_data;
+    std::vector<uint8_t> pending_y;
+    std::vector<uint8_t> pending_uv;
+    std::vector<uint8_t> render_y;
+    std::vector<uint8_t> render_uv;
+
+    // Resize debounce & title/performance tracking (main thread only)
+    int last_known_w = 0;
+    int last_known_h = 0;
+    int resize_start_w = 0;
+    int resize_start_h = 0;
+    bool resize_log_pending = false;
+    std::chrono::steady_clock::time_point last_resize_event_tp{};
+    std::chrono::steady_clock::time_point last_present_time = std::chrono::steady_clock::now();
+    uint32_t last_title_fw = 0;
+    uint32_t last_title_fh = 0;
+    int last_title_w = 0;
+    int last_title_h = 0;
+    uint64_t perf_ren_frames = 0;
+    uint64_t perf_ren_us = 0;
+    uint64_t perf_overwritten_frames = 0;
 };
+
+static void UpdateStreamWindowTitle(StreamRenderState* s, const std::string& host_ip) {
+    if (!s || !s->window) return;
+    int cur_w = 0, cur_h = 0;
+    SDL_GetWindowSize(s->window, &cur_w, &cur_h);
+    if (cur_w == s->last_title_w && cur_h == s->last_title_h &&
+        s->frame_width == s->last_title_fw && s->frame_height == s->last_title_fh) {
+        return;
+    }
+    s->last_title_w = cur_w;
+    s->last_title_h = cur_h;
+    s->last_title_fw = s->frame_width;
+    s->last_title_fh = s->frame_height;
+    bool is_1to1 = (static_cast<uint32_t>(cur_w) == s->frame_width &&
+                    static_cast<uint32_t>(cur_h) == s->frame_height);
+    char title_buf[192];
+    std::snprintf(title_buf, sizeof(title_buf),
+                  "Sonic_VD v%s Monitor %u - Connected to %s (%ux%u -> %s %dx%d)",
+                  SONIC_VD_VERSION_STR, s->stream_id, host_ip.c_str(),
+                  s->frame_width, s->frame_height,
+                  is_1to1 ? "Native 1:1" : "Smart-Sized",
+                  cur_w, cur_h);
+    SDL_SetWindowTitle(s->window, title_buf);
+}
 
 // Translates Host cursor types into local SDL3 system cursors for dynamic synchronization
 static SDL_Cursor* GetSdlCursorForRemoteType(uint8_t type) {
@@ -223,8 +265,13 @@ static void ToggleStreamFullscreen(StreamRenderState* s, bool global_borderless,
         net_engine.SendResolutionRequest(static_cast<uint8_t>(s->stream_id),
                                          static_cast<uint32_t>(mon_w),
                                          static_cast<uint32_t>(mon_h));
+        s->last_known_w = mon_w;
+        s->last_known_h = mon_h;
+        s->resize_log_pending = false;
         std::printf("[Client] Window %u Full-Screen Borderless ON (%dx%d covering taskbar, requested native Host match)\n",
                     s->stream_id, mon_w, mon_h);
+        SONIC_LOG_ACT("Fullscreen ON: stream=%u monitor_rect=(%d,%d %dx%d) saved_window=%dx%d requested_host_res=%dx%d",
+                      s->stream_id, mon_x, mon_y, mon_w, mon_h, s->saved_w, s->saved_h, mon_w, mon_h);
     } else {
         s->is_fullscreen = false;
         SDL_SetWindowBordered(s->window, !global_borderless);
@@ -239,8 +286,14 @@ static void ToggleStreamFullscreen(StreamRenderState* s, bool global_borderless,
         } else {
             SDL_SetWindowHitTest(s->window, nullptr, nullptr);
         }
+        s->last_known_w = s->saved_w;
+        s->last_known_h = s->saved_h;
+        s->resize_log_pending = false;
         std::printf("[Client] Window %u Full-Screen Borderless OFF (restored %dx%d)\n",
                     s->stream_id, s->saved_w, s->saved_h);
+        SONIC_LOG_ACT("Fullscreen OFF: stream=%u restored_window=(%d,%d %dx%d) borderless=%s",
+                      s->stream_id, s->saved_x, s->saved_y, s->saved_w, s->saved_h,
+                      global_borderless ? "ON" : "OFF");
     }
 }
 
@@ -250,9 +303,6 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip,
 
     int win_w = 1280, win_h = 720;
     SDL_GetWindowSize(s->window, &win_w, &win_h);
-
-    SDL_SetRenderDrawColor(s->renderer, 18, 24, 38, 255);
-    SDL_RenderClear(s->renderer);
 
     if (s->nv12_texture) {
         // Use pixel-exact NEAREST sampling when window size matches Host resolution 1:1 for razor-sharp text,
@@ -267,6 +317,8 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip,
 
         SDL_RenderTexture(s->renderer, s->nv12_texture, nullptr, nullptr);
     } else {
+        SDL_SetRenderDrawColor(s->renderer, 18, 24, 38, 255);
+        SDL_RenderClear(s->renderer);
         SDL_SetRenderDrawColor(s->renderer, 140, 175, 220, 255);
         char wait_msg[160];
         if (s->stream_id > 0) {
@@ -515,6 +567,7 @@ int main(int argc, char* argv[]) {
     // Enable 1ms High-Resolution System Timer and Per-Monitor V2 DPI Awareness for 60-240 FPS rendering
     timeBeginPeriod(1);
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     sonic::common::Logger::Instance().Init("sonic_client");
@@ -641,6 +694,18 @@ int main(int argc, char* argv[]) {
         SONIC_LOG_INFO("Connecting to host %s (video port %u, input port %u), monitors=%d, res=%dx%d, mode=%s",
                        host_ip.c_str(), video_port, input_port, num_windows, win_width, win_height,
                        rdp_user_logon ? "Windows/AD Logon" : "Mirror Session");
+        SONIC_LOG_ACT("SessionStart: host=%s monitors=%d req_res=%dx%d match_host_native=%s start_fullscreen=%s borderless=%s mic=%s webcam=%s stats_hud=%s console=%s enhanced_log=%s mode=%s usbip=%s",
+                      host_ip.c_str(), num_windows, win_width, win_height,
+                      match_host_native ? "ON" : "OFF",
+                      start_fullscreen ? "ON" : "OFF",
+                      borderless ? "ON" : "OFF",
+                      enable_mic ? "ON" : "OFF",
+                      enable_webcam ? "ON" : "OFF",
+                      show_fps_hud ? "ON" : "OFF",
+                      DebugConsole::IsVisible() ? "ON" : "OFF",
+                      sonic::common::Logger::Instance().IsEnhancedLoggingEnabled() ? "ON" : "OFF",
+                      rdp_user_logon ? "RDP_LOGON" : "MIRROR",
+                      usbip_bus_id.empty() ? "none" : usbip_bus_id.c_str());
 
         // 1. Initialize Cross-Monitor Input Mapper & Multiplexed UDP Receiver first
         CrossMonitorInputMapper input_mapper;
@@ -798,6 +863,8 @@ int main(int argc, char* argv[]) {
             state->stream_id = static_cast<uint32_t>(i);
             state->saved_w = win_width;
             state->saved_h = win_height;
+            state->last_known_w = win_width;
+            state->last_known_h = win_height;
 
             char title[96];
             std::snprintf(title, sizeof(title), "Sonic_VD v%s - Monitor %d", SONIC_VD_VERSION_STR, i);
@@ -834,7 +901,6 @@ int main(int argc, char* argv[]) {
                 // with zero VSync stalls across multiple windows.
                 SDL_SetRenderVSync(state->renderer, 0);
             }
-            SDL_SetRenderVSync(state->renderer, 0);
 
             if (start_fullscreen) {
                 ToggleStreamFullscreen(state.get(), borderless, net_engine);
@@ -849,6 +915,16 @@ int main(int argc, char* argv[]) {
                 SDL_Quit();
                 return 1;
             }
+            const char* sdl_ren_name = state->renderer ? SDL_GetRendererName(state->renderer) : "none";
+            SONIC_LOG_ACT("StreamInit: stream=%d window=%dx%d fullscreen=%s borderless=%s renderer=%s decoder=%s (%s @ %s)",
+                          i, state->last_known_w, state->last_known_h,
+                          state->is_fullscreen ? "ON" : "OFF",
+                          borderless ? "ON" : "OFF",
+                          sdl_ren_name ? sdl_ren_name : "unknown",
+                          dec->IsHardwareAccelerated() ? "HW_D3D11VA" : "SW_MFT",
+                          dec->GetDecoderName().c_str(),
+                          dec->GetAdapterName().c_str());
+
             dec->SetRequestIdrCallback([&net_engine]() {
                 net_engine.SendControlMessage(INPUT_MSG_REQUEST_IDR);
             });
@@ -862,18 +938,25 @@ int main(int argc, char* argv[]) {
                 uint32_t width,
                 uint32_t height,
                 uint64_t capture_qpc_us) {
+                thread_local std::vector<uint8_t> tl_y;
+                thread_local std::vector<uint8_t> tl_uv;
+                size_t y_bytes = static_cast<size_t>(y_pitch) * height;
+                size_t uv_bytes = static_cast<size_t>(uv_pitch) * (height / 2);
+                tl_y.assign(y_plane, y_plane + y_bytes);
+                tl_uv.assign(uv_plane, uv_plane + uv_bytes);
+
                 {
                     std::lock_guard<std::mutex> lock(state_ptr->frame_mutex);
+                    if (state_ptr->has_new_frame) {
+                        state_ptr->perf_overwritten_frames++;
+                    }
                     state_ptr->frame_width = width;
                     state_ptr->frame_height = height;
                     state_ptr->y_pitch = y_pitch;
                     state_ptr->uv_pitch = uv_pitch;
                     state_ptr->capture_qpc_us = capture_qpc_us;
-
-                    size_t y_bytes = static_cast<size_t>(y_pitch) * height;
-                    size_t uv_bytes = static_cast<size_t>(uv_pitch) * (height / 2);
-                    state_ptr->y_data.assign(y_plane, y_plane + y_bytes);
-                    state_ptr->uv_data.assign(uv_plane, uv_plane + uv_bytes);
+                    state_ptr->pending_y.swap(tl_y);
+                    state_ptr->pending_uv.swap(tl_uv);
                     state_ptr->has_new_frame = true;
                 }
                 any_new_frame_ready.store(1, std::memory_order_release);
@@ -938,6 +1021,7 @@ int main(int argc, char* argv[]) {
                 }
             }
             std::printf("[Client] Window Borderless Mode: %s\n", borderless ? "ON" : "OFF");
+            SONIC_LOG_ACT("BorderlessMode: %s (streams=%zu)", borderless ? "ON" : "OFF", streams.size());
         };
 
         while (running) {
@@ -1006,36 +1090,44 @@ int main(int argc, char* argv[]) {
                 peripherals.HandleSdlEvent(ev);
                 switch (ev.type) {
                     case SDL_EVENT_QUIT:
+                        SONIC_LOG_ACT("SessionDisconnect: reason=sdl_quit");
                         net_engine.SendDisconnect();
                         running = false;
                         disconnect_to_launcher = false;
                         break;
 
                     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                        SONIC_LOG_ACT("SessionDisconnect: reason=window_close return_to_launcher=%s",
+                                      show_launcher_gui ? "YES" : "NO");
                         net_engine.SendDisconnect();
                         running = false;
                         disconnect_to_launcher = show_launcher_gui;
                         break;
 
                     case SDL_EVENT_WINDOW_RESIZED:
-                    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
-                    case SDL_EVENT_WINDOW_EXPOSED: {
+                    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
                         int idx = find_stream_by_window_id(ev.window.windowID);
+                        auto* st = streams[idx].get();
                         int cur_w = 0, cur_h = 0;
-                        SDL_GetWindowSize(streams[idx]->window, &cur_w, &cur_h);
-                        bool is_1to1 = (static_cast<uint32_t>(cur_w) == streams[idx]->frame_width &&
-                                        static_cast<uint32_t>(cur_h) == streams[idx]->frame_height);
-                        char title_buf[180];
-                        std::snprintf(title_buf, sizeof(title_buf),
-                                      "Sonic_VD v%s Monitor %d - Connected to %s (%ux%u -> %s %dx%d)",
-                                      SONIC_VD_VERSION_STR, idx, host_ip.c_str(),
-                                      streams[idx]->frame_width, streams[idx]->frame_height,
-                                      is_1to1 ? "Native 1:1" : "Smart-Sized",
-                                      cur_w, cur_h);
-                        SDL_SetWindowTitle(streams[idx]->window, title_buf);
-                        RenderStreamWindow(streams[idx].get(), host_ip, show_fps_hud);
+                        SDL_GetWindowSize(st->window, &cur_w, &cur_h);
+                        if (cur_w != st->last_known_w || cur_h != st->last_known_h) {
+                            if (!st->resize_log_pending) {
+                                st->resize_start_w = st->last_known_w;
+                                st->resize_start_h = st->last_known_h;
+                            }
+                            st->last_known_w = cur_w;
+                            st->last_known_h = cur_h;
+                            st->resize_log_pending = true;
+                            st->last_resize_event_tp = std::chrono::steady_clock::now();
+                        }
+                        UpdateStreamWindowTitle(st, host_ip);
+                        force_ui_present = true;
                         break;
                     }
+
+                    case SDL_EVENT_WINDOW_EXPOSED:
+                        force_ui_present = true;
+                        break;
 
                     case SDL_EVENT_KEY_DOWN:
                     case SDL_EVENT_KEY_UP: {
@@ -1049,6 +1141,7 @@ int main(int argc, char* argv[]) {
                         if (is_down && ev.key.key == SDLK_F7) {
                             show_fps_hud = !show_fps_hud;
                             std::printf("[Client] Developer FPS & Latency HUD: %s\n", show_fps_hud ? "ON" : "OFF");
+                            SONIC_LOG_ACT("StatsHud: %s (hotkey=F7 stream=%d)", show_fps_hud ? "ON" : "OFF", win_idx);
                             force_ui_present = true;
                             break;
                         }
@@ -1059,6 +1152,7 @@ int main(int argc, char* argv[]) {
                                 SDL_SetWindowRelativeMouseMode(s->window, relative_mouse_mode);
                             }
                             std::printf("[Input] Relative Mouse Mode: %s\n", relative_mouse_mode ? "ON" : "OFF");
+                            SONIC_LOG_ACT("RelativeMouseLock: %s (hotkey=F8)", relative_mouse_mode ? "ON" : "OFF");
                             force_ui_present = true;
                             break;
                         }
@@ -1066,13 +1160,16 @@ int main(int argc, char* argv[]) {
                             if (ev.key.mod & SDL_KMOD_SHIFT) {
                                 net_engine.SendControlMessage(INPUT_MSG_REQUEST_IDR);
                                 std::printf("[Input] Sent Force-IDR request to Host (Shift+F9).\n");
+                                SONIC_LOG_ACT("ForceIdrRequest: hotkey=Shift+F9");
                             } else {
+                                SONIC_LOG_ACT("OpenLogsFolder: hotkey=F9");
                                 sonic::common::OpenLogsFolderInExplorer();
                             }
                             break;
                         }
                         if (is_down && ev.key.key == SDLK_F10) {
                             peripherals.ToggleWebcam();
+                            SONIC_LOG_ACT("WebcamToggle: hotkey=F10");
                             break;
                         }
                         if (is_down && ev.key.key == SDLK_F11) {
@@ -1081,7 +1178,9 @@ int main(int argc, char* argv[]) {
                             break;
                         }
                         if (is_down && ev.key.key == SDLK_F12) {
-                            DebugConsole::SetVisible(!DebugConsole::IsVisible());
+                            bool new_vis = !DebugConsole::IsVisible();
+                            DebugConsole::SetVisible(new_vis);
+                            SONIC_LOG_ACT("DebugConsole: %s (hotkey=F12)", new_vis ? "ON" : "OFF");
                             force_ui_present = true;
                             break;
                         }
@@ -1200,6 +1299,7 @@ int main(int argc, char* argv[]) {
                                     // Clicked [X] to dismiss HUD
                                     if (ev.button.x >= st->hud_x + hw - 26.0f && ev.button.y <= st->hud_y + 20.0f) {
                                         show_fps_hud = false;
+                                        SONIC_LOG_ACT("StatsHud: OFF (trigger=hud_close_btn stream=%d)", stream_idx);
                                         force_ui_present = true;
                                         break;
                                     }
@@ -1216,6 +1316,12 @@ int main(int argc, char* argv[]) {
                                 }
                             } else {
                                 if (st->hud_dragging || st->hud_resizing) {
+                                    if (st->hud_dragging) {
+                                        SONIC_LOG_ACT("HudMoved: stream=%d pos=(%.0f,%.0f)", stream_idx, st->hud_x, st->hud_y);
+                                    }
+                                    if (st->hud_resizing) {
+                                        SONIC_LOG_ACT("HudResized: stream=%d size=%.0fx%.0f", stream_idx, st->hud_w, st->hud_h);
+                                    }
                                     st->hud_dragging = false;
                                     st->hud_resizing = false;
                                     force_ui_present = true;
@@ -1240,21 +1346,27 @@ int main(int argc, char* argv[]) {
                                     force_ui_present = true;
                                 } else if (rel_x >= 344.0f && rel_x <= 424.0f) {
                                     show_fps_hud = !show_fps_hud;
+                                    SONIC_LOG_ACT("StatsHud: %s (trigger=toolbar stream=%d)", show_fps_hud ? "ON" : "OFF", stream_idx);
                                     force_ui_present = true;
                                 } else if (rel_x >= 428.0f && rel_x <= 538.0f) {
                                     st->input_locked = !st->input_locked;
                                     std::printf("[Client] Stream %d Input Locked: %s\n",
                                                 stream_idx, st->input_locked ? "YES (LOCKED)" : "NO (ACTIVE)");
+                                    SONIC_LOG_ACT("InputLock: stream=%d state=%s (trigger=toolbar)",
+                                                  stream_idx, st->input_locked ? "LOCKED" : "ACTIVE");
                                     force_ui_present = true;
                                 } else if (rel_x >= 542.0f && rel_x <= 618.0f) {
-                                    DebugConsole::SetVisible(!DebugConsole::IsVisible());
+                                    bool new_vis = !DebugConsole::IsVisible();
+                                    DebugConsole::SetVisible(new_vis);
+                                    SONIC_LOG_ACT("DebugConsole: %s (trigger=toolbar)", new_vis ? "ON" : "OFF");
                                     force_ui_present = true;
                                 } else if (rel_x >= 622.0f && rel_x <= 702.0f) {
+                                    SONIC_LOG_ACT("OpenLogsFolder: trigger=toolbar");
                                     sonic::common::OpenLogsFolderInExplorer();
                                     force_ui_present = true;
                                 } else if (rel_x >= 706.0f && rel_x <= 814.0f) {
                                     std::printf("[Client] Disconnecting from Host %s...\n", host_ip.c_str());
-                                    SONIC_LOG_INFO("User clicked toolbar Disconnect button");
+                                    SONIC_LOG_ACT("SessionDisconnect: reason=toolbar_button host=%s", host_ip.c_str());
                                     net_engine.SendDisconnect();
                                     disconnect_to_launcher = true;
                                     running = false;
@@ -1327,67 +1439,122 @@ int main(int argc, char* argv[]) {
                               sys_summary.c_str(), sonic_rx_mbps, sonic_pps,
                               static_cast<unsigned long long>(net_engine.GetFecRecoveredCount()));
 
+                for (size_t i = 0; i < streams.size(); ++i) {
+                    auto* s = streams[i].get();
+                    auto dstats = decoders[i]->ConsumePerfStats();
+                    double ren_fps = (secs > 0.0) ? (static_cast<double>(s->perf_ren_frames) / secs) : 0.0;
+                    double ren_avg_ms = (s->perf_ren_frames > 0)
+                        ? (static_cast<double>(s->perf_ren_us) / (static_cast<double>(s->perf_ren_frames) * 1000.0))
+                        : 0.0;
+                    double dec_fps = (secs > 0.0) ? (static_cast<double>(dstats.frames_decoded) / secs) : 0.0;
+                    SONIC_LOG_PERF(LOG_LEVEL_INFO,
+                                   "[Stream %zu | %ux%u] RenFps=%.1f RenAvgMs=%.2f RenOverwritten=%llu | DecFps=%.1f DecAvgMs=%.2f DecQ=%zu DecDrop=%llu | Mode=%s (%s @ %s)",
+                                   i, s->frame_width, s->frame_height,
+                                   ren_fps, ren_avg_ms, static_cast<unsigned long long>(s->perf_overwritten_frames),
+                                   dec_fps, dstats.avg_decode_ms, dstats.queue_depth,
+                                   static_cast<unsigned long long>(dstats.dropped_queue),
+                                   dstats.hardware_accelerated ? "HW_D3D11VA" : "SW_MFT",
+                                   dstats.decoder_name.c_str(),
+                                   dstats.adapter_name.c_str());
+                    s->perf_ren_frames = 0;
+                    s->perf_ren_us = 0;
+                    s->perf_overwritten_frames = 0;
+                }
+
                 last_perf_bytes = cur_bytes;
                 last_perf_pkts = cur_pkts;
                 last_perf_log = now_tp;
                 logged_first_perf = true;
             }
 
+            // Debounced user-resize action logger so dragging edges logs crisp final dimensions
+            for (auto& s : streams) {
+                if (s->resize_log_pending &&
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - s->last_resize_event_tp).count() >= 250) {
+                    bool is_1to1 = (static_cast<uint32_t>(s->last_known_w) == s->frame_width &&
+                                    static_cast<uint32_t>(s->last_known_h) == s->frame_height);
+                    SONIC_LOG_ACT("WindowResized: stream=%u from=%dx%d to=%dx%d video=%ux%u scaling=%s fullscreen=%s",
+                                  s->stream_id, s->resize_start_w, s->resize_start_h,
+                                  s->last_known_w, s->last_known_h,
+                                  s->frame_width, s->frame_height,
+                                  is_1to1 ? "Native_1to1" : "Smart_Sized",
+                                  s->is_fullscreen ? "ON" : "OFF");
+                    s->resize_log_pending = false;
+                }
+            }
+
             // Poll & transmit peripheral streams (Gamepad state, 10ms Mic PCM audio, Webcam frames)
             peripherals.PollAndTransmit();
+
+            // Clear wakeup flag BEFORE inspecting queues so frames arriving mid-loop never lose a wakeup
+            any_new_frame_ready.store(0, std::memory_order_release);
 
             // Render any newly decoded NV12 frames across all monitor windows
             bool rendered_any = false;
             for (auto& s : streams) {
                 bool got_frame = false;
                 uint64_t cap_qpc = 0;
+                uint32_t fw = 0, fh = 0;
+                int yp = 0, uvp = 0;
                 {
                     std::lock_guard<std::mutex> lock(s->frame_mutex);
                     if (s->has_new_frame) {
-                        if (!s->nv12_texture || s->tex_width != s->frame_width || s->tex_height != s->frame_height) {
-                            if (s->nv12_texture) SDL_DestroyTexture(s->nv12_texture);
-                            s->nv12_texture = SDL_CreateTexture(
-                                s->renderer,
-                                SDL_PIXELFORMAT_NV12,
-                                SDL_TEXTUREACCESS_STREAMING,
-                                static_cast<int>(s->frame_width),
-                                static_cast<int>(s->frame_height));
-                            if (s->nv12_texture) {
-                                SDL_SetTextureScaleMode(s->nv12_texture, SDL_SCALEMODE_LINEAR);
-                                s->tex_is_nearest = false;
-                            }
-                            s->tex_width = s->frame_width;
-                            s->tex_height = s->frame_height;
-                        }
-
-                        if (s->nv12_texture) {
-                            SDL_UpdateNVTexture(
-                                s->nv12_texture,
-                                nullptr,
-                                s->y_data.data(),
-                                s->y_pitch,
-                                s->uv_data.data(),
-                                s->uv_pitch);
-                            s->has_new_frame = false;
-                            s->rendered_count++;
-                            cap_qpc = s->capture_qpc_us;
-                            got_frame = true;
-                        }
+                        s->render_y.swap(s->pending_y);
+                        s->render_uv.swap(s->pending_uv);
+                        fw = s->frame_width;
+                        fh = s->frame_height;
+                        yp = s->y_pitch;
+                        uvp = s->uv_pitch;
+                        cap_qpc = s->capture_qpc_us;
+                        s->has_new_frame = false;
+                        s->rendered_count++;
+                        got_frame = true;
                     }
                 }
 
                 if (got_frame) {
+                    auto ren_t0 = std::chrono::steady_clock::now();
+                    if (!s->nv12_texture || s->tex_width != fw || s->tex_height != fh) {
+                        if (s->nv12_texture) SDL_DestroyTexture(s->nv12_texture);
+                        s->nv12_texture = SDL_CreateTexture(
+                            s->renderer,
+                            SDL_PIXELFORMAT_NV12,
+                            SDL_TEXTUREACCESS_STREAMING,
+                            static_cast<int>(fw),
+                            static_cast<int>(fh));
+                        if (s->nv12_texture) {
+                            SDL_SetTextureScaleMode(s->nv12_texture, SDL_SCALEMODE_LINEAR);
+                            s->tex_is_nearest = false;
+                        }
+                        s->tex_width = fw;
+                        s->tex_height = fh;
+                    }
+
+                    if (s->nv12_texture) {
+                        SDL_UpdateNVTexture(
+                            s->nv12_texture,
+                            nullptr,
+                            s->render_y.data(),
+                            yp,
+                            s->render_uv.data(),
+                            uvp);
+                    }
+
                     // Auto-size window to 1:1 native Host resolution on first frame when "Match Host Native (1:1)" is selected
                     if (match_host_native && !s->is_fullscreen && !s->native_sized_once &&
-                        s->frame_width >= 640 && s->frame_height >= 480) {
+                        fw >= 640 && fh >= 480) {
                         s->native_sized_once = true;
                         int scr_w = GetSystemMetrics(SM_CXSCREEN);
                         int scr_h = GetSystemMetrics(SM_CYSCREEN);
-                        if (static_cast<int>(s->frame_width) <= scr_w &&
-                            static_cast<int>(s->frame_height) <= scr_h) {
-                            SDL_SetWindowSize(s->window, static_cast<int>(s->frame_width), static_cast<int>(s->frame_height));
-                            s->saved_w = static_cast<int>(s->frame_width);
-                            s->saved_h = static_cast<int>(s->frame_height);
+                        if (static_cast<int>(fw) <= scr_w && static_cast<int>(fh) <= scr_h) {
+                            SDL_SetWindowSize(s->window, static_cast<int>(fw), static_cast<int>(fh));
+                            s->saved_w = static_cast<int>(fw);
+                            s->saved_h = static_cast<int>(fh);
+                            s->last_known_w = static_cast<int>(fw);
+                            s->last_known_h = static_cast<int>(fh);
+                            s->resize_log_pending = false;
+                            SONIC_LOG_ACT("NativeResizeApplied: stream=%u size=%ux%u (MatchHostNative=ON)",
+                                          s->stream_id, fw, fh);
                         }
                     }
 
@@ -1425,21 +1592,15 @@ int main(int argc, char* argv[]) {
                     s->fec_recovered = net_engine.GetFecRecoveredCount();
 
                     RenderStreamWindow(s.get(), host_ip, show_fps_hud);
+                    s->last_present_time = std::chrono::steady_clock::now();
+                    uint64_t ren_elapsed_us = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(s->last_present_time - ren_t0).count());
+                    s->perf_ren_frames++;
+                    s->perf_ren_us += ren_elapsed_us;
                     rendered_any = true;
 
                     if (s->rendered_count == 1) {
-                        int cur_w = 0, cur_h = 0;
-                        SDL_GetWindowSize(s->window, &cur_w, &cur_h);
-                        bool is_1to1 = (static_cast<uint32_t>(cur_w) == s->frame_width &&
-                                        static_cast<uint32_t>(cur_h) == s->frame_height);
-                        char conn_title[180];
-                        std::snprintf(conn_title, sizeof(conn_title),
-                                      "Sonic_VD v%s Monitor %u - Connected to %s (%ux%u -> %s %dx%d)",
-                                      SONIC_VD_VERSION_STR, s->stream_id, host_ip.c_str(),
-                                      s->frame_width, s->frame_height,
-                                      is_1to1 ? "Native 1:1" : "Smart-Sized",
-                                      cur_w, cur_h);
-                        SDL_SetWindowTitle(s->window, conn_title);
+                        UpdateStreamWindowTitle(s.get(), host_ip);
                     }
 
                     if (s->rendered_count <= 5 || s->rendered_count % 300 == 0) {
@@ -1459,17 +1620,22 @@ int main(int argc, char* argv[]) {
                     }
                 } else if (force_ui_present) {
                     RenderStreamWindow(s.get(), host_ip, show_fps_hud);
+                    s->last_present_time = std::chrono::steady_clock::now();
                 }
             }
 
             auto now = std::chrono::steady_clock::now();
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ui_redraw).count() >= 50) {
+            // Only redraw idle overlay/waiting windows when no video frame was presented recently,
+            // avoiding redundant 1080p full-frame redraws during 60 FPS video playback.
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ui_redraw).count() >= 250) {
                 last_ui_redraw = now;
                 for (auto& s : streams) {
-                    if (s->mouse_y <= 40.0f || s->rendered_count == 0 || show_fps_hud) {
+                    if ((s->mouse_y <= 40.0f || s->rendered_count == 0 || show_fps_hud) &&
+                        std::chrono::duration_cast<std::chrono::milliseconds>(now - s->last_present_time).count() >= 250) {
                         s->current_bitrate_mbps = measured_bitrate_mbps;
                         s->fec_recovered = net_engine.GetFecRecoveredCount();
                         RenderStreamWindow(s.get(), host_ip, show_fps_hud);
+                        s->last_present_time = now;
                     }
                 }
             }
@@ -1498,9 +1664,6 @@ int main(int argc, char* argv[]) {
             if (!rendered_any) {
                 uint8_t zero = 0;
                 WaitOnAddress(&any_new_frame_ready, &zero, sizeof(zero), 1);
-                any_new_frame_ready.store(0, std::memory_order_relaxed);
-            } else {
-                any_new_frame_ready.store(0, std::memory_order_relaxed);
             }
         }
 

@@ -217,8 +217,13 @@ public:
 
         DEVMODEA cur = {};
         cur.dmSize = sizeof(cur);
+        uint32_t old_w = 0, old_h = 0;
         if (EnumDisplaySettingsA(dev_ptr, ENUM_CURRENT_SETTINGS, &cur)) {
+            old_w = cur.dmPelsWidth;
+            old_h = cur.dmPelsHeight;
             if (cur.dmPelsWidth == target_w && cur.dmPelsHeight == target_h) {
+                SONIC_LOG_ACT("ResolutionMatch: device='%s' stream=%u already=%ux%u",
+                              dev_ptr ? dev_ptr : "Primary", stream_id, target_w, target_h);
                 return true; // Already at exact native resolution
             }
         }
@@ -230,6 +235,9 @@ public:
         dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
 
         LONG res = ChangeDisplaySettingsExA(dev_ptr, &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+        SONIC_LOG_ACT("ResolutionMatch: device='%s' stream=%u from=%ux%u to=%ux%u rc=%ld (%s)",
+                      dev_ptr ? dev_ptr : "Primary", stream_id, old_w, old_h, target_w, target_h,
+                      res, (res == DISP_CHANGE_SUCCESSFUL) ? "OK" : "FAILED");
         if (res == DISP_CHANGE_SUCCESSFUL) {
             std::printf("[Host] Dynamically matched display '%s' (stream %u) to Client native %ux%u\n",
                         dev_ptr ? dev_ptr : "Primary", stream_id, target_w, target_h);

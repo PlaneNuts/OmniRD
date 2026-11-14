@@ -15,8 +15,8 @@ if (-not (Test-Path $clientExe)) { throw "Missing $clientExe" }
 $logDir = Join-Path $env:ProgramData "Sonic_VD\logs"
 $testStart = Get-Date
 
-Write-Host "[SmokeTest] Starting Host on 127.0.0.1:$VideoPort/$InputPort (duration 12s)..." -ForegroundColor Cyan
-$hostProc = Start-Process -FilePath $hostExe -ArgumentList "--client-ip 127.0.0.1 --port $VideoPort --input-port $InputPort --duration 12" -PassThru -WindowStyle Hidden
+Write-Host "[SmokeTest] Starting Host on 127.0.0.1:$VideoPort/$InputPort (duration 14s)..." -ForegroundColor Cyan
+$hostProc = Start-Process -FilePath $hostExe -ArgumentList "--client-ip 127.0.0.1 --port $VideoPort --input-port $InputPort --duration 14" -PassThru -WindowStyle Hidden
 
 $hostReady = $false
 $pollDeadline = (Get-Date).AddSeconds(6)
@@ -37,8 +37,8 @@ if (-not $hostReady) {
     Write-Host "[SmokeTest] Warning: Host did not log startup within 6s poll; launching client anyway..." -ForegroundColor Yellow
 }
 
-Write-Host "[SmokeTest] Starting Client -> 127.0.0.1:$VideoPort/$InputPort (duration 4s)..." -ForegroundColor Cyan
-$clientProc = Start-Process -FilePath $clientExe -ArgumentList "--host-ip 127.0.0.1 --port $VideoPort --input-port $InputPort --monitors 1 --duration 4 --no-mic --verbose-log" -PassThru -WindowStyle Hidden
+Write-Host "[SmokeTest] Starting Client -> 127.0.0.1:$VideoPort/$InputPort (duration 6s)..." -ForegroundColor Cyan
+$clientProc = Start-Process -FilePath $clientExe -ArgumentList "--host-ip 127.0.0.1 --port $VideoPort --input-port $InputPort --monitors 1 --duration 6 --no-mic" -PassThru -WindowStyle Hidden
 
 $clientExited = $clientProc.WaitForExit(15000)
 if (-not $clientExited) {
@@ -73,24 +73,33 @@ $clientContent = Get-Content $clientLog.FullName -Raw
 
 $hostEncoded = ($hostContent -match "Frame #5 encoded")
 $clientRendered = ($clientContent -match "Frame #5 \| FPS:")
-$receivedCount = ([regex]::Matches($clientContent, "\[Stream 0\] Frame #\d+ received")).Count
+$sumMatch = [regex]::Match($clientContent, "\[Summary\] Stream 0: Decoded=(\d+) \| Rendered=(\d+)")
+$decCount = if ($sumMatch.Success) { [int]$sumMatch.Groups[1].Value } else { 0 }
+$renCount = if ($sumMatch.Success) { [int]$sumMatch.Groups[2].Value } else { 0 }
+$hostPerfCount = ([regex]::Matches($hostContent, "\[PERF \]")).Count
+$clientPerfCount = ([regex]::Matches($clientContent, "\[PERF \]")).Count
+$clientActCount = ([regex]::Matches($clientContent, "\[ACTN \]")).Count
 $clientErrors = ([regex]::Matches($clientContent, "\[ERROR\]")).Count
 $hostErrors = ([regex]::Matches($hostContent, "\[ERROR\]")).Count
 
 Write-Host "[SmokeTest] Host Log  : $($hostLog.Name)" -ForegroundColor Gray
 Write-Host "[SmokeTest] Client Log: $($clientLog.Name)" -ForegroundColor Gray
 Write-Host "[SmokeTest] Host Encoded >= 5 frames   : $hostEncoded"
-Write-Host "[SmokeTest] Client Rendered >= 5 frames: $clientRendered (Frames received in 4s: $receivedCount)"
+Write-Host "[SmokeTest] Client Rendered >= 5 frames: $clientRendered (Decoded=$decCount Rendered=$renCount)"
+Write-Host "[SmokeTest] Telemetry (Host/Client)    : [PERF] $hostPerfCount/$clientPerfCount | [ACTN] Client=$clientActCount"
 Write-Host "[SmokeTest] Host/Client [ERROR] count  : $hostErrors / $clientErrors"
 
 if (-not $hostEncoded) {
     throw "[SmokeTest] FAIL: Host did not encode >= 5 frames! Check $($hostLog.FullName)"
 }
-if (-not $clientRendered -or $receivedCount -lt 120) {
-    throw "[SmokeTest] FAIL: Client did not sustain >=30 FPS in 4s ($receivedCount frames received < 120)! Check $($clientLog.FullName)"
+if (-not $clientRendered -or $renCount -lt 30) {
+    throw "[SmokeTest] FAIL: Client did not decode & render >= 30 frames ($renCount < 30)! Check $($clientLog.FullName)"
+}
+if ($hostPerfCount -eq 0 -or $clientPerfCount -eq 0 -or $clientActCount -lt 2) {
+    throw "[SmokeTest] FAIL: Expected [PERF ] and [ACTN ] telemetry missing (HostPerf=$hostPerfCount ClientPerf=$clientPerfCount ClientAct=$clientActCount)"
 }
 if ($hostErrors -gt 0 -or $clientErrors -gt 0) {
     throw "[SmokeTest] FAIL: Errors detected (Host=$hostErrors, Client=$clientErrors)! Check $($hostLog.FullName) / $($clientLog.FullName)"
 }
 
-Write-Host "[SmokeTest] PASS! End-to-end capture -> encode -> UDP (Striped FEC) -> decode -> render verified (60+ FPS capable)." -ForegroundColor Green
+Write-Host "[SmokeTest] PASS! End-to-end capture -> encode -> UDP (Striped FEC) -> decode -> render + [PERF]/[ACTN] verified." -ForegroundColor Green

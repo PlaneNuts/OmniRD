@@ -544,6 +544,39 @@ struct HostStreamPipeline {
         }
     }
 
+    void LogPerfSummary(double secs) {
+        if (secs <= 0.01) return;
+        std::lock_guard<std::mutex> lock(pipeline_mutex);
+        for (size_t i = 0; i < capturers.size(); ++i) {
+            auto* cap = capturers[i].get();
+            auto* enc = (i < encoders.size()) ? encoders[i].get() : nullptr;
+            if (!cap) continue;
+
+            uint64_t cap_frames = 0, cap_dirty = 0, cap_idle = 0;
+            double cap_avg_ms = 0.0;
+            cap->ConsumePerfWindow(cap_frames, cap_avg_ms, cap_dirty, cap_idle);
+            double cap_fps = static_cast<double>(cap_frames) / secs;
+
+            uint64_t enc_frames = 0;
+            double enc_avg_ms = 0.0, enc_avg_kb = 0.0;
+            const char* enc_backend = "none";
+            if (enc) {
+                enc->ConsumePerfWindow(enc_frames, enc_avg_ms, enc_avg_kb);
+                enc_backend = enc->GetBackendName();
+            }
+            double enc_fps = static_cast<double>(enc_frames) / secs;
+
+            SONIC_LOG_PERF(LOG_LEVEL_INFO,
+                           "[Stream %zu | %ux%u] CapFps=%.1f CapAvgMs=%.2f Dirty=%llu Idle=%llu (%s) | EncFps=%.1f EncAvgMs=%.2f AvgKB=%.1f (%s)",
+                           i, cap->GetWidth(), cap->GetHeight(),
+                           cap_fps, cap_avg_ms,
+                           static_cast<unsigned long long>(cap_dirty),
+                           static_cast<unsigned long long>(cap_idle),
+                           cap->GetBackendName(),
+                           enc_fps, enc_avg_ms, enc_avg_kb, enc_backend);
+        }
+    }
+
     void StopStreamsOnlyLocked() {
         streams_running_.store(false, std::memory_order_release);
         std::vector<std::thread> threads_to_join;
@@ -761,6 +794,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
 
         case WM_SYSCOMMAND: {
             if ((wparam & 0xFFF0) == SC_MINIMIZE) {
+                SONIC_LOG_ACT("HostDashboardMinimized: trigger=minimize_btn");
                 MinimizeHostToTray(hwnd);
                 return 0;
             }
@@ -768,6 +802,9 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
         }
 
         case WM_DISPLAYCHANGE: {
+            SONIC_LOG_ACT("HostDisplayTopologyChanged: res=%ux%u",
+                          static_cast<unsigned>(LOWORD(lparam)),
+                          static_cast<unsigned>(HIWORD(lparam)));
             if (g_pipeline_ptr && g_running.load(std::memory_order_relaxed)) {
                 bool want_vonly = (g_net_engine_ptr && g_net_engine_ptr->IsRdpSessionActive() && IsInputDesktopDefault());
                 if (want_vonly) {
@@ -781,17 +818,21 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
 
         case WM_COMMAND:
             if (LOWORD(wparam) == 1001 || LOWORD(wparam) == ID_TRAY_STOP) {
+                SONIC_LOG_ACT("HostServerStopped: trigger=%s", LOWORD(wparam) == ID_TRAY_STOP ? "tray_menu" : "dashboard_btn");
                 HostStartupManager::SetManualStopState(true);
                 g_running.store(false);
                 RemoveTrayIcon();
                 DestroyWindow(hwnd);
             } else if (LOWORD(wparam) == ID_TRAY_OPEN) {
+                SONIC_LOG_ACT("HostDashboardRestored: trigger=tray_menu");
                 RestoreHostFromTray(hwnd);
             } else if (LOWORD(wparam) == 1002) {
                 bool show = (SendMessageA(g_chk_console, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 DebugConsole::SetVisible(show);
+                SONIC_LOG_ACT("HostDebugConsole: %s", show ? "ON" : "OFF");
             } else if (LOWORD(wparam) == 1003 || LOWORD(wparam) == ID_TRAY_DISCONNECT) {
                 // Disconnect remote client locally from Host Server Dashboard without locking local user out
+                SONIC_LOG_ACT("HostDisconnectClient: trigger=%s", LOWORD(wparam) == ID_TRAY_DISCONNECT ? "tray_menu" : "dashboard_btn");
                 if (g_net_engine_ptr) {
                     g_net_engine_ptr->DisconnectCurrentClient("Session disconnected locally from Host Server Dashboard");
                 }
@@ -802,10 +843,13 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                 char exe_path[MAX_PATH] = {};
                 GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
                 HostStartupManager::SetStartupEnabled(enable, exe_path);
+                SONIC_LOG_ACT("HostAutoStartup: %s", enable ? "ENABLED" : "DISABLED");
             } else if (LOWORD(wparam) == 1005 || LOWORD(wparam) == ID_TRAY_LOGS) {
+                SONIC_LOG_ACT("HostOpenLogsFolder: trigger=%s", LOWORD(wparam) == ID_TRAY_LOGS ? "tray_menu" : "dashboard_btn");
                 sonic::common::OpenLogsFolderInExplorer();
             } else if (LOWORD(wparam) == 1007 || LOWORD(wparam) == ID_TRAY_CLEAR_LOGS) {
                 auto stats = sonic::common::ClearAllLogs();
+                SONIC_LOG_ACT("HostClearLogs: removed_files=%zu", stats.deleted_files);
                 char msg_buf[128] = {};
                 std::snprintf(msg_buf, sizeof(msg_buf),
                               "Status: Logs cleared (%zu old file(s) removed).",
@@ -814,6 +858,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             } else if (LOWORD(wparam) == 1006) {
                 bool enable = (SendMessageA(g_chk_enhanced_log, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 sonic::common::Logger::Instance().SetEnhancedLogging(enable);
+                SONIC_LOG_ACT("HostEnhancedLogging: %s", enable ? "ON" : "OFF");
                 if (enable) {
                     ParsecVddManager::Instance().LogDiagnostics("EnhancedLogEnabled", LOG_LEVEL_INFO);
                     if (g_pipeline_ptr) {
@@ -829,6 +874,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
         case WM_CLOSE:
             // Clicking [X] minimizes the Host Dashboard to the System Tray so the user never
             // accidentally kills the Host Server while working or streaming!
+            SONIC_LOG_ACT("HostDashboardMinimized: trigger=close_x");
             MinimizeHostToTray(hwnd);
             return 0;
 
@@ -1120,6 +1166,9 @@ int main(int argc, char* argv[]) {
         SONIC_LOG_SYS(LOG_LEVEL_INFO, "[Resource] %s | SonicTx=%.2f Mbps (%.0f pps, FEC=%llu)",
                       sys_summary.c_str(), sonic_tx_mbps, sonic_pps,
                       static_cast<unsigned long long>(net_engine.GetFecPacketsSent()));
+        if (active_client) {
+            pipeline.LogPerfSummary(sec);
+        }
     };
 
     if (show_gui) {

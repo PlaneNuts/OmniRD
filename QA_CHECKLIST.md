@@ -1,4 +1,4 @@
-# Sonic_VD v1.8.10 — Feature & QA Verification Checklist
+# Sonic_VD v1.8.11 — Feature & QA Verification Checklist
 
 Use this checklist to verify every Sonic_VD feature end-to-end across Host and Client builds.
 
@@ -6,7 +6,7 @@ Use this checklist to verify every Sonic_VD feature end-to-end across Host and C
 
 ## 1. Installer, Drivers & Uninstaller ([`main_installer.cpp`](src/installer/main_installer.cpp))
 
-- [ ] **Role & Path Selection**: Run `Sonic_VD_Setup_v1.8.10.exe` and verify **Full Suite (Host & Client)**, **Host Only**, **Client Only**, custom install directory (`C:\Program Files\Sonic_VD`), and **Desktop Shortcuts** options work.
+- [ ] **Role & Path Selection**: Run `Sonic_VD_Setup_v1.8.11.exe` and verify **Full Suite (Host & Client)**, **Host Only**, **Client Only**, custom install directory (`C:\Program Files\Sonic_VD`), and **Desktop Shortcuts** options work.
 - [ ] **Driver Provisioning**:
   - [ ] Virtual Display Driver (**Parsec VDD**) installs cleanly on Host.
   - [ ] **ViGEmBus** (virtual Xbox 360 controller bus) installs without errors when selected.
@@ -115,3 +115,5 @@ Use this checklist to verify every Sonic_VD feature end-to-end across Host and C
 - [ ] **Debug Console (`F12`)**: Toggle Client (`F12` / launcher checkbox) and Host (dashboard checkbox) debug console windows without extra taskbar icons.
 - [ ] **Enhanced Diagnostic Logging**: Enable verbose logging on Host & Client, run a brief session, and confirm `sonic_host.log` and `sonic_client.log` log clean diagnostics with `0` unexpected `[ERROR]` entries.
 - [ ] **System & App Resource Telemetry (`[SYS  ] [Resource]`)**: Run an active streaming session for at least 5 seconds and confirm periodic `[SYS  ] [Resource]` entries appear in both `sonic_host*.log` and `sonic_client*.log` showing **CPU** (system + process), **RAM** (system + process), **GPU / VRAM**, **NIC** (`Rx`/`Tx` Mbps), and **`SonicTx`/`SonicRx`** throughput & packet rate (`pps`, `FEC`).
+- [ ] **Runtime Action & Resolution Logging (`[ACTN ]`)**: Toggle Fullscreen (`F6` / toolbar), Borderless (`F11`), Stats HUD (`F7`), Mouse Lock (`F8`), Input Lock, Debug Console (`F12`), or resize Client monitor windows / use Host dashboard & tray actions, and confirm clear `[ACTN ]` entries record every setting change, mode (`HW_D3D11VA` / `SW_MFT`), and old -> new resolution.
+- [ ] **Pipeline Performance Breakdown (`[PERF ]`)**: During streaming, confirm `[PERF ]` entries appear in Host (`CapFps`, `CapAvgMs`, `Dirty`/`Idle`, `EncFps`, `EncAvgMs`, `AvgKB`, backend) and Client (`RenFps`, `RenAvgMs`, `DecFps`, `DecAvgMs`, `DecQ`, `DecDrop`, `Mode`) logs, and confirm smooth `60 FPS` playback during YouTube / full-motion video.

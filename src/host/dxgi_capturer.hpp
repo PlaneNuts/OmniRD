@@ -173,6 +173,17 @@ public:
     uint32_t GetRefreshHz() const { return info_.refresh_hz; }
     uint64_t GetFrameCount() const { return frame_counter_.load(); }
     const DisplayTargetInfo& GetInfo() const { return info_; }
+    const char* GetBackendName() const { return use_gdi_ ? "GDI_D3D11" : (use_wgc_ ? "WGC_D3D11" : "DXGI_DD"); }
+
+    void ConsumePerfWindow(uint64_t& out_frames, double& out_avg_cap_ms, uint64_t& out_dirty, uint64_t& out_idle) {
+        out_frames = perf_cap_frames_.exchange(0, std::memory_order_relaxed);
+        uint64_t total_us = perf_cap_us_.exchange(0, std::memory_order_relaxed);
+        out_dirty = perf_dirty_frames_.exchange(0, std::memory_order_relaxed);
+        out_idle = perf_idle_frames_.exchange(0, std::memory_order_relaxed);
+        out_avg_cap_ms = (out_frames > 0)
+            ? (static_cast<double>(total_us) / (static_cast<double>(out_frames) * 1000.0))
+            : 0.0;
+    }
 
 private:
     bool CreateD3D11Device() {
@@ -561,13 +572,28 @@ private:
         }
     }
 
-    void CaptureDesktopViaGdiToTexture() {
+    static uint64_t ComputeSparseDibHash(const uint8_t* pixels, uint32_t w, uint32_t h) {
+        if (!pixels || w < 16 || h < 16) return 0;
+        const size_t total_qwords = (static_cast<size_t>(w) * h) / 2; // 2 BGRA pixels per uint64_t
+        if (total_qwords == 0) return 0;
+        const uint64_t* qwords = reinterpret_cast<const uint64_t*>(pixels);
+        const size_t step = std::max<size_t>(1, total_qwords / 512);
+        uint64_t hash = 0x9E3779B97F4A7C15ULL;
+        for (size_t i = 0; i < total_qwords; i += step) {
+            hash ^= qwords[i] + 0x9E3779B97F4A7C15ULL + (hash << 6) + (hash >> 2);
+        }
+        // Include corners & bottom band edge
+        hash ^= qwords[total_qwords - 1] * 0xBF58476D1CE4E5B9ULL;
+        return hash;
+    }
+
+    bool CaptureDesktopViaGdiToTexture(bool* out_content_changed = nullptr) {
         if (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason())) {
             RecreateD3D11DeviceAndNotify();
         }
         UINT w = tex_desc_.Width;
         UINT h = tex_desc_.Height;
-        if (w == 0 || h == 0) return;
+        if (w == 0 || h == 0) return false;
 
         // Throttled input desktop check: Only attach once every 2 seconds to avoid desktop lock contention & lag
         static thread_local uint64_t last_gdi_desktop_switch_us = 0;
@@ -577,9 +603,12 @@ private:
             last_gdi_desktop_switch_us = now_us;
         }
 
-        // Dynamically refresh display position & resolution from Windows so VM resize or mode changes
-        // instantly adapt capturer, encoder, and client topology!
-        if (!info_.device_name.empty() && info_.device_name.find(L"DISPLAY_VIRTUAL_") == std::wstring::npos) {
+        // Refresh display position & resolution at most every 250ms (instead of every frame)
+        // so VM resize or mode changes still adapt quickly without GDI registry syscall overhead.
+        if (!info_.device_name.empty() &&
+            info_.device_name.find(L"DISPLAY_VIRTUAL_") == std::wstring::npos &&
+            (now_us - last_mode_check_us_ >= 250'000)) {
+            last_mode_check_us_ = now_us;
             DEVMODEW dm = {};
             dm.dmSize = sizeof(dm);
             if (EnumDisplaySettingsW(info_.device_name.c_str(), ENUM_CURRENT_SETTINGS, &dm) &&
@@ -629,6 +658,7 @@ private:
                     if (res_change_callback_) {
                         res_change_callback_(info_.stream_id, dm.dmPelsWidth, dm.dmPelsHeight);
                     }
+                    last_dib_hash_ = 0;
                 } else if (pos_changed && pos_change_callback_) {
                     pos_change_callback_();
                 }
@@ -651,7 +681,8 @@ private:
             }
             SwitchThreadToInputDesktop();
             last_gdi_desktop_switch_us = now_us;
-            return;
+            if (out_content_changed) *out_content_changed = true;
+            return false;
         }
 
         if (!gdi_hdc_mem_ || !gdi_hbm_ || gdi_w_ != w || gdi_h_ != h) {
@@ -670,13 +701,16 @@ private:
                 gdi_old_obj_ = SelectObject(gdi_hdc_mem_, gdi_hbm_);
                 gdi_w_ = w;
                 gdi_h_ = h;
+                last_dib_hash_ = 0;
             }
         }
 
+        bool content_changed = true;
         if (gdi_hdc_mem_ && gdi_dib_pixels_) {
             // Use pure SRCCOPY (without CAPTUREBLT) to prevent DWM composition invalidation and screen flickering!
             BOOL blt_ok = BitBlt(gdi_hdc_mem_, 0, 0, static_cast<int>(w), static_cast<int>(h),
                                  hdc_screen, src_x, src_y, SRCCOPY);
+            uint64_t cursor_sig = 0;
             if (!blt_ok) {
                 if (now_us - last_gdi_err_log_us >= 5'000'000) {
                     last_gdi_err_log_us = now_us;
@@ -694,6 +728,9 @@ private:
                     int cur_y = ci.ptScreenPos.y - src_y;
                     if (cur_x >= 0 && cur_x < static_cast<int>(w) &&
                         cur_y >= 0 && cur_y < static_cast<int>(h)) {
+                        cursor_sig = (static_cast<uint64_t>(static_cast<uint32_t>(cur_x)) << 32) ^
+                                     static_cast<uint64_t>(static_cast<uint32_t>(cur_y)) ^
+                                     reinterpret_cast<uintptr_t>(ci.hCursor);
                         ICONINFO ii = {};
                         if (GetIconInfo(ci.hCursor, &ii)) {
                             DrawIconEx(gdi_hdc_mem_,
@@ -707,18 +744,25 @@ private:
                 }
             }
 
-            {
+            uint64_t cur_hash = ComputeSparseDibHash(static_cast<const uint8_t*>(gdi_dib_pixels_), w, h);
+            content_changed = (last_dib_hash_ == 0 || cur_hash != last_dib_hash_ || cursor_sig != last_cursor_sig_);
+            if (content_changed) {
+                last_dib_hash_ = cur_hash;
+                last_cursor_sig_ = cursor_sig;
                 std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                 d3d_context_->UpdateSubresource(target_texture_.Get(), 0, nullptr, gdi_dib_pixels_, w * 4, 0);
             }
         }
 
         ReleaseDC(nullptr, hdc_screen);
+        if (out_content_changed) *out_content_changed = content_changed;
+        return true;
     }
 
     void RunGdiLoop(std::atomic<bool>& running_flag) {
         last_capture_us_ = QpcClock::NowMicroseconds();
-        int64_t frame_interval_us = 1'000'000 / std::clamp<int64_t>(info_.refresh_hz, 60, 240);
+        last_dirty_us_ = last_capture_us_;
+        int64_t frame_interval_us = 1'000'000 / std::clamp<int64_t>(info_.refresh_hz, 60, 120);
 
         while (running_flag.load(std::memory_order_relaxed)) {
             if (!IsClientActive()) {
@@ -726,27 +770,43 @@ private:
                 continue;
             }
             int64_t start_us = QpcClock::NowMicroseconds();
-            CaptureDesktopViaGdiToTexture();
-            UINT w = tex_desc_.Width;
-            UINT h = tex_desc_.Height;
-
-            {
-                std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                uint64_t count = ++frame_counter_;
-                if (frame_callback_) {
-                    frame_callback_(
-                        info_.stream_id,
-                        d3d_device_.Get(),
-                        d3d_context_.Get(),
-                        target_texture_.Get(),
-                        w,
-                        h,
-                        count,
-                        static_cast<uint64_t>(start_us));
-                }
+            bool content_changed = true;
+            CaptureDesktopViaGdiToTexture(&content_changed);
+            if (content_changed) {
+                last_dirty_us_ = start_us;
             }
 
-            // Pace to target refresh (60-240 FPS) without busy-spinning
+            bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
+            bool in_active_window = content_changed || is_first || ((start_us - last_dirty_us_) < 500'000);
+            bool due_for_idle_heartbeat = ((start_us - last_capture_us_) >= 200'000);
+
+            if (in_active_window || due_for_idle_heartbeat) {
+                UINT w = tex_desc_.Width;
+                UINT h = tex_desc_.Height;
+                {
+                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                    last_capture_us_ = start_us;
+                    uint64_t count = ++frame_counter_;
+                    if (frame_callback_) {
+                        frame_callback_(
+                            info_.stream_id,
+                            d3d_device_.Get(),
+                            d3d_context_.Get(),
+                            target_texture_.Get(),
+                            w,
+                            h,
+                            count,
+                            static_cast<uint64_t>(start_us));
+                    }
+                }
+                perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
+                if (content_changed) perf_dirty_frames_.fetch_add(1, std::memory_order_relaxed);
+                else perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
+                uint64_t cap_us = static_cast<uint64_t>(std::max<int64_t>(0, QpcClock::NowMicroseconds() - start_us));
+                perf_cap_us_.fetch_add(cap_us, std::memory_order_relaxed);
+            }
+
+            // Pace to target refresh (60-120 Hz) without busy-spinning
             int64_t elapsed_us = QpcClock::NowMicroseconds() - start_us;
             if (elapsed_us < frame_interval_us) {
                 int64_t remain_us = frame_interval_us - elapsed_us;
@@ -788,6 +848,7 @@ private:
         }
 
         last_capture_us_ = now_us;
+        last_dirty_us_ = now_us;
         last_present_qpc_ = present_qpc;
         uint64_t count = ++frame_counter_;
 
@@ -802,6 +863,10 @@ private:
                 count,
                 static_cast<uint64_t>(now_us));
         }
+        perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
+        perf_dirty_frames_.fetch_add(1, std::memory_order_relaxed);
+        uint64_t cap_us = static_cast<uint64_t>(std::max<int64_t>(0, QpcClock::NowMicroseconds() - now_us));
+        perf_cap_us_.fetch_add(cap_us, std::memory_order_relaxed);
 
         if (count <= 5 || count % 600 == 0) {
             std::lock_guard<std::mutex> lock(console_mutex_);
@@ -821,6 +886,7 @@ private:
 
     void RunWgcLoop(std::atomic<bool>& running_flag) {
         last_capture_us_ = QpcClock::NowMicroseconds();
+        last_dirty_us_ = last_capture_us_;
         while (running_flag.load(std::memory_order_relaxed)) {
             if (!IsClientActive()) {
                 std::this_thread::sleep_for(50ms);
@@ -832,28 +898,37 @@ private:
 
             // If on Secure Desktop (Winlogon / UAC) OR if WGC hasn't delivered a frame within 45ms
             // (e.g. VM Basic Display Driver, Parsec VDD, or SYSTEM session where FrameArrived is silent),
-            // capture directly via GDI -> D3D11 Texture at 60 FPS so the stream NEVER stalls at 0 frames!
+            // capture via GDI -> D3D11 Texture with smart idle throttling when desktop is static.
             if (!IsInputDesktopDefault() || (now_us - last_wgc) >= 45'000) {
                 if (now_us - last_capture_us_ >= 15'500) {
-                    CaptureDesktopViaGdiToTexture();
-                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                    last_capture_us_ = now_us;
-                    uint64_t count = ++frame_counter_;
-                    if (frame_callback_) {
-                        frame_callback_(
-                            info_.stream_id,
-                            d3d_device_.Get(),
-                            d3d_context_.Get(),
-                            target_texture_.Get(),
-                            tex_desc_.Width,
-                            tex_desc_.Height,
-                            count,
-                            static_cast<uint64_t>(now_us));
+                    bool changed = true;
+                    CaptureDesktopViaGdiToTexture(&changed);
+                    if (changed) last_dirty_us_ = now_us;
+                    bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
+                    int64_t floor_us = (changed || is_first || (now_us - last_dirty_us_) < 500'000) ? 15'500 : 200'000;
+                    if (changed || is_first || (now_us - last_capture_us_) >= floor_us) {
+                        std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                        last_capture_us_ = now_us;
+                        uint64_t count = ++frame_counter_;
+                        if (frame_callback_) {
+                            frame_callback_(
+                                info_.stream_id,
+                                d3d_device_.Get(),
+                                d3d_context_.Get(),
+                                target_texture_.Get(),
+                                tex_desc_.Width,
+                                tex_desc_.Height,
+                                count,
+                                static_cast<uint64_t>(now_us));
+                        }
+                        perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
+                        if (changed) perf_dirty_frames_.fetch_add(1, std::memory_order_relaxed);
+                        else perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
             } else if (frame_counter_.load(std::memory_order_relaxed) > 0 && frame_callback_) {
-                // Maintain strict >= 60 FPS minimum floor even when WGC surface is static
-                if (now_us - last_capture_us_ >= 16'000) {
+                int64_t floor_us = ((now_us - last_dirty_us_) < 500'000) ? 16'000 : 200'000;
+                if (now_us - last_capture_us_ >= floor_us) {
                     std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                     last_capture_us_ = now_us;
                     uint64_t count = ++frame_counter_;
@@ -866,6 +941,8 @@ private:
                         tex_desc_.Height,
                         count,
                         static_cast<uint64_t>(now_us));
+                    perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
+                    perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
@@ -874,6 +951,7 @@ private:
 
     void RunDxgiLoop(std::atomic<bool>& running_flag) {
         last_capture_us_ = QpcClock::NowMicroseconds();
+        last_dirty_us_ = last_capture_us_;
         last_present_qpc_ = 0;
         int64_t last_reinit_attempt_us = 0;
         int64_t last_dxgi_err_log_us = 0;
@@ -931,6 +1009,7 @@ private:
                     CaptureDesktopViaGdiToTexture();
                     std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                     last_capture_us_ = now_us;
+                    last_dirty_us_ = now_us;
                     uint64_t count = ++frame_counter_;
                     if (frame_callback_) {
                         frame_callback_(
@@ -943,21 +1022,28 @@ private:
                             count,
                             static_cast<uint64_t>(now_us));
                     }
-                } else if (frame_callback_ && (now_us - last_capture_us_ >= 16'000)) {
-                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                    last_capture_us_ = now_us;
-                    uint64_t count = ++frame_counter_;
-                    frame_callback_(
-                        info_.stream_id,
-                        d3d_device_.Get(),
-                        d3d_context_.Get(),
-                        target_texture_.Get(),
-                        tex_desc_.Width,
-                        tex_desc_.Height,
-                        count,
-                        static_cast<uint64_t>(now_us));
-                } else {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
+                    perf_dirty_frames_.fetch_add(1, std::memory_order_relaxed);
+                } else if (frame_callback_) {
+                    // Maintain 60 FPS floor for 500ms after last desktop activity, then relax to 5 FPS keepalive
+                    // so static secondary monitors do not steal CPU/GPU/network from active video!
+                    int64_t floor_us = ((now_us - last_dirty_us_) < 500'000) ? 16'000 : 200'000;
+                    if (now_us - last_capture_us_ >= floor_us) {
+                        std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                        last_capture_us_ = now_us;
+                        uint64_t count = ++frame_counter_;
+                        frame_callback_(
+                            info_.stream_id,
+                            d3d_device_.Get(),
+                            d3d_context_.Get(),
+                            target_texture_.Get(),
+                            tex_desc_.Width,
+                            tex_desc_.Height,
+                            count,
+                            static_cast<uint64_t>(now_us));
+                        perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
+                        perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
                 continue;
             }
@@ -1019,7 +1105,11 @@ private:
                     frame_info.TotalMetadataBufferSize);
             } else if (frame_counter_.load(std::memory_order_relaxed) > 0 && frame_callback_) {
                 int64_t now_us = QpcClock::NowMicroseconds();
-                if (now_us - last_capture_us_ >= 16'000) {
+                if (frame_info.LastMouseUpdateTime.QuadPart != 0) {
+                    last_dirty_us_ = now_us;
+                }
+                int64_t floor_us = ((now_us - last_dirty_us_) < 500'000) ? 16'000 : 200'000;
+                if (now_us - last_capture_us_ >= floor_us) {
                     std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                     last_capture_us_ = now_us;
                     uint64_t count = ++frame_counter_;
@@ -1032,6 +1122,8 @@ private:
                         tex_desc_.Height,
                         count,
                         static_cast<uint64_t>(now_us));
+                    perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
+                    perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
@@ -1066,9 +1158,17 @@ private:
     UINT wgc_pool_h_ = 0;
 
     int64_t last_capture_us_ = 0;
+    int64_t last_dirty_us_ = 0;
+    uint64_t last_mode_check_us_ = 0;
+    uint64_t last_dib_hash_ = 0;
+    uint64_t last_cursor_sig_ = 0;
     int64_t last_present_qpc_ = 0;
     std::atomic<int64_t> last_wgc_event_us_{0};
     std::atomic<uint64_t> frame_counter_{0};
+    std::atomic<uint64_t> perf_cap_frames_{0};
+    std::atomic<uint64_t> perf_cap_us_{0};
+    std::atomic<uint64_t> perf_dirty_frames_{0};
+    std::atomic<uint64_t> perf_idle_frames_{0};
     FrameCapturedCallback frame_callback_;
     ResolutionChangedCallback res_change_callback_;
     std::function<void()> pos_change_callback_;
@@ -1185,6 +1285,9 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
                         existing.desktop_coords.top    = dm.dmPosition.y;
                         existing.desktop_coords.right  = dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth);
                         existing.desktop_coords.bottom = dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight);
+                        existing.refresh_hz = (dm.dmDisplayFrequency > 1)
+                            ? std::clamp<uint32_t>(dm.dmDisplayFrequency, 60, 240)
+                            : 60;
                     }
                     already_listed = true;
                     break;
@@ -1199,7 +1302,9 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
                     info.stream_id = static_cast<uint32_t>(targets.size());
                     info.adapter_index = 0;
                     info.output_index = static_cast<uint32_t>(targets.size());
-                    info.refresh_hz = 240;
+                    info.refresh_hz = (dm.dmDisplayFrequency > 1)
+                        ? std::clamp<uint32_t>(dm.dmDisplayFrequency, 60, 240)
+                        : 60;
                     info.device_name = dd.DeviceName;
                     info.desktop_coords.left   = dm.dmPosition.x;
                     info.desktop_coords.top    = dm.dmPosition.y;
