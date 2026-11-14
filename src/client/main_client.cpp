@@ -646,10 +646,18 @@ int main(int argc, char* argv[]) {
         ClientNetworkEngine net_engine;
         std::atomic<uint32_t> actual_host_monitors{0};
         std::atomic<uint8_t> g_remote_cursor_type{0};
+        std::atomic<bool> cursor_shape_dirty{false};
+        SDL_Cursor* last_applied_cursor = nullptr;
+        auto apply_cursor_if_changed = [&last_applied_cursor](SDL_Cursor* desired) {
+            if (desired && desired != last_applied_cursor) {
+                SDL_SetCursor(desired);
+                last_applied_cursor = desired;
+            }
+        };
 
-        net_engine.SetCursorCallback([&g_remote_cursor_type](const CursorShapePacket& pkt) {
-            g_remote_cursor_type.store(pkt.cursor_type);
-            SDL_SetCursor(GetSdlCursorForRemoteType(pkt.cursor_type));
+        net_engine.SetCursorCallback([&g_remote_cursor_type, &cursor_shape_dirty](const CursorShapePacket& pkt) {
+            g_remote_cursor_type.store(pkt.cursor_type, std::memory_order_release);
+            cursor_shape_dirty.store(true, std::memory_order_release);
         });
 
         net_engine.SetTopologyCallback([&input_mapper, &actual_host_monitors](const TopologyPacket& topo) {
@@ -907,6 +915,50 @@ int main(int argc, char* argv[]) {
 
         while (running) {
             bool force_ui_present = false;
+            if (cursor_shape_dirty.exchange(false, std::memory_order_acq_rel) && !relative_mouse_mode) {
+                apply_cursor_if_changed(GetSdlCursorForRemoteType(g_remote_cursor_type.load(std::memory_order_acquire)));
+            }
+
+            bool has_pending_abs_move = false;
+            int pending_move_stream = 0;
+            float pending_move_x = 0.0f;
+            float pending_move_y = 0.0f;
+            int pending_move_w = 1280;
+            int pending_move_h = 720;
+            bool has_pending_rel_move = false;
+            float pending_rel_dx = 0.0f;
+            float pending_rel_dy = 0.0f;
+
+            auto flush_pending_mouse_move = [&]() {
+                if (has_pending_abs_move) {
+                    ClientInputPacket pkt = {};
+                    pkt.msg_type = INPUT_MSG_MOUSE_MOVE;
+                    pkt.is_relative = 0;
+                    pkt.stream_id = static_cast<uint8_t>(pending_move_stream);
+                    pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+                    input_mapper.MapWindowPosToHostVirtual(
+                        pkt.stream_id, pending_move_x, pending_move_y, pending_move_w, pending_move_h,
+                        pkt.virtual_x, pkt.virtual_y, false);
+                    net_engine.SendInputPacket(pkt);
+                    has_pending_abs_move = false;
+                }
+                if (has_pending_rel_move) {
+                    ClientInputPacket pkt = {};
+                    pkt.msg_type = INPUT_MSG_MOUSE_MOVE;
+                    pkt.is_relative = 1;
+                    pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+                    input_mapper.AccumulateRelativeDelta(
+                        pending_rel_dx, pending_rel_dy,
+                        pkt.rel_dx, pkt.rel_dy,
+                        pkt.virtual_x, pkt.virtual_y,
+                        pkt.stream_id);
+                    net_engine.SendInputPacket(pkt);
+                    has_pending_rel_move = false;
+                    pending_rel_dx = 0.0f;
+                    pending_rel_dy = 0.0f;
+                }
+            };
+
             SDL_Event ev;
             while (SDL_PollEvent(&ev)) {
                 peripherals.HandleSdlEvent(ev);
@@ -1044,10 +1096,10 @@ int main(int argc, char* argv[]) {
 
                             if (show_fps_hud && ev.motion.x >= st->hud_x + hw - 16.0f && ev.motion.x <= st->hud_x + hw &&
                                 ev.motion.y >= st->hud_y + hh - 16.0f && ev.motion.y <= st->hud_y + hh) {
-                                SDL_SetCursor(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZENWSE));
+                                apply_cursor_if_changed(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZENWSE));
                             } else if (show_fps_hud && ev.motion.x >= st->hud_x && ev.motion.x <= st->hud_x + hw &&
                                        ev.motion.y >= st->hud_y && ev.motion.y <= st->hud_y + 18.0f) {
-                                SDL_SetCursor(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZEALL));
+                                apply_cursor_if_changed(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZEALL));
                             } else if (borderless && !st->is_fullscreen) {
                                 constexpr float kEdge = 8.0f;
                                 constexpr float kCorner = 18.0f;
@@ -1055,47 +1107,41 @@ int main(int argc, char* argv[]) {
                                 float w = static_cast<float>(cur_w), h = static_cast<float>(cur_h);
 
                                 if ((x < kCorner && y < kCorner) || (x >= w - kCorner && y >= h - kCorner)) {
-                                    SDL_SetCursor(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZENWSE));
+                                    apply_cursor_if_changed(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZENWSE));
                                 } else if ((x >= w - kCorner && y < kCorner) || (x < kCorner && y >= h - kCorner)) {
-                                    SDL_SetCursor(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZENESW));
+                                    apply_cursor_if_changed(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZENESW));
                                 } else if (x < kEdge || x >= w - kEdge) {
-                                    SDL_SetCursor(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZEWE));
+                                    apply_cursor_if_changed(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZEWE));
                                 } else if (y < kEdge || y >= h - kEdge) {
-                                    SDL_SetCursor(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZENS));
+                                    apply_cursor_if_changed(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZENS));
                                 } else {
-                                    SDL_SetCursor(GetSdlCursorForRemoteType(g_remote_cursor_type.load()));
+                                    apply_cursor_if_changed(GetSdlCursorForRemoteType(g_remote_cursor_type.load(std::memory_order_acquire)));
                                 }
                             } else {
-                                SDL_SetCursor(GetSdlCursorForRemoteType(g_remote_cursor_type.load()));
+                                apply_cursor_if_changed(GetSdlCursorForRemoteType(g_remote_cursor_type.load(std::memory_order_acquire)));
                             }
                         }
 
                         if (!st->input_locked) {
-                            ClientInputPacket pkt = {};
-                            pkt.msg_type = INPUT_MSG_MOUSE_MOVE;
-                            pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
-
                             if (relative_mouse_mode) {
-                                pkt.is_relative = 1;
-                                input_mapper.AccumulateRelativeDelta(
-                                    ev.motion.xrel, ev.motion.yrel,
-                                    pkt.rel_dx, pkt.rel_dy,
-                                    pkt.virtual_x, pkt.virtual_y,
-                                    pkt.stream_id);
+                                pending_rel_dx += ev.motion.xrel;
+                                pending_rel_dy += ev.motion.yrel;
+                                has_pending_rel_move = true;
                             } else {
-                                pkt.is_relative = 0;
-                                pkt.stream_id = static_cast<uint8_t>(stream_idx);
-                                input_mapper.MapWindowPosToHostVirtual(
-                                    pkt.stream_id, ev.motion.x, ev.motion.y, cur_w, cur_h,
-                                    pkt.virtual_x, pkt.virtual_y, false);
+                                pending_move_stream = stream_idx;
+                                pending_move_x = ev.motion.x;
+                                pending_move_y = ev.motion.y;
+                                pending_move_w = cur_w;
+                                pending_move_h = cur_h;
+                                has_pending_abs_move = true;
                             }
-                            net_engine.SendInputPacket(pkt);
                         }
                         break;
                     }
 
                     case SDL_EVENT_MOUSE_BUTTON_DOWN:
                     case SDL_EVENT_MOUSE_BUTTON_UP: {
+                        flush_pending_mouse_move();
                         int stream_idx = find_stream_by_window_id(ev.button.windowID);
                         auto* st = streams[stream_idx].get();
                         bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
@@ -1190,6 +1236,7 @@ int main(int argc, char* argv[]) {
                     }
 
                     case SDL_EVENT_MOUSE_WHEEL: {
+                        flush_pending_mouse_move();
                         int s_idx = find_stream_by_window_id(ev.wheel.windowID);
                         if (!streams[s_idx]->input_locked) {
                             ClientInputPacket pkt = {};
@@ -1207,6 +1254,7 @@ int main(int argc, char* argv[]) {
                 }
             }
 
+            flush_pending_mouse_move();
             if (!running) break;
 
             // Update network bitrate & ping host every 500ms for Developer HUD true latency calculation

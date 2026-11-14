@@ -394,6 +394,18 @@ struct HostStreamPipeline {
         }
 
         if (added_any && net_engine) {
+            // Re-sync exact Windows desktop positions across all streams so client input mapping matches reality
+            for (size_t c = 0; c < capturers.size() && c < topo.num_monitors; ++c) {
+                const auto& cinfo = capturers[c]->GetInfo();
+                DEVMODEW dm = {};
+                dm.dmSize = sizeof(dm);
+                if (!cinfo.device_name.empty() && EnumDisplaySettingsW(cinfo.device_name.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
+                    topo.monitors[c].desktop_left = dm.dmPosition.x;
+                    topo.monitors[c].desktop_top = dm.dmPosition.y;
+                    topo.monitors[c].width = static_cast<int32_t>(dm.dmPelsWidth);
+                    topo.monitors[c].height = static_cast<int32_t>(dm.dmPelsHeight);
+                }
+            }
             net_engine->UpdateTopology(topo);
             net_engine->BroadcastTopology();
             for (auto& enc : encoders) {

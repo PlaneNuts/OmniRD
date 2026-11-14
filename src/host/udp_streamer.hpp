@@ -454,15 +454,39 @@ public:
 
 private:
     void InputReceiveLoop() {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         uint8_t buf[2048];
         sockaddr_in sender_addr = {};
         int sender_len = sizeof(sender_addr);
         auto last_cursor_poll = std::chrono::steady_clock::now();
         auto last_client_activity = std::chrono::steady_clock::now();
 
+        bool has_pending_abs_move = false;
+        ClientInputPacket pending_abs_pkt = {};
+        bool has_pending_rel_move = false;
+        int32_t pending_rel_dx = 0;
+        int32_t pending_rel_dy = 0;
+        auto flush_pending_moves = [&]() {
+            if (has_pending_abs_move) {
+                InjectHostInput(pending_abs_pkt);
+                has_pending_abs_move = false;
+            }
+            if (has_pending_rel_move) {
+                ClientInputPacket rel_pkt = {};
+                rel_pkt.msg_type = INPUT_MSG_MOUSE_MOVE;
+                rel_pkt.is_relative = 1;
+                rel_pkt.rel_dx = static_cast<int16_t>(std::clamp<int32_t>(pending_rel_dx, -32767, 32767));
+                rel_pkt.rel_dy = static_cast<int16_t>(std::clamp<int32_t>(pending_rel_dy, -32767, 32767));
+                InjectHostInput(rel_pkt);
+                has_pending_rel_move = false;
+                pending_rel_dx = 0;
+                pending_rel_dy = 0;
+            }
+        };
+
         while (running_.load(std::memory_order_relaxed)) {
             auto now = std::chrono::steady_clock::now();
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_cursor_poll).count() >= 100) {
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_cursor_poll).count() >= 25) {
                 last_cursor_poll = now;
                 CheckAndSendCursorUpdate();
             }
@@ -702,8 +726,29 @@ private:
                 }
             }
 
+            // Coalesce consecutive mouse move packets queued in the UDP socket buffer
+            // so rapid mouse sweeps jump straight to the latest cursor position with zero backlog lag!
+            if (pkt.msg_type == INPUT_MSG_MOUSE_MOVE) {
+                if (pkt.is_relative) {
+                    pending_rel_dx += pkt.rel_dx;
+                    pending_rel_dy += pkt.rel_dy;
+                    has_pending_rel_move = true;
+                } else {
+                    pending_abs_pkt = pkt;
+                    has_pending_abs_move = true;
+                }
+                u_long queued_bytes = 0;
+                if (ioctlsocket(input_sock_, FIONREAD, &queued_bytes) == 0 &&
+                    queued_bytes >= sizeof(ClientInputPacket)) {
+                    continue;
+                }
+                flush_pending_moves();
+                continue;
+            }
+
+            flush_pending_moves();
             InjectHostInput(pkt);
-            if (pkt.msg_type == INPUT_MSG_MOUSE_MOVE || pkt.msg_type == INPUT_MSG_MOUSE_BUTTON) {
+            if (pkt.msg_type == INPUT_MSG_MOUSE_BUTTON) {
                 CheckAndSendCursorUpdate();
             }
         }
@@ -722,33 +767,40 @@ private:
         static thread_local uint64_t last_input_err_us = 0;
         input_count++;
         if (input_count <= 5 || input_count % 300 == 0) {
-            SONIC_LOG_INPUT(LOG_LEVEL_INFO, "Input #%llu: type=%u stream=%u pos=(%d,%d) vk=%u btn=0x%02X",
+            SONIC_LOG_INPUT(LOG_LEVEL_INFO, "Input #%llu: type=%u stream=%u pos=(%d,%d) vscreen=(%d,%d %dx%d) vk=%u btn=0x%02X",
                             static_cast<unsigned long long>(input_count), pkt.msg_type, pkt.stream_id,
-                            pkt.virtual_x, pkt.virtual_y, pkt.vk_code, pkt.button_or_state);
+                            pkt.virtual_x, pkt.virtual_y,
+                            GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+                            GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                            pkt.vk_code, pkt.button_or_state);
         }
 
         INPUT input = {};
 
         auto move_cursor_abs = [&](int32_t vx, int32_t vy) {
-            if (!SetCursorPos(vx, vy)) {
+            int vx_left  = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            int vy_top   = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            int v_width  = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+            int v_height = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+            double nx = (static_cast<double>(vx - vx_left) + 0.5) * (65536.0 / static_cast<double>(v_width));
+            double ny = (static_cast<double>(vy - vy_top) + 0.5) * (65536.0 / static_cast<double>(v_height));
+
+            INPUT mi = {};
+            mi.type = INPUT_MOUSE;
+            mi.mi.dx = std::clamp(static_cast<LONG>(nx), 0L, 65535L);
+            mi.mi.dy = std::clamp(static_cast<LONG>(ny), 0L, 65535L);
+            mi.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+
+            if (SendInput(1, &mi, sizeof(INPUT)) == 0) {
                 SwitchThreadToInputDesktop();
                 last_input_desktop_switch_us = now_us;
-                if (!SetCursorPos(vx, vy)) {
+                if (SendInput(1, &mi, sizeof(INPUT)) == 0) {
                     if (now_us - last_input_err_us >= 5'000'000) {
                         last_input_err_us = now_us;
-                        SONIC_LOG_INPUT(LOG_LEVEL_WARN, "SetCursorPos(%d, %d) failed (err=%lu); falling back to SendInput",
-                                        vx, vy, GetLastError());
+                        SONIC_LOG_INPUT(LOG_LEVEL_WARN, "SendInput abs (%d,%d -> %ld,%ld) failed (err=%lu); trying SetCursorPos",
+                                        vx, vy, mi.mi.dx, mi.mi.dy, GetLastError());
                     }
-                    int vx_left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                    int vy_top  = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                    int v_width = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
-                    int v_height = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-                    INPUT mi = {};
-                    mi.type = INPUT_MOUSE;
-                    mi.mi.dx = ((vx - vx_left) * 65535) / v_width;
-                    mi.mi.dy = ((vy - vy_top) * 65535) / v_height;
-                    mi.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-                    SendInput(1, &mi, sizeof(INPUT));
+                    SetCursorPos(vx, vy);
                 }
             }
         };
@@ -760,7 +812,11 @@ private:
                     input.mi.dx = pkt.rel_dx;
                     input.mi.dy = pkt.rel_dy;
                     input.mi.dwFlags = MOUSEEVENTF_MOVE;
-                    SendInput(1, &input, sizeof(INPUT));
+                    if (SendInput(1, &input, sizeof(INPUT)) == 0) {
+                        SwitchThreadToInputDesktop();
+                        last_input_desktop_switch_us = now_us;
+                        SendInput(1, &input, sizeof(INPUT));
+                    }
                 } else {
                     move_cursor_abs(pkt.virtual_x, pkt.virtual_y);
                 }

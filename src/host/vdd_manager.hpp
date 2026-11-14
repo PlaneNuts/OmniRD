@@ -129,8 +129,63 @@ public:
         }
     }
 
+    struct NativeDisplayRect {
+        std::string device_name;
+        RECT rect{};
+        bool is_primary = false;
+    };
+
+    static std::vector<NativeDisplayRect> FindNativeAttachedDisplayRects() {
+        std::vector<NativeDisplayRect> res;
+        DISPLAY_DEVICEA dd = {};
+        dd.cb = sizeof(dd);
+        for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
+            bool attached = (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
+            bool mirror = (dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0;
+            if (attached && !mirror && !IsParsecDisplayDevice(dd)) {
+                DEVMODEA cur = {};
+                cur.dmSize = sizeof(cur);
+                if (EnumDisplaySettingsA(dd.DeviceName, ENUM_CURRENT_SETTINGS, &cur) &&
+                    cur.dmPelsWidth >= 640 && cur.dmPelsHeight >= 480) {
+                    NativeDisplayRect nd;
+                    nd.device_name = dd.DeviceName;
+                    nd.rect.left = cur.dmPosition.x;
+                    nd.rect.top = cur.dmPosition.y;
+                    nd.rect.right = cur.dmPosition.x + static_cast<LONG>(cur.dmPelsWidth);
+                    nd.rect.bottom = cur.dmPosition.y + static_cast<LONG>(cur.dmPelsHeight);
+                    nd.is_primary = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0 ||
+                                    (cur.dmPosition.x == 0 && cur.dmPosition.y == 0);
+                    res.push_back(nd);
+                }
+            }
+            ZeroMemory(&dd, sizeof(dd));
+            dd.cb = sizeof(dd);
+        }
+        return res;
+    }
+
     bool EnsureDisplays(int target_total, int width = 1920, int height = 1080, int hz = 60) {
-        int needed = std::clamp(target_total, 1, 3);
+        int needed_total = std::clamp(target_total, 1, 3);
+        auto native_rects = FindNativeAttachedDisplayRects();
+        int native_count = static_cast<int>(native_rects.size());
+        int needed_parsec = std::max(0, needed_total - native_count);
+
+        if (needed_parsec == 0) {
+            bool removed_any = false;
+            while (!added_displays_.empty()) {
+                int idx = added_displays_.back();
+                added_displays_.pop_back();
+                parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
+                SONIC_LOG_VDD(LOG_LEVEL_INFO, "Removed unneeded virtual display index %d (native_count=%d, target_total=%d)",
+                              idx, native_count, needed_total);
+                removed_any = true;
+            }
+            if (native_count > 1) {
+                EnsureExtendedDesktopLayout(width, height, hz, 0);
+            }
+            return removed_any;
+        }
+
         if (IsRemoteRdpSessionActive() && FindAllParsecDisplayNames(false).empty()) {
             static std::atomic<bool> logged_rdp_warn{false};
             if (!logged_rdp_warn.exchange(true)) {
@@ -144,48 +199,49 @@ public:
 
         if (!running_.load()) {
             if (!Initialize()) {
-                SONIC_LOG_VDD(LOG_LEVEL_WARN, "Parsec VDD unavailable for target=%d; attempting native extended topology fallback.", needed);
-                EnsureExtendedDesktopLayout(width, height, hz, needed);
+                SONIC_LOG_VDD(LOG_LEVEL_WARN, "Parsec VDD unavailable for target_total=%d (needed_parsec=%d); keeping native layout.",
+                              needed_total, needed_parsec);
+                EnsureExtendedDesktopLayout(width, height, hz, needed_parsec);
                 return false;
             }
         }
         bool changed = false;
 
-        while (static_cast<int>(added_displays_.size()) < needed) {
+        while (static_cast<int>(added_displays_.size()) < needed_parsec) {
             int idx = AddVirtualDisplay();
             if (idx < 0) break;
             changed = true;
         }
-        while (static_cast<int>(added_displays_.size()) > needed) {
+        while (static_cast<int>(added_displays_.size()) > needed_parsec) {
             int idx = added_displays_.back();
             added_displays_.pop_back();
             parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
-            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Removed virtual display index %d (target=%d)", idx, needed);
+            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Removed virtual display index %d (needed_parsec=%d)", idx, needed_parsec);
             changed = true;
         }
 
         // Wait up to 2.5s for Windows PnP to expose the newly hot-plugged Parsec adapters
         int exposed_count = static_cast<int>(FindAllParsecDisplayNames(false).size());
         auto deadline = std::chrono::steady_clock::now() + 2500ms;
-        while (exposed_count < needed && std::chrono::steady_clock::now() < deadline) {
+        while (exposed_count < needed_parsec && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(100ms);
             exposed_count = static_cast<int>(FindAllParsecDisplayNames(false).size());
         }
 
         int attached_before = static_cast<int>(FindAllParsecDisplayNames(true).size());
-        SONIC_LOG_VDD(LOG_LEVEL_INFO, "EnsureDisplays(target=%d): tracked=%zu, exposed_parsec=%d, attached_parsec=%d, changed=%d",
-                      needed, added_displays_.size(), exposed_count, attached_before, changed ? 1 : 0);
+        SONIC_LOG_VDD(LOG_LEVEL_INFO, "EnsureDisplays(target=%d, native=%d, needed_parsec=%d): tracked=%zu, exposed_parsec=%d, attached_parsec=%d, changed=%d",
+                      needed_total, native_count, needed_parsec, added_displays_.size(), exposed_count, attached_before, changed ? 1 : 0);
 
-        if (changed || attached_before < needed) {
-            EnsureExtendedDesktopLayout(width, height, hz, needed);
+        if (changed || attached_before < needed_parsec) {
+            EnsureExtendedDesktopLayout(width, height, hz, needed_parsec);
             // Poll briefly for DWM/CCD mode switch to finish attaching displays
             auto attach_deadline = std::chrono::steady_clock::now() + 1800ms;
             int attached_after = static_cast<int>(FindAllParsecDisplayNames(true).size());
-            while (attached_after < needed && std::chrono::steady_clock::now() < attach_deadline) {
+            while (attached_after < needed_parsec && std::chrono::steady_clock::now() < attach_deadline) {
                 std::this_thread::sleep_for(150ms);
                 attached_after = static_cast<int>(FindAllParsecDisplayNames(true).size());
             }
-            if (attached_after < needed) {
+            if (attached_after < needed_parsec) {
                 LogDiagnostics("EnsureDisplays Incomplete", LOG_LEVEL_INFO);
             } else {
                 LogDiagnostics("EnsureDisplays Attached", LOG_LEVEL_DEBUG);
@@ -422,17 +478,19 @@ public:
         return true;
     }
 
-    // Ensures Parsec Virtual Displays are attached & arranged as Primary & Extended desktop monitors,
-    // supporting 1-3 client monitors even when the host has 0 or 1 physical monitor plugged in.
-    static void EnsureExtendedDesktopLayout(int width = 1920, int height = 1080, int hz = 60, int target_count = 3) {
+    // Ensures Parsec Virtual Displays are attached & arranged alongside any native host display(s),
+    // preserving the Host's native Primary Monitor as Monitor 0 and extending Parsec displays as Monitor 1/2
+    // (or using Parsec Monitor 0 as Primary when the Host is completely headless).
+    static void EnsureExtendedDesktopLayout(int width = 1920, int height = 1080, int hz = 60, int target_parsec_count = 3) {
+        auto native_rects = FindNativeAttachedDisplayRects();
         std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false);
-        if (static_cast<int>(parsec_devs.size()) > target_count) {
-            parsec_devs.resize(static_cast<size_t>(target_count));
+        if (target_parsec_count >= 0 && static_cast<int>(parsec_devs.size()) > target_parsec_count) {
+            parsec_devs.resize(static_cast<size_t>(target_parsec_count));
         }
 
         std::vector<std::string> attached_devs = FindAllParsecDisplayNames(true);
-        SONIC_LOG_VDD(LOG_LEVEL_INFO, "EnsureExtendedDesktopLayout: found %zu Parsec display(s) (%zu attached), target=%d",
-                      parsec_devs.size(), attached_devs.size(), target_count);
+        SONIC_LOG_VDD(LOG_LEVEL_INFO, "EnsureExtendedDesktopLayout: native=%zu, parsec=%zu (%zu attached), target_parsec=%d",
+                      native_rects.size(), parsec_devs.size(), attached_devs.size(), target_parsec_count);
 
         if (!parsec_devs.empty()) {
             // Wake any newly hot-plugged virtual outputs first if Windows left them unattached
@@ -442,8 +500,8 @@ public:
                 std::this_thread::sleep_for(300ms);
             }
 
-            std::printf("[VDD] Configuring %zu Parsec Virtual Display(s) (%dx%d @ %dHz) as Primary/Extended desktop...\n",
-                        parsec_devs.size(), width, height, hz);
+            std::printf("[VDD] Configuring %zu Parsec Virtual Display(s) (%dx%d @ %dHz) (%zu native display(s) preserved)...\n",
+                        parsec_devs.size(), width, height, hz, native_rects.size());
 
             auto apply_mode = [&](const char* dev_name, LONG pos_x, LONG pos_y, bool is_primary) {
                 DEVMODEA dm = {};
@@ -468,11 +526,26 @@ public:
                 }
             };
 
-            apply_mode(parsec_devs[0].c_str(), 0, 0, true);
-            LONG next_x = static_cast<LONG>(width);
-            for (size_t p = 1; p < parsec_devs.size(); ++p) {
-                apply_mode(parsec_devs[p].c_str(), next_x, 0, false);
-                next_x += static_cast<LONG>(width);
+            if (native_rects.empty()) {
+                // Headless host: Parsec Display 0 becomes Primary at (0,0), extras extend right
+                apply_mode(parsec_devs[0].c_str(), 0, 0, true);
+                LONG next_x = static_cast<LONG>(width);
+                for (size_t p = 1; p < parsec_devs.size(); ++p) {
+                    apply_mode(parsec_devs[p].c_str(), next_x, 0, false);
+                    next_x += static_cast<LONG>(width);
+                }
+            } else {
+                // Preserve native Host desktop/Primary display untouched! Extend Parsec displays to its right.
+                LONG next_x = 0;
+                LONG base_y = 0;
+                for (const auto& nr : native_rects) {
+                    next_x = std::max(next_x, nr.rect.right);
+                    if (nr.is_primary) base_y = nr.rect.top;
+                }
+                for (size_t p = 0; p < parsec_devs.size(); ++p) {
+                    apply_mode(parsec_devs[p].c_str(), next_x, base_y, false);
+                    next_x += static_cast<LONG>(width);
+                }
             }
 
             // Commit desktop layout cleanly
