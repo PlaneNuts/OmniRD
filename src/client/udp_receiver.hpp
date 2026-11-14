@@ -47,19 +47,23 @@ struct StreamReassembler {
     uint64_t capture_qpc_us = 0;
     bool has_fec = false;
     bool delivered = false;
+    bool is_keyframe = false;
+    bool awaiting_idr = false;
+    uint64_t last_idr_req_us = 0;
 
     std::vector<bool> frag_present;
     std::vector<size_t> frag_sizes;
     std::vector<uint8_t> frame_buffer;
     uint8_t fec_parity[MAX_UDP_PAYLOAD_SIZE] = {};
 
-    void Reset(uint16_t new_frame_id, uint16_t total_frags, uint64_t qpc_us) {
+    void Reset(uint16_t new_frame_id, uint16_t total_frags, uint64_t qpc_us, bool keyframe) {
         current_frame_id = new_frame_id;
         total_fragments = total_frags;
         received_count = 0;
         capture_qpc_us = qpc_us;
         has_fec = false;
         delivered = false;
+        is_keyframe = keyframe;
 
         frag_present.assign(total_frags, false);
         frag_sizes.assign(total_frags, 0);
@@ -308,15 +312,34 @@ private:
             }
 
             StreamReassembler& s = streams[hdr->stream_id];
+            bool pkt_is_keyframe = (hdr->flags & FLAG_KEYFRAME) != 0;
+
+            if (s.total_fragments > 0 && static_cast<int16_t>(hdr->frame_id - s.current_frame_id) < 0) {
+                continue; // Ignore stale out-of-order fragment from an earlier frame
+            }
+
             if (s.total_fragments == 0 || s.current_frame_id != hdr->frame_id) {
+                uint64_t now_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
                 if (s.total_fragments > 0 && !s.delivered) {
-                    // Previous frame missed >1 UDP fragment; immediately request an IDR keyframe from Host
-                    SendControlMessage(INPUT_MSG_REQUEST_IDR);
+                    // Previous frame missed >1 UDP fragment; drop subsequent P-frames until a clean IDR arrives
+                    s.awaiting_idr = true;
+                    if (now_us - s.last_idr_req_us > 100'000) {
+                        s.last_idr_req_us = now_us;
+                        SendControlMessage(INPUT_MSG_REQUEST_IDR);
+                    }
                 }
-                s.Reset(hdr->frame_id, hdr->total_fragments, hdr->capture_qpc_us);
+                if (s.awaiting_idr && !pkt_is_keyframe) {
+                    if (now_us - s.last_idr_req_us > 150'000) {
+                        s.last_idr_req_us = now_us;
+                        SendControlMessage(INPUT_MSG_REQUEST_IDR);
+                    }
+                    continue;
+                }
+                s.Reset(hdr->frame_id, hdr->total_fragments, hdr->capture_qpc_us, pkt_is_keyframe);
             }
 
             if (s.delivered) continue;
+            if (s.awaiting_idr && !s.is_keyframe) continue;
 
             // Check if this is an XOR FEC Parity Packet
             if ((hdr->flags & FLAG_FEC_PARITY) || hdr->fragment_idx == hdr->total_fragments) {
@@ -373,6 +396,9 @@ private:
 
     void DeliverFrame(uint8_t stream_id, StreamReassembler& s) {
         s.delivered = true;
+        if (s.is_keyframe) {
+            s.awaiting_idr = false;
+        }
         if (!frame_cb_ || s.total_fragments == 0) return;
 
         size_t total_bytes = static_cast<size_t>(s.total_fragments - 1) * MAX_UDP_PAYLOAD_SIZE +

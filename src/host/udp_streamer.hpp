@@ -276,13 +276,13 @@ public:
                 bytes_sent_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
             }
 
-            // Micro-pace only very large keyframe bursts (>64 fragments)
-            if (total_fragments > 64 && (frag % 32 == 31)) {
+            // Micro-pace large bursts to avoid overflowing the client UDP receive buffer during rapid window drags
+            if (total_fragments > 32 && (frag % 16 == 15)) {
                 SwitchToThread();
             }
         }
 
-        if (total_fragments > 1 && total_fragments <= 64) {
+        if (total_fragments > 1 && total_fragments <= 256) {
             VideoPacketHeader* fec_hdr = reinterpret_cast<VideoPacketHeader*>(datagram);
             fec_hdr->stream_id = static_cast<uint8_t>(stream_id);
             fec_hdr->flags = FLAG_FEC_PARITY | (is_keyframe ? FLAG_KEYFRAME : FLAG_NONE);

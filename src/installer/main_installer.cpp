@@ -359,9 +359,16 @@ static void PerformUninstallThread(std::string install_dir) {
     RegDeleteKeyA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Sonic_VD");
     RegDeleteKeyA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sonic_VD");
 
-    PostStatus(85, "Removing Desktop shortcuts & installation directory...");
+    PostStatus(85, "Removing Desktop shortcuts, logs & installation directory...");
     CleanOldDesktopShortcuts();
     RemoveDirectoryRecursive(install_dir);
+
+    char prog_data[MAX_PATH] = {};
+    if (GetEnvironmentVariableA("ProgramData", prog_data, sizeof(prog_data)) > 0) {
+        std::string sonic_data_dir = std::string(prog_data) + "\\Sonic_VD";
+        RemoveDirectoryRecursive(sonic_data_dir + "\\logs");
+        RemoveDirectoryA(sonic_data_dir.c_str());
+    }
 
     PostStatus(100, "Full Uninstall Complete! Sonic_VD has been completely removed.");
     if (g_hwnd) {

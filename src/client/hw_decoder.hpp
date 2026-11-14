@@ -143,8 +143,26 @@ public:
         return true;
     }
 
+    using RequestIdrCallback = std::function<void()>;
+
+    void SetRequestIdrCallback(RequestIdrCallback cb) {
+        request_idr_cb_ = std::move(cb);
+    }
+
+    void MarkAwaitingIdr() {
+        awaiting_idr_ = true;
+    }
+
     bool DecodeAccessUnit(const uint8_t* nal_data, size_t nal_size, uint64_t capture_qpc_us) {
         if (!initialized_ || !nal_data || nal_size == 0) return false;
+
+        bool is_idr = IsIdrAnnexB(nal_data, nal_size);
+        if (awaiting_idr_) {
+            if (!is_idr) {
+                return false; // Drop P-frames after a flush/error until an IDR resets the reference chain
+            }
+            awaiting_idr_ = false;
+        }
 
         ComPtr<IMFMediaBuffer> in_buf;
         if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(nal_size), in_buf.GetAddressOf()))) {
@@ -166,21 +184,37 @@ public:
 
         HRESULT hr = decoder_->ProcessInput(0, in_sample.Get(), 0);
         if (FAILED(hr) && hr != MF_E_NOTACCEPTING) {
+            FlushAndRequestIdr("ProcessInput failed", hr);
             return false;
         }
 
-        DrainOutputFrames(capture_qpc_us);
+        if (!DrainOutputFrames(capture_qpc_us)) {
+            FlushAndRequestIdr("ProcessOutput failed", E_FAIL);
+            return false;
+        }
 
         if (hr == MF_E_NOTACCEPTING) {
             hr = decoder_->ProcessInput(0, in_sample.Get(), 0);
             if (hr == MF_E_NOTACCEPTING) {
-                // DPB wedged after a lost reference frame; flush MFT so it immediately accepts the next IDR keyframe
-                decoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-                decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-                decoder_->ProcessInput(0, in_sample.Get(), 0);
+                // DPB wedged after a lost reference frame; flush MFT and wait for an IDR keyframe
+                FlushAndRequestIdr("MFT DPB wedged (MF_E_NOTACCEPTING)", hr);
+                if (!is_idr) {
+                    return false;
+                }
+                awaiting_idr_ = false;
+                hr = decoder_->ProcessInput(0, in_sample.Get(), 0);
+                if (FAILED(hr)) {
+                    FlushAndRequestIdr("ProcessInput failed after flush", hr);
+                    return false;
+                }
+            } else if (FAILED(hr)) {
+                FlushAndRequestIdr("ProcessInput retry failed", hr);
+                return false;
             }
-            DrainOutputFrames(capture_qpc_us);
+            if (!DrainOutputFrames(capture_qpc_us)) {
+                FlushAndRequestIdr("ProcessOutput failed after retry", E_FAIL);
+                return false;
+            }
         }
 
         return true;
@@ -241,7 +275,37 @@ private:
         return false;
     }
 
-    void DrainOutputFrames(uint64_t fallback_qpc_us) {
+    static bool IsIdrAnnexB(const uint8_t* buf, size_t len) {
+        size_t limit = std::min<size_t>(len, 256);
+        for (size_t i = 0; i + 4 < limit; ++i) {
+            if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1) {
+                uint8_t nal = buf[i + 4] & 0x1F;
+                if (nal == 5 || nal == 7) return true;
+            }
+        }
+        return false;
+    }
+
+    void FlushAndRequestIdr(const char* reason, HRESULT hr) {
+        static uint64_t last_log_tick = 0;
+        uint64_t now = GetTickCount64();
+        if (now - last_log_tick > 1000) {
+            last_log_tick = now;
+            std::printf("[Decoder %u] Resetting MFT (%s, hr=0x%08X) -> requesting IDR keyframe\n",
+                        stream_id_, reason, static_cast<unsigned int>(hr));
+        }
+        if (decoder_) {
+            decoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        }
+        awaiting_idr_ = true;
+        if (request_idr_cb_) {
+            request_idr_cb_();
+        }
+    }
+
+    bool DrainOutputFrames(uint64_t fallback_qpc_us) {
         while (true) {
             MFT_OUTPUT_STREAM_INFO stream_info = {};
             decoder_->GetOutputStreamInfo(0, &stream_info);
@@ -272,8 +336,12 @@ private:
                 continue;
             }
 
-            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr)) {
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
                 break;
+            }
+
+            if (FAILED(hr)) {
+                return false;
             }
 
             IMFSample* sample = output_data.pSample;
@@ -334,6 +402,7 @@ private:
                 }
             }
         }
+        return true;
     }
 
     uint32_t stream_id_ = 0;
@@ -342,10 +411,12 @@ private:
     uint32_t aligned_height_ = 1088;
     int stride_ = 1920;
     bool initialized_ = false;
+    bool awaiting_idr_ = false;
     uint64_t decoded_frames_ = 0;
 
     ComPtr<IMFTransform> decoder_;
     DecodedFrameCallback frame_cb_;
+    RequestIdrCallback request_idr_cb_;
 };
 
 // ============================================================================
@@ -380,11 +451,17 @@ public:
         decoder_.SetDecodedFrameCallback(std::move(cb));
     }
 
+    void SetRequestIdrCallback(MfH264Decoder::RequestIdrCallback cb) {
+        request_idr_cb_ = cb;
+        decoder_.SetRequestIdrCallback(std::move(cb));
+    }
+
     void PushAccessUnit(const uint8_t* data, size_t size, uint64_t capture_qpc_us) {
         if (!running_.load(std::memory_order_relaxed) || !data || size == 0) return;
         PendingFrame pf;
         pf.data.assign(data, data + size);
         pf.qpc_us = capture_qpc_us;
+        bool trigger_idr = false;
         {
             std::lock_guard<std::mutex> lock(mailbox_mutex_);
             // If decoder falls behind (> 12 frames), trim only up to the newest IDR keyframe so
@@ -397,9 +474,18 @@ public:
                     }
                 }
             }
-            if (queue_.size() < 45) {
+            if (queue_.size() >= 30) {
+                // Queue saturated with P-frames and no IDR available; drop backlog and request IDR recovery
+                queue_.clear();
+                decoder_.MarkAwaitingIdr();
+                trigger_idr = true;
+            }
+            if (!trigger_idr || IsIdrFrame(pf.data)) {
                 queue_.push_back(std::move(pf));
             }
+        }
+        if (trigger_idr && request_idr_cb_) {
+            request_idr_cb_();
         }
         mailbox_cv_.notify_one();
     }
@@ -458,6 +544,7 @@ private:
     std::mutex mailbox_mutex_;
     std::condition_variable mailbox_cv_;
     std::deque<PendingFrame> queue_;
+    MfH264Decoder::RequestIdrCallback request_idr_cb_;
 };
 
 } // namespace sonic::client

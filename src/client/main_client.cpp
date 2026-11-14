@@ -809,6 +809,9 @@ int main(int argc, char* argv[]) {
                 SDL_Quit();
                 return 1;
             }
+            dec->SetRequestIdrCallback([&net_engine]() {
+                net_engine.SendControlMessage(INPUT_MSG_REQUEST_IDR);
+            });
 
             dec->SetDecodedFrameCallback([state_ptr, &any_new_frame_ready](
                 uint32_t /*stream_id*/,
