@@ -192,6 +192,17 @@ public:
         return physical_displays_detached_.load(std::memory_order_acquire);
     }
 
+    void RefreshPrivacyCurtain() {
+        std::lock_guard<std::mutex> lock(vdd_mutex_);
+        if (!physical_displays_detached_.load(std::memory_order_acquire)) return;
+        auto remaining_native = FindNativeAttachedDisplayRects();
+        if (remaining_native.empty()) {
+            local_curtain_.Clear();
+        } else {
+            local_curtain_.Show(remaining_native);
+        }
+    }
+
     bool RestorePhysicalDisplays(bool remove_virtual_after = true) {
         std::lock_guard<std::mutex> lock(vdd_mutex_);
         local_curtain_.Clear();
@@ -364,12 +375,19 @@ public:
                       needed_total, virtual_only ? 1 : 0, native_count, needed_parsec, added_displays_.size(),
                       exposed_count, attached_before, changed ? 1 : 0);
 
-        bool need_detach = (virtual_only && native_count > 0 && (exposed_count > 0 || attached_before > 0));
+        bool already_detached = physical_displays_detached_.load(std::memory_order_acquire);
+        bool need_detach = (virtual_only && native_count > 0 && (exposed_count > 0 || attached_before > 0) &&
+                            (!already_detached || attached_before < needed_parsec));
         if (changed || attached_before < needed_parsec || need_detach) {
             if (need_detach) {
                 DetachPhysicalDisplaysLocked(width, height, hz, needed_parsec);
             } else {
                 EnsureExtendedDesktopLayout(width, height, hz, needed_parsec, virtual_only);
+                if (virtual_only && already_detached) {
+                    auto cur_nat = FindNativeAttachedDisplayRects();
+                    if (!cur_nat.empty()) local_curtain_.Show(cur_nat);
+                    else local_curtain_.Clear();
+                }
             }
             // Poll briefly for DWM/CCD mode switch to finish attaching displays
             auto attach_deadline = std::chrono::steady_clock::now() + 1800ms;
@@ -384,6 +402,12 @@ public:
                 LogDiagnostics("EnsureDisplays Attached", LOG_LEVEL_DEBUG);
             }
             changed = changed || (attached_after != attached_before) || need_detach;
+        } else if (virtual_only && already_detached) {
+            if (native_count > 0) {
+                local_curtain_.Show(native_rects);
+            } else {
+                local_curtain_.Clear();
+            }
         }
         return changed;
     }
@@ -1026,6 +1050,7 @@ private:
         }
 
         void ThreadMain() {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             HDESK hDesk = OpenDesktopA("Default", 0, FALSE,
                                        DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS | DESKTOP_READOBJECTS);
             if (!hDesk) {
@@ -1056,26 +1081,57 @@ private:
             cv_.notify_all();
 
             std::vector<HWND> hwnds;
+            std::vector<RECT> active_rects;
             using PfnSetDisplayAffinity = BOOL(WINAPI*)(HWND, DWORD);
             auto pSetDisplayAffinity = reinterpret_cast<PfnSetDisplayAffinity>(
                 GetProcAddress(GetModuleHandleA("user32.dll"), "SetWindowDisplayAffinity"));
 
-            auto destroy_all = [&]() {
-                for (HWND h : hwnds) {
+            auto destroy_list = [](std::vector<HWND>& list) {
+                for (HWND h : list) {
                     if (h && IsWindow(h)) DestroyWindow(h);
                 }
-                hwnds.clear();
+                list.clear();
             };
 
             auto sync_windows = [&]() {
-                destroy_all();
                 std::vector<NativeDisplayRect> rects;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     rects = desired_rects_;
                 }
-                if (rects.empty()) return;
+                if (rects.empty()) {
+                    destroy_list(hwnds);
+                    active_rects.clear();
+                    return;
+                }
 
+                // Skip destroy/recreate if exact same rectangles are already active (eliminates blink)
+                if (rects.size() == hwnds.size() && rects.size() == active_rects.size()) {
+                    bool same = true;
+                    for (size_t i = 0; i < rects.size(); ++i) {
+                        if (!hwnds[i] || !IsWindow(hwnds[i]) ||
+                            rects[i].rect.left   != active_rects[i].left ||
+                            rects[i].rect.top    != active_rects[i].top  ||
+                            rects[i].rect.right  != active_rects[i].right ||
+                            rects[i].rect.bottom != active_rects[i].bottom) {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if (same) {
+                        for (size_t i = 0; i < hwnds.size(); ++i) {
+                            int w = std::max<int>(100, active_rects[i].right - active_rects[i].left);
+                            int h = std::max<int>(100, active_rects[i].bottom - active_rects[i].top);
+                            SetWindowPos(hwnds[i], HWND_TOPMOST,
+                                         active_rects[i].left, active_rects[i].top, w, h,
+                                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                        }
+                        return;
+                    }
+                }
+
+                std::vector<HWND> new_hwnds;
+                std::vector<RECT> new_rects;
                 for (const auto& nd : rects) {
                     int w = std::max<int>(100, nd.rect.right - nd.rect.left);
                     int h = std::max<int>(100, nd.rect.bottom - nd.rect.top);
@@ -1100,8 +1156,13 @@ private:
                         continue;
                     }
                     InvalidateRect(hwnd, nullptr, TRUE);
-                    hwnds.push_back(hwnd);
+                    new_hwnds.push_back(hwnd);
+                    new_rects.push_back(nd.rect);
                 }
+
+                destroy_list(hwnds);
+                hwnds.swap(new_hwnds);
+                active_rects.swap(new_rects);
                 SONIC_LOG_VDD(LOG_LEVEL_INFO, "LocalPrivacyCurtain synced: %zu window(s) active (tid=%lu)", hwnds.size(), GetCurrentThreadId());
             };
 
@@ -1114,7 +1175,8 @@ private:
                 DispatchMessageA(&msg);
             }
 
-            destroy_all();
+            destroy_list(hwnds);
+            active_rects.clear();
             if (hDesk) {
                 CloseDesktop(hDesk);
                 hDesk = nullptr;
@@ -1223,8 +1285,9 @@ private:
             remaining_native = FindNativeAttachedDisplayRects();
         }
 
-        if (!remaining_native.empty()) {
-            // Fallback to QDC_ALL_PATHS enabling at most 1 best available path per Parsec source
+        if (!remaining_native.empty() &&
+            static_cast<int>(FindAllParsecDisplayNames(true).size()) < static_cast<int>(parsec_devs.size())) {
+            // Fallback to QDC_ALL_PATHS only when some Parsec displays are still not attached
             UINT32 num_paths = 0, num_modes = 0;
             if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &num_paths, &num_modes) == ERROR_SUCCESS && num_paths > 0) {
                 std::vector<DISPLAYCONFIG_PATH_INFO> paths(num_paths);
@@ -1267,6 +1330,42 @@ private:
                 }
             }
             remaining_native = FindNativeAttachedDisplayRects();
+        }
+
+        // Verify all target Parsec Virtual Displays remain attached and have non-overlapping coordinates
+        // (prevents Windows/Hyper-V from silently cloning displays after failed SetDisplayConfig/detach).
+        {
+            std::vector<POINT> parsec_positions;
+            bool layout_broken = false;
+            for (const auto& pdev : parsec_devs) {
+                DEVMODEA pdm = {};
+                pdm.dmSize = sizeof(pdm);
+                if (!EnumDisplaySettingsA(pdev.c_str(), ENUM_CURRENT_SETTINGS, &pdm) ||
+                    pdm.dmPelsWidth < 640 || pdm.dmPelsHeight < 480) {
+                    layout_broken = true;
+                    break;
+                }
+                for (const auto& prev_pt : parsec_positions) {
+                    if (prev_pt.x == pdm.dmPosition.x && prev_pt.y == pdm.dmPosition.y) {
+                        layout_broken = true;
+                        break;
+                    }
+                }
+                for (const auto& nr : remaining_native) {
+                    if (nr.rect.left == pdm.dmPosition.x && nr.rect.top == pdm.dmPosition.y) {
+                        layout_broken = true;
+                        break;
+                    }
+                }
+                if (layout_broken) break;
+                parsec_positions.push_back({ pdm.dmPosition.x, pdm.dmPosition.y });
+            }
+            if (layout_broken) {
+                SONIC_LOG_VDD(LOG_LEVEL_WARN, "Detected missing/overlapping Parsec display coordinates after detach attempt; repairing extended non-overlapping layout...");
+                EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, remaining_native.empty());
+                std::this_thread::sleep_for(200ms);
+                remaining_native = FindNativeAttachedDisplayRects();
+            }
         }
 
         if (remaining_native.empty()) {

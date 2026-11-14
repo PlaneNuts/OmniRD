@@ -1,4 +1,4 @@
-# Sonic_VD v1.8.7 — Feature & QA Verification Checklist
+# Sonic_VD v1.8.8 — Feature & QA Verification Checklist
 
 Use this checklist to verify every Sonic_VD feature end-to-end across Host and Client builds.
 
@@ -6,7 +6,7 @@ Use this checklist to verify every Sonic_VD feature end-to-end across Host and C
 
 ## 1. Installer, Drivers & Uninstaller ([`main_installer.cpp`](src/installer/main_installer.cpp))
 
-- [ ] **Role & Path Selection**: Run `Sonic_VD_Setup_v1.8.7.exe` and verify **Full Suite (Host & Client)**, **Host Only**, **Client Only**, custom install directory (`C:\Program Files\Sonic_VD`), and **Desktop Shortcuts** options work.
+- [ ] **Role & Path Selection**: Run `Sonic_VD_Setup_v1.8.8.exe` and verify **Full Suite (Host & Client)**, **Host Only**, **Client Only**, custom install directory (`C:\Program Files\Sonic_VD`), and **Desktop Shortcuts** options work.
 - [ ] **Driver Provisioning**:
   - [ ] Virtual Display Driver (**Parsec VDD**) installs cleanly on Host.
   - [ ] **ViGEmBus** (virtual Xbox 360 controller bus) installs without errors when selected.

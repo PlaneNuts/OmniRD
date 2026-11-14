@@ -857,7 +857,11 @@ private:
             const auto& pkt = *reinterpret_cast<const ClientInputPacket*>(buf);
 
             if (pkt.msg_type == INPUT_MSG_CLIENT_HELLO || pkt.msg_type == INPUT_MSG_REQUEST_IDR) {
-                uint8_t req_monitors = std::max<uint8_t>(1, pkt.stream_id);
+                // Only update monitor count when explicitly carried (CLIENT_HELLO or non-zero stream_id),
+                // so a decoder Force-IDR request (stream_id=0) never shrinks a multi-monitor session down to 1!
+                uint8_t req_monitors = (pkt.msg_type == INPUT_MSG_CLIENT_HELLO || pkt.stream_id >= 1)
+                    ? std::max<uint8_t>(1, pkt.stream_id)
+                    : 0;
                 bool was_new_client = false;
                 char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
                 inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
@@ -879,7 +883,9 @@ private:
                 }
                 // Arm active streaming, topology, cursor & IDR immediately (<1ms) so Monitor 0 starts rendering without waiting for VDD hot-plug!
                 has_active_client_.store(true, std::memory_order_release);
-                HostStartupManager::SaveActiveClientSession(ip_buf, vport, req_monitors);
+                if (req_monitors >= 1) {
+                    HostStartupManager::SaveActiveClientSession(ip_buf, vport, req_monitors);
+                }
                 BroadcastTopology();
                 CheckAndSendCursorUpdate(true);
                 if (pkt.msg_type == INPUT_MSG_REQUEST_IDR) {
@@ -894,7 +900,7 @@ private:
                 }
 
                 // Trigger non-blocking monitor provisioning (e.g., Monitors 1..N) after Monitor 0 IDR is armed
-                if (monitors_req_cb_) {
+                if (req_monitors >= 1 && monitors_req_cb_) {
                     monitors_req_cb_(req_monitors);
                 }
                 continue;

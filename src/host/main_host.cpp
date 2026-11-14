@@ -735,8 +735,12 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
         }
 
         case WM_DISPLAYCHANGE: {
-            if (g_pipeline_ptr) {
-                g_pipeline_ptr->EnsureStreams(g_pipeline_ptr->GetDesiredMonitors());
+            if (g_pipeline_ptr && g_running.load(std::memory_order_relaxed)) {
+                bool want_vonly = (g_net_engine_ptr && g_net_engine_ptr->IsRdpSessionActive() && IsInputDesktopDefault());
+                if (want_vonly) {
+                    ParsecVddManager::Instance().RefreshPrivacyCurtain();
+                }
+                g_pipeline_ptr->RequestModeAndMonitorsAsync(g_pipeline_ptr->GetDesiredMonitors(), want_vonly);
             }
             return 0;
         }
