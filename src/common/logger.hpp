@@ -169,21 +169,26 @@ public:
                 while (p < buffer + bytes_read && count < 5) {
                     auto* pev = reinterpret_cast<EVENTLOGRECORD*>(p);
                     if (pev->EventType == EVENTLOG_ERROR_TYPE || pev->EventType == EVENTLOG_WARNING_TYPE) {
+                        std::time_t now_t = std::time(nullptr);
+                        std::time_t ev_t = static_cast<std::time_t>(pev->TimeGenerated);
+                        if (now_t - ev_t > 900) {
+                            p += pev->Length;
+                            continue;
+                        }
                         const char* src_name = reinterpret_cast<const char*>(p + sizeof(EVENTLOGRECORD));
                         if (std::strstr(src_name, "Display") || std::strstr(src_name, "DWM") ||
                             std::strstr(src_name, "Graphics") || std::strstr(src_name, "Sonic") ||
                             std::strstr(src_name, "Parsec") || std::strstr(src_name, "Application Error")) {
                             char time_str[64] = {};
-                            std::time_t t = pev->TimeGenerated;
                             std::tm tm_buf = {};
-                            localtime_s(&tm_buf, &t);
+                            localtime_s(&tm_buf, &ev_t);
                             snprintf(time_str, sizeof(time_str), "%04d-%02d-%02d %02d:%02d:%02d",
                                      tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
                                      tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
 
                             if (file_) {
                                 std::fprintf(file_, "[%s] [WINDOWS_EVENT_LOG] [%s] Source: '%s' EventID: %lu\n",
-                                             time_str, (pev->EventType == EVENTLOG_ERROR_TYPE) ? "ERROR" : "WARN",
+                                             time_str, (pev->EventType == EVENTLOG_ERROR_TYPE) ? "OS_ERROR" : "OS_WARN",
                                              src_name, pev->EventID & 0xFFFF);
                                 std::fflush(file_);
                             }

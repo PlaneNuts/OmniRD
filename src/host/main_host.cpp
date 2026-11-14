@@ -232,7 +232,7 @@ struct HostStreamPipeline {
         ParsecVddManager::Instance().RemoveAllVirtualDisplays();
         current_virtual_only_.store(false, std::memory_order_release);
         if (lock_workstation_after) {
-            LockWorkStation();
+            HostStartupManager::LockConsoleWorkStation();
         }
         streams_running_.store(true, std::memory_order_release);
         last_ensure_attempt_ = std::chrono::steady_clock::time_point{};
@@ -248,7 +248,7 @@ struct HostStreamPipeline {
         if (!virtual_only) {
             ParsecVddManager::Instance().RestorePhysicalDisplays(true);
             if (lock_workstation_after) {
-                LockWorkStation();
+                HostStartupManager::LockConsoleWorkStation();
             }
         }
         streams_running_.store(true, std::memory_order_release);

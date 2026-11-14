@@ -186,6 +186,53 @@ public:
         return locked;
     }
 
+    // Locks the active console user's workstation reliably even when the Host Agent runs as SYSTEM in Session 1.
+    static bool LockConsoleWorkStation() {
+        DWORD sid = GetCurrentSessionId();
+        if (sid != 0xFFFFFFFF && sid != 0) {
+            HANDLE hProcToken = nullptr;
+            if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hProcToken)) {
+                EnableTokenPrivilege(hProcToken, SE_TCB_NAME);
+                EnableTokenPrivilege(hProcToken, SE_ASSIGNPRIMARYTOKEN_NAME);
+                EnableTokenPrivilege(hProcToken, SE_INCREASE_QUOTA_NAME);
+                CloseHandle(hProcToken);
+            }
+
+            HANDLE hUserTok = nullptr;
+            if (WTSQueryUserToken(sid, &hUserTok) && hUserTok != nullptr) {
+                HANDLE hPrimary = nullptr;
+                if (!DuplicateTokenEx(hUserTok, MAXIMUM_ALLOWED, nullptr,
+                                      SecurityImpersonation, TokenPrimary, &hPrimary)) {
+                    hPrimary = hUserTok;
+                    hUserTok = nullptr;
+                }
+                bool launched = false;
+                if (hPrimary) {
+                    char sys_dir[MAX_PATH] = "C:\\Windows\\System32";
+                    GetSystemDirectoryA(sys_dir, MAX_PATH);
+                    std::string cmd = std::string(sys_dir) + "\\rundll32.exe user32.dll,LockWorkStation";
+                    std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
+                    mutable_cmd.push_back('\0');
+                    STARTUPINFOA si = { sizeof(si) };
+                    si.lpDesktop = const_cast<LPSTR>("winsta0\\default");
+                    PROCESS_INFORMATION pi = {};
+                    if (CreateProcessAsUserA(hPrimary, nullptr, mutable_cmd.data(),
+                                             nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                                             nullptr, sys_dir, &si, &pi)) {
+                        WaitForSingleObject(pi.hProcess, 1500);
+                        CloseHandle(pi.hThread);
+                        CloseHandle(pi.hProcess);
+                        launched = true;
+                    }
+                    CloseHandle(hPrimary);
+                }
+                if (hUserTok) CloseHandle(hUserTok);
+                if (launched) return true;
+            }
+        }
+        return (::LockWorkStation() != FALSE);
+    }
+
     // Saves active Client connection state so if an AD/Windows user logs in or out and the agent
     // transitions between pre-logon/locked SYSTEM and the logged-in User process, streaming resumes seamlessly!
     // Pass session_mode = 0xFF when keeping the previously recorded session mode & username (e.g. keepalive).
@@ -711,7 +758,7 @@ private:
 
         HANDLE hAgentProc = nullptr;
         DWORD agent_session_id = 0xFFFFFFFF;
-        bool agent_is_user_token = false;
+        bool agent_had_user = false;
 
         auto stop_agent_gracefully = [&](DWORD wait_ms) {
             if (!hAgentProc) return;
@@ -740,30 +787,27 @@ private:
                 continue;
             }
 
-            bool is_locked = IsSessionLocked(target_session);
-            bool want_user_token = (has_logged_in_user && !is_locked);
-
+            // Keep the console agent running with SYSTEM integrity inside the active console session
+            // across Winlogon <-> Default lock/unlock and UAC transitions so SendInput is never
+            // blocked by UIPI and UDP :48011 never drops/races during unlock handoffs.
             if (hAgentProc) {
                 if (WaitForSingleObject(hAgentProc, 0) == WAIT_OBJECT_0) {
                     // Agent exited (e.g. user logged out of Windows session) -> close handle so we respawn immediately
                     CloseHandle(hAgentProc);
                     hAgentProc = nullptr;
-                } else if (target_session != agent_session_id || want_user_token != agent_is_user_token) {
-                    // Session switched, locked/unlocked, or a Windows / AD user signed in/out:
-                    // Transition cleanly between SYSTEM (Winlogon access) and the logged-in User's account.
-                    if (want_user_token && !agent_is_user_token) {
-                        Sleep(400); // Allow user desktop (winsta0\default) to finish initializing
-                    }
+                } else if (target_session != agent_session_id || (agent_had_user && !has_logged_in_user)) {
+                    // Console session switched (Fast User Switching) or logged-in user signed out completely
                     stop_agent_gracefully(1800);
+                } else if (!agent_had_user && has_logged_in_user) {
+                    agent_had_user = true;
                 }
             }
 
             if (!hAgentProc) {
                 KillOtherHostAgents(0);
-                bool used_user = false;
-                if (SpawnAgentInConsoleSession(target_session, &hAgentProc, &used_user, want_user_token)) {
+                if (SpawnAgentInConsoleSession(target_session, &hAgentProc, nullptr, false)) {
                     agent_session_id = target_session;
-                    agent_is_user_token = used_user;
+                    agent_had_user = has_logged_in_user;
                 }
             }
         }

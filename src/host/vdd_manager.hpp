@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -193,6 +194,7 @@ public:
 
     bool RestorePhysicalDisplays(bool remove_virtual_after = true) {
         std::lock_guard<std::mutex> lock(vdd_mutex_);
+        local_curtain_.Clear();
         LoadPhysicalSnapshotFromRegistryLocked();
 
         if (!physical_displays_detached_.load() && saved_physical_displays_.empty() &&
@@ -270,6 +272,7 @@ public:
         std::lock_guard<std::mutex> lock(vdd_mutex_);
         int needed_total = std::clamp(target_total, 1, 3);
         if (!virtual_only && (physical_displays_detached_.load() || HasDetachedPhysicalDisplaysInRegistry())) {
+            local_curtain_.Clear();
             // Restore native physical displays before configuring Mirror topology
             LoadPhysicalSnapshotFromRegistryLocked();
             auto cur_nat = FindNativeAttachedDisplayRects();
@@ -347,20 +350,21 @@ public:
             changed = true;
         }
 
-        // Wait up to 2.5s for Windows PnP to expose the newly hot-plugged Parsec adapters
-        int exposed_count = static_cast<int>(FindAllParsecDisplayNames(false).size());
+        // Wait up to 2.5s for Windows PnP to expose real hot-plugged Parsec monitors (ignore dormant 48 slots!)
+        int ready_count = CountReadyParsecDisplays();
         auto deadline = std::chrono::steady_clock::now() + 2500ms;
-        while (exposed_count < needed_parsec && std::chrono::steady_clock::now() < deadline) {
+        while (ready_count < needed_parsec && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(100ms);
-            exposed_count = static_cast<int>(FindAllParsecDisplayNames(false).size());
+            ready_count = CountReadyParsecDisplays();
         }
+        int exposed_count = ready_count;
 
         int attached_before = static_cast<int>(FindAllParsecDisplayNames(true).size());
-        SONIC_LOG_VDD(LOG_LEVEL_INFO, "EnsureDisplays(target=%d, virtual_only=%d, native=%d, needed_parsec=%d): tracked=%zu, exposed_parsec=%d, attached_parsec=%d, changed=%d",
+        SONIC_LOG_VDD(LOG_LEVEL_INFO, "EnsureDisplays(target=%d, virtual_only=%d, native=%d, needed_parsec=%d): tracked=%zu, ready_parsec=%d, attached_parsec=%d, changed=%d",
                       needed_total, virtual_only ? 1 : 0, native_count, needed_parsec, added_displays_.size(),
                       exposed_count, attached_before, changed ? 1 : 0);
 
-        bool need_detach = (virtual_only && native_count > 0 && exposed_count > 0);
+        bool need_detach = (virtual_only && native_count > 0 && (exposed_count > 0 || attached_before > 0));
         if (changed || attached_before < needed_parsec || need_detach) {
             if (need_detach) {
                 DetachPhysicalDisplaysLocked(width, height, hz, needed_parsec);
@@ -531,17 +535,95 @@ public:
         return false;
     }
 
-    static std::vector<std::string> FindAllParsecDisplayNames(bool attached_only) {
-        std::vector<std::string> parsec_devs;
+    struct ParsecAdapterCandidate {
+        std::string device_name;
+        int tier = 0; // 3=attached to desktop, 2=active child monitor / CCD available, 1=child monitor present, 0=dormant
+        DWORD enum_idx = 0;
+    };
+
+    static std::vector<std::string> QueryCcdAvailableParsecGdiNames() {
+        std::vector<std::string> names;
+        UINT32 num_paths = 0, num_modes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &num_paths, &num_modes) != ERROR_SUCCESS || num_paths == 0) {
+            return names;
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(num_paths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(num_modes);
+        if (QueryDisplayConfig(QDC_ALL_PATHS, &num_paths, paths.data(), &num_modes, modes.data(), nullptr) != ERROR_SUCCESS) {
+            return names;
+        }
+        paths.resize(num_paths);
+        for (const auto& p : paths) {
+            if (!p.targetInfo.targetAvailable) continue;
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name = {};
+            src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            src_name.header.size = sizeof(src_name);
+            src_name.header.adapterId = p.sourceInfo.adapterId;
+            src_name.header.id = p.sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&src_name.header) == ERROR_SUCCESS && src_name.viewGdiDeviceName[0]) {
+                char narrow[64] = {};
+                WideCharToMultiByte(CP_ACP, 0, src_name.viewGdiDeviceName, -1, narrow, sizeof(narrow), nullptr, nullptr);
+                if (narrow[0]) names.emplace_back(narrow);
+            }
+        }
+        return names;
+    }
+
+    static std::vector<ParsecAdapterCandidate> EnumerateParsecCandidates() {
+        auto ccd_avail = QueryCcdAvailableParsecGdiNames();
+        std::vector<ParsecAdapterCandidate> out;
         DISPLAY_DEVICEA dd = {};
         dd.cb = sizeof(dd);
         for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
-            bool attached = (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
-            if ((!attached_only || attached) && IsParsecDisplayDevice(dd)) {
-                parsec_devs.push_back(dd.DeviceName);
+            if (IsParsecDisplayDevice(dd)) {
+                bool attached = (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
+                bool has_child = false;
+                bool active_child = false;
+                for (DWORD j = 0; j < 4; ++j) {
+                    DISPLAY_DEVICEA mon = {};
+                    mon.cb = sizeof(mon);
+                    if (!EnumDisplayDevicesA(dd.DeviceName, j, &mon, 0)) break;
+                    has_child = true;
+                    if (mon.StateFlags & (DISPLAY_DEVICE_ATTACHED | DISPLAY_DEVICE_ACTIVE)) {
+                        active_child = true;
+                        break;
+                    }
+                }
+                if (!active_child) {
+                    for (const auto& cn : ccd_avail) {
+                        if (_stricmp(cn.c_str(), dd.DeviceName) == 0) {
+                            active_child = true;
+                            break;
+                        }
+                    }
+                }
+                int tier = attached ? 3 : (active_child ? 2 : (has_child ? 1 : 0));
+                out.push_back({ dd.DeviceName, tier, i });
             }
             ZeroMemory(&dd, sizeof(dd));
             dd.cb = sizeof(dd);
+        }
+        std::stable_sort(out.begin(), out.end(), [](const ParsecAdapterCandidate& a, const ParsecAdapterCandidate& b) {
+            return a.tier > b.tier;
+        });
+        return out;
+    }
+
+    static int CountReadyParsecDisplays() {
+        int count = 0;
+        for (const auto& c : EnumerateParsecCandidates()) {
+            if (c.tier >= 1) ++count;
+        }
+        return count;
+    }
+
+    static std::vector<std::string> FindAllParsecDisplayNames(bool attached_only, bool ready_only = false) {
+        std::vector<std::string> parsec_devs;
+        auto cands = EnumerateParsecCandidates();
+        for (const auto& c : cands) {
+            if (attached_only && c.tier < 3) continue;
+            if (ready_only && c.tier < 1) continue;
+            parsec_devs.push_back(c.device_name);
         }
         return parsec_devs;
     }
@@ -617,14 +699,19 @@ public:
     static void EnsureExtendedDesktopLayout(int width = 1920, int height = 1080, int hz = 60,
                                             int target_parsec_count = 3, bool virtual_only = false) {
         auto native_rects = FindNativeAttachedDisplayRects();
-        std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false);
+        std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false, true);
+        if (parsec_devs.empty()) {
+            parsec_devs = FindAllParsecDisplayNames(false, false);
+        }
         if (target_parsec_count >= 0 && static_cast<int>(parsec_devs.size()) > target_parsec_count) {
             parsec_devs.resize(static_cast<size_t>(target_parsec_count));
         }
 
         std::vector<std::string> attached_devs = FindAllParsecDisplayNames(true);
-        SONIC_LOG_VDD(LOG_LEVEL_INFO, "EnsureExtendedDesktopLayout: native=%zu, parsec=%zu (%zu attached), target_parsec=%d, virtual_only=%d",
-                      native_rects.size(), parsec_devs.size(), attached_devs.size(), target_parsec_count, virtual_only ? 1 : 0);
+        SONIC_LOG_VDD(LOG_LEVEL_INFO, "EnsureExtendedDesktopLayout: native=%zu, parsec=%zu (%zu attached, first='%s'), target_parsec=%d, virtual_only=%d",
+                      native_rects.size(), parsec_devs.size(), attached_devs.size(),
+                      parsec_devs.empty() ? "none" : parsec_devs[0].c_str(),
+                      target_parsec_count, virtual_only ? 1 : 0);
 
         if (!parsec_devs.empty()) {
             // Wake any newly hot-plugged virtual outputs first if Windows left them unattached
@@ -709,6 +796,7 @@ public:
     }
 
     void Shutdown(bool preserve_detached_for_handoff = false) {
+        local_curtain_.Shutdown();
         if (!running_.exchange(false)) return;
 
         if (!preserve_detached_for_handoff) {
@@ -789,8 +877,8 @@ private:
                 long w = 0, h = 0, x = 0, y = 0;
                 unsigned long hz = 60;
                 int pri = 0;
-                if (sscanf_s(token.c_str(), "%63[^,],%ld,%ld,%lu,%ld,%ld,%d",
-                             dev, static_cast<unsigned>(sizeof(dev)), &w, &h, &hz, &x, &y, &pri) == 7 &&
+                if (std::sscanf(token.c_str(), "%63[^,],%ld,%ld,%lu,%ld,%ld,%d",
+                                dev, &w, &h, &hz, &x, &y, &pri) == 7 &&
                     w >= 640 && h >= 480) {
                     NativeDisplayRect nd;
                     nd.device_name = dev;
@@ -807,8 +895,246 @@ private:
         RegCloseKey(hKey);
     }
 
+    // Non-interactive, capture-excluded privacy curtain shown strictly over native Host displays
+    // that refuse OS-level CCD/GDI detach (e.g., Hyper-V Video / certain OEM basic adapters)
+    // during Windows Account Logon virtual-only sessions.
+    class LocalPrivacyCurtain {
+    public:
+        ~LocalPrivacyCurtain() { Shutdown(); }
+
+        void Show(const std::vector<NativeDisplayRect>& rects) {
+            if (rects.empty()) {
+                Clear();
+                return;
+            }
+            EnsureThreadStarted();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                desired_rects_ = rects;
+            }
+            if (tid_.load(std::memory_order_acquire) != 0) {
+                if (!PostThreadMessageA(tid_.load(std::memory_order_acquire), kMsgSyncCurtain, 0, 0)) {
+                    SONIC_LOG_VDD(LOG_LEVEL_WARN, "PostThreadMessageA(kMsgSyncCurtain) failed err=%lu", GetLastError());
+                }
+            }
+        }
+
+        void Clear() {
+            if (!started_.load(std::memory_order_acquire)) return;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                desired_rects_.clear();
+            }
+            if (tid_.load(std::memory_order_acquire) != 0) {
+                if (!PostThreadMessageA(tid_.load(std::memory_order_acquire), kMsgSyncCurtain, 0, 0)) {
+                    SONIC_LOG_VDD(LOG_LEVEL_WARN, "PostThreadMessageA(kMsgSyncCurtain) failed err=%lu", GetLastError());
+                }
+            }
+        }
+
+        void Shutdown() {
+            if (!started_.exchange(false)) return;
+            DWORD t = tid_.load(std::memory_order_acquire);
+            if (t != 0) {
+                PostThreadMessageA(t, WM_QUIT, 0, 0);
+            }
+            if (worker_.joinable()) {
+                worker_.join();
+            }
+            tid_.store(0, std::memory_order_release);
+        }
+
+    private:
+        static constexpr UINT kMsgSyncCurtain = WM_APP + 17;
+#ifndef WDA_EXCLUDEFROMCAPTURE
+        static constexpr DWORD kWdaExcludeFromCapture = 0x00000011;
+#else
+        static constexpr DWORD kWdaExcludeFromCapture = WDA_EXCLUDEFROMCAPTURE;
+#endif
+
+        static LRESULT CALLBACK CurtainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+            switch (msg) {
+                case WM_NCHITTEST:
+                    return HTTRANSPARENT;
+                case WM_MOUSEACTIVATE:
+                    return MA_NOACTIVATE;
+                case WM_ERASEBKGND:
+                    return 1;
+                case WM_PAINT: {
+                    PAINTSTRUCT ps;
+                    HDC hdc = BeginPaint(hwnd, &ps);
+                    RECT rc = {};
+                    GetClientRect(hwnd, &rc);
+
+                    HBRUSH bg = CreateSolidBrush(RGB(11, 17, 28));
+                    FillRect(hdc, &rc, bg);
+                    DeleteObject(bg);
+
+                    int w = rc.right - rc.left;
+                    int h = rc.bottom - rc.top;
+                    int card_w = std::min(w - 40, 560);
+                    int card_h = 148;
+                    RECT card = { (w - card_w) / 2, (h - card_h) / 2, (w + card_w) / 2, (h + card_h) / 2 };
+                    HBRUSH card_bg = CreateSolidBrush(RGB(20, 30, 48));
+                    FillRect(hdc, &card, card_bg);
+                    DeleteObject(card_bg);
+
+                    RECT accent = { card.left, card.top, card.right, card.top + 4 };
+                    HBRUSH ac_br = CreateSolidBrush(RGB(37, 99, 235));
+                    FillRect(hdc, &accent, ac_br);
+                    DeleteObject(ac_br);
+
+                    SetBkMode(hdc, TRANSPARENT);
+                    HFONT hTitleFont = CreateFontA(24, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                                   DEFAULT_PITCH, "Segoe UI");
+                    HFONT hBodyFont = CreateFontA(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                                  DEFAULT_PITCH, "Segoe UI");
+
+                    HGDIOBJ old_f = SelectObject(hdc, hTitleFont);
+                    SetTextColor(hdc, RGB(241, 245, 249));
+                    RECT r1 = { card.left + 20, card.top + 24, card.right - 20, card.top + 60 };
+                    DrawTextA(hdc, "Sonic_VD Privacy Lock Active", -1, &r1, DT_CENTER | DT_SINGLELINE);
+
+                    SelectObject(hdc, hBodyFont);
+                    SetTextColor(hdc, RGB(148, 163, 184));
+                    RECT r2 = { card.left + 20, card.top + 68, card.right - 20, card.top + 96 };
+                    DrawTextA(hdc, "This Host screen is hidden during an active Windows Account Logon session.", -1, &r2, DT_CENTER | DT_SINGLELINE);
+
+                    SetTextColor(hdc, RGB(96, 165, 250));
+                    RECT r3 = { card.left + 20, card.top + 102, card.right - 20, card.top + 130 };
+                    DrawTextA(hdc, "Press Ctrl+Alt+Del to switch user or unlock locally.", -1, &r3, DT_CENTER | DT_SINGLELINE);
+
+                    SelectObject(hdc, old_f);
+                    DeleteObject(hTitleFont);
+                    DeleteObject(hBodyFont);
+                    EndPaint(hwnd, &ps);
+                    return 0;
+                }
+                default:
+                    return DefWindowProcA(hwnd, msg, wparam, lparam);
+            }
+        }
+
+        void EnsureThreadStarted() {
+            if (started_.exchange(true)) return;
+            ready_ = false;
+            worker_ = std::thread([this]() { ThreadMain(); });
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [this]() { return ready_; });
+        }
+
+        void ThreadMain() {
+            HDESK hDesk = OpenDesktopA("Default", 0, FALSE,
+                                       DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS | DESKTOP_READOBJECTS);
+            if (!hDesk) {
+                hDesk = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+            }
+            if (hDesk) {
+                if (!SetThreadDesktop(hDesk)) {
+                    SONIC_LOG_VDD(LOG_LEVEL_WARN, "Curtain SetThreadDesktop failed err=%lu", GetLastError());
+                }
+            }
+
+            MSG msg = {};
+            PeekMessageA(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
+            WNDCLASSEXA wc = { sizeof(wc) };
+            wc.lpfnWndProc = CurtainWndProc;
+            wc.hInstance = GetModuleHandleA(nullptr);
+            wc.lpszClassName = "SonicVDLocalPrivacyCurtainWnd";
+            if (!RegisterClassExA(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+                SONIC_LOG_VDD(LOG_LEVEL_WARN, "Curtain RegisterClassExA failed err=%lu", GetLastError());
+            }
+
+            tid_.store(GetCurrentThreadId(), std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                ready_ = true;
+            }
+            cv_.notify_all();
+
+            std::vector<HWND> hwnds;
+            using PfnSetDisplayAffinity = BOOL(WINAPI*)(HWND, DWORD);
+            auto pSetDisplayAffinity = reinterpret_cast<PfnSetDisplayAffinity>(
+                GetProcAddress(GetModuleHandleA("user32.dll"), "SetWindowDisplayAffinity"));
+
+            auto destroy_all = [&]() {
+                for (HWND h : hwnds) {
+                    if (h && IsWindow(h)) DestroyWindow(h);
+                }
+                hwnds.clear();
+            };
+
+            auto sync_windows = [&]() {
+                destroy_all();
+                std::vector<NativeDisplayRect> rects;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    rects = desired_rects_;
+                }
+                if (rects.empty()) return;
+
+                for (const auto& nd : rects) {
+                    int w = std::max<int>(100, nd.rect.right - nd.rect.left);
+                    int h = std::max<int>(100, nd.rect.bottom - nd.rect.top);
+                    HWND hwnd = CreateWindowExA(
+                        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+                        "SonicVDLocalPrivacyCurtainWnd",
+                        "Sonic_VD Privacy Lock",
+                        WS_POPUP,
+                        nd.rect.left, nd.rect.top, w, h,
+                        nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
+                    if (!hwnd) {
+                        SONIC_LOG_VDD(LOG_LEVEL_WARN, "Curtain CreateWindowExA failed err=%lu", GetLastError());
+                        continue;
+                    }
+
+                    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                    SetWindowPos(hwnd, HWND_TOPMOST, nd.rect.left, nd.rect.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    bool excluded = (pSetDisplayAffinity && pSetDisplayAffinity(hwnd, kWdaExcludeFromCapture) != FALSE);
+                    if (!excluded) {
+                        SONIC_LOG_VDD(LOG_LEVEL_WARN, "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) unavailable (err=%lu); skipping local privacy overlay.", GetLastError());
+                        DestroyWindow(hwnd);
+                        continue;
+                    }
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                    hwnds.push_back(hwnd);
+                }
+                SONIC_LOG_VDD(LOG_LEVEL_INFO, "LocalPrivacyCurtain synced: %zu window(s) active (tid=%lu)", hwnds.size(), GetCurrentThreadId());
+            };
+
+            while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
+                if (msg.hwnd == nullptr && msg.message == kMsgSyncCurtain) {
+                    sync_windows();
+                    continue;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
+
+            destroy_all();
+            if (hDesk) {
+                CloseDesktop(hDesk);
+                hDesk = nullptr;
+            }
+        }
+
+        std::mutex mu_;
+        std::condition_variable cv_;
+        bool ready_ = false;
+        std::atomic<bool> started_{false};
+        std::atomic<DWORD> tid_{0};
+        std::vector<NativeDisplayRect> desired_rects_;
+        std::thread worker_;
+    };
+
     bool DetachPhysicalDisplaysLocked(int width, int height, int hz, int target_parsec_count) {
-        std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false);
+        std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false, true);
+        if (parsec_devs.empty()) {
+            parsec_devs = FindAllParsecDisplayNames(false, false);
+        }
         if (target_parsec_count >= 0 && static_cast<int>(parsec_devs.size()) > target_parsec_count) {
             parsec_devs.resize(static_cast<size_t>(target_parsec_count));
         }
@@ -819,6 +1145,7 @@ private:
         auto native_rects = FindNativeAttachedDisplayRects();
         if (native_rects.empty()) {
             EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true);
+            local_curtain_.Clear();
             return true;
         }
 
@@ -848,27 +1175,31 @@ private:
         SONIC_LOG_VDD(LOG_LEVEL_INFO, "Commit detach native displays ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
         std::this_thread::sleep_for(250ms);
 
+        auto all_parsec_devs = FindAllParsecDisplayNames(false, true);
+        auto is_parsec_gdi = [&](const wchar_t* gdi_name) -> bool {
+            if (!gdi_name || !gdi_name[0]) return false;
+            char narrow[64] = {};
+            WideCharToMultiByte(CP_ACP, 0, gdi_name, -1, narrow, sizeof(narrow), nullptr, nullptr);
+            for (const auto& pd : all_parsec_devs) {
+                if (_stricmp(narrow, pd.c_str()) == 0) return true;
+            }
+            for (const auto& pd : parsec_devs) {
+                if (_stricmp(narrow, pd.c_str()) == 0) return true;
+            }
+            return false;
+        };
+
         auto remaining_native = FindNativeAttachedDisplayRects();
         if (!remaining_native.empty()) {
-            // Try WDDM CCD SetDisplayConfig disabling non-Parsec paths while keeping Parsec paths active
+            // Try WDDM CCD on QDC_ONLY_ACTIVE_PATHS first (avoids duplicate clone/candidate paths)
             UINT32 num_paths = 0, num_modes = 0;
-            if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &num_paths, &num_modes) == ERROR_SUCCESS && num_paths > 0) {
+            if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &num_paths, &num_modes) == ERROR_SUCCESS && num_paths > 0) {
                 std::vector<DISPLAYCONFIG_PATH_INFO> paths(num_paths);
                 std::vector<DISPLAYCONFIG_MODE_INFO> modes(num_modes);
-                if (QueryDisplayConfig(QDC_ALL_PATHS, &num_paths, paths.data(), &num_modes, modes.data(), nullptr) == ERROR_SUCCESS) {
+                if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &num_paths, paths.data(), &num_modes, modes.data(), nullptr) == ERROR_SUCCESS) {
                     paths.resize(num_paths);
-                    auto is_parsec_gdi = [&](const wchar_t* gdi_name) -> bool {
-                        if (!gdi_name || !gdi_name[0]) return false;
-                        char narrow[64] = {};
-                        WideCharToMultiByte(CP_ACP, 0, gdi_name, -1, narrow, sizeof(narrow), nullptr, nullptr);
-                        for (const auto& pd : parsec_devs) {
-                            if (_stricmp(narrow, pd.c_str()) == 0) return true;
-                        }
-                        return false;
-                    };
                     bool saw_parsec_path = false;
                     for (auto& p : paths) {
-                        if (!(p.flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
                         DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name = {};
                         src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
                         src_name.header.size = sizeof(src_name);
@@ -884,7 +1215,53 @@ private:
                     if (saw_parsec_path) {
                         LONG ccd_rc = SetDisplayConfig(num_paths, paths.data(), num_modes, modes.data(),
                                                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
-                        SONIC_LOG_VDD(LOG_LEVEL_INFO, "WDDM CCD SetDisplayConfig(virtual-only) rc=%ld", ccd_rc);
+                        SONIC_LOG_VDD(LOG_LEVEL_INFO, "WDDM CCD QDC_ONLY_ACTIVE_PATHS(virtual-only) rc=%ld", ccd_rc);
+                        std::this_thread::sleep_for(250ms);
+                    }
+                }
+            }
+            remaining_native = FindNativeAttachedDisplayRects();
+        }
+
+        if (!remaining_native.empty()) {
+            // Fallback to QDC_ALL_PATHS enabling at most 1 best available path per Parsec source
+            UINT32 num_paths = 0, num_modes = 0;
+            if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &num_paths, &num_modes) == ERROR_SUCCESS && num_paths > 0) {
+                std::vector<DISPLAYCONFIG_PATH_INFO> paths(num_paths);
+                std::vector<DISPLAYCONFIG_MODE_INFO> modes(num_modes);
+                if (QueryDisplayConfig(QDC_ALL_PATHS, &num_paths, paths.data(), &num_modes, modes.data(), nullptr) == ERROR_SUCCESS) {
+                    paths.resize(num_paths);
+                    std::vector<std::string> claimed_parsec_sources;
+                    bool saw_parsec_path = false;
+                    for (auto& p : paths) {
+                        DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name = {};
+                        src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                        src_name.header.size = sizeof(src_name);
+                        src_name.header.adapterId = p.sourceInfo.adapterId;
+                        src_name.header.id = p.sourceInfo.id;
+                        if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) || p.targetInfo.targetAvailable) {
+                            if (DisplayConfigGetDeviceInfo(&src_name.header) == ERROR_SUCCESS &&
+                                is_parsec_gdi(src_name.viewGdiDeviceName)) {
+                                char narrow[64] = {};
+                                WideCharToMultiByte(CP_ACP, 0, src_name.viewGdiDeviceName, -1, narrow, sizeof(narrow), nullptr, nullptr);
+                                bool already = false;
+                                for (const auto& c : claimed_parsec_sources) {
+                                    if (_stricmp(c.c_str(), narrow) == 0) { already = true; break; }
+                                }
+                                if (!already) {
+                                    p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+                                    claimed_parsec_sources.emplace_back(narrow);
+                                    saw_parsec_path = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        p.flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
+                    }
+                    if (saw_parsec_path) {
+                        LONG ccd_rc = SetDisplayConfig(num_paths, paths.data(), num_modes, modes.data(),
+                                                       SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+                        SONIC_LOG_VDD(LOG_LEVEL_INFO, "WDDM CCD QDC_ALL_PATHS(virtual-only) rc=%ld", ccd_rc);
                         std::this_thread::sleep_for(250ms);
                     }
                 }
@@ -893,15 +1270,18 @@ private:
         }
 
         if (remaining_native.empty()) {
+            local_curtain_.Clear();
             physical_displays_detached_.store(true, std::memory_order_release);
             SONIC_LOG_VDD(LOG_LEVEL_INFO, "Physical Host displays detached cleanly; running in pure Parsec Virtual-Only mode.");
             return true;
         }
 
-        // Some hypervisor basic display adapters do not permit detaching their sole console output;
-        // still mark virtual-only so HostStreamPipeline streams ONLY Parsec Virtual Displays!
+        // Hypervisor / console adapters (such as Microsoft Hyper-V Video) often refuse OS-level detach;
+        // shield any remaining local outputs with a capture-excluded, input-transparent privacy curtain
+        // while HostStreamPipeline streams exclusively from Parsec Virtual Displays to the Client.
+        local_curtain_.Show(remaining_native);
         physical_displays_detached_.store(true, std::memory_order_release);
-        SONIC_LOG_VDD(LOG_LEVEL_WARN, "Host display adapter kept %zu native output(s) attached; streaming ONLY Parsec Virtual Displays to Client.",
+        SONIC_LOG_VDD(LOG_LEVEL_WARN, "Host display adapter kept %zu native output(s) attached; activated local privacy curtain and streaming ONLY Parsec Virtual Displays.",
                       remaining_native.size());
         return true;
     }
@@ -935,6 +1315,7 @@ private:
     std::thread heartbeat_thread_;
     std::vector<int> added_displays_;
     std::vector<NativeDisplayRect> saved_physical_displays_;
+    LocalPrivacyCurtain local_curtain_;
 };
 
 } // namespace sonic::host

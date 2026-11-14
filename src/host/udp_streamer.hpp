@@ -207,6 +207,9 @@ public:
             return false;
         }
 
+        BOOL reuse_opt = TRUE;
+        setsockopt(input_sock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse_opt), sizeof(reuse_opt));
+
         int recv_buf_size = 4 * 1024 * 1024;
         setsockopt(input_sock_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&recv_buf_size), sizeof(recv_buf_size));
 
@@ -218,8 +221,18 @@ public:
         bind_addr.sin_addr.s_addr = INADDR_ANY;
         bind_addr.sin_port = htons(input_port);
 
-        if (bind(input_sock_, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) == SOCKET_ERROR) {
-            std::printf("[Net] Warning: could not bind input port %u (error %d).\n", input_port, WSAGetLastError());
+        bool input_bound = false;
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            if (bind(input_sock_, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) == 0) {
+                input_bound = true;
+                break;
+            }
+            if (attempt < 9) Sleep(100);
+        }
+        if (!input_bound) {
+            int bind_err = WSAGetLastError();
+            std::printf("[Net] Error: could not bind input port %u (error %d).\n", input_port, bind_err);
+            SONIC_LOG_NET(LOG_LEVEL_ERROR, "Failed to bind input UDP port %u after retries (err=%d)", input_port, bind_err);
         }
 
         // 3. Create UDP LAN Discovery & Beacon Socket (Port 48012)
@@ -557,7 +570,7 @@ public:
         if (!preserve_session_for_handoff) {
             if (is_rdp_session_active_.exchange(false)) {
                 ParsecVddManager::Instance().RestorePhysicalDisplays(false);
-                LockWorkStation();
+                HostStartupManager::LockConsoleWorkStation();
             }
         }
         ParsecVddManager::Instance().Shutdown(preserve_session_for_handoff);
@@ -642,7 +655,7 @@ private:
                         session_ended_cb_(true, true);
                     } else {
                         ParsecVddManager::Instance().RestorePhysicalDisplays(true);
-                        LockWorkStation();
+                        HostStartupManager::LockConsoleWorkStation();
                     }
                     std::printf("[Host] Remote client inactive/disconnected; physical display restored & Windows workstation locked securely.\n");
                 } else {
@@ -799,7 +812,7 @@ private:
                         session_ended_cb_(true, true);
                     } else {
                         ParsecVddManager::Instance().RestorePhysicalDisplays(true);
-                        LockWorkStation();
+                        HostStartupManager::LockConsoleWorkStation();
                     }
                     std::printf("[Host] Remote user disconnected; physical display restored & Windows workstation locked securely.\n");
                 } else {
@@ -929,10 +942,12 @@ private:
     }
 
     static void InjectHostInput(const ClientInputPacket& pkt) {
-        // Throttled desktop attachment: attach at most once every 2 seconds to avoid lock contention & lag
+        // Attach promptly to the active input desktop (Winlogon <-> Default <-> UAC)
         static thread_local uint64_t last_input_desktop_switch_us = 0;
         uint64_t now_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
-        if (now_us - last_input_desktop_switch_us >= 2'000'000) {
+        bool is_discrete_event = (pkt.msg_type == INPUT_MSG_MOUSE_BUTTON || pkt.msg_type == INPUT_MSG_KEY);
+        if ((now_us - last_input_desktop_switch_us >= 150'000) ||
+            (is_discrete_event && (now_us - last_input_desktop_switch_us >= 40'000))) {
             SwitchThreadToInputDesktop();
             last_input_desktop_switch_us = now_us;
         }
@@ -948,6 +963,23 @@ private:
                             GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
                             pkt.vk_code, pkt.button_or_state);
         }
+
+        auto send_input_with_retry = [&](INPUT& in) -> UINT {
+            UINT s = SendInput(1, &in, sizeof(INPUT));
+            if (s == 0) {
+                SwitchThreadToInputDesktop();
+                last_input_desktop_switch_us = now_us;
+                s = SendInput(1, &in, sizeof(INPUT));
+                if (s == 0 && (now_us - last_input_err_us >= 2'000'000)) {
+                    last_input_err_us = now_us;
+                    char desk_name[64] = {};
+                    GetDesktopName(GetThreadDesktop(GetCurrentThreadId()), desk_name, sizeof(desk_name));
+                    SONIC_LOG_INPUT(LOG_LEVEL_WARN, "SendInput(type=%lu) failed err=%lu on desktop '%s'",
+                                    in.type, GetLastError(), desk_name);
+                }
+            }
+            return s;
+        };
 
         INPUT input = {};
 
@@ -965,17 +997,13 @@ private:
             mi.mi.dy = std::clamp(static_cast<LONG>(ny), 0L, 65535L);
             mi.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
 
-            if (SendInput(1, &mi, sizeof(INPUT)) == 0) {
-                SwitchThreadToInputDesktop();
-                last_input_desktop_switch_us = now_us;
-                if (SendInput(1, &mi, sizeof(INPUT)) == 0) {
-                    if (now_us - last_input_err_us >= 5'000'000) {
-                        last_input_err_us = now_us;
-                        SONIC_LOG_INPUT(LOG_LEVEL_WARN, "SendInput abs (%d,%d -> %ld,%ld) failed (err=%lu); trying SetCursorPos",
-                                        vx, vy, mi.mi.dx, mi.mi.dy, GetLastError());
-                    }
-                    SetCursorPos(vx, vy);
+            if (send_input_with_retry(mi) == 0) {
+                if (now_us - last_input_err_us >= 5'000'000) {
+                    last_input_err_us = now_us;
+                    SONIC_LOG_INPUT(LOG_LEVEL_WARN, "SendInput abs (%d,%d -> %ld,%ld) failed (err=%lu); trying SetCursorPos",
+                                    vx, vy, mi.mi.dx, mi.mi.dy, GetLastError());
                 }
+                SetCursorPos(vx, vy);
             }
         };
 
@@ -986,11 +1014,7 @@ private:
                     input.mi.dx = pkt.rel_dx;
                     input.mi.dy = pkt.rel_dy;
                     input.mi.dwFlags = MOUSEEVENTF_MOVE;
-                    if (SendInput(1, &input, sizeof(INPUT)) == 0) {
-                        SwitchThreadToInputDesktop();
-                        last_input_desktop_switch_us = now_us;
-                        SendInput(1, &input, sizeof(INPUT));
-                    }
+                    send_input_with_retry(input);
                 } else {
                     move_cursor_abs(pkt.virtual_x, pkt.virtual_y);
                 }
@@ -1007,12 +1031,7 @@ private:
                 else if (btn == 2) input.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
                 else if (btn == 3) input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
                 if (input.mi.dwFlags != 0) {
-                    UINT sent = SendInput(1, &input, sizeof(INPUT));
-                    if (sent == 0) {
-                        SwitchThreadToInputDesktop();
-                        last_input_desktop_switch_us = now_us;
-                        SendInput(1, &input, sizeof(INPUT));
-                    }
+                    send_input_with_retry(input);
                 }
                 break;
             }
@@ -1020,12 +1039,7 @@ private:
                 input.type = INPUT_MOUSE;
                 input.mi.dwFlags = MOUSEEVENTF_WHEEL;
                 input.mi.mouseData = static_cast<DWORD>(pkt.wheel_delta);
-                UINT sent = SendInput(1, &input, sizeof(INPUT));
-                if (sent == 0) {
-                    SwitchThreadToInputDesktop();
-                    last_input_desktop_switch_us = now_us;
-                    SendInput(1, &input, sizeof(INPUT));
-                }
+                send_input_with_retry(input);
                 break;
             }
             case INPUT_MSG_KEY: {
@@ -1045,12 +1059,7 @@ private:
                     pkt.vk_code == VK_RWIN || pkt.vk_code == VK_APPS) {
                     input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
                 }
-                UINT sent = SendInput(1, &input, sizeof(INPUT));
-                if (sent == 0) {
-                    SwitchThreadToInputDesktop();
-                    last_input_desktop_switch_us = now_us;
-                    SendInput(1, &input, sizeof(INPUT));
-                }
+                send_input_with_retry(input);
                 break;
             }
             default:
