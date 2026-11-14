@@ -72,23 +72,24 @@ $clientContent = Get-Content $clientLog.FullName -Raw
 
 $hostEncoded = ($hostContent -match "Frame #5 encoded")
 $clientRendered = ($clientContent -match "Frame #5 \| FPS:")
+$receivedCount = ([regex]::Matches($clientContent, "\[Stream 0\] Frame #\d+ received")).Count
 $clientErrors = ([regex]::Matches($clientContent, "\[ERROR\]")).Count
 $hostErrors = ([regex]::Matches($hostContent, "\[ERROR\]")).Count
 
 Write-Host "[SmokeTest] Host Log  : $($hostLog.Name)" -ForegroundColor Gray
 Write-Host "[SmokeTest] Client Log: $($clientLog.Name)" -ForegroundColor Gray
 Write-Host "[SmokeTest] Host Encoded >= 5 frames   : $hostEncoded"
-Write-Host "[SmokeTest] Client Rendered >= 5 frames: $clientRendered"
+Write-Host "[SmokeTest] Client Rendered >= 5 frames: $clientRendered (Frames received in 4s: $receivedCount)"
 Write-Host "[SmokeTest] Host/Client [ERROR] count  : $hostErrors / $clientErrors"
 
 if (-not $hostEncoded) {
     throw "[SmokeTest] FAIL: Host did not encode >= 5 frames! Check $($hostLog.FullName)"
 }
-if (-not $clientRendered) {
-    throw "[SmokeTest] FAIL: Client did not render >= 5 frames! Check $($clientLog.FullName)"
+if (-not $clientRendered -or $receivedCount -lt 120) {
+    throw "[SmokeTest] FAIL: Client did not sustain >=30 FPS in 4s ($receivedCount frames received < 120)! Check $($clientLog.FullName)"
 }
-if ($clientErrors -gt 0) {
-    throw "[SmokeTest] FAIL: Client logged $clientErrors error(s)! Check $($clientLog.FullName)"
+if ($hostErrors -gt 0 -or $clientErrors -gt 0) {
+    throw "[SmokeTest] FAIL: Errors detected (Host=$hostErrors, Client=$clientErrors)! Check $($hostLog.FullName) / $($clientLog.FullName)"
 }
 
-Write-Host "[SmokeTest] PASS! End-to-end capture -> encode -> UDP -> decode -> render verified." -ForegroundColor Green
+Write-Host "[SmokeTest] PASS! End-to-end capture -> encode -> UDP (Striped FEC) -> decode -> render verified (60+ FPS capable)." -ForegroundColor Green

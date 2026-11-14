@@ -157,7 +157,15 @@ struct HostStreamPipeline {
         std::memcpy(topo.magic, "SNVD", 4);
     }
 
+    size_t GetDesiredMonitors() const { return desired_monitors_; }
+
     void EnsureStreams(size_t requested_count) {
+        if (in_ensure_streams_.exchange(true)) return;
+        struct Guard {
+            std::atomic<bool>& f;
+            ~Guard() { f.store(false); }
+        } guard{ in_ensure_streams_ };
+        desired_monitors_ = std::clamp<size_t>(requested_count, 1, 3);
         std::lock_guard<std::mutex> lock(pipeline_mutex);
         size_t target_count = std::clamp<size_t>(requested_count, 1, 3);
         if (capturers.size() >= target_count) {
@@ -360,6 +368,9 @@ struct HostStreamPipeline {
         encoders.clear();
         capturers.clear();
     }
+
+    size_t desired_monitors_ = 1;
+    std::atomic<bool> in_ensure_streams_{false};
 };
 
 static HostStreamPipeline* g_pipeline_ptr = nullptr;
@@ -529,7 +540,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
 
         case WM_DISPLAYCHANGE: {
             if (g_pipeline_ptr) {
-                g_pipeline_ptr->EnsureStreams(1);
+                g_pipeline_ptr->EnsureStreams(g_pipeline_ptr->GetDesiredMonitors());
             }
             return 0;
         }
@@ -757,7 +768,7 @@ int main(int argc, char* argv[]) {
         // keep streaming & broadcasting the LAN beacon on Winlogon until a user signs in to "Default" desktop!
         while (g_running.load(std::memory_order_relaxed) && !IsInputDesktopDefault()) {
             if (pipeline.GetActiveStreamsCount() == 0) {
-                pipeline.EnsureStreams(1);
+                pipeline.EnsureStreams(pipeline.GetDesiredMonitors());
                 size_t cur_mon = pipeline.GetActiveStreamsCount();
                 if (cur_mon > 0) {
                     g_dash_info.monitor_count = cur_mon;
@@ -824,7 +835,7 @@ int main(int argc, char* argv[]) {
 
                     // 2. Re-check physical displays if 0 were active at early boot
                     if (pipeline.GetActiveStreamsCount() == 0) {
-                        pipeline.EnsureStreams(1);
+                        pipeline.EnsureStreams(pipeline.GetDesiredMonitors());
                     }
 
                     // 3. Refresh LAN IP if DHCP finished after boot

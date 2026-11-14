@@ -221,17 +221,19 @@ public:
 
     // Fragments an encoded NALU bitstream frame into MTU-sized UDP packets + 1 XOR FEC parity packet
     void SendVideoFrame(uint32_t stream_id, const uint8_t* data, size_t size,
-                        uint64_t frame_id, uint64_t capture_qpc_us, bool is_keyframe) {
-        if (video_sock_ == INVALID_SOCKET || size == 0) return;
+                        uint64_t /*frame_id*/, uint64_t capture_qpc_us, bool is_keyframe) {
+        if (video_sock_ == INVALID_SOCKET || size == 0 || !data) return;
 
         std::lock_guard<std::mutex> lock(send_mutex_);
+
+        uint16_t wire_fid = stream_wire_seq_[stream_id & 3].fetch_add(1, std::memory_order_relaxed);
 
         if (is_keyframe && has_topology_) {
             uint8_t topo_pkt[sizeof(VideoPacketHeader) + sizeof(TopologyPacket)];
             VideoPacketHeader* thdr = reinterpret_cast<VideoPacketHeader*>(topo_pkt);
             thdr->stream_id = STREAM_ID_TOPOLOGY;
             thdr->flags = FLAG_END_OF_FRAME;
-            thdr->frame_id = static_cast<uint16_t>(frame_id & 0xFFFF);
+            thdr->frame_id = wire_fid;
             thdr->fragment_idx = 0;
             thdr->total_fragments = 1;
             thdr->capture_qpc_us = capture_qpc_us;
@@ -240,11 +242,24 @@ public:
                    reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
         }
 
+        constexpr uint16_t kFecGroupSize = 16;
         uint16_t total_fragments = static_cast<uint16_t>((size + MAX_UDP_PAYLOAD_SIZE - 1) / MAX_UDP_PAYLOAD_SIZE);
         uint8_t datagram[sizeof(VideoPacketHeader) + MAX_UDP_PAYLOAD_SIZE];
         uint8_t fec_parity[MAX_UDP_PAYLOAD_SIZE] = {};
+        uint16_t group_count = 0;
+
+        LARGE_INTEGER qpc_freq = {}, burst_start = {};
+        bool pace_burst = (total_fragments > 24);
+        if (pace_burst) {
+            QueryPerformanceFrequency(&qpc_freq);
+            QueryPerformanceCounter(&burst_start);
+        }
 
         for (uint16_t frag = 0; frag < total_fragments; ++frag) {
+            if (group_count == 0) {
+                std::memset(fec_parity, 0, sizeof(fec_parity));
+            }
+
             size_t offset = static_cast<size_t>(frag) * MAX_UDP_PAYLOAD_SIZE;
             size_t chunk_len = std::min<size_t>(MAX_UDP_PAYLOAD_SIZE, size - offset);
 
@@ -252,7 +267,7 @@ public:
             hdr->stream_id = static_cast<uint8_t>(stream_id);
             hdr->flags = (is_keyframe ? FLAG_KEYFRAME : FLAG_NONE) |
                          ((frag + 1 == total_fragments) ? FLAG_END_OF_FRAME : FLAG_NONE);
-            hdr->frame_id = static_cast<uint16_t>(frame_id & 0xFFFF);
+            hdr->frame_id = wire_fid;
             hdr->fragment_idx = frag;
             hdr->total_fragments = total_fragments;
             hdr->capture_qpc_us = capture_qpc_us;
@@ -262,6 +277,7 @@ public:
             for (size_t b = 0; b < chunk_len; ++b) {
                 fec_parity[b] ^= data[offset + b];
             }
+            group_count++;
 
             int sent = sendto(
                 video_sock_,
@@ -276,31 +292,45 @@ public:
                 bytes_sent_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
             }
 
-            // Micro-pace large bursts to avoid overflowing the client UDP receive buffer during rapid window drags
-            if (total_fragments > 32 && (frag % 16 == 15)) {
-                SwitchToThread();
+            // Striped XOR FEC: emit 1 parity packet at the end of every <=16-packet block
+            bool is_group_end = (group_count == kFecGroupSize) || (frag + 1 == total_fragments);
+            if (is_group_end && total_fragments > 1) {
+                uint16_t group_idx = frag / kFecGroupSize;
+                VideoPacketHeader* fec_hdr = reinterpret_cast<VideoPacketHeader*>(datagram);
+                fec_hdr->stream_id = static_cast<uint8_t>(stream_id);
+                fec_hdr->flags = FLAG_FEC_PARITY | (is_keyframe ? FLAG_KEYFRAME : FLAG_NONE);
+                fec_hdr->frame_id = wire_fid;
+                fec_hdr->fragment_idx = static_cast<uint16_t>(total_fragments + group_idx);
+                fec_hdr->total_fragments = total_fragments;
+                fec_hdr->capture_qpc_us = capture_qpc_us;
+
+                size_t fec_payload_len = (group_count == 1) ? chunk_len : MAX_UDP_PAYLOAD_SIZE;
+                std::memcpy(datagram + sizeof(VideoPacketHeader), fec_parity, fec_payload_len);
+                int fec_sent = sendto(
+                    video_sock_,
+                    reinterpret_cast<const char*>(datagram),
+                    static_cast<int>(sizeof(VideoPacketHeader) + fec_payload_len),
+                    0,
+                    reinterpret_cast<const sockaddr*>(&client_video_addr_),
+                    sizeof(client_video_addr_));
+                if (fec_sent > 0) {
+                    fec_packets_sent_.fetch_add(1, std::memory_order_relaxed);
+                    bytes_sent_.fetch_add(static_cast<uint64_t>(fec_sent), std::memory_order_relaxed);
+                }
             }
-        }
+            if (is_group_end) {
+                group_count = 0;
+            }
 
-        if (total_fragments > 1 && total_fragments <= 256) {
-            VideoPacketHeader* fec_hdr = reinterpret_cast<VideoPacketHeader*>(datagram);
-            fec_hdr->stream_id = static_cast<uint8_t>(stream_id);
-            fec_hdr->flags = FLAG_FEC_PARITY | (is_keyframe ? FLAG_KEYFRAME : FLAG_NONE);
-            fec_hdr->frame_id = static_cast<uint16_t>(frame_id & 0xFFFF);
-            fec_hdr->fragment_idx = total_fragments;
-            fec_hdr->total_fragments = total_fragments;
-            fec_hdr->capture_qpc_us = capture_qpc_us;
-
-            std::memcpy(datagram + sizeof(VideoPacketHeader), fec_parity, MAX_UDP_PAYLOAD_SIZE);
-            int sent = sendto(
-                video_sock_,
-                reinterpret_cast<const char*>(datagram),
-                static_cast<int>(sizeof(VideoPacketHeader) + MAX_UDP_PAYLOAD_SIZE),
-                0,
-                reinterpret_cast<const sockaddr*>(&client_video_addr_),
-                sizeof(client_video_addr_));
-            if (sent > 0) {
-                fec_packets_sent_.fetch_add(1, std::memory_order_relaxed);
+            // Sub-millisecond QPC pacing on multi-packet IDR bursts (~60 us per 8 packets)
+            // Prevents kernel/VM/Wi-Fi RX ring exhaustion without adding >1-2ms latency.
+            if (pace_burst && qpc_freq.QuadPart > 0 && ((frag & 7) == 7)) {
+                LARGE_INTEGER now_qpc = {};
+                do {
+                    YieldProcessor();
+                    QueryPerformanceCounter(&now_qpc);
+                } while (((now_qpc.QuadPart - burst_start.QuadPart) * 1'000'000LL) / qpc_freq.QuadPart < 60);
+                burst_start = now_qpc;
             }
         }
     }
@@ -617,7 +647,13 @@ private:
                 BroadcastTopology();
                 CheckAndSendCursorUpdate(true);
                 if (pkt.msg_type == INPUT_MSG_REQUEST_IDR || was_new_client || packets_sent_.load(std::memory_order_relaxed) < 5) {
-                    if (force_idr_cb_) force_idr_cb_();
+                    auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                    int64_t prev_ms = last_idr_trigger_ms_.load(std::memory_order_relaxed);
+                    bool allow_idr = was_new_client || (now_ms - prev_ms >= 300);
+                    if (allow_idr && last_idr_trigger_ms_.compare_exchange_strong(prev_ms, now_ms)) {
+                        if (force_idr_cb_) force_idr_cb_();
+                    }
                 }
                 continue;
             }
@@ -815,6 +851,8 @@ private:
     std::thread input_thread_;
     std::thread disc_thread_;
     std::function<void()> force_idr_cb_;
+    std::atomic<int64_t> last_idr_trigger_ms_{0};
+    std::atomic<uint16_t> stream_wire_seq_[4] = {};
     std::function<void(uint8_t)> monitors_req_cb_;
     HostPeripheralManager* peripheral_mgr_ = nullptr;
 

@@ -376,8 +376,11 @@ private:
                                                        reinterpret_cast<void**>(acquired_tex.GetAddressOf())))) {
                         int64_t sys_qpc = frame.SystemRelativeTime().count(); // 100ns units
                         last_wgc_event_us_.store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
-                        d3d_context_->CopyResource(target_texture_.Get(), acquired_tex.Get());
-                        DispatchCopiedGpuTexture(sys_qpc, 0);
+                        {
+                            std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                            d3d_context_->CopyResource(target_texture_.Get(), acquired_tex.Get());
+                            DispatchCopiedGpuTexture(sys_qpc, 0);
+                        }
                     }
                 });
 
@@ -538,7 +541,10 @@ private:
                 }
             }
 
-            d3d_context_->UpdateSubresource(target_texture_.Get(), 0, nullptr, gdi_dib_pixels_, w * 4, 0);
+            {
+                std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                d3d_context_->UpdateSubresource(target_texture_.Get(), 0, nullptr, gdi_dib_pixels_, w * 4, 0);
+            }
         }
 
         ReleaseDC(nullptr, hdc_screen);
@@ -546,30 +552,34 @@ private:
 
     void RunGdiLoop(std::atomic<bool>& running_flag) {
         last_capture_us_ = QpcClock::NowMicroseconds();
-        UINT w = tex_desc_.Width;
-        UINT h = tex_desc_.Height;
+        int64_t frame_interval_us = 1'000'000 / std::clamp<int64_t>(info_.refresh_hz, 60, 240);
 
         while (running_flag.load(std::memory_order_relaxed)) {
             int64_t start_us = QpcClock::NowMicroseconds();
             CaptureDesktopViaGdiToTexture();
+            UINT w = tex_desc_.Width;
+            UINT h = tex_desc_.Height;
 
-            uint64_t count = ++frame_counter_;
-            if (frame_callback_) {
-                frame_callback_(
-                    info_.stream_id,
-                    d3d_device_.Get(),
-                    d3d_context_.Get(),
-                    target_texture_.Get(),
-                    w,
-                    h,
-                    count,
-                    static_cast<uint64_t>(start_us));
+            {
+                std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                uint64_t count = ++frame_counter_;
+                if (frame_callback_) {
+                    frame_callback_(
+                        info_.stream_id,
+                        d3d_device_.Get(),
+                        d3d_context_.Get(),
+                        target_texture_.Get(),
+                        w,
+                        h,
+                        count,
+                        static_cast<uint64_t>(start_us));
+                }
             }
 
-            // Target >= 60 FPS (16,000 us) with precise sleep, NO CPU-burning busy-spin
+            // Pace to target refresh (60-240 FPS) without busy-spinning
             int64_t elapsed_us = QpcClock::NowMicroseconds() - start_us;
-            if (elapsed_us < 16'000) {
-                int64_t remain_us = 16'000 - elapsed_us;
+            if (elapsed_us < frame_interval_us) {
+                int64_t remain_us = frame_interval_us - elapsed_us;
                 int64_t sleep_ms = remain_us / 1000;
                 if (sleep_ms > 0) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
@@ -650,6 +660,7 @@ private:
             if (!IsInputDesktopDefault() || (now_us - last_wgc) >= 45'000) {
                 if (now_us - last_capture_us_ >= 15'500) {
                     CaptureDesktopViaGdiToTexture();
+                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                     last_capture_us_ = now_us;
                     uint64_t count = ++frame_counter_;
                     if (frame_callback_) {
@@ -667,6 +678,7 @@ private:
             } else if (frame_counter_.load(std::memory_order_relaxed) > 0 && frame_callback_) {
                 // Maintain strict >= 60 FPS minimum floor even when WGC surface is static
                 if (now_us - last_capture_us_ >= 16'000) {
+                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                     last_capture_us_ = now_us;
                     uint64_t count = ++frame_counter_;
                     frame_callback_(
@@ -816,6 +828,7 @@ private:
     bool use_gdi_ = false;
     ComPtr<ID3D11Device> d3d_device_;
     ComPtr<ID3D11DeviceContext> d3d_context_;
+    mutable std::mutex ctx_mutex_;
     ComPtr<IDXGIOutputDuplication> duplication_;
     ComPtr<ID3D11Texture2D> target_texture_;
     D3D11_TEXTURE2D_DESC tex_desc_{};

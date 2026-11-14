@@ -470,7 +470,7 @@ public:
             std::lock_guard<std::mutex> lock(mailbox_mutex_);
             // If decoder falls behind (> 12 frames), trim only up to the newest IDR keyframe so
             // H.264 P-frame reference chains are NEVER broken mid-GOP.
-            if (queue_.size() > 12) {
+            if (queue_.size() > 6) {
                 for (size_t i = queue_.size(); i > 0; --i) {
                     if (IsIdrFrame(queue_[i - 1].data)) {
                         queue_.erase(queue_.begin(), queue_.begin() + static_cast<ptrdiff_t>(i - 1));
@@ -478,7 +478,7 @@ public:
                     }
                 }
             }
-            if (queue_.size() >= 30) {
+            if (queue_.size() >= 12) {
                 // Queue saturated with P-frames and no IDR available; drop backlog and request IDR recovery
                 queue_.clear();
                 decoder_.MarkAwaitingIdr();

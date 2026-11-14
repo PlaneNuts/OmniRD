@@ -396,17 +396,39 @@ private:
 
             VARIANT v_gop = {};
             v_gop.vt = VT_UI4;
-            v_gop.ulVal = 30;
+            v_gop.ulVal = 300;
             mf_codec_api_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
 
-            VARIANT v_qual = {};
-            v_qual.vt = VT_UI4;
-            v_qual.ulVal = 95;
-            mf_codec_api_->SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
+            // Peak-constrained VBR + tight VBV buffer: keeps static desktops low-bandwidth (<1 Mbps)
+            // while capping IDR bursts so keyframes never explode into 1.2 MB UDP storms.
+            uint32_t mf_bitrate = std::clamp<uint32_t>(bitrate_bps, 8'000'000, 24'000'000);
+            VARIANT v_rc = {};
+            v_rc.vt = VT_UI4;
+            v_rc.ulVal = 2; // eAVEncCommonRateControlMode_PeakConstrainedVBR
+            mf_codec_api_->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
+
+            VARIANT v_mean = {};
+            v_mean.vt = VT_UI4;
+            v_mean.ulVal = mf_bitrate;
+            mf_codec_api_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_mean);
+
+            VARIANT v_max = {};
+            v_max.vt = VT_UI4;
+            v_max.ulVal = mf_bitrate + mf_bitrate / 2;
+            mf_codec_api_->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
+
+            VARIANT v_buf = {};
+            v_buf.vt = VT_UI4;
+            v_buf.ulVal = mf_bitrate / 4; // 250ms VBV ceiling
+            mf_codec_api_->SetValue(&CODECAPI_AVEncCommonBufferSize, &v_buf);
+
+            VARIANT v_cabac = {};
+            v_cabac.vt = VT_BOOL;
+            v_cabac.boolVal = VARIANT_TRUE;
+            mf_codec_api_->SetValue(&CODECAPI_AVEncH264CABACEnable, &v_cabac);
         }
 
-        // Use high-crispness bitrate (16 Mbps minimum) so desktop text and icons remain razor-sharp
-        uint32_t vm_bitrate = std::max<uint32_t>(bitrate_bps, 16'000'000);
+        uint32_t vm_bitrate = std::clamp<uint32_t>(bitrate_bps, 8'000'000, 24'000'000);
 
         // Configure Output Type (H.264 High Profile with 0 B-frame delay for crisp desktop text)
         ComPtr<IMFMediaType> out_type;
@@ -418,7 +440,7 @@ private:
         MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, mf_fps, 1);
         out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 100); // eAVEncH264VProfile_High
-        out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, 30);
+        out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, 300);
         if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) {
             out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 66); // Fallback to Baseline if High not supported
             if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) return false;

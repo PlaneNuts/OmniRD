@@ -41,23 +41,38 @@ public:
     ParsecVddManager(const ParsecVddManager&) = delete;
     ParsecVddManager& operator=(const ParsecVddManager&) = delete;
 
-    bool EnsureDisplays(int target_total, int /*current_hardware*/ = 0) {
+    bool EnsureDisplays(int target_total, int width = 1920, int height = 1080, int hz = 60) {
         if (!running_.load()) {
             if (!Initialize()) return false;
         }
-        // Always provision the requested count (1 to 3) of dedicated Parsec Virtual Displays
-        // so we never mix host basic/physical monitors with virtual displays!
         int needed = std::clamp(target_total, 1, 3);
-        bool added_any = false;
+        bool changed = false;
+
         while (static_cast<int>(added_displays_.size()) < needed) {
             int idx = AddVirtualDisplay();
             if (idx < 0) break;
-            added_any = true;
+            changed = true;
         }
-        if (added_any) {
-            EnsureExtendedDesktopLayout();
+        while (static_cast<int>(added_displays_.size()) > needed) {
+            int idx = added_displays_.back();
+            added_displays_.pop_back();
+            parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
+            changed = true;
         }
-        return added_any;
+
+        // Wait up to 2.0s for Windows PnP to expose the newly hot-plugged Parsec adapters
+        auto deadline = std::chrono::steady_clock::now() + 2000ms;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (static_cast<int>(FindAllParsecDisplayNames(false).size()) >= needed) {
+                break;
+            }
+            std::this_thread::sleep_for(100ms);
+        }
+
+        if (changed || static_cast<int>(FindAllParsecDisplayNames(true).size()) < needed) {
+            EnsureExtendedDesktopLayout(width, height, hz, needed);
+        }
+        return changed;
     }
 
     bool Initialize() {
@@ -130,7 +145,7 @@ public:
         });
     }
 
-    int AddVirtualDisplay(int width = 1920, int height = 1080, int hz = 60) {
+    int AddVirtualDisplay(int /*width*/ = 1920, int /*height*/ = 1080, int /*hz*/ = 60) {
         if (!vdd_handle_ || vdd_handle_ == INVALID_HANDLE_VALUE) return -1;
 
         int idx = parsec_vdd::VddAddDisplay(vdd_handle_);
@@ -142,27 +157,24 @@ public:
         return idx;
     }
 
-    // Ensures Parsec Virtual Displays are set as the exclusive Primary & Extended desktop monitors,
-    // detaching any low-resolution host VM/basic monitors to prevent mixing display types and screen flashing!
-    static void EnsureExtendedDesktopLayout(int width = 1920, int height = 1080, int hz = 60) {
-        // Collect all attached Parsec and non-Parsec display device names
+    static std::vector<std::string> FindAllParsecDisplayNames(bool attached_only) {
         std::vector<std::string> parsec_devs;
-        std::vector<std::string> host_devs;
-
         DISPLAY_DEVICEA dd = {};
         dd.cb = sizeof(dd);
         for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
-            if ((dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) ||
-                !(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) {
+            if (dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) {
+                ZeroMemory(&dd, sizeof(dd));
+                dd.cb = sizeof(dd);
+                continue;
+            }
+            if (attached_only && !(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) {
                 ZeroMemory(&dd, sizeof(dd));
                 dd.cb = sizeof(dd);
                 continue;
             }
 
-            bool is_parsec = false;
-            if (std::strstr(dd.DeviceString, "Parsec") != nullptr) {
-                is_parsec = true;
-            } else {
+            bool is_parsec = (std::strstr(dd.DeviceString, "Parsec") != nullptr);
+            if (!is_parsec) {
                 DISPLAY_DEVICEA dd_mon = {};
                 dd_mon.cb = sizeof(dd_mon);
                 if (EnumDisplayDevicesA(dd.DeviceName, 0, &dd_mon, 0)) {
@@ -173,54 +185,69 @@ public:
                     }
                 }
             }
-
             if (is_parsec) {
                 parsec_devs.push_back(dd.DeviceName);
-            } else {
-                host_devs.push_back(dd.DeviceName);
             }
-
             ZeroMemory(&dd, sizeof(dd));
             dd.cb = sizeof(dd);
         }
+        return parsec_devs;
+    }
 
-        SONIC_LOG_INFO("[VDD] EnumDisplayDevices found %zu Parsec display(s), %zu other display(s)",
-                       parsec_devs.size(), host_devs.size());
+    // Ensures Parsec Virtual Displays are attached & arranged as Primary & Extended desktop monitors,
+    // supporting 1-3 client monitors even when the host has 0 or 1 physical monitor plugged in.
+    static void EnsureExtendedDesktopLayout(int width = 1920, int height = 1080, int hz = 60, int target_count = 3) {
+        std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false);
+        if (static_cast<int>(parsec_devs.size()) > target_count) {
+            parsec_devs.resize(static_cast<size_t>(target_count));
+        }
+
+        std::vector<std::string> attached_devs = FindAllParsecDisplayNames(true);
+        SONIC_LOG_INFO("[VDD] EnumDisplayDevices found %zu Parsec display(s) (%zu attached)",
+                       parsec_devs.size(), attached_devs.size());
 
         if (!parsec_devs.empty()) {
-            std::printf("[VDD] Configuring %zu Parsec Virtual Display(s) as exclusive Primary/Extended desktop...\n",
-                        parsec_devs.size());
-
-            // 1. Configure 1st Parsec Virtual Display as PRIMARY at (0, 0)
-            DEVMODEA dm = {};
-            dm.dmSize = sizeof(dm);
-            dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
-            dm.dmPosition.x = 0;
-            dm.dmPosition.y = 0;
-            dm.dmPelsWidth = static_cast<DWORD>(width);
-            dm.dmPelsHeight = static_cast<DWORD>(height);
-            dm.dmDisplayFrequency = static_cast<DWORD>(hz);
-            dm.dmBitsPerPel = 32;
-
-            ChangeDisplaySettingsExA(parsec_devs[0].c_str(), &dm, nullptr,
-                                     CDS_SET_PRIMARY | CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
-
-            // 2. Configure additional Parsec displays side-by-side at X = 1920, 3840...
-            for (size_t p = 1; p < parsec_devs.size(); ++p) {
-                dm.dmPosition.x = static_cast<LONG>(p * width);
-                dm.dmPosition.y = 0;
-                ChangeDisplaySettingsExA(parsec_devs[p].c_str(), &dm, nullptr,
-                                         CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+            // Wake any newly hot-plugged virtual outputs first if Windows left them unattached
+            if (attached_devs.size() < parsec_devs.size()) {
+                SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+                std::this_thread::sleep_for(250ms);
             }
 
-            // 3. Commit desktop display settings and extend topology without detaching native monitors
+            std::printf("[VDD] Configuring %zu Parsec Virtual Display(s) (%dx%d @ %dHz) as Primary/Extended desktop...\n",
+                        parsec_devs.size(), width, height, hz);
+
+            auto apply_mode = [&](const char* dev_name, LONG pos_x, LONG pos_y, bool is_primary) {
+                DEVMODEA dm = {};
+                dm.dmSize = sizeof(dm);
+                dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+                dm.dmPosition.x = pos_x;
+                dm.dmPosition.y = pos_y;
+                dm.dmPelsWidth = static_cast<DWORD>(width);
+                dm.dmPelsHeight = static_cast<DWORD>(height);
+                dm.dmDisplayFrequency = static_cast<DWORD>(hz);
+                dm.dmBitsPerPel = 32;
+
+                DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (is_primary ? CDS_SET_PRIMARY : 0);
+                LONG rc = ChangeDisplaySettingsExA(dev_name, &dm, nullptr, flags, nullptr);
+                if (rc != DISP_CHANGE_SUCCESSFUL && hz != 60) {
+                    dm.dmDisplayFrequency = 60;
+                    ChangeDisplaySettingsExA(dev_name, &dm, nullptr, flags, nullptr);
+                }
+            };
+
+            apply_mode(parsec_devs[0].c_str(), 0, 0, true);
+            for (size_t p = 1; p < parsec_devs.size(); ++p) {
+                apply_mode(parsec_devs[p].c_str(), static_cast<LONG>(p * width), 0, false);
+            }
+
+            // Commit desktop layout cleanly (do NOT call SetDisplayConfig after ChangeDisplaySettingsExA,
+            // which can revert positions or detach newly configured virtual screens).
             ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
-            SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
             SONIC_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied with %zu Parsec Virtual Display(s)", parsec_devs.size());
             return;
         }
 
-        // Fallback: If no Parsec displays are installed, arrange whatever native displays exist
+        // Fallback: If Parsec VDD is unavailable, arrange whatever native displays exist
         SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
         SONIC_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied to native displays");
     }

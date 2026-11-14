@@ -794,6 +794,11 @@ int main(int argc, char* argv[]) {
             if (!state->renderer) {
                 state->renderer = SDL_CreateRenderer(state->window, nullptr);
             }
+            if (state->renderer) {
+                // Disable blocking VSync so 1-3 monitor windows can present immediately up to 240 FPS
+                // with zero VSync stalls across multiple windows.
+                SDL_SetRenderVSync(state->renderer, 0);
+            }
             SDL_SetRenderVSync(state->renderer, 0);
 
             if (start_fullscreen) {
@@ -956,12 +961,12 @@ int main(int argc, char* argv[]) {
                             break;
                         }
                         if (is_down && ev.key.key == SDLK_F9) {
-                            net_engine.SendControlMessage(INPUT_MSG_REQUEST_IDR);
-                            std::printf("[Input] Sent Force-IDR request to Host.\n");
-                            break;
-                        }
-                        if (is_down && ev.key.key == SDLK_F9) {
-                            sonic::common::OpenLogsFolderInExplorer();
+                            if (ev.key.mod & SDL_KMOD_SHIFT) {
+                                net_engine.SendControlMessage(INPUT_MSG_REQUEST_IDR);
+                                std::printf("[Input] Sent Force-IDR request to Host (Shift+F9).\n");
+                            } else {
+                                sonic::common::OpenLogsFolderInExplorer();
+                            }
                             break;
                         }
                         if (is_down && ev.key.key == SDLK_F10) {
