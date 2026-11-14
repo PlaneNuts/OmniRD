@@ -14,12 +14,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 // Include Parsec Virtual Display Driver core API from workspace
 #include "parsec-vdd.h"
+#include "startup_manager.hpp"
 #include "../common/logger.hpp"
 
 namespace sonic::host {
@@ -132,6 +134,7 @@ public:
     struct NativeDisplayRect {
         std::string device_name;
         RECT rect{};
+        DWORD hz = 60;
         bool is_primary = false;
     };
 
@@ -153,6 +156,7 @@ public:
                     nd.rect.top = cur.dmPosition.y;
                     nd.rect.right = cur.dmPosition.x + static_cast<LONG>(cur.dmPelsWidth);
                     nd.rect.bottom = cur.dmPosition.y + static_cast<LONG>(cur.dmPelsHeight);
+                    nd.hz = cur.dmDisplayFrequency > 0 ? cur.dmDisplayFrequency : 60;
                     nd.is_primary = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0 ||
                                     (cur.dmPosition.x == 0 && cur.dmPosition.y == 0);
                     res.push_back(nd);
@@ -164,11 +168,132 @@ public:
         return res;
     }
 
-    bool EnsureDisplays(int target_total, int width = 1920, int height = 1080, int hz = 60) {
+    static bool HasDetachedPhysicalDisplaysInRegistry() {
+        HKEY hKey = HostStartupManager::OpenOrCreateSharedRegistryKey(KEY_READ);
+        if (!hKey) return false;
+        DWORD detached_dw = 0;
+        DWORD sz = sizeof(DWORD);
+        bool res = (RegQueryValueExA(hKey, "PhysicalDisplaysDetached", nullptr, nullptr,
+                                     reinterpret_cast<LPBYTE>(&detached_dw), &sz) == ERROR_SUCCESS &&
+                    detached_dw != 0);
+        RegCloseKey(hKey);
+        return res;
+    }
+
+    void RestorePhysicalDisplaysIfOrphaned(bool active_rdp_virtual_only) {
+        if (!active_rdp_virtual_only && HasDetachedPhysicalDisplaysInRegistry()) {
+            SONIC_LOG_VDD(LOG_LEVEL_WARN, "Detected orphaned detached physical displays from previous session; restoring now...");
+            RestorePhysicalDisplays(false);
+        }
+    }
+
+    bool IsVirtualOnlyActive() const {
+        return physical_displays_detached_.load(std::memory_order_acquire);
+    }
+
+    bool RestorePhysicalDisplays(bool remove_virtual_after = true) {
+        std::lock_guard<std::mutex> lock(vdd_mutex_);
+        LoadPhysicalSnapshotFromRegistryLocked();
+
+        if (!physical_displays_detached_.load() && saved_physical_displays_.empty() &&
+            !HasDetachedPhysicalDisplaysInRegistry()) {
+            return true;
+        }
+
+        auto existing_native = FindNativeAttachedDisplayRects();
+        if (existing_native.empty()) {
+            if (!saved_physical_displays_.empty()) {
+                for (const auto& spd : saved_physical_displays_) {
+                    DEVMODEA dm = {};
+                    int w = std::max<int>(640, static_cast<int>(spd.rect.right - spd.rect.left));
+                    int h = std::max<int>(480, static_cast<int>(spd.rect.bottom - spd.rect.top));
+                    BuildTargetDevMode(spd.device_name.c_str(), w, h, static_cast<int>(spd.hz),
+                                       spd.rect.left, spd.rect.top, dm);
+                    DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (spd.is_primary ? CDS_SET_PRIMARY : 0);
+                    LONG rc = ChangeDisplaySettingsExA(spd.device_name.c_str(), &dm, nullptr, flags, nullptr);
+                    SONIC_LOG_VDD(LOG_LEVEL_INFO, "Restore physical '%s' (%dx%d@%lu pos=%ld,%ld pri=%d) rc=%ld",
+                                  spd.device_name.c_str(), w, h, spd.hz, spd.rect.left, spd.rect.top,
+                                  spd.is_primary ? 1 : 0, rc);
+                }
+                LONG commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
+                SONIC_LOG_VDD(LOG_LEVEL_INFO, "Commit RestorePhysicalDisplays ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
+                std::this_thread::sleep_for(250ms);
+            }
+
+            if (FindNativeAttachedDisplayRects().empty()) {
+                LONG sdc_int = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_INTERNAL | SDC_APPLY);
+                SONIC_LOG_VDD(LOG_LEVEL_INFO, "Fallback SetDisplayConfig(SDC_TOPOLOGY_INTERNAL | SDC_APPLY) rc=%ld", sdc_int);
+                std::this_thread::sleep_for(250ms);
+                if (FindNativeAttachedDisplayRects().empty()) {
+                    LONG sdc_ext = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+                    SONIC_LOG_VDD(LOG_LEVEL_INFO, "Fallback SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY) rc=%ld", sdc_ext);
+                    std::this_thread::sleep_for(250ms);
+                }
+            }
+        }
+
+        // Only remove virtual displays once Windows confirms at least one physical display is attached again!
+        if (remove_virtual_after && !FindNativeAttachedDisplayRects().empty()) {
+            while (!added_displays_.empty()) {
+                int idx = added_displays_.back();
+                added_displays_.pop_back();
+                parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
+                SONIC_LOG_VDD(LOG_LEVEL_INFO, "Removed temporary RDP virtual display index %d after physical restore", idx);
+            }
+        }
+
+        physical_displays_detached_.store(false, std::memory_order_release);
+        saved_physical_displays_.clear();
+        ClearPhysicalSnapshotRegistryLocked();
+        return !FindNativeAttachedDisplayRects().empty();
+    }
+
+    void RemoveAllVirtualDisplays() {
+        std::lock_guard<std::mutex> lock(vdd_mutex_);
+        if (FindNativeAttachedDisplayRects().empty()) {
+            // Headless host: never remove the last display
+            while (added_displays_.size() > 1) {
+                int idx = added_displays_.back();
+                added_displays_.pop_back();
+                parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
+            }
+            return;
+        }
+        while (!added_displays_.empty()) {
+            int idx = added_displays_.back();
+            added_displays_.pop_back();
+            parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
+        }
+    }
+
+    bool EnsureDisplays(int target_total, int width = 1920, int height = 1080, int hz = 60, bool virtual_only = false) {
+        std::lock_guard<std::mutex> lock(vdd_mutex_);
         int needed_total = std::clamp(target_total, 1, 3);
+        if (!virtual_only && (physical_displays_detached_.load() || HasDetachedPhysicalDisplaysInRegistry())) {
+            // Restore native physical displays before configuring Mirror topology
+            LoadPhysicalSnapshotFromRegistryLocked();
+            auto cur_nat = FindNativeAttachedDisplayRects();
+            if (cur_nat.empty() && !saved_physical_displays_.empty()) {
+                for (const auto& spd : saved_physical_displays_) {
+                    DEVMODEA dm = {};
+                    int w = std::max<int>(640, static_cast<int>(spd.rect.right - spd.rect.left));
+                    int h = std::max<int>(480, static_cast<int>(spd.rect.bottom - spd.rect.top));
+                    BuildTargetDevMode(spd.device_name.c_str(), w, h, static_cast<int>(spd.hz),
+                                       spd.rect.left, spd.rect.top, dm);
+                    DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (spd.is_primary ? CDS_SET_PRIMARY : 0);
+                    ChangeDisplaySettingsExA(spd.device_name.c_str(), &dm, nullptr, flags, nullptr);
+                }
+                ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
+                std::this_thread::sleep_for(250ms);
+            }
+            physical_displays_detached_.store(false, std::memory_order_release);
+            saved_physical_displays_.clear();
+            ClearPhysicalSnapshotRegistryLocked();
+        }
+
         auto native_rects = FindNativeAttachedDisplayRects();
         int native_count = static_cast<int>(native_rects.size());
-        int needed_parsec = std::max(0, needed_total - native_count);
+        int needed_parsec = virtual_only ? needed_total : std::max(0, needed_total - native_count);
 
         if (needed_parsec == 0) {
             bool removed_any = false;
@@ -181,7 +306,7 @@ public:
                 removed_any = true;
             }
             if (native_count > 1) {
-                EnsureExtendedDesktopLayout(width, height, hz, 0);
+                EnsureExtendedDesktopLayout(width, height, hz, 0, false);
             }
             return removed_any;
         }
@@ -201,7 +326,9 @@ public:
             if (!Initialize()) {
                 SONIC_LOG_VDD(LOG_LEVEL_WARN, "Parsec VDD unavailable for target_total=%d (needed_parsec=%d); keeping native layout.",
                               needed_total, needed_parsec);
-                EnsureExtendedDesktopLayout(width, height, hz, needed_parsec);
+                if (!virtual_only) {
+                    EnsureExtendedDesktopLayout(width, height, hz, needed_parsec, false);
+                }
                 return false;
             }
         }
@@ -229,11 +356,17 @@ public:
         }
 
         int attached_before = static_cast<int>(FindAllParsecDisplayNames(true).size());
-        SONIC_LOG_VDD(LOG_LEVEL_INFO, "EnsureDisplays(target=%d, native=%d, needed_parsec=%d): tracked=%zu, exposed_parsec=%d, attached_parsec=%d, changed=%d",
-                      needed_total, native_count, needed_parsec, added_displays_.size(), exposed_count, attached_before, changed ? 1 : 0);
+        SONIC_LOG_VDD(LOG_LEVEL_INFO, "EnsureDisplays(target=%d, virtual_only=%d, native=%d, needed_parsec=%d): tracked=%zu, exposed_parsec=%d, attached_parsec=%d, changed=%d",
+                      needed_total, virtual_only ? 1 : 0, native_count, needed_parsec, added_displays_.size(),
+                      exposed_count, attached_before, changed ? 1 : 0);
 
-        if (changed || attached_before < needed_parsec) {
-            EnsureExtendedDesktopLayout(width, height, hz, needed_parsec);
+        bool need_detach = (virtual_only && native_count > 0 && exposed_count > 0);
+        if (changed || attached_before < needed_parsec || need_detach) {
+            if (need_detach) {
+                DetachPhysicalDisplaysLocked(width, height, hz, needed_parsec);
+            } else {
+                EnsureExtendedDesktopLayout(width, height, hz, needed_parsec, virtual_only);
+            }
             // Poll briefly for DWM/CCD mode switch to finish attaching displays
             auto attach_deadline = std::chrono::steady_clock::now() + 1800ms;
             int attached_after = static_cast<int>(FindAllParsecDisplayNames(true).size());
@@ -246,7 +379,7 @@ public:
             } else {
                 LogDiagnostics("EnsureDisplays Attached", LOG_LEVEL_DEBUG);
             }
-            changed = changed || (attached_after != attached_before);
+            changed = changed || (attached_after != attached_before) || need_detach;
         }
         return changed;
     }
@@ -480,8 +613,9 @@ public:
 
     // Ensures Parsec Virtual Displays are attached & arranged alongside any native host display(s),
     // preserving the Host's native Primary Monitor as Monitor 0 and extending Parsec displays as Monitor 1/2
-    // (or using Parsec Monitor 0 as Primary when the Host is completely headless).
-    static void EnsureExtendedDesktopLayout(int width = 1920, int height = 1080, int hz = 60, int target_parsec_count = 3) {
+    // (or using Parsec Monitor 0 as Primary when the Host is headless or virtual_only == true).
+    static void EnsureExtendedDesktopLayout(int width = 1920, int height = 1080, int hz = 60,
+                                            int target_parsec_count = 3, bool virtual_only = false) {
         auto native_rects = FindNativeAttachedDisplayRects();
         std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false);
         if (target_parsec_count >= 0 && static_cast<int>(parsec_devs.size()) > target_parsec_count) {
@@ -489,8 +623,8 @@ public:
         }
 
         std::vector<std::string> attached_devs = FindAllParsecDisplayNames(true);
-        SONIC_LOG_VDD(LOG_LEVEL_INFO, "EnsureExtendedDesktopLayout: native=%zu, parsec=%zu (%zu attached), target_parsec=%d",
-                      native_rects.size(), parsec_devs.size(), attached_devs.size(), target_parsec_count);
+        SONIC_LOG_VDD(LOG_LEVEL_INFO, "EnsureExtendedDesktopLayout: native=%zu, parsec=%zu (%zu attached), target_parsec=%d, virtual_only=%d",
+                      native_rects.size(), parsec_devs.size(), attached_devs.size(), target_parsec_count, virtual_only ? 1 : 0);
 
         if (!parsec_devs.empty()) {
             // Wake any newly hot-plugged virtual outputs first if Windows left them unattached
@@ -500,8 +634,9 @@ public:
                 std::this_thread::sleep_for(300ms);
             }
 
-            std::printf("[VDD] Configuring %zu Parsec Virtual Display(s) (%dx%d @ %dHz) (%zu native display(s) preserved)...\n",
-                        parsec_devs.size(), width, height, hz, native_rects.size());
+            std::printf("[VDD] Configuring %zu Parsec Virtual Display(s) (%dx%d @ %dHz) (%zu native display(s) %s)...\n",
+                        parsec_devs.size(), width, height, hz, native_rects.size(),
+                        virtual_only ? "to detach" : "preserved");
 
             auto apply_mode = [&](const char* dev_name, LONG pos_x, LONG pos_y, bool is_primary) {
                 DEVMODEA dm = {};
@@ -526,8 +661,8 @@ public:
                 }
             };
 
-            if (native_rects.empty()) {
-                // Headless host: Parsec Display 0 becomes Primary at (0,0), extras extend right
+            if (native_rects.empty() || virtual_only) {
+                // Headless or RDP Virtual-Only mode: Parsec Display 0 becomes Primary at (0,0), extras extend right
                 apply_mode(parsec_devs[0].c_str(), 0, 0, true);
                 LONG next_x = static_cast<LONG>(width);
                 for (size_t p = 1; p < parsec_devs.size(); ++p) {
@@ -535,7 +670,7 @@ public:
                     next_x += static_cast<LONG>(width);
                 }
             } else {
-                // Preserve native Host desktop/Primary display untouched! Extend Parsec displays to its right.
+                // Mirror Mode: preserve native Host desktop/Primary display untouched! Extend Parsec displays to its right.
                 LONG next_x = 0;
                 LONG base_y = 0;
                 for (const auto& nr : native_rects) {
@@ -573,14 +708,21 @@ public:
         SONIC_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied to native displays (rc=%ld)", native_rc);
     }
 
-    void Shutdown() {
+    void Shutdown(bool preserve_detached_for_handoff = false) {
         if (!running_.exchange(false)) return;
 
-        for (int idx : added_displays_) {
-            std::printf("[VDD] Removing virtual display index %d...\n", idx);
-            parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
+        if (!preserve_detached_for_handoff) {
+            RestorePhysicalDisplays(false);
         }
-        added_displays_.clear();
+
+        {
+            std::lock_guard<std::mutex> lock(vdd_mutex_);
+            for (int idx : added_displays_) {
+                std::printf("[VDD] Removing virtual display index %d...\n", idx);
+                parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
+            }
+            added_displays_.clear();
+        }
 
         if (heartbeat_thread_.joinable()) {
             heartbeat_thread_.join();
@@ -592,6 +734,178 @@ public:
     }
 
 private:
+    void SavePhysicalSnapshotToRegistryLocked() const {
+        HKEY hKey = HostStartupManager::OpenOrCreateSharedRegistryKey(KEY_READ | KEY_WRITE);
+        if (!hKey) return;
+        std::string serialized;
+        for (const auto& nd : saved_physical_displays_) {
+            char rec[256];
+            std::snprintf(rec, sizeof(rec), "%s,%ld,%ld,%lu,%ld,%ld,%d;",
+                          nd.device_name.c_str(),
+                          nd.rect.right - nd.rect.left,
+                          nd.rect.bottom - nd.rect.top,
+                          static_cast<unsigned long>(nd.hz),
+                          nd.rect.left,
+                          nd.rect.top,
+                          nd.is_primary ? 1 : 0);
+            serialized += rec;
+        }
+        DWORD det_dw = 1;
+        RegSetValueExA(hKey, "PhysicalDisplaysDetached", 0, REG_DWORD,
+                       reinterpret_cast<const BYTE*>(&det_dw), sizeof(DWORD));
+        RegSetValueExA(hKey, "SavedPhysicalDisplays", 0, REG_SZ,
+                       reinterpret_cast<const BYTE*>(serialized.c_str()),
+                       static_cast<DWORD>(serialized.size() + 1));
+        RegCloseKey(hKey);
+    }
+
+    void ClearPhysicalSnapshotRegistryLocked() const {
+        HKEY hKey = HostStartupManager::OpenOrCreateSharedRegistryKey(KEY_READ | KEY_WRITE);
+        if (!hKey) return;
+        RegDeleteValueA(hKey, "PhysicalDisplaysDetached");
+        RegDeleteValueA(hKey, "SavedPhysicalDisplays");
+        RegCloseKey(hKey);
+    }
+
+    void LoadPhysicalSnapshotFromRegistryLocked() {
+        if (!saved_physical_displays_.empty()) return;
+        HKEY hKey = HostStartupManager::OpenOrCreateSharedRegistryKey(KEY_READ);
+        if (!hKey) return;
+        char buf[1024] = {};
+        DWORD sz = sizeof(buf);
+        DWORD type = 0;
+        if (RegQueryValueExA(hKey, "SavedPhysicalDisplays", nullptr, &type,
+                             reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS &&
+            type == REG_SZ && buf[0] != '\0') {
+            std::string all = buf;
+            size_t start = 0;
+            while (start < all.size()) {
+                size_t semi = all.find(';', start);
+                std::string token = (semi == std::string::npos) ? all.substr(start) : all.substr(start, semi - start);
+                start = (semi == std::string::npos) ? all.size() : semi + 1;
+                if (token.empty()) continue;
+
+                char dev[64] = {};
+                long w = 0, h = 0, x = 0, y = 0;
+                unsigned long hz = 60;
+                int pri = 0;
+                if (sscanf_s(token.c_str(), "%63[^,],%ld,%ld,%lu,%ld,%ld,%d",
+                             dev, static_cast<unsigned>(sizeof(dev)), &w, &h, &hz, &x, &y, &pri) == 7 &&
+                    w >= 640 && h >= 480) {
+                    NativeDisplayRect nd;
+                    nd.device_name = dev;
+                    nd.rect.left = x;
+                    nd.rect.top = y;
+                    nd.rect.right = x + w;
+                    nd.rect.bottom = y + h;
+                    nd.hz = static_cast<DWORD>(hz > 0 ? hz : 60);
+                    nd.is_primary = (pri != 0);
+                    saved_physical_displays_.push_back(nd);
+                }
+            }
+        }
+        RegCloseKey(hKey);
+    }
+
+    bool DetachPhysicalDisplaysLocked(int width, int height, int hz, int target_parsec_count) {
+        std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false);
+        if (target_parsec_count >= 0 && static_cast<int>(parsec_devs.size()) > target_parsec_count) {
+            parsec_devs.resize(static_cast<size_t>(target_parsec_count));
+        }
+        if (parsec_devs.empty()) {
+            return false;
+        }
+
+        auto native_rects = FindNativeAttachedDisplayRects();
+        if (native_rects.empty()) {
+            EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true);
+            return true;
+        }
+
+        if (saved_physical_displays_.empty()) {
+            saved_physical_displays_ = native_rects;
+        }
+        SavePhysicalSnapshotToRegistryLocked();
+
+        // Attach Parsec displays first and promote Parsec 0 to Primary at (0,0) before detaching native displays
+        EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true);
+        std::this_thread::sleep_for(250ms);
+
+        for (const auto& spd : saved_physical_displays_) {
+            DEVMODEA off_dm = {};
+            off_dm.dmSize = sizeof(off_dm);
+            off_dm.dmPelsWidth = 0;
+            off_dm.dmPelsHeight = 0;
+            off_dm.dmPosition.x = 0;
+            off_dm.dmPosition.y = 0;
+            off_dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+            LONG rc = ChangeDisplaySettingsExA(spd.device_name.c_str(), &off_dm, nullptr,
+                                               CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Detach native display '%s' ChangeDisplaySettingsExA rc=%ld",
+                          spd.device_name.c_str(), rc);
+        }
+        LONG commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
+        SONIC_LOG_VDD(LOG_LEVEL_INFO, "Commit detach native displays ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
+        std::this_thread::sleep_for(250ms);
+
+        auto remaining_native = FindNativeAttachedDisplayRects();
+        if (!remaining_native.empty()) {
+            // Try WDDM CCD SetDisplayConfig disabling non-Parsec paths while keeping Parsec paths active
+            UINT32 num_paths = 0, num_modes = 0;
+            if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &num_paths, &num_modes) == ERROR_SUCCESS && num_paths > 0) {
+                std::vector<DISPLAYCONFIG_PATH_INFO> paths(num_paths);
+                std::vector<DISPLAYCONFIG_MODE_INFO> modes(num_modes);
+                if (QueryDisplayConfig(QDC_ALL_PATHS, &num_paths, paths.data(), &num_modes, modes.data(), nullptr) == ERROR_SUCCESS) {
+                    paths.resize(num_paths);
+                    auto is_parsec_gdi = [&](const wchar_t* gdi_name) -> bool {
+                        if (!gdi_name || !gdi_name[0]) return false;
+                        char narrow[64] = {};
+                        WideCharToMultiByte(CP_ACP, 0, gdi_name, -1, narrow, sizeof(narrow), nullptr, nullptr);
+                        for (const auto& pd : parsec_devs) {
+                            if (_stricmp(narrow, pd.c_str()) == 0) return true;
+                        }
+                        return false;
+                    };
+                    bool saw_parsec_path = false;
+                    for (auto& p : paths) {
+                        if (!(p.flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+                        DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name = {};
+                        src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                        src_name.header.size = sizeof(src_name);
+                        src_name.header.adapterId = p.sourceInfo.adapterId;
+                        src_name.header.id = p.sourceInfo.id;
+                        if (DisplayConfigGetDeviceInfo(&src_name.header) == ERROR_SUCCESS &&
+                            is_parsec_gdi(src_name.viewGdiDeviceName)) {
+                            saw_parsec_path = true;
+                        } else {
+                            p.flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
+                        }
+                    }
+                    if (saw_parsec_path) {
+                        LONG ccd_rc = SetDisplayConfig(num_paths, paths.data(), num_modes, modes.data(),
+                                                       SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+                        SONIC_LOG_VDD(LOG_LEVEL_INFO, "WDDM CCD SetDisplayConfig(virtual-only) rc=%ld", ccd_rc);
+                        std::this_thread::sleep_for(250ms);
+                    }
+                }
+            }
+            remaining_native = FindNativeAttachedDisplayRects();
+        }
+
+        if (remaining_native.empty()) {
+            physical_displays_detached_.store(true, std::memory_order_release);
+            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Physical Host displays detached cleanly; running in pure Parsec Virtual-Only mode.");
+            return true;
+        }
+
+        // Some hypervisor basic display adapters do not permit detaching their sole console output;
+        // still mark virtual-only so HostStreamPipeline streams ONLY Parsec Virtual Displays!
+        physical_displays_detached_.store(true, std::memory_order_release);
+        SONIC_LOG_VDD(LOG_LEVEL_WARN, "Host display adapter kept %zu native output(s) attached; streaming ONLY Parsec Virtual Displays to Client.",
+                      remaining_native.size());
+        return true;
+    }
+
     static bool RunSilentCommand(const std::string& cmd_line, const char* work_dir = nullptr, DWORD* out_exit_code = nullptr) {
         STARTUPINFOA si = { sizeof(si) };
         si.dwFlags = STARTF_USESHOWWINDOW;
@@ -614,10 +928,13 @@ private:
         return (exit_code == 0);
     }
 
+    std::mutex vdd_mutex_;
     HANDLE vdd_handle_ = INVALID_HANDLE_VALUE;
     std::atomic<bool> running_{false};
+    std::atomic<bool> physical_displays_detached_{false};
     std::thread heartbeat_thread_;
     std::vector<int> added_displays_;
+    std::vector<NativeDisplayRect> saved_physical_displays_;
 };
 
 } // namespace sonic::host

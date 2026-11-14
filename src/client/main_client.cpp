@@ -676,9 +676,26 @@ int main(int argc, char* argv[]) {
             auth_received = true;
         });
 
+        std::mutex notice_mutex;
+        std::string remote_disconnect_notice;
+        std::atomic<bool> remote_disconnect_triggered{false};
+        std::atomic<uint8_t> any_new_frame_ready{0};
+        net_engine.SetSessionNoticeCallback([&notice_mutex, &remote_disconnect_notice,
+                                             &remote_disconnect_triggered, &any_new_frame_ready](
+                                                const SessionNoticePacket& notice) {
+            if (notice.notice_type == SESSION_NOTICE_DISCONNECTED_OTHER_USER) {
+                {
+                    std::lock_guard<std::mutex> lock(notice_mutex);
+                    remote_disconnect_notice = notice.message;
+                }
+                remote_disconnect_triggered.store(true, std::memory_order_release);
+                any_new_frame_ready.store(1, std::memory_order_release);
+                WakeByAddressSingle(&any_new_frame_ready);
+            }
+        });
+
         std::vector<std::unique_ptr<StreamRenderState>> streams;
         std::vector<std::unique_ptr<AsyncStreamDecoder>> decoders;
-        std::atomic<uint8_t> any_new_frame_ready{0};
 
         net_engine.SetFrameCallback([&decoders, &net_engine](
             uint8_t stream_id,
@@ -715,6 +732,7 @@ int main(int argc, char* argv[]) {
             ? static_cast<uint8_t>(SESSION_MODE_RDP_LOGON)
             : static_cast<uint8_t>(SESSION_MODE_MIRROR);
         auth_req.client_video_port = video_port;
+        auth_req.requested_monitors = static_cast<uint8_t>(std::clamp(num_windows, 1, 4));
         std::snprintf(auth_req.username, sizeof(auth_req.username), "%s", win_username.c_str());
         std::snprintf(auth_req.password, sizeof(auth_req.password), "%s", win_password.c_str());
         net_engine.SendAuthRequest(auth_req);
@@ -917,6 +935,11 @@ int main(int argc, char* argv[]) {
         };
 
         while (running) {
+            if (remote_disconnect_triggered.load(std::memory_order_acquire)) {
+                disconnect_to_launcher = show_launcher_gui;
+                running = false;
+                break;
+            }
             bool force_ui_present = false;
             if (cursor_shape_dirty.exchange(false, std::memory_order_acq_rel) && !relative_mouse_mode) {
                 apply_cursor_if_changed(GetSdlCursorForRemoteType(g_remote_cursor_type.load(std::memory_order_acquire)));
@@ -1470,6 +1493,23 @@ int main(int argc, char* argv[]) {
         std::printf("====================================================================\n");
 
         peripherals.Shutdown();
+
+        if (remote_disconnect_triggered.load(std::memory_order_acquire)) {
+            std::string notice_copy;
+            {
+                std::lock_guard<std::mutex> lock(notice_mutex);
+                notice_copy = remote_disconnect_notice;
+            }
+            if (notice_copy.empty()) {
+                notice_copy = "Another user logged in to the Host session. Your remote session was disconnected.";
+            }
+            SONIC_LOG_NET(LOG_LEVEL_WARN, "Session ended by Host notice: %s", notice_copy.c_str());
+            if (show_launcher_gui) {
+                MessageBoxA(nullptr, notice_copy.c_str(), "Sonic_VD - Session Disconnected", MB_ICONWARNING | MB_OK);
+            } else {
+                std::printf("[Client] %s\n", notice_copy.c_str());
+            }
+        }
 
         if (!disconnect_to_launcher || !show_launcher_gui) {
             break;

@@ -10,36 +10,56 @@
 #include <windows.h>
 #include <sddl.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
-#include <ctime>
+#include <functional>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "protocol.h"
 
 #pragma comment(lib, "advapi32.lib")
 
-#ifndef WDA_EXCLUDEFROMCAPTURE
-#define WDA_EXCLUDEFROMCAPTURE 0x00000011
-#endif
-
 namespace sonic::host {
 
 // ============================================================================
-// RDP-Style Windows User Authenticator, Group Verifier & Local Privacy Lock Screen
+// RDP-Style Windows User Authenticator & Group Verifier
 // - Authenticates Windows credentials via LogonUserA
 // - Enforces membership in local "Administrators" (S-1-5-32-544) or
 //   "Remote Desktop Users" (S-1-5-32-555) groups (identical to Windows RDP)
-// - Displays a full-screen Windows Lock/Sign-in Screen on the local Host monitor
-//   using WDA_EXCLUDEFROMCAPTURE so local observers see only the Lock Screen
-//   while the remote Sonic_VD Client sees and controls the live desktop!
+// - Normalizes local / DOMAIN\User / UPN usernames for account matching
+//   so remote unlock is permitted only for the same account.
 // ============================================================================
 class HostSessionManager {
 public:
+    static std::string ExtractBareUsername(const std::string& raw) {
+        std::string s = raw;
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+        size_t slash = s.find_last_of("\\/");
+        if (slash != std::string::npos) {
+            s = s.substr(slash + 1);
+        }
+        size_t at = s.find('@');
+        if (at != std::string::npos) {
+            s = s.substr(0, at);
+        }
+        for (char& ch : s) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        return s;
+    }
+
+    static bool UsersMatch(const std::string& a, const std::string& b) {
+        std::string ba = ExtractBareUsername(a);
+        std::string bb = ExtractBareUsername(b);
+        return !ba.empty() && ba == bb;
+    }
+
     static AuthStatus AuthenticateWindowsUser(
         const std::string& raw_username,
         const std::string& raw_domain,
@@ -135,18 +155,12 @@ public:
         return AUTH_STATUS_OK;
     }
 
-    // Shows or hides the local Host Lock Screen Curtain (invisible to remote capture via WDA_EXCLUDEFROMCAPTURE)
     static void SetDisconnectCallback(std::function<void()> cb) {
         std::lock_guard<std::mutex> lock(s_mutex_);
         s_disconnect_cb_ = cb;
     }
 
     static void TriggerLocalTakeover() {
-        if (s_curtain_hwnd_) {
-            ShowWindow(s_curtain_hwnd_, SW_HIDE);
-        }
-        s_curtain_visible_.store(false);
-
         std::function<void()> cb;
         {
             std::lock_guard<std::mutex> lock(s_mutex_);
@@ -158,24 +172,12 @@ public:
         std::printf("[Host] Local physical user initiated console takeover; remote session disconnected and workstation locked.\n");
     }
 
+    // Legacy overlay curtain removed: physical monitor isolation is now handled
+    // via Parsec VDD virtual-only display detachment and native Winlogon locking
+    // so zero topmost overlay ever intercepts remote mouse/keyboard input.
     static void SetLocalLockScreenCurtain(bool active, const std::string& remote_username = "") {
-        {
-            std::lock_guard<std::mutex> lock(s_mutex_);
-            s_active_user_ = remote_username;
-        }
-
-        if (!s_thread_started_.exchange(true)) {
-            std::thread([]() { CurtainUiThread(); }).detach();
-            // Wait briefly for window creation
-            for (int i = 0; i < 20 && !s_curtain_hwnd_; ++i) {
-                Sleep(10);
-            }
-        }
-
-        s_curtain_visible_.store(active);
-        if (s_curtain_hwnd_) {
-            PostMessageA(s_curtain_hwnd_, WM_APP + 20, active ? 1 : 0, 0);
-        }
+        std::lock_guard<std::mutex> lock(s_mutex_);
+        s_active_user_ = active ? remote_username : "";
     }
 
     // Dynamically switches the Host display resolution to match the Client's native fullscreen resolution
@@ -288,182 +290,6 @@ private:
         return false;
     }
 
-    static void CurtainUiThread() {
-        WNDCLASSEXA wc = { sizeof(wc) };
-        wc.lpfnWndProc = CurtainWndProc;
-        wc.hInstance = GetModuleHandleA(nullptr);
-        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.hbrBackground = CreateSolidBrush(RGB(10, 22, 46));
-        wc.lpszClassName = "SonicVDRdpLockCurtainWnd";
-        RegisterClassExA(&wc);
-
-        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        int vw = std::max(1920, GetSystemMetrics(SM_CXVIRTUALSCREEN));
-        int vh = std::max(1080, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-
-        // WS_EX_LAYERED allows alpha blending, while WDA_EXCLUDEFROMCAPTURE hides this window
-        // from DXGI/WGC/GDI screen capture so ONLY the local physical monitor/VM console sees it!
-        // We omit WS_EX_TRANSPARENT so the physical monitor user can click the button to take over session.
-        s_curtain_hwnd_ = CreateWindowExA(
-            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-            wc.lpszClassName,
-            "Sonic_VD Local Console Lock Screen",
-            WS_POPUP,
-            vx, vy, vw, vh,
-            nullptr, nullptr, wc.hInstance, nullptr);
-
-        SetLayeredWindowAttributes(s_curtain_hwnd_, 0, 255, LWA_ALPHA);
-        SetWindowDisplayAffinity(s_curtain_hwnd_, WDA_EXCLUDEFROMCAPTURE);
-
-        SetTimer(s_curtain_hwnd_, 1, 1000, nullptr);
-
-        MSG msg;
-        while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
-            TranslateMessage(&msg);
-            DispatchMessageA(&msg);
-        }
-    }
-
-    static LRESULT CALLBACK CurtainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
-        switch (msg) {
-            case WM_CREATE: {
-                s_font_clock_ = CreateFontA(84, 0, 0, 0, FW_LIGHT, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI Light");
-                s_font_title_ = CreateFontA(32, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-                s_font_sub_   = CreateFontA(20, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, "Segoe UI");
-                return 0;
-            }
-
-            case WM_APP + 20: {
-                bool show = (wparam != 0);
-                if (show) {
-                    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                    int vw = std::max(1920, GetSystemMetrics(SM_CXVIRTUALSCREEN));
-                    int vh = std::max(1080, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-                    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-                    SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_SHOWWINDOW | SWP_NOACTIVATE);
-                    InvalidateRect(hwnd, nullptr, TRUE);
-                } else {
-                    ShowWindow(hwnd, SW_HIDE);
-                }
-                return 0;
-            }
-
-            case WM_TIMER: {
-                if (s_curtain_visible_.load()) {
-                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                }
-                return 0;
-            }
-
-            case WM_KEYDOWN: {
-                if (wparam == VK_SPACE || wparam == VK_RETURN || wparam == VK_ESCAPE) {
-                    TriggerLocalTakeover();
-                }
-                return 0;
-            }
-
-            case WM_LBUTTONDOWN: {
-                int mouse_x = LOWORD(lparam);
-                int mouse_y = HIWORD(lparam);
-                RECT rc;
-                GetClientRect(hwnd, &rc);
-                int btn_w = 360;
-                int btn_h = 50;
-                int btn_x = (rc.right - rc.left - btn_w) / 2;
-                int btn_y = rc.top + 490;
-                if (mouse_x >= btn_x && mouse_x <= btn_x + btn_w &&
-                    mouse_y >= btn_y && mouse_y <= btn_y + btn_h) {
-                    TriggerLocalTakeover();
-                }
-                return 0;
-            }
-
-            case WM_PAINT: {
-                PAINTSTRUCT ps;
-                HDC hdc = BeginPaint(hwnd, &ps);
-
-                RECT rc;
-                GetClientRect(hwnd, &rc);
-
-                HBRUSH bg = CreateSolidBrush(RGB(10, 22, 46));
-                FillRect(hdc, &rc, bg);
-                DeleteObject(bg);
-
-                SetBkMode(hdc, TRANSPARENT);
-
-                // Current Time (Windows 11 Lock Screen style)
-                SYSTEMTIME st;
-                GetLocalTime(&st);
-                char time_str[32];
-                std::snprintf(time_str, sizeof(time_str), "%02u:%02u", st.wHour, st.wMinute);
-
-                SetTextColor(hdc, RGB(255, 255, 255));
-                SelectObject(hdc, s_font_clock_);
-                RECT rc_clock = { rc.left, rc.top + 140, rc.right, rc.top + 250 };
-                DrawTextA(hdc, time_str, -1, &rc_clock, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-
-                // Lock Headline
-                SelectObject(hdc, s_font_title_);
-                SetTextColor(hdc, RGB(56, 189, 248));
-                RECT rc_head = { rc.left, rc.top + 310, rc.right, rc.top + 365 };
-                DrawTextA(hdc, "Windows Session Locked - Remote Desktop Active", -1, &rc_head, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-
-                // User Details
-                std::string user_line;
-                {
-                    std::lock_guard<std::mutex> lock(s_mutex_);
-                    user_line = "Currently signed in remotely as:  " + (s_active_user_.empty() ? "Remote User" : s_active_user_);
-                }
-                SelectObject(hdc, s_font_sub_);
-                SetTextColor(hdc, RGB(210, 225, 245));
-                RECT rc_user = { rc.left, rc.top + 380, rc.right, rc.top + 420 };
-                DrawTextA(hdc, user_line.c_str(), -1, &rc_user, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-
-                SetTextColor(hdc, RGB(145, 165, 195));
-                RECT rc_hint = { rc.left, rc.top + 430, rc.right, rc.top + 470 };
-                DrawTextA(hdc, "Local console display is hidden for privacy while the Sonic_VD remote session is connected.",
-                          -1, &rc_hint, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-
-                // Unlock & Take Over Local Session Button
-                int btn_w = 360;
-                int btn_h = 50;
-                int btn_x = (rc.right - rc.left - btn_w) / 2;
-                int btn_y = rc.top + 490;
-                RECT rc_btn = { btn_x, btn_y, btn_x + btn_w, btn_y + btn_h };
-                HBRUSH btn_brush = CreateSolidBrush(RGB(14, 116, 144));
-                FillRect(hdc, &rc_btn, btn_brush);
-                DeleteObject(btn_brush);
-                FrameRect(hdc, &rc_btn, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-
-                SelectObject(hdc, s_font_sub_);
-                SetTextColor(hdc, RGB(255, 255, 255));
-                DrawTextA(hdc, "Unlock & Take Over Local Session", -1, &rc_btn, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-
-                // Instruction hint below button
-                SetTextColor(hdc, RGB(148, 163, 184));
-                RECT rc_hint2 = { rc.left, btn_y + 58, rc.right, btn_y + 85 };
-                DrawTextA(hdc, "Click button or press Space / Enter to sign in locally on this PC",
-                          -1, &rc_hint2, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-
-                EndPaint(hwnd, &ps);
-                return 0;
-            }
-        }
-        return DefWindowProcA(hwnd, msg, wparam, lparam);
-    }
-
-    static inline std::atomic<bool> s_thread_started_{false};
-    static inline std::atomic<bool> s_curtain_visible_{false};
-    static inline HWND s_curtain_hwnd_ = nullptr;
-    static inline HFONT s_font_clock_ = nullptr;
-    static inline HFONT s_font_title_ = nullptr;
-    static inline HFONT s_font_sub_ = nullptr;
     static inline std::mutex s_mutex_;
     static inline std::string s_active_user_;
     static inline std::function<void()> s_disconnect_cb_;

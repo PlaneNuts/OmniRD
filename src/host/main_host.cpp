@@ -71,6 +71,8 @@ static UINT g_wm_taskbar_created = 0;
 static NOTIFYICONDATAA g_tray_nid = {};
 static bool g_tray_added = false;
 static HANDLE g_show_dash_event = nullptr;
+static HANDLE g_graceful_exit_event = nullptr;
+static std::atomic<bool> g_handoff_exit{false};
 
 // Helper to determine the Host PC's primary LAN IPv4 address
 static std::string GetLocalLanIp() {
@@ -161,15 +163,22 @@ struct HostStreamPipeline {
     }
 
     size_t GetDesiredMonitors() const { return desired_monitors_; }
+    bool IsVirtualOnlyActive() const { return current_virtual_only_.load(std::memory_order_acquire); }
 
     void RequestMonitorsAsync(size_t requested_count) {
+        RequestModeAndMonitorsAsync(requested_count, pending_virtual_only_.load(std::memory_order_acquire));
+    }
+
+    void RequestModeAndMonitorsAsync(size_t requested_count, bool virtual_only) {
         if (!g_running.load(std::memory_order_relaxed)) return;
         size_t clamped = std::clamp<size_t>(requested_count, 1, 3);
         desired_monitors_.store(clamped, std::memory_order_release);
         pending_target_monitors_.store(clamped, std::memory_order_release);
+        pending_virtual_only_.store(virtual_only, std::memory_order_release);
 
-        // Fast-path: if streams are already active, return immediately with zero thread/lock overhead
-        {
+        bool effective_vonly = (virtual_only && IsInputDesktopDefault());
+        // Fast-path: if mode and stream count are already satisfied, return immediately with zero thread/lock overhead
+        if (effective_vonly == current_virtual_only_.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(pipeline_mutex);
             if (capturers.size() >= clamped) {
                 return;
@@ -177,7 +186,7 @@ struct HostStreamPipeline {
         }
 
         if (ensure_worker_active_.exchange(true, std::memory_order_acq_rel)) {
-            return; // Existing worker will loop and handle updated pending_target_monitors_
+            return; // Existing worker will loop and handle updated targets
         }
 
         std::lock_guard<std::mutex> wlock(ensure_worker_mutex_);
@@ -187,10 +196,24 @@ struct HostStreamPipeline {
         ensure_worker_thread_ = std::thread([this]() {
             while (g_running.load(std::memory_order_relaxed)) {
                 size_t target = pending_target_monitors_.load(std::memory_order_acquire);
-                EnsureStreams(target);
+                bool want_vonly = pending_virtual_only_.load(std::memory_order_acquire);
+                if (want_vonly && !IsInputDesktopDefault()) {
+                    // Wait on native Winlogon lock screen without detaching displays until unlocked
+                    want_vonly = false;
+                }
+                if (want_vonly != current_virtual_only_.load(std::memory_order_acquire)) {
+                    ReconfigureStreams(target, want_vonly, false);
+                } else {
+                    EnsureStreams(target, want_vonly);
+                }
                 size_t latest = pending_target_monitors_.load(std::memory_order_acquire);
+                bool latest_vonly = pending_virtual_only_.load(std::memory_order_acquire);
+                if (latest_vonly && !IsInputDesktopDefault()) {
+                    latest_vonly = false;
+                }
                 std::lock_guard<std::mutex> lock(pipeline_mutex);
-                if (latest <= capturers.size() || latest == target) {
+                if (latest_vonly == current_virtual_only_.load(std::memory_order_acquire) &&
+                    (latest <= capturers.size() || latest == target)) {
                     break;
                 }
             }
@@ -198,7 +221,48 @@ struct HostStreamPipeline {
         });
     }
 
-    void EnsureStreams(size_t requested_count) {
+    void StopAndRestoreForDisconnect(bool lock_workstation_after) {
+        desired_monitors_.store(1, std::memory_order_release);
+        pending_target_monitors_.store(1, std::memory_order_release);
+        pending_virtual_only_.store(false, std::memory_order_release);
+
+        std::lock_guard<std::mutex> life_lk(lifecycle_mutex_);
+        StopStreamsOnlyLocked();
+        ParsecVddManager::Instance().RestorePhysicalDisplays(true);
+        ParsecVddManager::Instance().RemoveAllVirtualDisplays();
+        current_virtual_only_.store(false, std::memory_order_release);
+        if (lock_workstation_after) {
+            LockWorkStation();
+        }
+        streams_running_.store(true, std::memory_order_release);
+        last_ensure_attempt_ = std::chrono::steady_clock::time_point{};
+        last_attempted_target_ = 0;
+        EnsureStreamsLocked(1, false);
+    }
+
+    void ReconfigureStreams(size_t target_count, bool virtual_only, bool lock_workstation_after = false) {
+        std::lock_guard<std::mutex> life_lk(lifecycle_mutex_);
+        SONIC_LOG_INFO("[Pipeline] Reconfiguring streams (target=%zu, virtual_only=%d, lock=%d)...",
+                       target_count, virtual_only ? 1 : 0, lock_workstation_after ? 1 : 0);
+        StopStreamsOnlyLocked();
+        if (!virtual_only) {
+            ParsecVddManager::Instance().RestorePhysicalDisplays(true);
+            if (lock_workstation_after) {
+                LockWorkStation();
+            }
+        }
+        streams_running_.store(true, std::memory_order_release);
+        last_ensure_attempt_ = std::chrono::steady_clock::time_point{};
+        last_attempted_target_ = 0;
+        EnsureStreamsLocked(target_count, virtual_only);
+    }
+
+    void EnsureStreams(size_t requested_count, bool virtual_only = false) {
+        std::lock_guard<std::mutex> life_lk(lifecycle_mutex_);
+        EnsureStreamsLocked(requested_count, virtual_only);
+    }
+
+    void EnsureStreamsLocked(size_t requested_count, bool virtual_only) {
         if (in_ensure_streams_.exchange(true)) return;
         struct Guard {
             std::atomic<bool>& f;
@@ -213,33 +277,35 @@ struct HostStreamPipeline {
             std::lock_guard<std::mutex> lock(pipeline_mutex);
             cur_count = capturers.size();
             local_gpu_name = gpu_name;
-            if (cur_count >= target_count) {
-                return; // Fast-path: requested streams are already active; do not block!
+            if (cur_count >= target_count && virtual_only == current_virtual_only_.load(std::memory_order_acquire)) {
+                return; // Fast-path: requested streams & mode are already active; do not block!
             }
         }
 
-        static auto last_ensure_attempt = std::chrono::steady_clock::time_point{};
-        static size_t last_attempted_target = 0;
         auto now = std::chrono::steady_clock::now();
-        if (cur_count > 0 && target_count <= last_attempted_target &&
-            last_ensure_attempt.time_since_epoch().count() != 0 &&
-            std::chrono::duration_cast<std::chrono::seconds>(now - last_ensure_attempt).count() < 3) {
+        if (cur_count > 0 &&
+            virtual_only == current_virtual_only_.load(std::memory_order_acquire) &&
+            target_count <= last_attempted_target_ &&
+            last_ensure_attempt_.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::seconds>(now - last_ensure_attempt_).count() < 3) {
             return; // Rate-limit keepalive retries without blocking when client requests MORE monitors
         }
-        last_ensure_attempt = now;
-        last_attempted_target = target_count;
+        last_ensure_attempt_ = now;
+        last_attempted_target_ = target_count;
 
         SwitchThreadToInputDesktop();
 
         // Provision Parsec Virtual Displays OUTSIDE pipeline_mutex so ForceIdrAll / UI never stall
-        SONIC_LOG_INFO("[Pipeline] Client requested %zu monitor(s). Active capturers: %zu. Ensuring dedicated Parsec VDD...",
-                       requested_count, cur_count);
-        std::printf("[Pipeline] Client requested %zu monitor(s). Ensuring dedicated Parsec Virtual Displays...\n", target_count);
-        if (ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count))) {
+        SONIC_LOG_INFO("[Pipeline] Client requested %zu monitor(s) (virtual_only=%d). Active capturers: %zu. Ensuring dedicated Parsec VDD...",
+                       requested_count, virtual_only ? 1 : 0, cur_count);
+        std::printf("[Pipeline] Client requested %zu monitor(s) (%s). Ensuring dedicated Parsec Virtual Displays...\n",
+                    target_count, virtual_only ? "Virtual-Only" : "Mirror+Extend");
+        if (ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count), 1920, 1080, 60, virtual_only)) {
             std::this_thread::sleep_for(600ms);
         }
+        current_virtual_only_.store(virtual_only, std::memory_order_release);
 
-        auto outputs = EnumerateActiveOutputs(&local_gpu_name);
+        auto outputs = EnumerateActiveOutputs(&local_gpu_name, virtual_only);
         SONIC_LOG_INFO("[Pipeline] EnumerateActiveOutputs found %zu output(s) on GPU '%s'", outputs.size(), local_gpu_name.c_str());
         for (size_t o = 0; o < outputs.size(); ++o) {
             SONIC_LOG_INFO("  Output #%zu: device='%S', coords=(%ld,%ld,%ld,%ld)",
@@ -380,9 +446,9 @@ struct HostStreamPipeline {
             }
 
             DxgiDisplayCapturer* cap_ptr = cap.get();
-            capture_threads.emplace_back([cap_ptr]() {
+            capture_threads.emplace_back([this, cap_ptr]() {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-                cap_ptr->RunCaptureLoop(g_running);
+                cap_ptr->RunCaptureLoop(streams_running_);
             });
 
             capturers.push_back(std::move(cap));
@@ -445,23 +511,42 @@ struct HostStreamPipeline {
         }
     }
 
+    void StopStreamsOnlyLocked() {
+        streams_running_.store(false, std::memory_order_release);
+        std::vector<std::thread> threads_to_join;
+        {
+            std::lock_guard<std::mutex> lock(pipeline_mutex);
+            threads_to_join.swap(capture_threads);
+        }
+        for (auto& t : threads_to_join) {
+            if (t.joinable()) t.join();
+        }
+        std::lock_guard<std::mutex> lock(pipeline_mutex);
+        encoders.clear();
+        capturers.clear();
+        ZeroMemory(&topo, sizeof(topo));
+        std::memcpy(topo.magic, "SNVD", 4);
+    }
+
     void StopAll() {
         g_running.store(false);
+        streams_running_.store(false);
         {
             std::lock_guard<std::mutex> wlock(ensure_worker_mutex_);
             if (ensure_worker_thread_.joinable()) {
                 ensure_worker_thread_.join();
             }
         }
-        std::lock_guard<std::mutex> lock(pipeline_mutex);
-        for (auto& t : capture_threads) {
-            if (t.joinable()) t.join();
-        }
-        capture_threads.clear();
-        encoders.clear();
-        capturers.clear();
+        std::lock_guard<std::mutex> life_lk(lifecycle_mutex_);
+        StopStreamsOnlyLocked();
     }
 
+    std::mutex lifecycle_mutex_;
+    std::atomic<bool> streams_running_{true};
+    std::atomic<bool> current_virtual_only_{false};
+    std::atomic<bool> pending_virtual_only_{false};
+    std::chrono::steady_clock::time_point last_ensure_attempt_{};
+    size_t last_attempted_target_ = 0;
     std::atomic<size_t> desired_monitors_{1};
     std::atomic<size_t> pending_target_monitors_{1};
     std::atomic<bool> in_ensure_streams_{false};
@@ -813,6 +898,8 @@ int main(int argc, char* argv[]) {
 
     g_show_dash_event = HostStartupManager::CreateOrOpenGlobalEvent(
         HostStartupManager::kShowDashEventName, FALSE, FALSE);
+    g_graceful_exit_event = HostStartupManager::CreateOrOpenGlobalEvent(
+        HostStartupManager::kGracefulExitEventName, TRUE, FALSE);
 
     if (show_gui) {
         DebugConsole::Initialize("Sonic_VD Host Server - Debug Console (CMD)", start_console_visible);
@@ -835,7 +922,10 @@ int main(int argc, char* argv[]) {
     std::string saved_client_ip;
     uint16_t saved_video_port = 0;
     uint8_t saved_monitors = 1;
-    bool has_saved_session = HostStartupManager::LoadActiveClientSession(saved_client_ip, saved_video_port, saved_monitors);
+    uint8_t saved_session_mode = SESSION_MODE_MIRROR;
+    std::string saved_session_user;
+    bool has_saved_session = HostStartupManager::LoadActiveClientSession(
+        saved_client_ip, saved_video_port, saved_monitors, &saved_session_mode, &saved_session_user);
     if (has_saved_session && client_ip == "127.0.0.1") {
         client_ip = saved_client_ip;
         if (saved_video_port > 0) video_port = saved_video_port;
@@ -848,8 +938,28 @@ int main(int argc, char* argv[]) {
         std::printf("[Error] Failed to initialize UDP Network Engine.\n");
         return 1;
     }
+
+    bool start_virtual_only = false;
+    if (has_saved_session && saved_session_mode == SESSION_MODE_RDP_LOGON && !saved_session_user.empty()) {
+        std::string actual_user = HostStartupManager::GetActiveConsoleUsername(
+            HostStartupManager::GetCurrentSessionId());
+        if (!actual_user.empty() && !HostSessionManager::UsersMatch(actual_user, saved_session_user)) {
+            std::string reason = "Another user (" + actual_user +
+                                 ") logged in to the Host session. Your remote session was disconnected.";
+            SONIC_LOG_WARN("[Security] %s (expected='%s')", reason.c_str(), saved_session_user.c_str());
+            net_engine.SendSessionNoticeTo(saved_client_ip, saved_video_port,
+                                           SESSION_NOTICE_DISCONNECTED_OTHER_USER, reason);
+            HostStartupManager::ClearActiveClientSession();
+            has_saved_session = false;
+        } else {
+            start_virtual_only = IsInputDesktopDefault();
+        }
+    }
+
+    ParsecVddManager::Instance().RestorePhysicalDisplaysIfOrphaned(start_virtual_only);
+
     if (has_saved_session) {
-        net_engine.RestoreActiveClient(saved_client_ip, saved_video_port);
+        net_engine.RestoreActiveClient(saved_client_ip, saved_video_port, saved_session_mode, saved_session_user);
     }
 
     // 5.5 Initialize Low-Latency Host -> Client WASAPI System Audio Loopback
@@ -862,14 +972,20 @@ int main(int argc, char* argv[]) {
 
     // 6. Initialize Dynamic Stream Capture & Hardware NVENC Pipeline across ALL connected displays
     std::string gpu_name;
-    auto initial_outputs = EnumerateActiveOutputs(&gpu_name);
+    auto initial_outputs = EnumerateActiveOutputs(&gpu_name, start_virtual_only);
 
     HostStreamPipeline pipeline;
     g_pipeline_ptr = &pipeline;
     pipeline.Initialize(&net_engine, bitrate_mbps, gpu_name);
+    if (has_saved_session && saved_session_mode == SESSION_MODE_RDP_LOGON) {
+        pipeline.pending_virtual_only_.store(true, std::memory_order_release);
+    }
 
-    // Initialize all physically attached monitors immediately (or saved client monitor count across user logon switch)
-    pipeline.EnsureStreams(std::max<size_t>({ static_cast<size_t>(1), initial_outputs.size(), static_cast<size_t>(saved_monitors) }));
+    // Initialize displays immediately (preserving Virtual-Only if resuming an unlocked RDP Logon session)
+    size_t boot_monitors = start_virtual_only
+        ? std::clamp<size_t>(saved_monitors, 1, 3)
+        : std::max<size_t>({ static_cast<size_t>(1), initial_outputs.size(), static_cast<size_t>(saved_monitors) });
+    pipeline.EnsureStreams(boot_monitors, start_virtual_only);
 
     if (pipeline.GetActiveStreamsCount() == 0) {
         std::printf("[Host] Waiting for display output initialization; keeping UDP & LAN discovery beacon active on :%u/:%u\n",
@@ -878,6 +994,16 @@ int main(int argc, char* argv[]) {
 
     net_engine.SetMonitorsRequestedCallback([&pipeline](uint8_t count) {
         pipeline.RequestMonitorsAsync(count);
+    });
+
+    net_engine.SetSessionModeCallback([&pipeline](bool rdp_virtual_only, uint8_t monitors) {
+        pipeline.RequestModeAndMonitorsAsync(monitors, rdp_virtual_only);
+    });
+
+    net_engine.SetSessionEndedCallback([&pipeline](bool was_rdp, bool lock_ws) {
+        if (was_rdp) {
+            pipeline.StopAndRestoreForDisconnect(lock_ws);
+        }
     });
 
     net_engine.SetForceIdrCallback([&pipeline]() {
@@ -909,12 +1035,33 @@ int main(int argc, char* argv[]) {
     std::printf("  -> Monitors    : %zu active on %s\n", g_dash_info.monitor_count, g_dash_info.gpu_name.c_str());
     std::printf("====================================================================\n\n");
 
+    auto check_rdp_session_guard = [&]() {
+        if (!net_engine.IsRdpSessionActive()) return;
+        std::string actual_user = HostStartupManager::GetActiveConsoleUsername(
+            HostStartupManager::GetCurrentSessionId());
+        std::string expected_user = net_engine.GetExpectedRdpUser();
+        if (!actual_user.empty() && !expected_user.empty() &&
+            !HostSessionManager::UsersMatch(actual_user, expected_user)) {
+            net_engine.ForceDisconnectForOtherUser(actual_user);
+            return;
+        }
+        if (IsInputDesktopDefault() && !pipeline.IsVirtualOnlyActive()) {
+            pipeline.RequestModeAndMonitorsAsync(pipeline.GetDesiredMonitors(), true);
+        }
+    };
+
     if (show_gui) {
-        // If started at cold boot before any user logs in (active desktop is "Winlogon"),
-        // keep streaming & broadcasting the LAN beacon on Winlogon until a user signs in to "Default" desktop!
+        // If started at cold boot or locked workstation (active desktop is "Winlogon"),
+        // keep streaming & broadcasting the LAN beacon on Winlogon until a user unlocks "Default" desktop!
         while (g_running.load(std::memory_order_relaxed) && !IsInputDesktopDefault()) {
+            if (g_graceful_exit_event && WaitForSingleObject(g_graceful_exit_event, 0) == WAIT_OBJECT_0) {
+                g_handoff_exit.store(true, std::memory_order_release);
+                g_running.store(false);
+                break;
+            }
+            check_rdp_session_guard();
             if (pipeline.GetActiveStreamsCount() == 0) {
-                pipeline.EnsureStreams(pipeline.GetDesiredMonitors());
+                pipeline.EnsureStreams(pipeline.GetDesiredMonitors(), false);
                 size_t cur_mon = pipeline.GetActiveStreamsCount();
                 if (cur_mon > 0) {
                     g_dash_info.monitor_count = cur_mon;
@@ -974,6 +1121,13 @@ int main(int argc, char* argv[]) {
             MSG msg;
             while (g_running.load(std::memory_order_relaxed) && GetMessageA(&msg, nullptr, 0, 0) > 0) {
                 if (msg.message == WM_TIMER && g_host_hwnd) {
+                    if (g_graceful_exit_event && WaitForSingleObject(g_graceful_exit_event, 0) == WAIT_OBJECT_0) {
+                        g_handoff_exit.store(true, std::memory_order_release);
+                        g_running.store(false);
+                        DestroyWindow(g_host_hwnd);
+                        continue;
+                    }
+                    check_rdp_session_guard();
                     // 1. Check if user double-clicked Desktop shortcut to bring Dashboard up from Tray
                     if (g_show_dash_event && WaitForSingleObject(g_show_dash_event, 0) == WAIT_OBJECT_0) {
                         RestoreHostFromTray(g_host_hwnd);
@@ -981,7 +1135,8 @@ int main(int argc, char* argv[]) {
 
                     // 2. Re-check physical displays if 0 were active at early boot
                     if (pipeline.GetActiveStreamsCount() == 0) {
-                        pipeline.EnsureStreams(pipeline.GetDesiredMonitors());
+                        bool want_vonly = net_engine.IsRdpSessionActive() && IsInputDesktopDefault();
+                        pipeline.EnsureStreams(pipeline.GetDesiredMonitors(), want_vonly);
                     }
 
                     // 3. Refresh LAN IP if DHCP finished after boot
@@ -1055,6 +1210,12 @@ int main(int argc, char* argv[]) {
     } else {
         auto start_time = std::chrono::steady_clock::now();
         while (g_running.load(std::memory_order_relaxed)) {
+            if (g_graceful_exit_event && WaitForSingleObject(g_graceful_exit_event, 0) == WAIT_OBJECT_0) {
+                g_handoff_exit.store(true, std::memory_order_release);
+                g_running.store(false);
+                break;
+            }
+            check_rdp_session_guard();
             std::this_thread::sleep_for(100ms);
             if (duration_seconds > 0) {
                 auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
@@ -1069,8 +1230,12 @@ int main(int argc, char* argv[]) {
 
     g_running.store(false);
     audio_capturer.Shutdown();
-    net_engine.Shutdown();
+    net_engine.Shutdown(g_handoff_exit.load(std::memory_order_acquire));
     pipeline.StopAll();
+    if (g_graceful_exit_event) {
+        CloseHandle(g_graceful_exit_event);
+        g_graceful_exit_event = nullptr;
+    }
     if (g_show_dash_event) {
         CloseHandle(g_show_dash_event);
         g_show_dash_event = nullptr;

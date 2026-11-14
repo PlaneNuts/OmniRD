@@ -14,9 +14,10 @@ constexpr size_t MAX_UDP_PAYLOAD_SIZE = 1360;
 
 // Special stream IDs (Multiplexed over Video & Peripheral channels)
 constexpr uint8_t STREAM_ID_WEBCAM      = 200; // Client -> Host Webcam Video Feed
-constexpr uint8_t STREAM_ID_MIC_AUDIO   = 201; // Client -> Host Microphone PCM Audio
-constexpr uint8_t STREAM_ID_HOST_AUDIO  = 202; // Host -> Client System Audio (Loopback)
-constexpr uint8_t STREAM_ID_CURSOR      = 250; // Host -> Client Mouse Cursor Shape Update
+constexpr uint8_t STREAM_ID_MIC_AUDIO      = 201; // Client -> Host Microphone PCM Audio
+constexpr uint8_t STREAM_ID_HOST_AUDIO     = 202; // Host -> Client System Audio (Loopback)
+constexpr uint8_t STREAM_ID_SESSION_NOTICE = 249; // Host -> Client Session Disconnect / Security Notice
+constexpr uint8_t STREAM_ID_CURSOR         = 250; // Host -> Client Mouse Cursor Shape Update
 constexpr uint8_t STREAM_ID_PONG        = 251; // Host -> Client High-Precision Clock Calibration Pong
 constexpr uint8_t STREAM_ID_AUTH_RESULT = 252; // Host -> Client Windows Logon / RDP Auth Result
 constexpr uint8_t STREAM_ID_RUMBLE      = 253; // Host -> Client Gamepad Force-Feedback Rumble
@@ -91,7 +92,7 @@ enum InputMessageType : uint8_t {
 
 enum SessionMode : uint8_t {
     SESSION_MODE_MIRROR    = 0, // Mirror active console session directly
-    SESSION_MODE_RDP_LOGON = 1, // Authenticate Windows user (Admin / Remote Desktop Users) & show Lock Screen on Host
+    SESSION_MODE_RDP_LOGON = 1, // Authenticate Windows user, use pure virtual displays & lock Host to native Winlogon on disconnect
 };
 
 enum AuthStatus : uint8_t {
@@ -107,7 +108,8 @@ struct SessionAuthRequestPacket {
     char     username[64];      // Windows Username (or DOMAIN\User)
     char     domain[64];        // Windows Domain (or "." for local machine)
     char     password[64];      // Windows Password
-    char     access_pin[16];    // Host 6-digit Session PIN (for Mirror mode)
+    char     access_pin[15];    // Host 6-digit Session PIN (for Mirror mode)
+    uint8_t  requested_monitors;// Client requested monitor count (1..4)
 };
 
 struct SessionAuthResponsePacket {
@@ -116,6 +118,17 @@ struct SessionAuthResponsePacket {
     uint8_t  active_monitors;   // Number of monitors active on Host
     uint8_t  reserved;
     char     message[160];      // Human-readable status or error message
+};
+
+enum SessionNoticeType : uint8_t {
+    SESSION_NOTICE_DISCONNECTED_OTHER_USER = 1,
+    SESSION_NOTICE_INFO                    = 2,
+};
+
+struct SessionNoticePacket {
+    uint8_t notice_type; // SessionNoticeType
+    uint8_t reserved[3];
+    char    message[192];
 };
 
 enum RemoteCursorType : uint8_t {

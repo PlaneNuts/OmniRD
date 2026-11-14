@@ -50,16 +50,112 @@ public:
         monitors_req_cb_ = std::move(cb);
     }
 
-    void DisconnectCurrentClient(const char* reason = "Session taken over by local host console") {
+    void SetSessionModeCallback(std::function<void(bool rdp_virtual_only, uint8_t monitors)> cb) {
+        session_mode_cb_ = std::move(cb);
+    }
+
+    void SetSessionEndedCallback(std::function<void(bool was_rdp_session, bool lock_workstation)> cb) {
+        session_ended_cb_ = std::move(cb);
+    }
+
+    bool IsRdpSessionActive() const {
+        return is_rdp_session_active_.load(std::memory_order_acquire);
+    }
+
+    std::string GetExpectedRdpUser() {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        return expected_rdp_user_;
+    }
+
+    void SendSessionNoticeTo(const std::string& client_ip,
+                             uint16_t video_port,
+                             SessionNoticeType notice_type,
+                             const std::string& msg) {
+        if (video_sock_ == INVALID_SOCKET || client_ip.empty() || client_ip == "127.0.0.1") return;
+        sockaddr_in dst = {};
+        dst.sin_family = AF_INET;
+        dst.sin_port = (video_port > 0) ? htons(video_port) : default_video_port_;
+        if (inet_pton(AF_INET, client_ip.c_str(), &dst.sin_addr) != 1) return;
+
+        uint8_t packet[sizeof(VideoPacketHeader) + sizeof(SessionNoticePacket)] = {};
+        VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
+        hdr->stream_id = STREAM_ID_SESSION_NOTICE;
+        hdr->flags = FLAG_END_OF_FRAME;
+        hdr->total_fragments = 1;
+        hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+
+        SessionNoticePacket np = {};
+        np.notice_type = static_cast<uint8_t>(notice_type);
+        strncpy_s(np.message, sizeof(np.message), msg.c_str(), _TRUNCATE);
+        std::memcpy(packet + sizeof(VideoPacketHeader), &np, sizeof(np));
+
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            sendto(video_sock_, reinterpret_cast<const char*>(packet), sizeof(packet), 0,
+                   reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+            if (attempt < 2) Sleep(5);
+        }
+    }
+
+    void ForceDisconnectForOtherUser(const std::string& actual_user) {
+        std::string msg = "Another user (" + actual_user + ") logged in to the Host session. Your remote session was disconnected.";
+        sockaddr_in dst = {};
+        bool can_send = false;
+        {
+            std::lock_guard<std::mutex> lock(send_mutex_);
+            if (video_sock_ != INVALID_SOCKET && !connected_client_ip_.empty()) {
+                dst = client_video_addr_;
+                can_send = true;
+            }
+            connected_client_ip_.clear();
+            expected_rdp_user_.clear();
+        }
+        has_active_client_.store(false, std::memory_order_release);
+        bool was_rdp = is_rdp_session_active_.exchange(false);
+        HostStartupManager::ClearActiveClientSession();
+        HostSessionManager::SetLocalLockScreenCurtain(false, "");
+
+        if (can_send) {
+            uint8_t packet[sizeof(VideoPacketHeader) + sizeof(SessionNoticePacket)] = {};
+            VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
+            hdr->stream_id = STREAM_ID_SESSION_NOTICE;
+            hdr->flags = FLAG_END_OF_FRAME;
+            hdr->total_fragments = 1;
+            hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+
+            SessionNoticePacket np = {};
+            np.notice_type = static_cast<uint8_t>(SESSION_NOTICE_DISCONNECTED_OTHER_USER);
+            strncpy_s(np.message, sizeof(np.message), msg.c_str(), _TRUNCATE);
+            std::memcpy(packet + sizeof(VideoPacketHeader), &np, sizeof(np));
+
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                sendto(video_sock_, reinterpret_cast<const char*>(packet), sizeof(packet), 0,
+                       reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+                if (attempt < 2) Sleep(5);
+            }
+        }
+
+        SONIC_LOG_NET(LOG_LEVEL_WARN, "%s", msg.c_str());
+        if (was_rdp && session_ended_cb_) {
+            // Restore physical displays WITHOUT locking since another user is actively logged in locally
+            session_ended_cb_(true, false);
+        }
+    }
+
+    void DisconnectCurrentClient(const char* reason = "Session taken over by local host console",
+                                 bool lock_on_rdp = false) {
         std::printf("[Host] Disconnecting client: %s\n", reason);
         has_active_client_.store(false, std::memory_order_release);
+        bool was_rdp = is_rdp_session_active_.exchange(false);
         {
             std::lock_guard<std::mutex> lock(send_mutex_);
             connected_client_ip_.clear();
-            is_rdp_session_active_.store(false);
+            expected_rdp_user_.clear();
         }
         HostStartupManager::ClearActiveClientSession();
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
+        if (was_rdp && session_ended_cb_) {
+            session_ended_cb_(true, lock_on_rdp);
+        }
     }
 
     bool HasActiveClient() const {
@@ -176,14 +272,21 @@ public:
         return connected_client_ip_;
     }
 
-    void RestoreActiveClient(const std::string& client_ip, uint16_t video_port) {
+    void RestoreActiveClient(const std::string& client_ip,
+                             uint16_t video_port,
+                             uint8_t session_mode = SESSION_MODE_MIRROR,
+                             const std::string& session_user = "") {
         if (client_ip.empty() || client_ip == "127.0.0.1") return;
         std::lock_guard<std::mutex> lock(send_mutex_);
         inet_pton(AF_INET, client_ip.c_str(), &client_video_addr_.sin_addr);
         if (video_port > 0) {
             client_video_addr_.sin_port = htons(video_port);
         }
-        connected_client_ip_ = client_ip;
+        connected_client_ip_ = (session_mode == SESSION_MODE_RDP_LOGON && !session_user.empty())
+            ? (client_ip + " (RDP User: " + session_user + ")")
+            : client_ip;
+        is_rdp_session_active_.store(session_mode == SESSION_MODE_RDP_LOGON, std::memory_order_release);
+        expected_rdp_user_ = (session_mode == SESSION_MODE_RDP_LOGON) ? session_user : "";
         has_active_client_.store(true, std::memory_order_release);
     }
 
@@ -448,13 +551,16 @@ public:
         }
     }
 
-    void Shutdown() {
+    void Shutdown(bool preserve_session_for_handoff = false) {
         if (!running_.exchange(false)) return;
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
-        if (is_rdp_session_active_.exchange(false)) {
-            LockWorkStation();
+        if (!preserve_session_for_handoff) {
+            if (is_rdp_session_active_.exchange(false)) {
+                ParsecVddManager::Instance().RestorePhysicalDisplays(false);
+                LockWorkStation();
+            }
         }
-        ParsecVddManager::Instance().Shutdown();
+        ParsecVddManager::Instance().Shutdown(preserve_session_for_handoff);
 
         if (input_thread_.joinable()) {
             input_thread_.join();
@@ -520,19 +626,25 @@ private:
                 CheckAndSendCursorUpdate();
             }
 
-            // Inactivity watchdog: if client drops without clean disconnect, pause streaming (and lock if RDP)
+            // Inactivity watchdog: if client drops without clean disconnect, pause streaming (restore displays & lock if RDP)
             if (has_active_client_.load(std::memory_order_relaxed) &&
                 std::chrono::duration_cast<std::chrono::seconds>(now - last_client_activity).count() >= 20) {
                 has_active_client_.store(false, std::memory_order_release);
                 {
                     std::lock_guard<std::mutex> lock(send_mutex_);
                     connected_client_ip_.clear();
+                    expected_rdp_user_.clear();
                 }
                 HostStartupManager::ClearActiveClientSession();
                 if (is_rdp_session_active_.exchange(false)) {
                     HostSessionManager::SetLocalLockScreenCurtain(false, "");
-                    LockWorkStation();
-                    std::printf("[Host] Remote client inactive/disconnected; Windows workstation locked securely.\n");
+                    if (session_ended_cb_) {
+                        session_ended_cb_(true, true);
+                    } else {
+                        ParsecVddManager::Instance().RestorePhysicalDisplays(true);
+                        LockWorkStation();
+                    }
+                    std::printf("[Host] Remote client inactive/disconnected; physical display restored & Windows workstation locked securely.\n");
                 } else {
                     std::printf("[Host] Remote client timed out after 20s inactivity; stream paused.\n");
                 }
@@ -573,16 +685,30 @@ private:
                         }
                     }
 
+                    uint8_t req_mons = std::clamp<uint8_t>(req.requested_monitors >= 1 ? req.requested_monitors : 1, 1, 3);
                     SessionAuthResponsePacket resp = {};
                     resp.session_mode = req.session_mode;
-                    resp.active_monitors = has_topology_ ? topology_.num_monitors : 1;
+                    resp.active_monitors = has_topology_ ? topology_.num_monitors : req_mons;
 
                     if (req.session_mode == SESSION_MODE_RDP_LOGON) {
                         std::string auth_msg;
                         resp.status = HostSessionManager::AuthenticateWindowsUser(
                             req.username, req.domain, req.password, auth_msg);
-                        strncpy_s(resp.message, sizeof(resp.message), auth_msg.c_str(), _TRUNCATE);
 
+                        if (resp.status == AUTH_STATUS_OK) {
+                            std::string console_user = HostStartupManager::GetActiveConsoleUsername(
+                                HostStartupManager::GetCurrentSessionId());
+                            if (!console_user.empty() && !HostSessionManager::UsersMatch(console_user, req.username)) {
+                                resp.status = AUTH_STATUS_ACCESS_DENIED_GROUP;
+                                char conflict_buf[160];
+                                std::snprintf(conflict_buf, sizeof(conflict_buf),
+                                              "Another user (%s) is currently logged in to the Host session.",
+                                              console_user.c_str());
+                                auth_msg = conflict_buf;
+                            }
+                        }
+
+                        strncpy_s(resp.message, sizeof(resp.message), auth_msg.c_str(), _TRUNCATE);
                         SendAuthResult(resp);
 
                         if (resp.status == AUTH_STATUS_OK) {
@@ -590,14 +716,20 @@ private:
                             {
                                 std::lock_guard<std::mutex> lock(send_mutex_);
                                 connected_client_ip_ = std::string(ip_buf) + " (RDP User: " + req.username + ")";
+                                expected_rdp_user_ = req.username;
                             }
                             has_active_client_.store(true, std::memory_order_release);
-                            HostStartupManager::SaveActiveClientSession(ip_buf, vport, resp.active_monitors);
+                            HostStartupManager::SaveActiveClientSession(
+                                ip_buf, vport, req_mons, SESSION_MODE_RDP_LOGON, req.username);
                             std::printf("[Auth] %s\n", auth_msg.c_str());
-                            SONIC_LOG_NET(LOG_LEVEL_INFO, "Authentication succeeded for %s: %s", req.username, auth_msg.c_str());
+                            SONIC_LOG_NET(LOG_LEVEL_INFO, "Authentication succeeded for %s: %s (requested_monitors=%u)",
+                                          req.username, auth_msg.c_str(), req_mons);
 
-                            is_rdp_session_active_.store(true);
-                            HostSessionManager::SetLocalLockScreenCurtain(true, req.username);
+                            is_rdp_session_active_.store(true, std::memory_order_release);
+                            HostSessionManager::SetLocalLockScreenCurtain(false, req.username);
+                            if (session_mode_cb_) {
+                                session_mode_cb_(true, req_mons);
+                            }
                             BroadcastTopology();
                             CheckAndSendCursorUpdate(true);
                             if (force_idr_cb_) force_idr_cb_();
@@ -607,15 +739,21 @@ private:
                         }
                     } else {
                         uint16_t vport = req.client_video_port > 0 ? req.client_video_port : ntohs(default_video_port_);
+                        bool was_rdp = is_rdp_session_active_.exchange(false);
                         {
                             std::lock_guard<std::mutex> lock(send_mutex_);
                             connected_client_ip_ = ip_buf;
+                            expected_rdp_user_.clear();
                         }
                         has_active_client_.store(true, std::memory_order_release);
-                        HostStartupManager::SaveActiveClientSession(ip_buf, vport, resp.active_monitors);
+                        HostStartupManager::SaveActiveClientSession(
+                            ip_buf, vport, req_mons, SESSION_MODE_MIRROR, "");
                         resp.status = AUTH_STATUS_OK;
                         strncpy_s(resp.message, sizeof(resp.message), "Direct Mirror Session Connected.", _TRUNCATE);
                         HostSessionManager::SetLocalLockScreenCurtain(false, "");
+                        if (was_rdp && session_mode_cb_) {
+                            session_mode_cb_(false, req_mons);
+                        }
                         SendAuthResult(resp);
                         BroadcastTopology();
                         CheckAndSendCursorUpdate(true);
@@ -645,21 +783,28 @@ private:
                 continue;
             }
 
-            // Dispatch Clean Client Disconnect (Unlock local RDP Lock Screen Curtain & Lock Workstation)
+            // Dispatch Clean Client Disconnect (Restore physical displays & Lock Workstation natively if RDP session)
             if (msg_type == INPUT_MSG_CLIENT_DISCONNECT) {
-                SONIC_LOG_NET(LOG_LEVEL_INFO, "Client disconnected cleanly; pausing stream & unlocking local display");
+                SONIC_LOG_NET(LOG_LEVEL_INFO, "Client disconnected cleanly; pausing stream & restoring host state");
                 has_active_client_.store(false, std::memory_order_release);
                 HostSessionManager::SetLocalLockScreenCurtain(false, "");
-                if (is_rdp_session_active_.exchange(false)) {
-                    LockWorkStation();
-                    std::printf("[Host] Remote user disconnected; Windows workstation locked securely.\n");
-                }
                 {
                     std::lock_guard<std::mutex> lock(send_mutex_);
                     connected_client_ip_.clear();
+                    expected_rdp_user_.clear();
                 }
                 HostStartupManager::ClearActiveClientSession();
-                std::printf("[Host] Client disconnected cleanly; local display unlocked.\n");
+                if (is_rdp_session_active_.exchange(false)) {
+                    if (session_ended_cb_) {
+                        session_ended_cb_(true, true);
+                    } else {
+                        ParsecVddManager::Instance().RestorePhysicalDisplays(true);
+                        LockWorkStation();
+                    }
+                    std::printf("[Host] Remote user disconnected; physical display restored & Windows workstation locked securely.\n");
+                } else {
+                    std::printf("[Host] Client disconnected cleanly.\n");
+                }
                 continue;
             }
 
@@ -972,9 +1117,12 @@ private:
     std::atomic<int64_t> last_idr_trigger_ms_{0};
     std::atomic<uint16_t> stream_wire_seq_[4] = {};
     std::function<void(uint8_t)> monitors_req_cb_;
+    std::function<void(bool, uint8_t)> session_mode_cb_;
+    std::function<void(bool, bool)> session_ended_cb_;
     HostPeripheralManager* peripheral_mgr_ = nullptr;
 
     std::atomic<bool> is_rdp_session_active_{false};
+    std::string expected_rdp_user_;
     HostCursorTracker cursor_tracker_;
     RemoteCursorType last_cursor_type_ = CURSOR_TYPE_ARROW;
     bool last_cursor_visible_ = true;

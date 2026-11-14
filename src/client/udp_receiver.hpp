@@ -38,6 +38,7 @@ using CompleteFrameCallback = std::function<void(
 using TopologyUpdateCallback = std::function<void(const TopologyPacket&)>;
 using RumbleUpdateCallback = std::function<void(const GamepadRumblePacket&)>;
 using AuthResultCallback = std::function<void(const SessionAuthResponsePacket&)>;
+using SessionNoticeCallback = std::function<void(const SessionNoticePacket&)>;
 using HostAudioCallback = std::function<void(const HostAudioPacket&)>;
 
 // Per-Stream Reassembly Slot + Striped XOR FEC (1 parity packet per <=16 data fragments)
@@ -125,6 +126,10 @@ public:
 
     void SetAuthResultCallback(AuthResultCallback cb) {
         auth_cb_ = std::move(cb);
+    }
+
+    void SetSessionNoticeCallback(SessionNoticeCallback cb) {
+        session_notice_cb_ = std::move(cb);
     }
 
     using CursorShapeCallback = std::function<void(const CursorShapePacket&)>;
@@ -292,6 +297,16 @@ private:
                     SessionAuthResponsePacket resp = {};
                     std::memcpy(&resp, payload, sizeof(SessionAuthResponsePacket));
                     auth_cb_(resp);
+                }
+                continue;
+            }
+
+            // Handle Host -> Client Session Disconnect / Alert Notice Packet
+            if (hdr->stream_id == STREAM_ID_SESSION_NOTICE) {
+                if (payload_len >= sizeof(SessionNoticePacket) && session_notice_cb_) {
+                    SessionNoticePacket notice = {};
+                    std::memcpy(&notice, payload, sizeof(SessionNoticePacket));
+                    session_notice_cb_(notice);
                 }
                 continue;
             }
@@ -547,6 +562,7 @@ private:
     TopologyUpdateCallback topo_cb_;
     RumbleUpdateCallback rumble_cb_;
     AuthResultCallback auth_cb_;
+    SessionNoticeCallback session_notice_cb_;
     CursorShapeCallback cursor_cb_;
     HostAudioCallback host_audio_cb_;
 };

@@ -333,7 +333,7 @@ private:
                 s_rad_mirror_ = CreateWindowExA(0, "BUTTON", "Mirror Active Console Session (Direct Screen Share)",
                                                 WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP,
                                                 36, 278, 490, 22, hwnd, reinterpret_cast<HMENU>(IDC_RAD_MIRROR), nullptr, nullptr);
-                s_rad_rdp_    = CreateWindowExA(0, "BUTTON", "Windows / AD User Logon (RDP-Style Auth + Local Lock Screen)",
+                s_rad_rdp_    = CreateWindowExA(0, "BUTTON", "Windows / AD User Logon (Virtual Displays + Native Lock)",
                                                 WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
                                                 36, 303, 505, 22, hwnd, reinterpret_cast<HMENU>(IDC_RAD_RDP), nullptr, nullptr);
 

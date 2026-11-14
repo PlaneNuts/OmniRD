@@ -1053,7 +1053,8 @@ private:
 
 // Helper: Enumerate all active Desktop Outputs across DXGI Adapters, Win32 HMONITORs, and GDI Display Devices
 // Supports multiple physical monitors across one or more GPUs as well as Virtual Display Drivers & VMs!
-inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_primary_gpu_name = nullptr) {
+inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_primary_gpu_name = nullptr,
+                                                            bool virtual_only = false) {
     SwitchThreadToInputDesktop();
 
     if (out_primary_gpu_name) {
@@ -1274,11 +1275,24 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
                       is_primary_target(t) ? 1 : 0, p ? 1 : 0);
     }
 
-    SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Display] Active outputs: %zu total (%zu native, %zu Parsec Virtual)",
-                  targets.size(), native_count, parsec_count);
+    SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Display] Active outputs: %zu total (%zu native, %zu Parsec Virtual, virtual_only=%d)",
+                  targets.size(), native_count, parsec_count, virtual_only ? 1 : 0);
 
-    // Sort targets so Windows Primary Monitor (usually native Host monitor) is ALWAYS Stream 0,
-    // followed by other native displays, then extended Parsec Virtual Displays left-to-right.
+    // In Windows Account Logon (virtual-only) mode, stream ONLY Parsec Virtual Displays whenever at least 1
+    // Parsec Virtual Display is attached so the Host's physical/console displays are never mirrored.
+    if (virtual_only && parsec_count > 0) {
+        std::vector<DisplayTargetInfo> filtered;
+        filtered.reserve(parsec_count);
+        for (const auto& t : targets) {
+            if (is_parsec_target(t)) {
+                filtered.push_back(t);
+            }
+        }
+        targets.swap(filtered);
+    }
+
+    // Sort targets so Windows Primary Monitor is Stream 0,
+    // followed by other displays left-to-right.
     std::sort(targets.begin(), targets.end(), [&](const DisplayTargetInfo& a, const DisplayTargetInfo& b) {
         bool a_pri = is_primary_target(a);
         bool b_pri = is_primary_target(b);
