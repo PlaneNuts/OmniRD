@@ -160,23 +160,66 @@ struct HostStreamPipeline {
 
     size_t GetDesiredMonitors() const { return desired_monitors_; }
 
+    void RequestMonitorsAsync(size_t requested_count) {
+        if (!g_running.load(std::memory_order_relaxed)) return;
+        size_t clamped = std::clamp<size_t>(requested_count, 1, 3);
+        desired_monitors_.store(clamped, std::memory_order_release);
+        pending_target_monitors_.store(clamped, std::memory_order_release);
+
+        // Fast-path: if streams are already active, return immediately with zero thread/lock overhead
+        {
+            std::lock_guard<std::mutex> lock(pipeline_mutex);
+            if (capturers.size() >= clamped) {
+                return;
+            }
+        }
+
+        if (ensure_worker_active_.exchange(true, std::memory_order_acq_rel)) {
+            return; // Existing worker will loop and handle updated pending_target_monitors_
+        }
+
+        std::lock_guard<std::mutex> wlock(ensure_worker_mutex_);
+        if (ensure_worker_thread_.joinable()) {
+            ensure_worker_thread_.join();
+        }
+        ensure_worker_thread_ = std::thread([this]() {
+            while (g_running.load(std::memory_order_relaxed)) {
+                size_t target = pending_target_monitors_.load(std::memory_order_acquire);
+                EnsureStreams(target);
+                size_t latest = pending_target_monitors_.load(std::memory_order_acquire);
+                std::lock_guard<std::mutex> lock(pipeline_mutex);
+                if (latest <= capturers.size() || latest == target) {
+                    break;
+                }
+            }
+            ensure_worker_active_.store(false, std::memory_order_release);
+        });
+    }
+
     void EnsureStreams(size_t requested_count) {
         if (in_ensure_streams_.exchange(true)) return;
         struct Guard {
             std::atomic<bool>& f;
             ~Guard() { f.store(false); }
         } guard{ in_ensure_streams_ };
-        desired_monitors_ = std::clamp<size_t>(requested_count, 1, 3);
-        std::lock_guard<std::mutex> lock(pipeline_mutex);
         size_t target_count = std::clamp<size_t>(requested_count, 1, 3);
-        if (capturers.size() >= target_count) {
-            return; // Fast-path: requested streams are already active; do not block input thread!
+        desired_monitors_.store(target_count, std::memory_order_release);
+
+        size_t cur_count = 0;
+        std::string local_gpu_name;
+        {
+            std::lock_guard<std::mutex> lock(pipeline_mutex);
+            cur_count = capturers.size();
+            local_gpu_name = gpu_name;
+            if (cur_count >= target_count) {
+                return; // Fast-path: requested streams are already active; do not block!
+            }
         }
 
         static auto last_ensure_attempt = std::chrono::steady_clock::time_point{};
         static size_t last_attempted_target = 0;
         auto now = std::chrono::steady_clock::now();
-        if (capturers.size() > 0 && target_count <= last_attempted_target &&
+        if (cur_count > 0 && target_count <= last_attempted_target &&
             last_ensure_attempt.time_since_epoch().count() != 0 &&
             std::chrono::duration_cast<std::chrono::seconds>(now - last_ensure_attempt).count() < 3) {
             return; // Rate-limit keepalive retries without blocking when client requests MORE monitors
@@ -186,23 +229,25 @@ struct HostStreamPipeline {
 
         SwitchThreadToInputDesktop();
 
-        // Ensure dedicated Parsec Virtual Displays are provisioned (1 to 3) as requested by user,
-        // completely ignoring native host basic/physical monitors to avoid mixing display types!
+        // Provision Parsec Virtual Displays OUTSIDE pipeline_mutex so ForceIdrAll / UI never stall
         SONIC_LOG_INFO("[Pipeline] Client requested %zu monitor(s). Active capturers: %zu. Ensuring dedicated Parsec VDD...",
-                       requested_count, capturers.size());
+                       requested_count, cur_count);
         std::printf("[Pipeline] Client requested %zu monitor(s). Ensuring dedicated Parsec Virtual Displays...\n", target_count);
         if (ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count))) {
             std::this_thread::sleep_for(600ms);
         }
 
-        auto outputs = EnumerateActiveOutputs(&gpu_name);
-        SONIC_LOG_INFO("[Pipeline] EnumerateActiveOutputs found %zu output(s) on GPU '%s'", outputs.size(), gpu_name.c_str());
+        auto outputs = EnumerateActiveOutputs(&local_gpu_name);
+        SONIC_LOG_INFO("[Pipeline] EnumerateActiveOutputs found %zu output(s) on GPU '%s'", outputs.size(), local_gpu_name.c_str());
         for (size_t o = 0; o < outputs.size(); ++o) {
             SONIC_LOG_INFO("  Output #%zu: device='%S', coords=(%ld,%ld,%ld,%ld)",
                            o, outputs[o].device_name.c_str(),
                            outputs[o].desktop_coords.left, outputs[o].desktop_coords.top,
                            outputs[o].desktop_coords.right, outputs[o].desktop_coords.bottom);
         }
+
+        std::lock_guard<std::mutex> lock(pipeline_mutex);
+        gpu_name = local_gpu_name;
         size_t available = std::min<size_t>(outputs.size(), target_count);
         if (available <= capturers.size()) {
             SONIC_LOG_WARN("[Pipeline] Cannot add more streams yet: outputs=%zu, target=%zu, active_capturers=%zu",
@@ -384,8 +429,14 @@ struct HostStreamPipeline {
     }
 
     void StopAll() {
-        std::lock_guard<std::mutex> lock(pipeline_mutex);
         g_running.store(false);
+        {
+            std::lock_guard<std::mutex> wlock(ensure_worker_mutex_);
+            if (ensure_worker_thread_.joinable()) {
+                ensure_worker_thread_.join();
+            }
+        }
+        std::lock_guard<std::mutex> lock(pipeline_mutex);
         for (auto& t : capture_threads) {
             if (t.joinable()) t.join();
         }
@@ -394,8 +445,12 @@ struct HostStreamPipeline {
         capturers.clear();
     }
 
-    size_t desired_monitors_ = 1;
+    std::atomic<size_t> desired_monitors_{1};
+    std::atomic<size_t> pending_target_monitors_{1};
     std::atomic<bool> in_ensure_streams_{false};
+    std::atomic<bool> ensure_worker_active_{false};
+    std::mutex ensure_worker_mutex_;
+    std::thread ensure_worker_thread_;
 };
 
 static HostStreamPipeline* g_pipeline_ptr = nullptr;
@@ -784,7 +839,7 @@ int main(int argc, char* argv[]) {
     }
 
     net_engine.SetMonitorsRequestedCallback([&pipeline](uint8_t count) {
-        pipeline.EnsureStreams(count);
+        pipeline.RequestMonitorsAsync(count);
     });
 
     net_engine.SetForceIdrCallback([&pipeline]() {
@@ -926,14 +981,22 @@ int main(int argc, char* argv[]) {
                     // 5. Auto-Minimize Host Window to System Tray when a Client connects!
                     std::string client_conn = net_engine.GetConnectedClientIp();
                     bool is_connected = !client_conn.empty();
+                    bool rdp_blocked = ParsecVddManager::IsRemoteRdpSessionActive();
                     if (is_connected) {
                         std::string st = "Status: Connected & Streaming to Client at " + client_conn;
+                        if (rdp_blocked && pipeline.GetDesiredMonitors() > active_mons) {
+                            st += " (RDP/Enhanced Session: Switch Host to Basic Session for Multi-Monitor)";
+                        }
                         SetWindowTextA(g_lbl_status, st.c_str());
                         if (!was_connected) {
                             MinimizeHostToTray(g_host_hwnd);
                         }
-                    } else if (was_connected) {
-                        SetWindowTextA(g_lbl_status, "Status: Listening for Client on UDP :48011 (Broadcasting LAN Beacon on :48012)...");
+                    } else if (was_connected || rdp_blocked) {
+                        std::string st = "Status: Listening for Client on UDP :48011 (Broadcasting LAN Beacon on :48012)...";
+                        if (rdp_blocked) {
+                            st = "Status: Listening (:48011) - RDP/Enhanced Session active (Multi-Monitor requires Basic Session)";
+                        }
+                        SetWindowTextA(g_lbl_status, st.c_str());
                     }
                     was_connected = is_connected;
 
@@ -966,6 +1029,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    g_running.store(false);
+    net_engine.Shutdown();
     pipeline.StopAll();
     if (g_show_dash_event) {
         CloseHandle(g_show_dash_event);

@@ -646,12 +646,7 @@ private:
             const auto& pkt = *reinterpret_cast<const ClientInputPacket*>(buf);
 
             if (pkt.msg_type == INPUT_MSG_CLIENT_HELLO || pkt.msg_type == INPUT_MSG_REQUEST_IDR) {
-                // Ensure requested number of monitors (or at least 1 if headless at boot) are active and streaming
                 uint8_t req_monitors = std::max<uint8_t>(1, pkt.stream_id);
-                if (monitors_req_cb_) {
-                    monitors_req_cb_(req_monitors);
-                }
-
                 bool was_new_client = false;
                 char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
                 inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
@@ -671,6 +666,7 @@ private:
                         client_video_addr_.sin_port = default_video_port_;
                     }
                 }
+                // Arm active streaming, topology, cursor & IDR immediately (<1ms) so Monitor 0 starts rendering without waiting for VDD hot-plug!
                 has_active_client_.store(true, std::memory_order_release);
                 HostStartupManager::SaveActiveClientSession(ip_buf, vport, req_monitors);
                 BroadcastTopology();
@@ -684,6 +680,11 @@ private:
                     }
                 } else if (was_new_client || packets_sent_.load(std::memory_order_relaxed) < 5) {
                     if (force_idr_cb_) force_idr_cb_();
+                }
+
+                // Trigger non-blocking monitor provisioning (e.g., Monitors 1..N) after Monitor 0 IDR is armed
+                if (monitors_req_cb_) {
+                    monitors_req_cb_(req_monitors);
                 }
                 continue;
             }

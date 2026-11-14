@@ -73,6 +73,23 @@ public:
     ParsecVddManager(const ParsecVddManager&) = delete;
     ParsecVddManager& operator=(const ParsecVddManager&) = delete;
 
+    static bool IsRemoteRdpSessionActive() {
+        if (GetSystemMetrics(SM_REMOTESESSION) != 0) {
+            return true;
+        }
+        DISPLAY_DEVICEA dd = {};
+        dd.cb = sizeof(dd);
+        for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
+            if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
+                ContainsCaseInsensitive(dd.DeviceString, "Remote Display Adapter")) {
+                return true;
+            }
+            ZeroMemory(&dd, sizeof(dd));
+            dd.cb = sizeof(dd);
+        }
+        return false;
+    }
+
     void LogDiagnostics(const char* context, sonic::common::LogLevel level = sonic::common::LogLevel::Info) {
         auto dev_status = parsec_vdd::QueryDeviceStatus(&parsec_vdd::VDD_CLASS_GUID, parsec_vdd::VDD_HARDWARE_ID);
         bool handle_ok = (vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE);
@@ -114,6 +131,17 @@ public:
 
     bool EnsureDisplays(int target_total, int width = 1920, int height = 1080, int hz = 60) {
         int needed = std::clamp(target_total, 1, 3);
+        if (IsRemoteRdpSessionActive() && FindAllParsecDisplayNames(false).empty()) {
+            static std::atomic<bool> logged_rdp_warn{false};
+            if (!logged_rdp_warn.exchange(true)) {
+                SONIC_LOG_VDD(LOG_LEVEL_WARN,
+                              "Host session is running under Microsoft Remote Display Adapter (RDP / Hyper-V Enhanced Session), "
+                              "which prevents Windows from exposing Parsec Virtual Displays. Switch Host VM to Basic Session / Local Console "
+                              "to enable multi-monitor virtual displays.");
+            }
+            return false;
+        }
+
         if (!running_.load()) {
             if (!Initialize()) {
                 SONIC_LOG_VDD(LOG_LEVEL_WARN, "Parsec VDD unavailable for target=%d; attempting native extended topology fallback.", needed);

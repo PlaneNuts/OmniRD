@@ -137,6 +137,7 @@ public:
         }
 
         listen_port_ = listen_video_port;
+        initial_monitors_ = std::max<uint8_t>(1, initial_monitors);
 
         // 1. Create UDP Video Receive Socket
         video_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -193,10 +194,10 @@ public:
                sizeof(host_input_addr_));
     }
 
-    void SendControlMessage(InputMessageType msg_type, uint8_t requested_monitors = 1) {
+    void SendControlMessage(InputMessageType msg_type, uint8_t requested_monitors = 0) {
         ClientInputPacket pkt = {};
         pkt.msg_type = msg_type;
-        pkt.stream_id = requested_monitors;
+        pkt.stream_id = (requested_monitors > 0) ? requested_monitors : initial_monitors_;
         pkt.virtual_x = static_cast<int32_t>(listen_port_);
         pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
         SendInputPacket(pkt);
@@ -344,7 +345,7 @@ private:
                 s.awaiting_idr = true;
                 if (now_us - s.last_idr_req_us > 200'000) {
                     s.last_idr_req_us = now_us;
-                    SendControlMessage(INPUT_MSG_REQUEST_IDR);
+                    SendControlMessage(INPUT_MSG_REQUEST_IDR, initial_monitors_);
                 }
             };
 
@@ -386,7 +387,7 @@ private:
             if (s.awaiting_idr && !pkt_is_keyframe) {
                 if (now_us - s.last_idr_req_us > 200'000) {
                     s.last_idr_req_us = now_us;
-                    SendControlMessage(INPUT_MSG_REQUEST_IDR);
+                    SendControlMessage(INPUT_MSG_REQUEST_IDR, initial_monitors_);
                 }
                 continue;
             }
@@ -517,6 +518,7 @@ private:
     SOCKET input_sock_ = INVALID_SOCKET;
     sockaddr_in host_input_addr_{};
     uint16_t listen_port_ = DEFAULT_VIDEO_UDP_PORT;
+    uint8_t initial_monitors_ = 1;
 
     std::atomic<bool> running_{false};
     std::thread recv_thread_;

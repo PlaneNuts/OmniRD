@@ -342,10 +342,15 @@ private:
         // Clamp media type attribute to 60 FPS so SetOutputType/SetInputType never fail with MF_E_INVALIDMEDIATYPE!
         uint32_t mf_fps = std::clamp<uint32_t>(fps, 30, 60);
 
+        // H.264 NV12 requires even dimensions; crop odd edges (e.g. 1578x795 Hyper-V window) to prevent MF_E_INVALIDMEDIATYPE
+        enc_w_ = width_ & ~1u;
+        enc_h_ = height_ & ~1u;
+        if (enc_w_ < 16 || enc_h_ < 16) return false;
+
         // Allocate CPU-readable staging texture for VM fallback
         D3D11_TEXTURE2D_DESC desc = {};
-        desc.Width = width_;
-        desc.Height = height_;
+        desc.Width = enc_w_;
+        desc.Height = enc_h_;
         desc.MipLevels = 1;
         desc.ArraySize = 1;
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -435,7 +440,7 @@ private:
         out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
         out_type->SetUINT32(MF_MT_AVG_BITRATE, vm_bitrate);
-        MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, width_, height_);
+        MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, enc_w_, enc_h_);
         MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, mf_fps, 1);
         out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 100); // eAVEncH264VProfile_High
@@ -450,7 +455,7 @@ private:
         MFCreateMediaType(in_type.GetAddressOf());
         in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-        MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, width_, height_);
+        MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, enc_w_, enc_h_);
         MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, mf_fps, 1);
         in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         if (FAILED(mf_encoder_->SetInputType(0, in_type.Get(), 0))) return false;
@@ -468,9 +473,9 @@ private:
         mf_encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         mf_encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
-        nv12_buf_.resize(static_cast<size_t>(width_) * height_ * 3 / 2);
+        nv12_buf_.resize(static_cast<size_t>(enc_w_) * enc_h_ * 3 / 2);
         std::printf("[Encoder %u] Initialized VM-Compatible Media Foundation H.264 Encoder (%ux%u @ %u fps)\n",
-                    stream_id_, width_, height_, fps);
+                    stream_id_, enc_w_, enc_h_, fps);
         return true;
     }
 
@@ -564,7 +569,12 @@ private:
     bool EncodeFrameMf(uint64_t frame_id, uint64_t capture_qpc_us) {
         if (!mf_encoder_ || !staging_texture_ || !d3d_context_) return false;
 
-        d3d_context_->CopyResource(staging_texture_.Get(), shared_gpu_texture_);
+        if (enc_w_ == width_ && enc_h_ == height_) {
+            d3d_context_->CopyResource(staging_texture_.Get(), shared_gpu_texture_);
+        } else {
+            D3D11_BOX src_box = { 0, 0, 0, enc_w_, enc_h_, 1 };
+            d3d_context_->CopySubresourceRegion(staging_texture_.Get(), 0, 0, 0, 0, shared_gpu_texture_, 0, &src_box);
+        }
         D3D11_MAPPED_SUBRESOURCE mapped = {};
         if (FAILED(d3d_context_->Map(staging_texture_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
             return false;
@@ -573,15 +583,15 @@ private:
         // Fast BGRA32 -> NV12 conversion for VM software encoder fallback
         const uint8_t* src_bgra = static_cast<const uint8_t*>(mapped.pData);
         uint8_t* y_plane = nv12_buf_.data();
-        uint8_t* uv_plane = y_plane + static_cast<size_t>(width_) * height_;
+        uint8_t* uv_plane = y_plane + static_cast<size_t>(enc_w_) * enc_h_;
 
-        for (uint32_t y = 0; y < height_; ++y) {
+        for (uint32_t y = 0; y < enc_h_; ++y) {
             const uint8_t* row = src_bgra + static_cast<size_t>(y) * mapped.RowPitch;
-            const uint8_t* next_row = (y + 1 < height_) ? (row + mapped.RowPitch) : row;
-            uint8_t* y_row = y_plane + static_cast<size_t>(y) * width_;
-            uint8_t* uv_row = uv_plane + static_cast<size_t>(y / 2) * width_;
+            const uint8_t* next_row = (y + 1 < enc_h_) ? (row + mapped.RowPitch) : row;
+            uint8_t* y_row = y_plane + static_cast<size_t>(y) * enc_w_;
+            uint8_t* uv_row = uv_plane + static_cast<size_t>(y / 2) * enc_w_;
 
-            for (uint32_t x = 0; x + 1 < width_; x += 2) {
+            for (uint32_t x = 0; x + 1 < enc_w_; x += 2) {
                 int b0 = row[x * 4 + 0], g0 = row[x * 4 + 1], r0 = row[x * 4 + 2];
                 int b1 = row[(x + 1) * 4 + 0], g1 = row[(x + 1) * 4 + 1], r1 = row[(x + 1) * 4 + 2];
 
@@ -638,6 +648,8 @@ private:
     uint32_t stream_id_ = 0;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
+    uint32_t enc_w_ = 0;
+    uint32_t enc_h_ = 0;
     bool initialized_ = false;
     std::atomic<bool> force_idr_{false};
     bool use_mf_fallback_ = false;

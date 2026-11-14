@@ -274,6 +274,11 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip,
             std::snprintf(wait_msg, sizeof(wait_msg), "Connecting to Host %s - Waiting for video stream...", host_ip.c_str());
         }
         SDL_RenderDebugText(s->renderer, std::max(20.0f, (win_w - 440.0f) * 0.5f), win_h * 0.5f, wait_msg);
+        if (s->stream_id > 0) {
+            SDL_SetRenderDrawColor(s->renderer, 148, 163, 184, 255);
+            SDL_RenderDebugText(s->renderer, std::max(20.0f, (win_w - 540.0f) * 0.5f), win_h * 0.5f + 22.0f,
+                                "Tip: Ensure Host is on Local Console / Basic Session (not RDP/Enhanced Session).");
+        }
     }
 
     // Draw Developer FPS & Latency Overlay HUD (toggled via F7 or Top Bar "STATS (F7)")
