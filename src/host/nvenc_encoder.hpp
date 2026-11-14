@@ -160,13 +160,11 @@ public:
         encode_config_.rcParams.lowDelayKeyFrameScale = 1;
         encode_config_.rcParams.zeroReorderDelay = 1;
 
-        // H.264 Specific: Periodic Intra-Refresh & Repeat SPS/PPS headers
+        // H.264 Specific: Repeat SPS/PPS headers on clean IDR keyframes (no conflicting Intra-Refresh wave)
         auto& h264 = encode_config_.encodeCodecConfig.h264Config;
         h264.repeatSPSPPS = 1;
         h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-        h264.enableIntraRefresh = 1;
-        h264.intraRefreshPeriod = 120;     // Smooth wave refresh every 120 frames
-        h264.intraRefreshCnt = 5;          // Refresh across 5 frames to avoid packet bursts
+        h264.enableIntraRefresh = 0;
         h264.sliceMode = 0;
         h264.chromaFormatIDC = 1;          // 4:2:0
 
@@ -256,8 +254,8 @@ public:
         pic_params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         pic_params.inputTimeStamp = capture_qpc_us;
 
-        // Force IDR on first frame or periodic client sync (~every 120 frames so late joiners can decode immediately)
-        if (frame_id == 1 || force_idr_ || (frame_id % 120 == 0)) {
+        // Force IDR on first frame or on-demand/periodic sync (~every 300 frames; missed packets trigger instant IDR)
+        if (frame_id == 1 || force_idr_ || (frame_id % 300 == 0)) {
             pic_params.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
             force_idr_ = false;
         }
@@ -366,7 +364,7 @@ private:
         UINT32 count = 0;
         HRESULT hr = MFTEnumEx(
             MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
             &in_info, &out_info, &activates, &count);
 
         if (FAILED(hr) || count == 0) return false;
@@ -582,8 +580,8 @@ private:
         }
         d3d_context_->Unmap(staging_texture_.Get(), 0);
 
-        // Honor ForceIdr() or periodic 30-frame IDR sync so Client decoder always stays in sync
-        if (frame_id == 1 || force_idr_ || (frame_id % 30 == 0)) {
+        // Honor ForceIdr() or periodic 300-frame IDR sync (missed UDP frames trigger instant ForceIdr)
+        if (frame_id == 1 || force_idr_ || (frame_id % 300 == 0)) {
             force_idr_ = false;
             if (mf_codec_api_) {
                 VARIANT v_idr = {};

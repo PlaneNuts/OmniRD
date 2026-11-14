@@ -79,16 +79,20 @@ public:
 
         hr = MFTEnumEx(
             MFT_CATEGORY_VIDEO_DECODER,
-            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
             &input_info,
             &output_info,
             &activates,
             &count);
 
         if (FAILED(hr) || count == 0) {
-            std::printf("[Decoder %u] No H.264 MFT decoder found (hr=0x%08X)\n", stream_id_, hr);
+            std::printf("[Decoder %u] No Sync H.264 MFT decoder found (hr=0x%08X)\n", stream_id_, hr);
             return false;
         }
+
+        WCHAR friendly_name[256] = {};
+        activates[0]->GetString(MFT_FRIENDLY_NAME_Attribute, friendly_name, 256, nullptr);
+        std::printf("[Decoder %u] Selected H.264 MFT: %ls\n", stream_id_, friendly_name);
 
         hr = activates[0]->ActivateObject(IID_PPV_ARGS(decoder_.GetAddressOf()));
         for (UINT32 i = 0; i < count; ++i) {
