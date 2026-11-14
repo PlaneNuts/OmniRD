@@ -94,6 +94,20 @@ public:
         res_change_callback_ = std::move(cb);
     }
 
+    void SetPositionChangedCallback(std::function<void()> cb) {
+        pos_change_callback_ = std::move(cb);
+    }
+
+    void SetDesktopCoords(const RECT& r) {
+        std::lock_guard<std::mutex> lock(coords_mutex_);
+        info_.desktop_coords = r;
+    }
+
+    RECT GetDesktopCoords() const {
+        std::lock_guard<std::mutex> lock(coords_mutex_);
+        return info_.desktop_coords;
+    }
+
     bool Initialize() {
         SwitchThreadToInputDesktop();
 
@@ -570,10 +584,16 @@ private:
             dm.dmSize = sizeof(dm);
             if (EnumDisplaySettingsW(info_.device_name.c_str(), ENUM_CURRENT_SETTINGS, &dm) &&
                 dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480) {
-                info_.desktop_coords.left   = dm.dmPosition.x;
-                info_.desktop_coords.top    = dm.dmPosition.y;
-                info_.desktop_coords.right  = dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth);
-                info_.desktop_coords.bottom = dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight);
+                bool pos_changed = false;
+                {
+                    std::lock_guard<std::mutex> lock(coords_mutex_);
+                    pos_changed = (dm.dmPosition.x != info_.desktop_coords.left ||
+                                   dm.dmPosition.y != info_.desktop_coords.top);
+                    info_.desktop_coords.left   = dm.dmPosition.x;
+                    info_.desktop_coords.top    = dm.dmPosition.y;
+                    info_.desktop_coords.right  = dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth);
+                    info_.desktop_coords.bottom = dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight);
+                }
 
                 if (dm.dmPelsWidth != tex_desc_.Width || dm.dmPelsHeight != tex_desc_.Height) {
                     SONIC_LOG_INFO("[Stream %u] Host display resolution changed from %ux%u to %ux%u. Re-allocating capture & encoder...",
@@ -609,12 +629,15 @@ private:
                     if (res_change_callback_) {
                         res_change_callback_(info_.stream_id, dm.dmPelsWidth, dm.dmPelsHeight);
                     }
+                } else if (pos_changed && pos_change_callback_) {
+                    pos_change_callback_();
                 }
             }
         }
 
-        int src_x = static_cast<int>(info_.desktop_coords.left);
-        int src_y = static_cast<int>(info_.desktop_coords.top);
+        RECT cur_coords = GetDesktopCoords();
+        int src_x = static_cast<int>(cur_coords.left);
+        int src_y = static_cast<int>(cur_coords.top);
         if (info_.stream_id > 0 && src_x == 0 && src_y == 0) {
             src_x = static_cast<int>(info_.stream_id * w);
         }
@@ -1048,6 +1071,8 @@ private:
     std::atomic<uint64_t> frame_counter_{0};
     FrameCapturedCallback frame_callback_;
     ResolutionChangedCallback res_change_callback_;
+    std::function<void()> pos_change_callback_;
+    mutable std::mutex coords_mutex_;
     static inline std::mutex console_mutex_;
 };
 

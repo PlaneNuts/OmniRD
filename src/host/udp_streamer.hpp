@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -781,7 +782,7 @@ private:
             if (msg_type == INPUT_MSG_SET_RESOLUTION) {
                 if (recvd >= static_cast<int>(sizeof(ResolutionChangePacket))) {
                     const auto& res_pkt = *reinterpret_cast<const ResolutionChangePacket*>(buf);
-                    HostSessionManager::TryMatchClientResolution(res_pkt.width, res_pkt.height);
+                    HostSessionManager::TryMatchClientResolution(res_pkt.width, res_pkt.height, res_pkt.stream_id);
                     if (force_idr_cb_) force_idr_cb_();
                 }
                 continue;
@@ -928,6 +929,7 @@ private:
                     has_pending_rel_move = true;
                 } else {
                     pending_abs_pkt = pkt;
+                    ResolveNormalizedMouseCoords(pending_abs_pkt);
                     has_pending_abs_move = true;
                 }
                 u_long queued_bytes = 0;
@@ -940,10 +942,40 @@ private:
             }
 
             flush_pending_moves();
-            InjectHostInput(pkt);
+            ClientInputPacket resolved_pkt = pkt;
+            if (resolved_pkt.msg_type == INPUT_MSG_MOUSE_BUTTON) {
+                ResolveNormalizedMouseCoords(resolved_pkt);
+            }
+            InjectHostInput(resolved_pkt);
             if (pkt.msg_type == INPUT_MSG_MOUSE_BUTTON) {
                 CheckAndSendCursorUpdate();
             }
+        }
+    }
+
+    void ResolveNormalizedMouseCoords(ClientInputPacket& pkt) {
+        if (pkt.is_relative || pkt.scan_code != 0x534E4D32u) return;
+        MonitorDescriptor target_mon = {};
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lock(send_mutex_);
+            if (has_topology_) {
+                for (uint8_t i = 0; i < topology_.num_monitors && i < 4; ++i) {
+                    if (topology_.monitors[i].stream_id == pkt.stream_id) {
+                        target_mon = topology_.monitors[i];
+                        found = (target_mon.width > 0 && target_mon.height > 0);
+                        break;
+                    }
+                }
+            }
+        }
+        if (found) {
+            double nx = static_cast<double>((pkt.vk_code >> 16) & 0xFFFFu) / 65535.0;
+            double ny = static_cast<double>(pkt.vk_code & 0xFFFFu) / 65535.0;
+            pkt.virtual_x = target_mon.desktop_left +
+                            static_cast<int32_t>(std::lround(nx * static_cast<double>(std::max<int32_t>(0, target_mon.width - 1))));
+            pkt.virtual_y = target_mon.desktop_top +
+                            static_cast<int32_t>(std::lround(ny * static_cast<double>(std::max<int32_t>(0, target_mon.height - 1))));
         }
     }
 

@@ -1,4 +1,4 @@
-# Sonic_VD v1.8.8 — Feature & QA Verification Checklist
+# Sonic_VD v1.8.9 — Feature & QA Verification Checklist
 
 Use this checklist to verify every Sonic_VD feature end-to-end across Host and Client builds.
 
@@ -6,7 +6,7 @@ Use this checklist to verify every Sonic_VD feature end-to-end across Host and C
 
 ## 1. Installer, Drivers & Uninstaller ([`main_installer.cpp`](src/installer/main_installer.cpp))
 
-- [ ] **Role & Path Selection**: Run `Sonic_VD_Setup_v1.8.8.exe` and verify **Full Suite (Host & Client)**, **Host Only**, **Client Only**, custom install directory (`C:\Program Files\Sonic_VD`), and **Desktop Shortcuts** options work.
+- [ ] **Role & Path Selection**: Run `Sonic_VD_Setup_v1.8.9.exe` and verify **Full Suite (Host & Client)**, **Host Only**, **Client Only**, custom install directory (`C:\Program Files\Sonic_VD`), and **Desktop Shortcuts** options work.
 - [ ] **Driver Provisioning**:
   - [ ] Virtual Display Driver (**Parsec VDD**) installs cleanly on Host.
   - [ ] **ViGEmBus** (virtual Xbox 360 controller bus) installs without errors when selected.
@@ -56,6 +56,10 @@ Use this checklist to verify every Sonic_VD feature end-to-end across Host and C
 - [ ] **Supported Credential Formats**: Test valid logins with local `username`, `DOMAIN\user`, or `user@domain.com` (member of Administrators, Domain Admins, or Remote Desktop Users); confirm invalid credentials or unauthorized groups are rejected cleanly.
 - [ ] **Host Locking & Isolation on Connect**: Connect in **Windows / AD User Logon** mode while Host is unlocked → confirm the Host locks locally (`Winlogon`) and/or hides any non-detachable physical displays behind the capture-excluded privacy curtain (`LocalPrivacyCurtain`) while Client sees pure virtual display(s).
 - [ ] **Pure Virtual Displays**: Confirm Client receives Parsec Virtual Display stream(s) (`1`–`4` monitors) cleanly without local-only overlays appearing in the stream.
+- [ ] **Open Window Migration & Primary Assignment**:
+  - [ ] **Single Host Monitor → Windows Logon**: Confirm open Host windows move onto **Virtual Monitor 0** and **Virtual Monitor 0** is set as the **Windows Primary Display**.
+  - [ ] **Multi-Monitor Host → Windows Logon**: Confirm open windows from Host Monitor `0, 1, ...` move onto corresponding Virtual Monitors `0, 1, ...` (or clamp onto the last requested virtual monitor when fewer virtual displays are requested).
+  - [ ] Confirm windows migrate cleanly back to restored physical display(s) on disconnect / Mirror switch.
 - [ ] **Different-User Takeover Guard**: While connected via Windows User Logon, sign in locally on the Host under a **different** Windows user account → confirm the remote Client disconnects with a notice indicating another user logged in.
 - [ ] **Lock on Disconnect**: Disconnect cleanly from the Client → confirm the Host stays locked at the native Windows Lock/Sign-in screen and restores physical displays when returning to local Host use.
 

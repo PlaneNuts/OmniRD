@@ -278,7 +278,8 @@ struct HostStreamPipeline {
             cur_count = capturers.size();
             local_gpu_name = gpu_name;
             if (cur_count >= target_count && virtual_only == current_virtual_only_.load(std::memory_order_acquire)) {
-                return; // Fast-path: requested streams & mode are already active; do not block!
+                SyncTopologyFromDesktopLocked(false);
+                return; // Fast-path: requested streams & mode are already active; topology stays live-synced
             }
         }
 
@@ -392,6 +393,9 @@ struct HostStreamPipeline {
                 });
 
                 DxgiDisplayCapturer* cap_ptr = cap.get();
+                cap->SetPositionChangedCallback([this]() {
+                    SyncTopologyFromDesktop(false);
+                });
                 cap->SetResolutionChangedCallback([this, cap_ptr, enc_ptr, sid, stream_bitrate](
                     uint32_t stream_id, uint32_t new_w, uint32_t new_h) {
                     std::lock_guard<std::mutex> lock(pipeline_mutex);
@@ -409,21 +413,7 @@ struct HostStreamPipeline {
                         SONIC_LOG_ERROR("[Pipeline] Failed to re-initialize encoder for Stream %u (%ux%u)", stream_id, new_w, new_h);
                     }
 
-                    for (uint8_t m = 0; m < topo.num_monitors; ++m) {
-                        if (topo.monitors[m].stream_id == sid) {
-                            topo.monitors[m].width = static_cast<int32_t>(new_w);
-                            topo.monitors[m].height = static_cast<int32_t>(new_h);
-                            const auto& cinfo = cap_ptr->GetInfo();
-                            topo.monitors[m].desktop_left = cinfo.desktop_coords.left;
-                            topo.monitors[m].desktop_top = cinfo.desktop_coords.top;
-                            break;
-                        }
-                    }
-
-                    if (net_engine) {
-                        net_engine->UpdateTopology(topo);
-                        net_engine->BroadcastTopology();
-                    }
+                    SyncTopologyFromDesktopLocked(true);
                     enc_ptr->ForceIdr();
                 });
 
@@ -466,22 +456,64 @@ struct HostStreamPipeline {
 
         if (added_any && net_engine) {
             // Re-sync exact Windows desktop positions across all streams so client input mapping matches reality
-            for (size_t c = 0; c < capturers.size() && c < topo.num_monitors; ++c) {
-                const auto& cinfo = capturers[c]->GetInfo();
-                DEVMODEW dm = {};
-                dm.dmSize = sizeof(dm);
-                if (!cinfo.device_name.empty() && EnumDisplaySettingsW(cinfo.device_name.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
-                    topo.monitors[c].desktop_left = dm.dmPosition.x;
-                    topo.monitors[c].desktop_top = dm.dmPosition.y;
-                    topo.monitors[c].width = static_cast<int32_t>(dm.dmPelsWidth);
-                    topo.monitors[c].height = static_cast<int32_t>(dm.dmPelsHeight);
-                }
-            }
-            net_engine->UpdateTopology(topo);
-            net_engine->BroadcastTopology();
+            SyncTopologyFromDesktopLocked(true);
             for (auto& enc : encoders) {
                 if (enc) enc->ForceIdr();
             }
+        }
+    }
+
+    void SyncTopologyFromDesktop(bool force_broadcast) {
+        std::lock_guard<std::mutex> lock(pipeline_mutex);
+        SyncTopologyFromDesktopLocked(force_broadcast);
+    }
+
+    void SyncTopologyFromDesktopLocked(bool force_broadcast) {
+        if (capturers.empty()) return;
+        TopologyPacket updated = {};
+        std::memcpy(updated.magic, "SNVD", 4);
+        updated.num_monitors = static_cast<uint8_t>(std::min<size_t>(capturers.size(), 4));
+
+        for (size_t c = 0; c < capturers.size() && c < 4; ++c) {
+            const auto& cinfo = capturers[c]->GetInfo();
+            RECT cur_rc = capturers[c]->GetDesktopCoords();
+            DEVMODEW dm = {};
+            dm.dmSize = sizeof(dm);
+            if (!cinfo.device_name.empty() &&
+                EnumDisplaySettingsW(cinfo.device_name.c_str(), ENUM_CURRENT_SETTINGS, &dm) &&
+                dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480) {
+                cur_rc.left = dm.dmPosition.x;
+                cur_rc.top = dm.dmPosition.y;
+                cur_rc.right = dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth);
+                cur_rc.bottom = dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight);
+                capturers[c]->SetDesktopCoords(cur_rc);
+            } else if (cinfo.hmonitor) {
+                MONITORINFO mi = { sizeof(mi) };
+                if (GetMonitorInfoW(cinfo.hmonitor, &mi)) {
+                    cur_rc = mi.rcMonitor;
+                    capturers[c]->SetDesktopCoords(cur_rc);
+                }
+            }
+            updated.monitors[c].stream_id = static_cast<uint8_t>(cinfo.stream_id);
+            updated.monitors[c].desktop_left = cur_rc.left;
+            updated.monitors[c].desktop_top = cur_rc.top;
+            updated.monitors[c].width = std::max<int32_t>(1, cur_rc.right - cur_rc.left);
+            updated.monitors[c].height = std::max<int32_t>(1, cur_rc.bottom - cur_rc.top);
+        }
+
+        bool changed = (updated.num_monitors != topo.num_monitors);
+        if (!changed) {
+            for (uint8_t i = 0; i < updated.num_monitors; ++i) {
+                if (std::memcmp(&updated.monitors[i], &topo.monitors[i], sizeof(MonitorDescriptor)) != 0) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        topo = updated;
+        if ((changed || force_broadcast) && net_engine) {
+            net_engine->UpdateTopology(topo);
+            net_engine->BroadcastTopology();
         }
     }
 
@@ -741,6 +773,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                     ParsecVddManager::Instance().RefreshPrivacyCurtain();
                 }
                 g_pipeline_ptr->RequestModeAndMonitorsAsync(g_pipeline_ptr->GetDesiredMonitors(), want_vonly);
+                g_pipeline_ptr->SyncTopologyFromDesktop(true);
             }
             return 0;
         }
@@ -1153,6 +1186,9 @@ int main(int argc, char* argv[]) {
 
                     // 4. Update monitor count label & LAN beacon if display count or IP changed
                     size_t active_mons = pipeline.GetActiveStreamsCount();
+                    if (active_mons > 0) {
+                        pipeline.SyncTopologyFromDesktop(false);
+                    }
                     if (active_mons != g_dash_info.monitor_count) {
                         g_dash_info.monitor_count = active_mons;
                         g_dash_info.gpu_name = pipeline.GetGpuName();

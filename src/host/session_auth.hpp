@@ -180,13 +180,44 @@ public:
         s_active_user_ = active ? remote_username : "";
     }
 
-    // Dynamically switches the Host display resolution to match the Client's native fullscreen resolution
-    static bool TryMatchClientResolution(uint32_t target_w, uint32_t target_h) {
+    // Dynamically switches the target Host display resolution to match the Client's native fullscreen resolution
+    static bool TryMatchClientResolution(uint32_t target_w, uint32_t target_h, uint8_t stream_id = 0) {
         if (target_w < 640 || target_h < 480) return false;
+
+        std::string target_device;
+        if (stream_id > 0) {
+            struct MonItem { std::string dev; RECT rc{}; bool pri = false; };
+            std::vector<MonItem> mons;
+            DISPLAY_DEVICEA dd = {};
+            dd.cb = sizeof(dd);
+            for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
+                if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0) continue;
+                DEVMODEA adm = {};
+                adm.dmSize = sizeof(adm);
+                if (EnumDisplaySettingsA(dd.DeviceName, ENUM_CURRENT_SETTINGS, &adm)) {
+                    MonItem mi;
+                    mi.dev = dd.DeviceName;
+                    mi.pri = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+                    mi.rc = { adm.dmPosition.x, adm.dmPosition.y,
+                              adm.dmPosition.x + static_cast<LONG>(adm.dmPelsWidth),
+                              adm.dmPosition.y + static_cast<LONG>(adm.dmPelsHeight) };
+                    mons.push_back(std::move(mi));
+                }
+            }
+            std::sort(mons.begin(), mons.end(), [](const MonItem& a, const MonItem& b) {
+                if (a.pri != b.pri) return a.pri > b.pri;
+                if (a.rc.left != b.rc.left) return a.rc.left < b.rc.left;
+                return a.rc.top < b.rc.top;
+            });
+            if (stream_id < mons.size()) {
+                target_device = mons[stream_id].dev;
+            }
+        }
+        const char* dev_ptr = target_device.empty() ? nullptr : target_device.c_str();
 
         DEVMODEA cur = {};
         cur.dmSize = sizeof(cur);
-        if (EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &cur)) {
+        if (EnumDisplaySettingsA(dev_ptr, ENUM_CURRENT_SETTINGS, &cur)) {
             if (cur.dmPelsWidth == target_w && cur.dmPelsHeight == target_h) {
                 return true; // Already at exact native resolution
             }
@@ -198,10 +229,10 @@ public:
         dm.dmPelsHeight = target_h;
         dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
 
-        LONG res = ChangeDisplaySettingsExA(nullptr, &dm, nullptr, 0, nullptr);
+        LONG res = ChangeDisplaySettingsExA(dev_ptr, &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
         if (res == DISP_CHANGE_SUCCESSFUL) {
-            std::printf("[Host] Dynamically matched Host display resolution to Client native %ux%u\n",
-                        target_w, target_h);
+            std::printf("[Host] Dynamically matched display '%s' (stream %u) to Client native %ux%u\n",
+                        dev_ptr ? dev_ptr : "Primary", stream_id, target_w, target_h);
             return true;
         }
         return false;

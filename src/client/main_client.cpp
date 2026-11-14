@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -263,8 +264,7 @@ static void RenderStreamWindow(StreamRenderState* s, const std::string& host_ip,
             s->tex_is_nearest = is_native_1to1;
         }
 
-        SDL_FRect dst_rect = { 0.0f, 0.0f, static_cast<float>(win_w), static_cast<float>(win_h) };
-        SDL_RenderTexture(s->renderer, s->nv12_texture, nullptr, &dst_rect);
+        SDL_RenderTexture(s->renderer, s->nv12_texture, nullptr, nullptr);
     } else {
         SDL_SetRenderDrawColor(s->renderer, 140, 175, 220, 255);
         char wait_msg[160];
@@ -955,6 +955,18 @@ int main(int argc, char* argv[]) {
             float pending_rel_dx = 0.0f;
             float pending_rel_dy = 0.0f;
 
+            auto encode_abs_mouse_pkt = [&](ClientInputPacket& pkt, float win_x, float win_y, int win_w, int win_h) {
+                input_mapper.MapWindowPosToHostVirtual(
+                    pkt.stream_id, win_x, win_y, win_w, win_h,
+                    pkt.virtual_x, pkt.virtual_y, false);
+                double nx = std::clamp(static_cast<double>(win_x) / static_cast<double>(std::max(1, win_w)), 0.0, 1.0);
+                double ny = std::clamp(static_cast<double>(win_y) / static_cast<double>(std::max(1, win_h)), 0.0, 1.0);
+                uint32_t nx16 = static_cast<uint32_t>(std::lround(nx * 65535.0));
+                uint32_t ny16 = static_cast<uint32_t>(std::lround(ny * 65535.0));
+                pkt.vk_code = (nx16 << 16) | ny16;
+                pkt.scan_code = 0x534E4D32u; // 'SNM2': normalized stream-local fallback coordinates
+            };
+
             auto flush_pending_mouse_move = [&]() {
                 if (has_pending_abs_move) {
                     ClientInputPacket pkt = {};
@@ -962,9 +974,7 @@ int main(int argc, char* argv[]) {
                     pkt.is_relative = 0;
                     pkt.stream_id = static_cast<uint8_t>(pending_move_stream);
                     pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
-                    input_mapper.MapWindowPosToHostVirtual(
-                        pkt.stream_id, pending_move_x, pending_move_y, pending_move_w, pending_move_h,
-                        pkt.virtual_x, pkt.virtual_y, false);
+                    encode_abs_mouse_pkt(pkt, pending_move_x, pending_move_y, pending_move_w, pending_move_h);
                     net_engine.SendInputPacket(pkt);
                     has_pending_abs_move = false;
                 }
@@ -1253,9 +1263,7 @@ int main(int argc, char* argv[]) {
                             pkt.stream_id = static_cast<uint8_t>(stream_idx);
                             pkt.button_or_state = static_cast<uint8_t>((down ? 0x80 : 0x00) | (ev.button.button & 0x7F));
                             pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
-                            input_mapper.MapWindowPosToHostVirtual(
-                                pkt.stream_id, ev.button.x, ev.button.y, cur_w, cur_h,
-                                pkt.virtual_x, pkt.virtual_y, false);
+                            encode_abs_mouse_pkt(pkt, ev.button.x, ev.button.y, cur_w, cur_h);
                             net_engine.SendInputPacket(pkt);
                         }
                         break;

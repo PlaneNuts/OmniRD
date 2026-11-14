@@ -213,8 +213,33 @@ public:
             return true;
         }
 
+        // Snapshot open windows on virtual displays before restoring physical monitors
+        auto pre_restore_virtual = GetAttachedMonitorAreas(true, false);
+        auto virtual_win_snaps = !pre_restore_virtual.empty()
+            ? CaptureOpenWindowsOnMonitors(pre_restore_virtual)
+            : std::vector<OpenWindowSnapshot>{};
+
         auto existing_native = FindNativeAttachedDisplayRects();
-        if (existing_native.empty()) {
+        bool needs_restore_layout = existing_native.empty();
+        if (!needs_restore_layout && !saved_physical_displays_.empty()) {
+            for (const auto& spd : saved_physical_displays_) {
+                bool matched = false;
+                for (const auto& cur : existing_native) {
+                    if (_stricmp(cur.device_name.c_str(), spd.device_name.c_str()) == 0) {
+                        matched = (cur.rect.left == spd.rect.left &&
+                                   cur.rect.top == spd.rect.top &&
+                                   cur.is_primary == spd.is_primary);
+                        break;
+                    }
+                }
+                if (!matched) {
+                    needs_restore_layout = true;
+                    break;
+                }
+            }
+        }
+
+        if (needs_restore_layout) {
             if (!saved_physical_displays_.empty()) {
                 for (const auto& spd : saved_physical_displays_) {
                     DEVMODEA dm = {};
@@ -227,6 +252,17 @@ public:
                     SONIC_LOG_VDD(LOG_LEVEL_INFO, "Restore physical '%s' (%dx%d@%lu pos=%ld,%ld pri=%d) rc=%ld",
                                   spd.device_name.c_str(), w, h, spd.hz, spd.rect.left, spd.rect.top,
                                   spd.is_primary ? 1 : 0, rc);
+                }
+                // Park any still-attached Parsec displays off to the right in the same batch so (0,0) vacates cleanly
+                if (!remove_virtual_after) {
+                    LONG park_x = 0;
+                    for (const auto& spd : saved_physical_displays_) park_x = std::max(park_x, spd.rect.right);
+                    for (const auto& pd : FindAllParsecDisplayNames(true)) {
+                        DEVMODEA dm = {};
+                        BuildTargetDevMode(pd.c_str(), 1920, 1080, 60, park_x, 0, dm);
+                        ChangeDisplaySettingsExA(pd.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+                        park_x += 1920;
+                    }
                 }
                 LONG commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
                 SONIC_LOG_VDD(LOG_LEVEL_INFO, "Commit RestorePhysicalDisplays ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
@@ -242,6 +278,14 @@ public:
                     SONIC_LOG_VDD(LOG_LEVEL_INFO, "Fallback SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY) rc=%ld", sdc_ext);
                     std::this_thread::sleep_for(250ms);
                 }
+            }
+        }
+
+        // Move open windows back onto the restored physical monitor(s) before unplugging virtual displays
+        if (!virtual_win_snaps.empty()) {
+            auto restored_native_monitors = GetAttachedMonitorAreas(false, true);
+            if (!restored_native_monitors.empty()) {
+                MigrateSnapshotsToMonitors(virtual_win_snaps, restored_native_monitors);
             }
         }
 
@@ -749,9 +793,9 @@ public:
                         parsec_devs.size(), width, height, hz, native_rects.size(),
                         virtual_only ? "to detach" : "preserved");
 
-            auto apply_mode = [&](const char* dev_name, LONG pos_x, LONG pos_y, bool is_primary) {
+            auto apply_mode_size = [&](const char* dev_name, LONG req_w, LONG req_h, LONG pos_x, LONG pos_y, bool is_primary) -> LONG {
                 DEVMODEA dm = {};
-                BuildTargetDevMode(dev_name, width, height, hz, pos_x, pos_y, dm);
+                BuildTargetDevMode(dev_name, static_cast<int>(req_w), static_cast<int>(req_h), hz, pos_x, pos_y, dm);
                 DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (is_primary ? CDS_SET_PRIMARY : 0);
                 LONG rc = ChangeDisplaySettingsExA(dev_name, &dm, nullptr, flags, nullptr);
                 SONIC_LOG_VDD(LOG_LEVEL_INFO, "ChangeDisplaySettingsExA('%s', %lux%lu@%lu, pos=(%ld,%ld), pri=%d) rc=%ld",
@@ -768,17 +812,29 @@ public:
                         LONG rc2 = ChangeDisplaySettingsExA(dev_name, &fb, nullptr, flags, nullptr);
                         SONIC_LOG_VDD(LOG_LEVEL_WARN, "Fallback ChangeDisplaySettingsExA('%s', %lux%lu) rc=%ld",
                                       dev_name, fb.dmPelsWidth, fb.dmPelsHeight, rc2);
+                        return rc2;
                     }
                 }
+                return rc;
+            };
+            auto apply_mode = [&](const char* dev_name, LONG pos_x, LONG pos_y, bool is_primary) -> LONG {
+                return apply_mode_size(dev_name, width, height, pos_x, pos_y, is_primary);
             };
 
             if (native_rects.empty() || virtual_only) {
-                // Headless or RDP Virtual-Only mode: Parsec Display 0 becomes Primary at (0,0), extras extend right
+                // Headless or RDP Virtual-Only mode: Parsec Display 0 becomes Primary at (0,0), extras extend right;
+                // park any attached native displays cleanly to the right in the same batch so (0,0) vacates atomically.
                 apply_mode(parsec_devs[0].c_str(), 0, 0, true);
                 LONG next_x = static_cast<LONG>(width);
                 for (size_t p = 1; p < parsec_devs.size(); ++p) {
                     apply_mode(parsec_devs[p].c_str(), next_x, 0, false);
                     next_x += static_cast<LONG>(width);
+                }
+                for (const auto& nr : native_rects) {
+                    LONG nw = std::max<LONG>(640, nr.rect.right - nr.rect.left);
+                    LONG nh = std::max<LONG>(480, nr.rect.bottom - nr.rect.top);
+                    apply_mode_size(nr.device_name.c_str(), nw, nh, next_x, 0, false);
+                    next_x += nw;
                 }
             } else {
                 // Mirror Mode: preserve native Host desktop/Primary display untouched! Extend Parsec displays to its right.
@@ -797,6 +853,37 @@ public:
             // Commit desktop layout cleanly
             LONG commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
             SONIC_LOG_VDD(LOG_LEVEL_INFO, "Commit ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
+
+            // If an adapter refused Primary migration and stayed anchored at (0,0) colliding with Parsec Display 0,
+            // fall back cleanly to extending Parsec displays to the right of the remaining native display(s).
+            if (virtual_only && !native_rects.empty()) {
+                auto post_nat = FindNativeAttachedDisplayRects();
+                DEVMODEA p0_dm = {};
+                p0_dm.dmSize = sizeof(p0_dm);
+                bool p0_ok = EnumDisplaySettingsA(parsec_devs[0].c_str(), ENUM_CURRENT_SETTINGS, &p0_dm);
+                bool overlaps_native = false;
+                if (p0_ok) {
+                    for (const auto& nr : post_nat) {
+                        if (nr.rect.left == p0_dm.dmPosition.x && nr.rect.top == p0_dm.dmPosition.y) {
+                            overlaps_native = true;
+                            break;
+                        }
+                    }
+                }
+                if (overlaps_native) {
+                    LONG fallback_x = 0;
+                    for (const auto& nr : post_nat) {
+                        fallback_x = std::max(fallback_x, nr.rect.right);
+                    }
+                    SONIC_LOG_VDD(LOG_LEVEL_WARN, "Adapter kept native display at (%ld,%ld); parking %zu Parsec display(s) non-overlapping at x=%ld...",
+                                  p0_dm.dmPosition.x, p0_dm.dmPosition.y, parsec_devs.size(), fallback_x);
+                    for (size_t p = 0; p < parsec_devs.size(); ++p) {
+                        apply_mode(parsec_devs[p].c_str(), fallback_x, 0, false);
+                        fallback_x += static_cast<LONG>(width);
+                    }
+                    ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
+                }
+            }
 
             auto post_attached = FindAllParsecDisplayNames(true);
             if (post_attached.size() < parsec_devs.size()) {
@@ -1192,6 +1279,257 @@ private:
         std::thread worker_;
     };
 
+    struct AttachedMonitorArea {
+        std::string device_name;
+        HMONITOR hmon = nullptr;
+        RECT rc_monitor{};
+        RECT rc_work{};
+        bool is_primary = false;
+        bool is_parsec = false;
+    };
+
+    struct OpenWindowSnapshot {
+        HWND hwnd = nullptr;
+        size_t src_ordinal = 0;
+        RECT src_work{};
+        RECT win_rect{};
+        bool is_maximized = false;
+        bool is_minimized = false;
+        WINDOWPLACEMENT wp{};
+    };
+
+    static std::vector<AttachedMonitorArea> GetAttachedMonitorAreas(bool parsec_only, bool native_only) {
+        struct EnumCtx {
+            std::vector<AttachedMonitorArea> out;
+            bool parsec_only;
+            bool native_only;
+        } ctx{ {}, parsec_only, native_only };
+
+        auto cb = [](HMONITOR hmon, HDC, LPRECT, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lp);
+            MONITORINFOEXA mi = {};
+            mi.cbSize = sizeof(mi);
+            if (!GetMonitorInfoA(hmon, &mi)) return TRUE;
+
+            bool is_parsec = false;
+            DISPLAY_DEVICEA dd = {};
+            dd.cb = sizeof(dd);
+            for (DWORD idx = 0; EnumDisplayDevicesA(nullptr, idx, &dd, 0); ++idx) {
+                if (_stricmp(dd.DeviceName, mi.szDevice) == 0) {
+                    is_parsec = IsParsecDisplayDevice(dd);
+                    break;
+                }
+            }
+
+            if (c->parsec_only && !is_parsec) return TRUE;
+            if (c->native_only && is_parsec) return TRUE;
+
+            AttachedMonitorArea area;
+            area.device_name = mi.szDevice;
+            area.hmon = hmon;
+            area.rc_monitor = mi.rcMonitor;
+            area.rc_work = mi.rcWork;
+            area.is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            area.is_parsec = is_parsec;
+            c->out.push_back(std::move(area));
+            return TRUE;
+        };
+        EnumDisplayMonitors(nullptr, nullptr, cb, reinterpret_cast<LPARAM>(&ctx));
+
+        std::sort(ctx.out.begin(), ctx.out.end(), [](const AttachedMonitorArea& a, const AttachedMonitorArea& b) {
+            if (a.is_primary != b.is_primary) return a.is_primary > b.is_primary;
+            if (a.rc_monitor.left != b.rc_monitor.left) return a.rc_monitor.left < b.rc_monitor.left;
+            return a.rc_monitor.top < b.rc_monitor.top;
+        });
+        return ctx.out;
+    }
+
+    static bool ShouldMigrateWindow(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
+        if (IsHungAppWindow(hwnd)) return false;
+        if (GetWindow(hwnd, GW_OWNER) != nullptr) return false;
+        LONG_PTR style = GetWindowLongPtrA(hwnd, GWL_STYLE);
+        LONG_PTR ex_style = GetWindowLongPtrA(hwnd, GWL_EXSTYLE);
+        if ((style & WS_CHILD) != 0) return false;
+        if ((ex_style & WS_EX_TOOLWINDOW) != 0) return false;
+
+        char cls[128] = {};
+        if (GetClassNameA(hwnd, cls, sizeof(cls)) > 0) {
+            static const char* const kSkipClasses[] = {
+                "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+                "SonicVDLocalPrivacyCurtainWnd", "SonicVDHostDashboard",
+                "Windows.UI.Core.CoreWindow", "IME", "MSCTFIME UI",
+                "EdgeUiInputTopWndClass", "NotifyIconOverflowWindow",
+                "TopLevelWindowForOverflowXamlIsland"
+            };
+            for (const char* skip : kSkipClasses) {
+                if (_stricmp(cls, skip) == 0) return false;
+            }
+        }
+
+        // Skip cloaked UWP/virtual-desktop hidden windows cleanly via dynamic dwmapi load
+        using PfnDwmGetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+        static PfnDwmGetWindowAttribute pfn_dwm = []() -> PfnDwmGetWindowAttribute {
+            HMODULE mod = GetModuleHandleA("dwmapi.dll");
+            if (!mod) mod = LoadLibraryA("dwmapi.dll");
+            return mod ? reinterpret_cast<PfnDwmGetWindowAttribute>(GetProcAddress(mod, "DwmGetWindowAttribute")) : nullptr;
+        }();
+        if (pfn_dwm) {
+            BOOL cloaked = FALSE;
+            if (SUCCEEDED(pfn_dwm(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && cloaked) {
+                return false;
+            }
+        }
+
+        if (!IsIconic(hwnd)) {
+            RECT r = {};
+            if (!GetWindowRect(hwnd, &r) || (r.right - r.left) < 60 || (r.bottom - r.top) < 40) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static std::vector<OpenWindowSnapshot> CaptureOpenWindowsOnMonitors(const std::vector<AttachedMonitorArea>& src_monitors) {
+        std::vector<OpenWindowSnapshot> snaps;
+        if (src_monitors.empty()) return snaps;
+
+        std::thread worker([&]() {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            HDESK hDesk = OpenDesktopA("Default", 0, FALSE,
+                                       DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE);
+            if (hDesk) {
+                SetThreadDesktop(hDesk);
+            }
+
+            struct EnumCtx {
+                const std::vector<AttachedMonitorArea>* mons;
+                std::vector<OpenWindowSnapshot>* snaps;
+            } ctx{ &src_monitors, &snaps };
+
+            auto cb = [](HWND hwnd, LPARAM lp) -> BOOL {
+                auto* c = reinterpret_cast<EnumCtx*>(lp);
+                if (!ShouldMigrateWindow(hwnd)) return TRUE;
+
+                HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                size_t ord = SIZE_MAX;
+                for (size_t i = 0; i < c->mons->size(); ++i) {
+                    if ((*c->mons)[i].hmon == hm) {
+                        ord = i;
+                        break;
+                    }
+                }
+                if (ord == SIZE_MAX) {
+                    RECT wr = {};
+                    if (GetWindowRect(hwnd, &wr)) {
+                        LONG cx = (wr.left + wr.right) / 2;
+                        LONG cy = (wr.top + wr.bottom) / 2;
+                        for (size_t i = 0; i < c->mons->size(); ++i) {
+                            const RECT& mr = (*c->mons)[i].rc_monitor;
+                            if (cx >= mr.left && cx < mr.right && cy >= mr.top && cy < mr.bottom) {
+                                ord = i;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (ord == SIZE_MAX) return TRUE;
+
+                OpenWindowSnapshot s;
+                s.hwnd = hwnd;
+                s.src_ordinal = ord;
+                s.src_work = (*c->mons)[ord].rc_work;
+                s.is_minimized = IsIconic(hwnd) != FALSE;
+                s.is_maximized = IsZoomed(hwnd) != FALSE;
+                s.wp.length = sizeof(WINDOWPLACEMENT);
+                if (!GetWindowPlacement(hwnd, &s.wp)) {
+                    s.wp.length = 0;
+                }
+                if (!GetWindowRect(hwnd, &s.win_rect) && s.wp.length != 0) {
+                    s.win_rect = s.wp.rcNormalPosition;
+                }
+                c->snaps->push_back(s);
+                return TRUE;
+            };
+            EnumWindows(cb, reinterpret_cast<LPARAM>(&ctx));
+            if (hDesk) CloseDesktop(hDesk);
+        });
+        if (worker.joinable()) worker.join();
+        return snaps;
+    }
+
+    static void MigrateSnapshotsToMonitors(const std::vector<OpenWindowSnapshot>& snaps,
+                                           const std::vector<AttachedMonitorArea>& dst_monitors) {
+        if (snaps.empty() || dst_monitors.empty()) return;
+
+        std::thread worker([&]() {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            HDESK hDesk = OpenDesktopA("Default", 0, FALSE,
+                                       DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE);
+            if (hDesk) {
+                SetThreadDesktop(hDesk);
+            }
+
+            size_t moved_count = 0;
+            for (const auto& s : snaps) {
+                if (!IsWindow(s.hwnd)) continue;
+                size_t dst_idx = (dst_monitors.size() <= 1)
+                    ? 0
+                    : std::min<size_t>(s.src_ordinal, dst_monitors.size() - 1);
+                const RECT& dw = dst_monitors[dst_idx].rc_work;
+                const RECT& sw = s.src_work;
+                LONG dw_w = std::max<LONG>(320, dw.right - dw.left);
+                LONG dw_h = std::max<LONG>(240, dw.bottom - dw.top);
+
+                if (s.is_minimized && s.wp.length == sizeof(WINDOWPLACEMENT)) {
+                    WINDOWPLACEMENT wp = s.wp;
+                    LONG nr_w = std::clamp<LONG>(wp.rcNormalPosition.right - wp.rcNormalPosition.left, 200, dw_w);
+                    LONG nr_h = std::clamp<LONG>(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top, 150, dw_h);
+                    LONG off_x = wp.rcNormalPosition.left - sw.left;
+                    LONG off_y = wp.rcNormalPosition.top - sw.top;
+                    LONG nx = std::clamp<LONG>(dw.left + off_x, dw.left, std::max(dw.left, dw.right - nr_w));
+                    LONG ny = std::clamp<LONG>(dw.top + off_y, dw.top, std::max(dw.top, dw.bottom - nr_h));
+                    wp.rcNormalPosition = { nx, ny, nx + nr_w, ny + nr_h };
+                    SetWindowPlacement(s.hwnd, &wp);
+                    ++moved_count;
+                    continue;
+                }
+
+                LONG w = std::max<LONG>(200, s.win_rect.right - s.win_rect.left);
+                LONG h = std::max<LONG>(150, s.win_rect.bottom - s.win_rect.top);
+                if (s.wp.length == sizeof(WINDOWPLACEMENT) && s.is_maximized) {
+                    w = std::clamp<LONG>(s.wp.rcNormalPosition.right - s.wp.rcNormalPosition.left, 400, dw_w);
+                    h = std::clamp<LONG>(s.wp.rcNormalPosition.bottom - s.wp.rcNormalPosition.top, 300, dw_h);
+                } else {
+                    w = std::min(w, dw_w);
+                    h = std::min(h, dw_h);
+                }
+
+                LONG off_x = s.win_rect.left - sw.left;
+                LONG off_y = s.win_rect.top - sw.top;
+                LONG nx = std::clamp<LONG>(dw.left + off_x, dw.left, std::max(dw.left, dw.right - w));
+                LONG ny = std::clamp<LONG>(dw.top + off_y, dw.top, std::max(dw.top, dw.bottom - h));
+
+                if (s.is_maximized) {
+                    ShowWindowAsync(s.hwnd, SW_RESTORE);
+                    SetWindowPos(s.hwnd, nullptr, static_cast<int>(nx), static_cast<int>(ny),
+                                 static_cast<int>(w), static_cast<int>(h),
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                    ShowWindowAsync(s.hwnd, SW_SHOWMAXIMIZED);
+                } else {
+                    SetWindowPos(s.hwnd, nullptr, static_cast<int>(nx), static_cast<int>(ny),
+                                 static_cast<int>(w), static_cast<int>(h),
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                }
+                ++moved_count;
+            }
+            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Migrated %zu/%zu open window(s) onto %zu target monitor(s).",
+                          moved_count, snaps.size(), dst_monitors.size());
+            if (hDesk) CloseDesktop(hDesk);
+        });
+        if (worker.joinable()) worker.join();
+    }
+
     bool DetachPhysicalDisplaysLocked(int width, int height, int hz, int target_parsec_count) {
         std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false, true);
         if (parsec_devs.empty()) {
@@ -1204,9 +1542,17 @@ private:
             return false;
         }
 
+        // Capture open windows on active Host monitor(s) before detaching/repositioning physical displays
+        auto pre_native_monitors = GetAttachedMonitorAreas(false, true);
+        auto pre_snaps = CaptureOpenWindowsOnMonitors(pre_native_monitors);
+
         auto native_rects = FindNativeAttachedDisplayRects();
         if (native_rects.empty()) {
             EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true);
+            if (!pre_snaps.empty()) {
+                auto dst_virtual = GetAttachedMonitorAreas(true, false);
+                if (!dst_virtual.empty()) MigrateSnapshotsToMonitors(pre_snaps, dst_virtual);
+            }
             local_curtain_.Clear();
             return true;
         }
@@ -1362,9 +1708,20 @@ private:
             }
             if (layout_broken) {
                 SONIC_LOG_VDD(LOG_LEVEL_WARN, "Detected missing/overlapping Parsec display coordinates after detach attempt; repairing extended non-overlapping layout...");
-                EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, remaining_native.empty());
+                EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true);
                 std::this_thread::sleep_for(200ms);
                 remaining_native = FindNativeAttachedDisplayRects();
+            }
+        }
+
+        // Move open Host windows to matching Virtual Monitor(s) (or Virtual Monitor 0 if single Host monitor)
+        if (!pre_snaps.empty()) {
+            auto dst_virtual = GetAttachedMonitorAreas(true, false);
+            if (dst_virtual.empty()) {
+                dst_virtual = GetAttachedMonitorAreas(false, false);
+            }
+            if (!dst_virtual.empty()) {
+                MigrateSnapshotsToMonitors(pre_snaps, dst_virtual);
             }
         }
 
