@@ -534,6 +534,17 @@ void TestHostClientHistoryAndProtocol() {
     SONIC_CHECK(ClearHostClientHistory(hist_path), "ClearHostClientHistory succeeds");
     SONIC_CHECK(LoadHostClientHistory(hist_path).empty(), "Cleared client history loads empty");
     DeleteFileA(hist_path.c_str());
+
+    // Self-beacon suppression for LAN auto-discovery
+    std::vector<std::string> self_ips = { "192.168.1.138", "10.0.0.5" };
+    SONIC_CHECK(IsSelfHostBeacon("SONIC-CLIENT", "192.168.1.138", "sonic-client", self_ips),
+                "Same machine hostname/IP must be filtered as self");
+    SONIC_CHECK(IsSelfHostBeacon("OTHER-ALIAS", "192.168.1.138", "SONIC-CLIENT", self_ips),
+                "Different hostname with same local IP must be filtered as self");
+    SONIC_CHECK(IsSelfHostBeacon("OTHER-ALIAS", "127.0.0.1", "SONIC-CLIENT", self_ips),
+                "Loopback beacon must be filtered as self");
+    SONIC_CHECK(!IsSelfHostBeacon("SONIC-HOST", "192.168.1.101", "SONIC-CLIENT", self_ips),
+                "Remote LAN host must NOT be filtered as self");
 }
 
 } // namespace

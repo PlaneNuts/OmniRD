@@ -597,4 +597,25 @@ inline bool StopHostEngineFromUi() {
     return true;
 }
 
+inline bool IsSelfHostBeacon(const std::string& beacon_hostname,
+                             const std::string& beacon_ip,
+                             const std::string& local_hostname,
+                             const std::vector<std::string>& local_ips) {
+    if (!local_hostname.empty() && !beacon_hostname.empty() &&
+        _stricmp(beacon_hostname.c_str(), local_hostname.c_str()) == 0) {
+        return true;
+    }
+    if (!beacon_ip.empty()) {
+        if (beacon_ip == "127.0.0.1" || beacon_ip == "0.0.0.0") {
+            return true;
+        }
+        for (const auto& ip : local_ips) {
+            if (!ip.empty() && _stricmp(beacon_ip.c_str(), ip.c_str()) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace sonic::common

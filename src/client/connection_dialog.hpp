@@ -98,6 +98,10 @@ public:
         WSADATA wsa;
         WSAStartup(MAKEWORD(2, 2), &wsa);
 
+        s_local_ips_cache_ = QueryLocalIpv4Addresses();
+        s_host_snap_ = sonic::common::ReadHostRuntimeSnapshot();
+        s_prev_side_sig_.clear();
+
         s_disc_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (s_disc_sock_ != INVALID_SOCKET) {
             BOOL opt = TRUE;
@@ -449,6 +453,9 @@ private:
         ListView_SetBkColor(s_lv_host_history_, s_palette_.bg_input);
         ListView_SetTextBkColor(s_lv_host_history_, s_palette_.bg_input);
         ListView_SetTextColor(s_lv_host_history_, s_palette_.text_primary);
+        if (HWND hdr = ListView_GetHeader(s_lv_host_history_)) {
+            SetWindowTheme(hdr, s_palette_.is_dark ? L"DarkMode_ItemsView" : L"Explorer", nullptr);
+        }
     }
 
     static void ApplyThemeAndRedraw(HWND hwnd, sonic::common::ThemePreference pref) {
@@ -495,8 +502,45 @@ private:
                0, reinterpret_cast<const sockaddr*>(&loop), sizeof(loop));
     }
 
+    static std::vector<std::string> QueryLocalIpv4Addresses() {
+        std::vector<std::string> ips;
+        char hostbuf[256] = {};
+        if (gethostname(hostbuf, sizeof(hostbuf)) == 0) {
+            addrinfo hints = {};
+            hints.ai_family = AF_INET;
+            addrinfo* res = nullptr;
+            if (getaddrinfo(hostbuf, nullptr, &hints, &res) == 0 && res) {
+                for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
+                    auto* sa = reinterpret_cast<sockaddr_in*>(p->ai_addr);
+                    char str[INET_ADDRSTRLEN] = {};
+                    if (inet_ntop(AF_INET, &sa->sin_addr, str, sizeof(str))) {
+                        ips.emplace_back(str);
+                    }
+                }
+                freeaddrinfo(res);
+            }
+        }
+        return ips;
+    }
+
+    static std::string GetLocalMachineDisplayIp() {
+        if (!s_host_snap_.lan_ip.empty() && s_host_snap_.lan_ip != "127.0.0.1" && s_host_snap_.lan_ip != "0.0.0.0") {
+            return s_host_snap_.lan_ip;
+        }
+        for (const auto& ip : s_local_ips_cache_) {
+            if (!ip.empty() && ip != "127.0.0.1" && ip != "0.0.0.0") {
+                return ip;
+            }
+        }
+        return "127.0.0.1";
+    }
+
     static void PollDiscoveryBeacons() {
         if (s_disc_sock_ == INVALID_SOCKET) return;
+        char local_comp[MAX_COMPUTERNAME_LENGTH + 1] = {};
+        DWORD comp_sz = sizeof(local_comp);
+        GetComputerNameA(local_comp, &comp_sz);
+
         bool saved_list_dirty = false;
         while (true) {
             HostDiscoveryBeacon beacon = {};
@@ -514,10 +558,14 @@ private:
                 }
             }
 
+            if (sonic::common::IsSelfHostBeacon(beacon.hostname, beacon.host_ip, local_comp, s_local_ips_cache_)) {
+                continue;
+            }
+
             char line[256];
-            std::snprintf(line, sizeof(line), "%s (%s) | %u Mon | PIN: %s | %s",
+            std::snprintf(line, sizeof(line), "%s (%s) | %uM | PIN:%s",
                           beacon.hostname, beacon.host_ip, beacon.active_monitors,
-                          beacon.access_code, beacon.gpu_name);
+                          beacon.access_code);
 
             int existing_idx = -1;
             for (size_t i = 0; i < s_hosts_.size(); ++i) {
@@ -533,9 +581,9 @@ private:
                 bool new_is_loopback  = (std::strcmp(beacon.host_ip, "127.0.0.1") == 0);
                 if (!prev_is_loopback && new_is_loopback) {
                     strncpy_s(beacon.host_ip, sizeof(beacon.host_ip), prev.host_ip, _TRUNCATE);
-                    std::snprintf(line, sizeof(line), "%s (%s) | %u Mon | PIN: %s | %s",
+                    std::snprintf(line, sizeof(line), "%s (%s) | %uM | PIN:%s",
                                   beacon.hostname, beacon.host_ip, beacon.active_monitors,
-                                  beacon.access_code, beacon.gpu_name);
+                                  beacon.access_code);
                 }
                 if (std::strcmp(prev.host_ip, beacon.host_ip) != 0 ||
                     prev.active_monitors != beacon.active_monitors ||
@@ -576,7 +624,7 @@ private:
         s_list_saved_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", nullptr,
                                             WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
                                             206, 86, 294, 72, hwnd, reinterpret_cast<HMENU>(IDC_SAVED_LIST), nullptr, nullptr));
-        sonic::common::SetCtrlFont(s_list_saved_, s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_list_saved_, s_fonts_, sonic::common::UiFontRole::Small);
 
         reg(AddOwnerBtn(hwnd, "+ New",      IDC_BTN_NEW_HOST,  206, 165, 66, 28, sonic::common::UiFontRole::Small));
         reg(AddOwnerBtn(hwnd, "Save Host",  IDC_BTN_SAVE_HOST, 276, 165, 84, 28, sonic::common::UiFontRole::Small));
@@ -587,7 +635,7 @@ private:
         s_list_hosts_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", nullptr,
                                             WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
                                             536, 86, 294, 72, hwnd, reinterpret_cast<HMENU>(IDC_LAN_LIST), nullptr, nullptr));
-        sonic::common::SetCtrlFont(s_list_hosts_, s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_list_hosts_, s_fonts_, sonic::common::UiFontRole::Small);
 
         reg(AddOwnerBtn(hwnd, "Scan LAN",          IDC_BTN_SCAN,       536, 165, 118, 28, sonic::common::UiFontRole::Small));
         reg(AddOwnerBtn(hwnd, "+ Import to Saved", IDC_BTN_IMPORT_LAN, 660, 165, 170, 28, sonic::common::UiFontRole::Small));
@@ -611,10 +659,10 @@ private:
 
         s_rad_mirror_ = reg(CreateWindowExA(0, "BUTTON", "Mirror Active Console Session",
                                             WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP,
-                                            206, 286, 260, 22, hwnd, reinterpret_cast<HMENU>(IDC_RAD_MIRROR), nullptr, nullptr));
-        s_rad_rdp_ = reg(CreateWindowExA(0, "BUTTON", "Windows / AD User Logon (Virtual Displays + Native Lock)",
+                                            206, 286, 234, 22, hwnd, reinterpret_cast<HMENU>(IDC_RAD_MIRROR), nullptr, nullptr));
+        s_rad_rdp_ = reg(CreateWindowExA(0, "BUTTON", "Windows / AD User Logon (Virtual Displays && Lock)",
                                          WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-                                         474, 286, 360, 22, hwnd, reinterpret_cast<HMENU>(IDC_RAD_RDP), nullptr, nullptr));
+                                         446, 286, 388, 22, hwnd, reinterpret_cast<HMENU>(IDC_RAD_RDP), nullptr, nullptr));
         sonic::common::SetCtrlFont(s_rad_mirror_, s_fonts_, sonic::common::UiFontRole::Body);
         sonic::common::SetCtrlFont(s_rad_rdp_,    s_fonts_, sonic::common::UiFontRole::Body);
         sonic::common::TagControlSurface(s_rad_mirror_, 1);
@@ -794,10 +842,10 @@ private:
         // Card 1: Local Host Server & Telemetry ({ 192, 56, 844, 214 })
         s_lbl_host_status_   = reg(AddEllipsisLabel(hwnd, "Status: Checking Host Service...", 206, 88, 344, 20));
         s_lbl_host_ip_port_  = reg(AddEllipsisLabel(hwnd, "LAN IP: --  (UDP 48010/48011)", 558, 88, 272, 20));
-        s_lbl_host_displays_ = reg(AddEllipsisLabel(hwnd, "Displays: --  |  GPU: --", 206, 112, 344, 20));
-        reg(AddLabel(hwnd, "Session PIN:", 558, 112, 86, 20, 1));
-        s_lbl_host_pin_      = reg(AddEllipsisLabel(hwnd, "----", 648, 112, 182, 20, sonic::common::UiFontRole::Code));
-        s_lbl_host_telemetry_ = reg(AddEllipsisLabel(hwnd, "Telemetry: Waiting for connection...", 206, 136, 624, 20, sonic::common::UiFontRole::Small));
+        s_lbl_host_displays_ = reg(AddEllipsisLabel(hwnd, "Displays: --  |  GPU: --", 206, 113, 344, 20));
+        reg(AddLabel(hwnd, "Session PIN:", 558, 113, 86, 20, 1));
+        s_lbl_host_pin_      = reg(AddEllipsisLabel(hwnd, "----", 648, 111, 182, 24, sonic::common::UiFontRole::Title));
+        s_lbl_host_telemetry_ = reg(AddEllipsisLabel(hwnd, "Telemetry: Waiting for connection...", 206, 139, 624, 20, sonic::common::UiFontRole::Small));
 
         s_btn_host_toggle_  = reg(AddOwnerBtn(hwnd, "Start Host Server", IDC_BTN_HOST_TOGGLE,   206, 166, 178, 34, sonic::common::UiFontRole::Body));
         s_btn_host_disconn_ = reg(AddOwnerBtn(hwnd, "Disconnect Client", IDC_BTN_HOST_DISCONN,  396, 166, 164, 34, sonic::common::UiFontRole::Body));
@@ -805,7 +853,7 @@ private:
         s_lbl_host_action_msg_ = reg(AddEllipsisLabel(hwnd, "", 722, 173, 108, 20, sonic::common::UiFontRole::Small));
 
         // Card 2: Host Server Options ({ 192, 224, 844, 338 })
-        s_chk_host_startup_ = reg(CreateWindowExA(0, "BUTTON", "Run Host at Windows Startup (Pre-logon & Lock Screen)",
+        s_chk_host_startup_ = reg(CreateWindowExA(0, "BUTTON", "Run Host at Windows Startup (Pre-logon && Lock Screen)",
                                                   WS_CHILD | BS_AUTOCHECKBOX | WS_TABSTOP,
                                                   206, 256, 456, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_HOST_STARTUP), nullptr, nullptr));
         s_chk_host_console_ = reg(CreateWindowExA(0, "BUTTON", "Show Host Debug Console (CMD)",
@@ -840,10 +888,10 @@ private:
             col.iSubItem = idx;
             ListView_InsertColumn(s_lv_host_history_, idx, &col);
         };
-        add_col(0, "Client Name",     142);
-        add_col(1, "Client Info / IP",200);
-        add_col(2, "Connection Type", 130);
-        add_col(3, "Last Connected",  128);
+        add_col(0, "Client Name",     146);
+        add_col(1, "Client Info / IP",212);
+        add_col(2, "Connection Type", 132);
+        add_col(3, "Last Connected",  130);
 
         // Footer ({ 192..844, y=606 })
         reg(AddOwnerBtn(hwnd, "Refresh Status",       IDC_BTN_HOST_REFRESH,    194, 606, 150, 38));
@@ -1069,16 +1117,19 @@ private:
                     s_hovered_top_, s_fonts_.title, s_fonts_.hint);
 
                 // Sidebar bottom info block
-                RECT side_card = { 12, 548, kSidebarW - 12, kWinH - 14 };
+                RECT side_card = { 12, 504, kSidebarW - 12, kWinH - 14 };
                 sonic::common::DrawTechCard(mem, side_card, s_palette_, "UPLINK SPEC", s_fonts_.card);
                 SetBkMode(mem, TRANSPARENT);
                 SetTextColor(mem, s_palette_.text_secondary);
                 HGDIOBJ old_sf = SelectObject(mem, s_fonts_.hint);
+                std::string local_ip_disp = GetLocalMachineDisplayIp();
+                bool host_active = s_host_snap_.agent_running || s_host_snap_.service_running;
+                int connected_cnt = (host_active && !s_host_snap_.connected_client.empty()) ? 1 : 0;
                 std::string info_txt = "Default Host:\n" +
                                        (s_config_.host_custom_name.empty() ? s_config_.host_ip : s_config_.host_custom_name) +
-                                       "\n\nColor Mode:\n" +
-                                       std::string(s_palette_.is_dark ? "Dark Neon" : "Light Emerald");
-                RECT side_txt_rc = { 22, 578, kSidebarW - 22, kWinH - 22 };
+                                       "\n\nMachine IP:\n" + local_ip_disp +
+                                       "\n\nClients Connected:\n" + std::to_string(connected_cnt);
+                RECT side_txt_rc = { 22, 534, kSidebarW - 22, kWinH - 22 };
                 DrawTextA(mem, info_txt.c_str(), -1, &side_txt_rc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
                 SelectObject(mem, old_sf);
 
@@ -1144,10 +1195,20 @@ private:
 
             case WM_TIMER:
                 PollDiscoveryBeacons();
-                if (s_active_tab_ == Tab::HostServer) {
-                    if (++s_host_poll_ticks_ >= 4) {
-                        s_host_poll_ticks_ = 0;
+                if (++s_host_poll_ticks_ >= 4) {
+                    s_host_poll_ticks_ = 0;
+                    if (s_active_tab_ == Tab::HostServer) {
                         RefreshHostTab(false);
+                    } else {
+                        s_host_snap_ = sonic::common::ReadHostRuntimeSnapshot();
+                    }
+                    bool host_active = s_host_snap_.agent_running || s_host_snap_.service_running;
+                    int conn_cnt = (host_active && !s_host_snap_.connected_client.empty()) ? 1 : 0;
+                    std::string side_sig = GetLocalMachineDisplayIp() + "|" + std::to_string(conn_cnt);
+                    if (side_sig != s_prev_side_sig_) {
+                        s_prev_side_sig_ = std::move(side_sig);
+                        RECT side_rc = { 12, 504, kSidebarW - 12, kWinH - 14 };
+                        InvalidateRect(hwnd, &side_rc, FALSE);
                     }
                 }
                 if (s_clear_feedback_ticks_ > 0 && --s_clear_feedback_ticks_ == 0 && s_btn_clear_logs_) {
@@ -1521,8 +1582,10 @@ private:
     static inline HWND s_chk_host_verbose_ = nullptr;
     static inline HWND s_lv_host_history_ = nullptr;
     static inline sonic::common::HostRuntimeSnapshot s_host_snap_{};
+    static inline std::vector<std::string> s_local_ips_cache_;
     static inline bool s_host_running_cached_ = false;
     static inline std::string s_last_hist_sig_;
+    static inline std::string s_prev_side_sig_;
     static inline int s_host_poll_ticks_ = 0;
     static inline int s_host_feedback_ticks_ = 0;
 
