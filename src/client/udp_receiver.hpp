@@ -235,6 +235,16 @@ public:
         return clock_offset_initialized_.load(std::memory_order_relaxed);
     }
 
+    double GetRttMs() const {
+        int64_t rtt = last_rtt_us_.load(std::memory_order_relaxed);
+        return (rtt >= 0) ? (static_cast<double>(rtt) / 1000.0) : -1.0;
+    }
+
+    double GetOneWayLatencyMs() const {
+        int64_t rtt = last_rtt_us_.load(std::memory_order_relaxed);
+        return (rtt >= 0) ? (static_cast<double>(rtt) / 2000.0) : 0.0;
+    }
+
     void SendResolutionRequest(uint8_t stream_id, uint32_t width, uint32_t height) {
         ResolutionChangePacket req = {};
         req.msg_type = INPUT_MSG_SET_RESOLUTION;
@@ -354,6 +364,11 @@ private:
                     int64_t client_now_us = QpcClock::NowMicroseconds();
                     int64_t rtt_us = client_now_us - static_cast<int64_t>(pong.client_time_us);
                     if (rtt_us >= 0 && rtt_us < 2'000'000) {
+                        int64_t prev_rtt = last_rtt_us_.load(std::memory_order_relaxed);
+                        int64_t smoothed_rtt = (prev_rtt >= 0)
+                            ? static_cast<int64_t>(prev_rtt * 0.75 + rtt_us * 0.25)
+                            : rtt_us;
+                        last_rtt_us_.store(smoothed_rtt, std::memory_order_relaxed);
                         int64_t estimated_client_at_host = static_cast<int64_t>(pong.client_time_us) + (rtt_us / 2);
                         int64_t offset_us = static_cast<int64_t>(pong.host_time_us) - estimated_client_at_host;
                         if (clock_offset_initialized_.load(std::memory_order_relaxed)) {
@@ -563,6 +578,7 @@ private:
 
     std::atomic<int64_t> clock_offset_us_{0};
     std::atomic<bool> clock_offset_initialized_{false};
+    std::atomic<int64_t> last_rtt_us_{-1};
 
     CompleteFrameCallback frame_cb_;
     TopologyUpdateCallback topo_cb_;

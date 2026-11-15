@@ -255,6 +255,11 @@ private:
         if (SUCCEEDED(d3d_device_.As(&mt))) {
             mt->SetMultithreadProtected(TRUE);
         }
+        // Set negative GPU thread priority (-1) so foreground 3D games retain WDDM GPU scheduling priority
+        ComPtr<IDXGIDevice> dxgi_dev;
+        if (SUCCEEDED(d3d_device_.As(&dxgi_dev)) && dxgi_dev) {
+            dxgi_dev->SetGPUThreadPriority(-1);
+        }
         return true;
     }
 

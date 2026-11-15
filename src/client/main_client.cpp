@@ -36,6 +36,7 @@
 #include "protocol.h"
 #include "theme_manager.hpp"
 #include "time_utils.h"
+#include "toolbar_and_metrics.hpp"
 #include "udp_receiver.hpp"
 #include "version.h"
 #include "../common/logger.hpp"
@@ -63,14 +64,15 @@ struct StreamRenderState {
 
     float mouse_x = 0.0f;
     float mouse_y = 500.0f;
+    bool toolbar_open = false;
     bool relative_mouse_mode = false;
     bool input_locked = false;
 
     // Movable & Resizable Developer FPS / Latency HUD metrics
     float hud_x = 16.0f;
     float hud_y = 48.0f;
-    float hud_w = 600.0f;
-    float hud_h = 74.0f;
+    float hud_w = 620.0f;
+    float hud_h = 92.0f;
     bool hud_dragging = false;
     bool hud_resizing = false;
     float hud_drag_offset_x = 0.0f;
@@ -78,7 +80,9 @@ struct StreamRenderState {
 
     double current_fps = 0.0;
     double current_latency_ms = 0.0;
+    double current_audio_latency_ms = -1.0;
     double current_bitrate_mbps = 0.0;
+    int64_t session_uptime_sec = 0;
     uint64_t fec_recovered = 0;
     uint64_t fps_frame_counter = 0;
     std::chrono::steady_clock::time_point last_fps_tick = std::chrono::steady_clock::now();
@@ -115,6 +119,13 @@ struct StreamRenderState {
     uint64_t perf_ren_frames = 0;
     uint64_t perf_ren_us = 0;
     uint64_t perf_overwritten_frames = 0;
+    uint64_t total_decode_dropped = 0;
+    uint64_t total_overwritten_dropped = 0;
+    double cumulative_latency_ms = 0.0;
+    uint64_t cumulative_latency_samples = 0;
+    bool has_prev_present_tp = false;
+    std::chrono::steady_clock::time_point prev_frame_present_tp{};
+    sonic::common::FramePacingTracker pacing_tracker;
 };
 
 static constexpr int64_t kMinConnectingAnimMs = 4000;
@@ -175,12 +186,9 @@ static SDL_Cursor* GetSdlCursorForRemoteType(uint8_t type) {
     return s_cursors[CURSOR_TYPE_ARROW];
 }
 
-static constexpr float kToolbarWidth  = 820.0f;
-static constexpr float kToolbarHeight = 30.0f;
-
 // SDL3 Hit-Test Callback enabling:
 // 1. 8-direction native edge/corner resizing on Borderless windows (when not fullscreen)
-// 2. Native window dragging via the top-center "[:: DRAG TO MOVE ::]" grip or Alt + Left-Drag
+// 2. Native window dragging ONLY when expanded toolbar grip is visible or Alt + Left-Drag
 static SDL_HitTestResult SDLCALL BorderlessWindowHitTest(SDL_Window* win, const SDL_Point* pt, void* data) {
     auto* state = static_cast<StreamRenderState*>(data);
     if (state && (state->relative_mouse_mode || state->is_fullscreen)) {
@@ -195,6 +203,9 @@ static SDL_HitTestResult SDLCALL BorderlessWindowHitTest(SDL_Window* win, const 
     if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) {
         return SDL_HITTEST_DRAGGABLE;
     }
+
+    bool toolbar_open = (state && state->toolbar_open);
+    auto lay = sonic::common::ComputeSessionToolbarLayout(w, false, false, false);
 
     bool is_borderless = (SDL_GetWindowFlags(win) & SDL_WINDOW_BORDERLESS) != 0;
     if (is_borderless) {
@@ -214,17 +225,17 @@ static SDL_HitTestResult SDLCALL BorderlessWindowHitTest(SDL_Window* win, const 
         if (right)                                            return SDL_HITTEST_RESIZE_RIGHT;
         if (bottom)                                           return SDL_HITTEST_RESIZE_BOTTOM;
 
-        // Top edge outside the center floating toolbar acts as top resize border
-        int bar_x = (w - static_cast<int>(kToolbarWidth)) / 2;
-        if (top && (pt->x < bar_x || pt->x > bar_x + static_cast<int>(kToolbarWidth))) {
+        // Top edge outside the active pill (or expanded bar) acts as top resize border
+        const auto& active_zone = toolbar_open ? lay.bar_rect : lay.pill_rect;
+        if (top && (static_cast<float>(pt->x) < active_zone.x ||
+                    static_cast<float>(pt->x) > active_zone.x + active_zone.w)) {
             return SDL_HITTEST_RESIZE_TOP;
         }
     }
 
-    // Top-center floating toolbar's "[:: DRAG TO MOVE ::]" zone (left 148px of toolbar)
-    int bar_x = (w - static_cast<int>(kToolbarWidth)) / 2;
-    if (pt->y >= 0 && pt->y <= static_cast<int>(kToolbarHeight) &&
-        pt->x >= bar_x && pt->x < bar_x + 148) {
+    // Only allow drag-to-move when the expanded toolbar is open and cursor is on its grip box
+    if (toolbar_open &&
+        lay.grip_rect.Contains(static_cast<float>(pt->x), static_cast<float>(pt->y), 0.0f, 4.0f)) {
         return SDL_HITTEST_DRAGGABLE;
     }
 
@@ -560,8 +571,8 @@ static void RenderStreamWindow(StreamRenderState* s,
     // Draw Developer FPS & Latency Overlay HUD (toggled via F7 or Top Bar "STATS (F7)")
     if (show_fps_hud) {
         SDL_SetRenderDrawBlendMode(s->renderer, SDL_BLENDMODE_BLEND);
-        float hw = std::max(s->hud_w, 580.0f);
-        float hh = std::max(s->hud_h, 76.0f);
+        float hw = std::max(s->hud_w, 620.0f);
+        float hh = std::max(s->hud_h, 92.0f);
         SDL_FRect hud_bg = { s->hud_x, s->hud_y, hw, hh };
 
         SetSdlColor(s->renderer, pal.bg_card, 236);
@@ -574,7 +585,7 @@ static void RenderStreamWindow(StreamRenderState* s,
         SetSdlColor(s->renderer, pal.accent, 255);
         SDL_RenderDebugText(s->renderer, s->hud_x + 8.0f, s->hud_y + 3.0f, "::: STATS HUD (DRAG TO MOVE) :::");
         SetSdlColor(s->renderer, pal.danger, 255);
-        SDL_RenderDebugText(s->renderer, s->hud_x + hw - 22.0f, s->hud_y + 3.0f, "[X]");
+        SDL_RenderDebugText(s->renderer, s->hud_x + hw - 26.0f, s->hud_y + 3.0f, "[X]");
 
         SetSdlColor(s->renderer, pal.accent_dim, 225);
         SDL_RenderRect(s->renderer, &hud_bg);
@@ -583,22 +594,43 @@ static void RenderStreamWindow(StreamRenderState* s,
         SetSdlColor(s->renderer, pal.accent, 200);
         SDL_RenderRect(s->renderer, &resize_grip);
 
+        std::string uptime_str = sonic::common::FormatDurationHhMmSs(s->session_uptime_sec);
+        char audio_str[24];
+        if (s->current_audio_latency_ms >= 0.0) {
+            std::snprintf(audio_str, sizeof(audio_str), "%4.1f ms", s->current_audio_latency_ms);
+        } else {
+            std::snprintf(audio_str, sizeof(audio_str), "--");
+        }
+        const auto& pace = s->pacing_tracker.GetLastWindowSummary();
+        uint64_t total_drop = s->total_decode_dropped + s->total_overwritten_dropped;
+        uint64_t total_denom = s->rendered_count + total_drop;
+        double drop_pct = (total_denom > 0)
+            ? (100.0 * static_cast<double>(total_drop) / static_cast<double>(total_denom))
+            : 0.0;
+
         char line1[160];
         char line2[160];
         char line3[160];
+        char line4[160];
         bool is_1to1 = (static_cast<uint32_t>(win_w) == s->frame_width &&
                         static_cast<uint32_t>(win_h) == s->frame_height);
         std::snprintf(line1, sizeof(line1),
-                      "FPS: %5.1f  |  Frame Latency: %5.2f ms  |  Bitrate: %5.2f Mbps",
-                      s->current_fps, s->current_latency_ms, s->current_bitrate_mbps);
+                      "FPS: %5.1f | Video: %5.2f ms | Audio: %-7s | %5.2f Mbps",
+                      s->current_fps, s->current_latency_ms, audio_str, s->current_bitrate_mbps);
         std::snprintf(line2, sizeof(line2),
-                      "Host: %ux%u  ->  Display: %dx%d (%s)",
+                      "Uptime: %s | Host: %ux%u -> Display: %dx%d (%s)",
+                      uptime_str.c_str(),
                       s->frame_width, s->frame_height, win_w, win_h,
-                      is_1to1 ? "1:1 Native Crisp" : "Smart-Sized");
+                      is_1to1 ? "1:1 Native" : "Scaled");
         std::snprintf(line3, sizeof(line3),
-                      "Frames Rendered: %llu  |  FEC Recovered: %llu  [F7 to Hide]",
+                      "Rendered: %llu | Dropped: %llu (%.2f%%) | FEC: %llu",
                       static_cast<unsigned long long>(s->rendered_count),
+                      static_cast<unsigned long long>(total_drop),
+                      drop_pct,
                       static_cast<unsigned long long>(s->fec_recovered));
+        std::snprintf(line4, sizeof(line4),
+                      "P50: %4.1fms | P95: %4.1fms | Jitter: %4.1fms | Smooth: %5.1f%% [F7]",
+                      pace.p50_ms, pace.p95_ms, pace.jitter_ms, pace.smoothness_pct);
 
         SetSdlColor(s->renderer, pal.accent, 255);
         SDL_RenderDebugText(s->renderer, s->hud_x + 10.0f, s->hud_y + 22.0f, line1);
@@ -606,55 +638,46 @@ static void RenderStreamWindow(StreamRenderState* s,
         SDL_RenderDebugText(s->renderer, s->hud_x + 10.0f, s->hud_y + 38.0f, line2);
         SetSdlColor(s->renderer, pal.text_secondary, 255);
         SDL_RenderDebugText(s->renderer, s->hud_x + 10.0f, s->hud_y + 54.0f, line3);
+        SetSdlColor(s->renderer, pal.accent_dim, 255);
+        SDL_RenderDebugText(s->renderer, s->hud_x + 10.0f, s->hud_y + 70.0f, line4);
     }
 
-    // Draw Top-Center Floating Session Control Bar following active Light/Dark Neon-Green theme
-    float bar_x = (static_cast<float>(win_w) - kToolbarWidth) * 0.5f;
-    bool hover_bar = (!s->relative_mouse_mode &&
-                      s->mouse_y <= 38.0f &&
-                      s->mouse_x >= bar_x - 20.0f &&
-                      s->mouse_x <= bar_x + kToolbarWidth + 20.0f);
+    // Draw Top-Center Floating Session Control Bar using shared layout geometry & strict pill hover
+    auto tb_lay = sonic::common::ComputeSessionToolbarLayout(
+        win_w, s->is_fullscreen, show_fps_hud, s->input_locked);
+    bool show_expanded_bar = (!s->relative_mouse_mode && s->toolbar_open);
 
-    if (hover_bar) {
+    if (show_expanded_bar) {
         SDL_SetRenderDrawBlendMode(s->renderer, SDL_BLENDMODE_BLEND);
-        SDL_FRect bg = { bar_x, 0.0f, kToolbarWidth, kToolbarHeight };
+        SDL_FRect bg = { tb_lay.bar_rect.x, tb_lay.bar_rect.y, tb_lay.bar_rect.w, tb_lay.bar_rect.h };
         SetSdlColor(s->renderer, pal.bg_nav, 244);
         SDL_RenderFillRect(s->renderer, &bg);
         SetSdlColor(s->renderer, pal.accent_dim, 255);
         SDL_RenderRect(s->renderer, &bg);
 
-        auto draw_tb_btn = [&](float bx, float bw, bool active_accent, bool danger_btn, const char* txt, float txt_dx) {
-            SDL_FRect r = { bar_x + bx, 3.0f, bw, 24.0f };
-            if (danger_btn)        SetSdlColor(s->renderer, pal.danger, 255);
-            else if (active_accent) SetSdlColor(s->renderer, pal.accent, 255);
-            else                   SetSdlColor(s->renderer, pal.bg_btn, 255);
+        SDL_FRect grip = { tb_lay.grip_rect.x, tb_lay.grip_rect.y, tb_lay.grip_rect.w, tb_lay.grip_rect.h };
+        SetSdlColor(s->renderer, pal.accent_soft, 255);
+        SDL_RenderFillRect(s->renderer, &grip);
+        SetSdlColor(s->renderer, pal.accent, 255);
+        SDL_RenderDebugText(s->renderer, tb_lay.grip_text_x, tb_lay.grip_text_y, tb_lay.grip_label);
+
+        for (int i = 0; i < tb_lay.button_count; ++i) {
+            const auto& btn = tb_lay.buttons[i];
+            SDL_FRect r = { btn.rect.x, btn.rect.y, btn.rect.w, btn.rect.h };
+            if (btn.danger)      SetSdlColor(s->renderer, pal.danger, 255);
+            else if (btn.active) SetSdlColor(s->renderer, pal.accent, 255);
+            else                 SetSdlColor(s->renderer, pal.bg_btn, 255);
             SDL_RenderFillRect(s->renderer, &r);
-            SetSdlColor(s->renderer, danger_btn ? pal.danger : pal.border, 255);
+            SetSdlColor(s->renderer, btn.danger ? pal.danger : pal.border, 255);
             SDL_RenderRect(s->renderer, &r);
             SetSdlColor(s->renderer,
-                        danger_btn ? RGB(255, 255, 255)
-                                   : (active_accent ? pal.text_on_accent : pal.text_primary),
+                        btn.danger ? RGB(255, 255, 255)
+                                   : (btn.active ? pal.text_on_accent : pal.text_primary),
                         255);
-            SDL_RenderDebugText(s->renderer, bar_x + bx + txt_dx, 11.0f, txt);
-        };
-
-        // 1. Drag Grip Zone (0..138)
-        SDL_FRect grip_rect = { bar_x + 3.0f, 3.0f, 135.0f, 24.0f };
-        SetSdlColor(s->renderer, pal.accent_soft, 255);
-        SDL_RenderFillRect(s->renderer, &grip_rect);
-        SetSdlColor(s->renderer, pal.accent, 255);
-        SDL_RenderDebugText(s->renderer, bar_x + 8.0f, 11.0f, ":: DRAG WINDOW ::");
-
-        draw_tb_btn(142.0f, 98.0f,  s->is_fullscreen,          false, s->is_fullscreen ? "EXIT FULL" : "FULLSCREEN", 8.0f);
-        draw_tb_btn(244.0f, 96.0f,  false,                     false, "BORDER (F11)", 6.0f);
-        draw_tb_btn(344.0f, 80.0f,  show_fps_hud,              false, "STATS (F7)", 6.0f);
-        draw_tb_btn(428.0f, 110.0f, !s->input_locked,          s->input_locked, s->input_locked ? "INPUT: LOCKED" : "INPUT: ACTIVE", 6.0f);
-        draw_tb_btn(542.0f, 76.0f,  DebugConsole::IsVisible(), false, "CMD (F12)", 6.0f);
-        draw_tb_btn(622.0f, 80.0f,  false,                     false, "LOGS (F9)", 6.0f);
-        draw_tb_btn(706.0f, 108.0f, false,                     true,  "DISCONNECT", 8.0f);
+            SDL_RenderDebugText(s->renderer, btn.text_x, btn.text_y, btn.label);
+        }
     } else if (!s->relative_mouse_mode) {
-        float pill_w = 136.0f;
-        SDL_FRect pill = { (static_cast<float>(win_w) - pill_w) * 0.5f, 0.0f, pill_w, 5.0f };
+        SDL_FRect pill = { tb_lay.pill_rect.x, tb_lay.pill_rect.y, tb_lay.pill_rect.w, tb_lay.pill_rect.h };
         SetSdlColor(s->renderer, pal.accent, 210);
         SDL_RenderFillRect(s->renderer, &pill);
     }
@@ -1352,6 +1375,17 @@ int main(int argc, char* argv[]) {
                         break;
                     }
 
+                    case SDL_EVENT_WINDOW_MOUSE_LEAVE: {
+                        int idx = find_stream_by_window_id(ev.window.windowID);
+                        auto* st = streams[idx].get();
+                        if (st->toolbar_open) {
+                            st->toolbar_open = false;
+                            st->ui_dirty = true;
+                        }
+                        st->mouse_y = 500.0f;
+                        break;
+                    }
+
                     case SDL_EVENT_KEY_DOWN:
                     case SDL_EVENT_KEY_UP: {
                         bool is_down = (ev.type == SDL_EVENT_KEY_DOWN);
@@ -1428,23 +1462,25 @@ int main(int argc, char* argv[]) {
                     case SDL_EVENT_MOUSE_MOTION: {
                         int stream_idx = find_stream_by_window_id(ev.motion.windowID);
                         auto* st = streams[stream_idx].get();
-                        bool was_in_bar = (st->mouse_y <= 40.0f);
+                        int cur_w = 1280, cur_h = 720;
+                        SDL_GetWindowSize(st->window, &cur_w, &cur_h);
+
+                        bool was_open = st->toolbar_open;
                         st->mouse_x = ev.motion.x;
                         st->mouse_y = ev.motion.y;
-                        bool now_in_bar = (st->mouse_y <= 40.0f);
+                        bool now_open = sonic::common::UpdateToolbarOpenState(
+                            was_open, relative_mouse_mode, cur_w, ev.motion.x, ev.motion.y);
+                        st->toolbar_open = now_open;
                         auto ui_now = std::chrono::steady_clock::now();
-                        if (was_in_bar != now_in_bar) {
+                        if (was_open != now_open) {
                             st->ui_dirty = true;
                             st->last_ui_motion_tp = ui_now;
-                        } else if (now_in_bar &&
+                        } else if (now_open &&
                                    std::chrono::duration_cast<std::chrono::milliseconds>(
                                        ui_now - st->last_ui_motion_tp).count() >= 16) {
                             st->ui_dirty = true;
                             st->last_ui_motion_tp = ui_now;
                         }
-
-                        int cur_w = 1280, cur_h = 720;
-                        SDL_GetWindowSize(st->window, &cur_w, &cur_h);
 
                         // Handle Movable / Resizable Developer Stats HUD
                         if (st->hud_dragging) {
@@ -1458,8 +1494,8 @@ int main(int argc, char* argv[]) {
                             break;
                         }
                         if (st->hud_resizing) {
-                            st->hud_w = std::clamp(ev.motion.x - st->hud_x, 480.0f, static_cast<float>(cur_w) - st->hud_x);
-                            st->hud_h = std::clamp(ev.motion.y - st->hud_y, 74.0f, static_cast<float>(cur_h) - st->hud_y);
+                            st->hud_w = std::clamp(ev.motion.x - st->hud_x, 620.0f, static_cast<float>(cur_w) - st->hud_x);
+                            st->hud_h = std::clamp(ev.motion.y - st->hud_y, 92.0f, static_cast<float>(cur_h) - st->hud_y);
                             if (std::chrono::duration_cast<std::chrono::milliseconds>(
                                     ui_now - st->last_ui_motion_tp).count() >= 16) {
                                 st->ui_dirty = true;
@@ -1470,11 +1506,13 @@ int main(int argc, char* argv[]) {
 
                         // Update dynamic cursor feedback based on window borders and remote cursor state
                         if (!relative_mouse_mode) {
-                            float hw = std::max(st->hud_w, 580.0f);
-                            float hh = std::max(st->hud_h, 76.0f);
+                            float hw = std::max(st->hud_w, 620.0f);
+                            float hh = std::max(st->hud_h, 92.0f);
 
-                            if (show_fps_hud && ev.motion.x >= st->hud_x + hw - 16.0f && ev.motion.x <= st->hud_x + hw &&
-                                ev.motion.y >= st->hud_y + hh - 16.0f && ev.motion.y <= st->hud_y + hh) {
+                            if (st->toolbar_open) {
+                                apply_cursor_if_changed(GetSdlCursorForRemoteType(CURSOR_TYPE_ARROW));
+                            } else if (show_fps_hud && ev.motion.x >= st->hud_x + hw - 16.0f && ev.motion.x <= st->hud_x + hw &&
+                                       ev.motion.y >= st->hud_y + hh - 16.0f && ev.motion.y <= st->hud_y + hh) {
                                 apply_cursor_if_changed(GetSdlCursorForRemoteType(CURSOR_TYPE_SIZENWSE));
                             } else if (show_fps_hud && ev.motion.x >= st->hud_x && ev.motion.x <= st->hud_x + hw &&
                                        ev.motion.y >= st->hud_y && ev.motion.y <= st->hud_y + 18.0f) {
@@ -1559,15 +1597,15 @@ int main(int argc, char* argv[]) {
 
                         // If Developer HUD is active, intercept clicks for drag, resize, and close
                         if (show_fps_hud && !relative_mouse_mode) {
-                            float hw = std::max(st->hud_w, 580.0f);
-                            float hh = std::max(st->hud_h, 76.0f);
+                            float hw = std::max(st->hud_w, 620.0f);
+                            float hh = std::max(st->hud_h, 92.0f);
                             bool in_hud = (ev.button.x >= st->hud_x && ev.button.x <= st->hud_x + hw &&
                                            ev.button.y >= st->hud_y && ev.button.y <= st->hud_y + hh);
 
                             if (down) {
                                 if (in_hud) {
                                     // Clicked [X] to dismiss HUD
-                                    if (ev.button.x >= st->hud_x + hw - 26.0f && ev.button.y <= st->hud_y + 20.0f) {
+                                    if (ev.button.x >= st->hud_x + hw - 30.0f && ev.button.y <= st->hud_y + 20.0f) {
                                         show_fps_hud = false;
                                         SONIC_LOG_ACT("StatsHud: OFF (trigger=hud_close_btn stream=%d)", stream_idx);
                                         for (auto& s : streams) s->ui_dirty = true;
@@ -1600,41 +1638,36 @@ int main(int argc, char* argv[]) {
                             }
                         }
 
-                        // Check if user clicked a button on the Top-Center Session Control Bar
+                        // Check if user clicked a button on the EXPANDED Top-Center Session Control Bar.
+                        // When collapsed, clicks near the top edge pass straight through to the remote Host OS.
                         int cur_w = 1280, cur_h = 720;
                         SDL_GetWindowSize(st->window, &cur_w, &cur_h);
-                        float bar_x = (static_cast<float>(cur_w) - kToolbarWidth) * 0.5f;
-                        if (!relative_mouse_mode && ev.button.y >= 0.0f && ev.button.y <= kToolbarHeight &&
-                            ev.button.x >= bar_x && ev.button.x <= bar_x + kToolbarWidth) {
+                        auto tb_lay = sonic::common::ComputeSessionToolbarLayout(
+                            cur_w, st->is_fullscreen, show_fps_hud, st->input_locked);
+                        if (!relative_mouse_mode && st->toolbar_open &&
+                            tb_lay.bar_rect.Contains(ev.button.x, ev.button.y)) {
                             if (down && ev.button.button == SDL_BUTTON_LEFT) {
-                                float rel_x = ev.button.x - bar_x;
-                                if (rel_x >= 142.0f && rel_x <= 240.0f) {
+                                auto hit = sonic::common::HitTestSessionToolbarButton(
+                                    tb_lay, st->toolbar_open, ev.button.x, ev.button.y);
+                                using Act = sonic::common::SessionToolbarAction;
+                                if (hit == Act::Fullscreen) {
                                     ToggleStreamFullscreen(streams[stream_idx].get(), borderless, net_engine);
                                     st->ui_dirty = true;
-                                } else if (rel_x >= 244.0f && rel_x <= 340.0f) {
+                                } else if (hit == Act::Border) {
                                     toggle_borderless_all();
                                     for (auto& s : streams) s->ui_dirty = true;
-                                } else if (rel_x >= 344.0f && rel_x <= 424.0f) {
+                                } else if (hit == Act::Stats) {
                                     show_fps_hud = !show_fps_hud;
                                     SONIC_LOG_ACT("StatsHud: %s (trigger=toolbar stream=%d)", show_fps_hud ? "ON" : "OFF", stream_idx);
                                     for (auto& s : streams) s->ui_dirty = true;
-                                } else if (rel_x >= 428.0f && rel_x <= 538.0f) {
+                                } else if (hit == Act::InputLock) {
                                     st->input_locked = !st->input_locked;
                                     std::printf("[Client] Stream %d Input Locked: %s\n",
                                                 stream_idx, st->input_locked ? "YES (LOCKED)" : "NO (ACTIVE)");
                                     SONIC_LOG_ACT("InputLock: stream=%d state=%s (trigger=toolbar)",
                                                   stream_idx, st->input_locked ? "LOCKED" : "ACTIVE");
                                     st->ui_dirty = true;
-                                } else if (rel_x >= 542.0f && rel_x <= 618.0f) {
-                                    bool new_vis = !DebugConsole::IsVisible();
-                                    DebugConsole::SetVisible(new_vis);
-                                    SONIC_LOG_ACT("DebugConsole: %s (trigger=toolbar)", new_vis ? "ON" : "OFF");
-                                    for (auto& s : streams) s->ui_dirty = true;
-                                } else if (rel_x >= 622.0f && rel_x <= 702.0f) {
-                                    SONIC_LOG_ACT("OpenLogsFolder: trigger=toolbar");
-                                    sonic::common::OpenLogsFolderInExplorer();
-                                    st->ui_dirty = true;
-                                } else if (rel_x >= 706.0f && rel_x <= 814.0f) {
+                                } else if (hit == Act::Disconnect) {
                                     std::printf("[Client] Disconnecting from Host %s...\n", host_ip.c_str());
                                     SONIC_LOG_ACT("SessionDisconnect: reason=toolbar_button host=%s", host_ip.c_str());
                                     net_engine.SendDisconnect();
@@ -1642,7 +1675,7 @@ int main(int argc, char* argv[]) {
                                     running = false;
                                 }
                             }
-                            break; // Do not forward toolbar clicks to remote Host
+                            break; // Do not forward expanded toolbar clicks to remote Host
                         }
 
                         if (!st->input_locked) {
@@ -1736,17 +1769,28 @@ int main(int argc, char* argv[]) {
                 for (size_t i = 0; i < streams.size(); ++i) {
                     auto* s = streams[i].get();
                     auto dstats = decoders[i]->ConsumePerfStats();
+                    auto pace = s->pacing_tracker.ConsumeWindow(
+                        s->perf_ren_frames, dstats.dropped_queue, s->perf_overwritten_frames);
+                    s->total_decode_dropped += dstats.dropped_queue;
+                    s->total_overwritten_dropped += s->perf_overwritten_frames;
+
                     double ren_fps = (secs > 0.0) ? (static_cast<double>(s->perf_ren_frames) / secs) : 0.0;
                     double ren_avg_ms = (s->perf_ren_frames > 0)
                         ? (static_cast<double>(s->perf_ren_us) / (static_cast<double>(s->perf_ren_frames) * 1000.0))
                         : 0.0;
                     double dec_fps = (secs > 0.0) ? (static_cast<double>(dstats.frames_decoded) / secs) : 0.0;
+                    double audio_lat_ms = peripherals.GetEstimatedAudioLatencyMs();
                     SONIC_LOG_PERF(LOG_LEVEL_INFO,
-                                   "[Stream %zu | %ux%u] RenFps=%.1f RenAvgMs=%.2f RenOverwritten=%llu | DecFps=%.1f DecAvgMs=%.2f DecQ=%zu DecDrop=%llu | Mode=%s (%s @ %s)",
+                                   "[Stream %zu | %ux%u] RenFps=%.1f RenAvgMs=%.2f RenOverwritten=%llu | DecFps=%.1f DecAvgMs=%.2f DecQ=%zu DecDrop=%llu | Drop=%llu DropPct=%.2f%% P50=%.2fms P95=%.2fms P99=%.2fms Jitter=%.2fms Jank25ms=%llu Freeze50ms=%llu Smoothness=%.1f%% VideoLat=%.2fms AudioLat=%.1fms | Mode=%s (%s @ %s)",
                                    i, s->frame_width, s->frame_height,
                                    ren_fps, ren_avg_ms, static_cast<unsigned long long>(s->perf_overwritten_frames),
                                    dec_fps, dstats.avg_decode_ms, dstats.queue_depth,
                                    static_cast<unsigned long long>(dstats.dropped_queue),
+                                   static_cast<unsigned long long>(pace.total_dropped), pace.drop_pct,
+                                   pace.p50_ms, pace.p95_ms, pace.p99_ms, pace.jitter_ms,
+                                   static_cast<unsigned long long>(pace.jank_25ms),
+                                   static_cast<unsigned long long>(pace.freeze_50ms),
+                                   pace.smoothness_pct, s->current_latency_ms, audio_lat_ms,
                                    dstats.hardware_accelerated ? "HW_D3D11VA" : "SW_MFT",
                                    dstats.decoder_name.c_str(),
                                    dstats.adapter_name.c_str());
@@ -1883,10 +1927,23 @@ int main(int argc, char* argv[]) {
                     }
                     s->last_frame_arrival = frame_now;
                     s->current_bitrate_mbps = measured_bitrate_mbps;
+                    s->current_audio_latency_ms = peripherals.GetEstimatedAudioLatencyMs();
+                    s->session_uptime_sec = std::chrono::duration_cast<std::chrono::seconds>(frame_now - start_time).count();
                     s->fec_recovered = net_engine.GetFecRecoveredCount();
+                    if (s->current_latency_ms > 0.0) {
+                        s->cumulative_latency_ms += s->current_latency_ms;
+                        s->cumulative_latency_samples++;
+                    }
 
                     RenderStreamWindow(s.get(), host_display_label, show_fps_hud, session_palette);
                     s->last_present_time = std::chrono::steady_clock::now();
+                    if (s->has_prev_present_tp) {
+                        double dt_ms = std::chrono::duration<double, std::milli>(
+                            s->last_present_time - s->prev_frame_present_tp).count();
+                        s->pacing_tracker.RecordPresentInterval(dt_ms);
+                    }
+                    s->prev_frame_present_tp = s->last_present_time;
+                    s->has_prev_present_tp = true;
                     uint64_t ren_elapsed_us = static_cast<uint64_t>(
                         std::chrono::duration_cast<std::chrono::microseconds>(s->last_present_time - ren_t0).count());
                     s->perf_ren_frames++;
@@ -1913,6 +1970,9 @@ int main(int argc, char* argv[]) {
                                       static_cast<unsigned long long>(s->fec_recovered));
                     }
                 } else if (s->ui_dirty) {
+                    auto ui_now = std::chrono::steady_clock::now();
+                    s->session_uptime_sec = std::chrono::duration_cast<std::chrono::seconds>(ui_now - start_time).count();
+                    s->current_audio_latency_ms = peripherals.GetEstimatedAudioLatencyMs();
                     RenderStreamWindow(s.get(), host_display_label, show_fps_hud, session_palette);
                     s->last_present_time = std::chrono::steady_clock::now();
                     if (streams.size() > 1) {
@@ -1942,9 +2002,11 @@ int main(int argc, char* argv[]) {
                 for (auto& s : streams) {
                     bool conn_active = IsStreamInConnectingStage(s.get(), now);
                     int64_t per_stream_ms = conn_active ? 16 : 250;
-                    if ((s->mouse_y <= 40.0f || conn_active || show_fps_hud) &&
+                    if ((s->toolbar_open || conn_active || show_fps_hud) &&
                         std::chrono::duration_cast<std::chrono::milliseconds>(now - s->last_present_time).count() >= per_stream_ms) {
                         s->current_bitrate_mbps = measured_bitrate_mbps;
+                        s->current_audio_latency_ms = peripherals.GetEstimatedAudioLatencyMs();
+                        s->session_uptime_sec = std::chrono::duration_cast<std::chrono::seconds>(now - start_time).count();
                         s->fec_recovered = net_engine.GetFecRecoveredCount();
                         RenderStreamWindow(s.get(), host_display_label, show_fps_hud, session_palette);
                         s->last_present_time = now;
@@ -1983,16 +2045,43 @@ int main(int argc, char* argv[]) {
         net_engine.Shutdown();
 
         std::printf("\n====================================================================\n");
-        std::printf("[Summary] Client Session Ended:\n");
+        std::printf("[Summary] Client Session Ended (Uptime=%s):\n",
+                    sonic::common::FormatDurationHhMmSs(
+                        std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now() - start_time).count()).c_str());
         for (size_t i = 0; i < streams.size(); ++i) {
+            auto dstats = decoders[i]->ConsumePerfStats();
+            streams[i]->total_decode_dropped += dstats.dropped_queue;
+            streams[i]->total_overwritten_dropped += streams[i]->perf_overwritten_frames;
             uint64_t dec_cnt = decoders[i]->GetDecodedFrames();
             uint64_t ren_cnt = streams[i]->rendered_count;
-            std::printf("  -> Window %zu: Decoded=%llu frames | Rendered=%llu frames\n",
+            auto sess_pace = streams[i]->pacing_tracker.GetSessionSummary(
+                ren_cnt, streams[i]->total_decode_dropped, streams[i]->total_overwritten_dropped);
+            double avg_vid_lat = (streams[i]->cumulative_latency_samples > 0)
+                ? (streams[i]->cumulative_latency_ms / static_cast<double>(streams[i]->cumulative_latency_samples))
+                : 0.0;
+            double aud_lat = peripherals.GetEstimatedAudioLatencyMs();
+            std::printf("  -> Window %zu: Decoded=%llu Rendered=%llu Dropped=%llu (%.2f%%) | P50=%.2fms P95=%.2fms P99=%.2fms Jitter=%.2fms Jank25ms=%llu Smooth=%.1f%% | AvgLat=%.2fms AudioLat=%.1fms\n",
                         i,
                         static_cast<unsigned long long>(dec_cnt),
-                        static_cast<unsigned long long>(ren_cnt));
-            SONIC_LOG_DEC(LOG_LEVEL_INFO, "[Summary] Stream %zu: Decoded=%llu | Rendered=%llu",
-                          i, static_cast<unsigned long long>(dec_cnt), static_cast<unsigned long long>(ren_cnt));
+                        static_cast<unsigned long long>(ren_cnt),
+                        static_cast<unsigned long long>(sess_pace.total_dropped),
+                        sess_pace.drop_pct,
+                        sess_pace.p50_ms, sess_pace.p95_ms, sess_pace.p99_ms,
+                        sess_pace.jitter_ms,
+                        static_cast<unsigned long long>(sess_pace.jank_25ms),
+                        sess_pace.smoothness_pct,
+                        avg_vid_lat,
+                        aud_lat);
+            SONIC_LOG_DEC(LOG_LEVEL_INFO,
+                          "[Summary] Stream %zu: Decoded=%llu | Rendered=%llu | Dropped=%llu | DropPct=%.2f%% | P50=%.2fms | P95=%.2fms | P99=%.2fms | Jitter=%.2fms | Jank25ms=%llu | Freeze50ms=%llu | Smoothness=%.1f%% | AvgLatency=%.2fms | AudioLatency=%.1fms | Mode=%s",
+                          i, static_cast<unsigned long long>(dec_cnt), static_cast<unsigned long long>(ren_cnt),
+                          static_cast<unsigned long long>(sess_pace.total_dropped), sess_pace.drop_pct,
+                          sess_pace.p50_ms, sess_pace.p95_ms, sess_pace.p99_ms, sess_pace.jitter_ms,
+                          static_cast<unsigned long long>(sess_pace.jank_25ms),
+                          static_cast<unsigned long long>(sess_pace.freeze_50ms),
+                          sess_pace.smoothness_pct, avg_vid_lat, aud_lat,
+                          decoders[i]->IsHardwareAccelerated() ? "HW_D3D11VA" : "SW_MFT");
             if (streams[i]->nv12_texture) SDL_DestroyTexture(streams[i]->nv12_texture);
             if (streams[i]->renderer) SDL_DestroyRenderer(streams[i]->renderer);
             if (streams[i]->window) SDL_DestroyWindow(streams[i]->window);

@@ -82,6 +82,15 @@ public:
 
         int bytes = static_cast<int>(pkt.sample_count) * static_cast<int>(pkt.channels) * static_cast<int>(sizeof(int16_t));
         if (SDL_PutAudioStreamData(playback_stream_, pkt.pcm_samples, bytes)) {
+            int post_queued = std::max(0, SDL_GetAudioStreamQueued(playback_stream_));
+            double frame_ms = (static_cast<double>(pkt.sample_count) * 1000.0) / static_cast<double>(pkt.sample_rate);
+            double queued_ms = (static_cast<double>(post_queued) * 1000.0) /
+                static_cast<double>(HOST_AUDIO_SAMPLE_RATE * HOST_AUDIO_CHANNELS * sizeof(int16_t));
+            double inst_ms = frame_ms + net_.GetOneWayLatencyMs() + queued_ms;
+            int prev_x10 = audio_latency_ms_x10_.load(std::memory_order_relaxed);
+            double smoothed = (prev_x10 >= 0) ? (static_cast<double>(prev_x10) * 0.1 * 0.8 + inst_ms * 0.2) : inst_ms;
+            audio_latency_ms_x10_.store(static_cast<int>(smoothed * 10.0 + 0.5), std::memory_order_relaxed);
+
             uint64_t cnt = host_audio_packets_received_.fetch_add(1, std::memory_order_relaxed) + 1;
             if (cnt == 1) {
                 SONIC_LOG_INFO("[Audio] Receiving Host System Audio (%u Hz, %u ch, %u frames/pkt)",
@@ -150,6 +159,13 @@ public:
 
     uint64_t GetMicPacketsSent() const { return mic_packets_sent_; }
     uint64_t GetHostAudioPacketsReceived() const { return host_audio_packets_received_.load(std::memory_order_relaxed); }
+    double GetEstimatedAudioLatencyMs() const {
+        int v = audio_latency_ms_x10_.load(std::memory_order_relaxed);
+        if (v >= 0) return static_cast<double>(v) * 0.1;
+        // Fallback baseline when remote audio is silent: 5ms WASAPI frame + one-way network latency
+        double one_way = net_.GetOneWayLatencyMs();
+        return (one_way > 0.0 || net_.GetRttMs() >= 0.0) ? (5.0 + one_way) : -1.0;
+    }
     uint64_t GetGamepadPacketsSent() const { return gamepad_packets_sent_; }
     uint64_t GetWebcamFramesSent() const { return webcam_frames_sent_; }
 
@@ -392,6 +408,7 @@ private:
     std::mutex playback_mutex_;
     SDL_AudioStream* playback_stream_ = nullptr;
     std::atomic<uint64_t> host_audio_packets_received_{0};
+    std::atomic<int> audio_latency_ms_x10_{-1};
 
     SDL_Camera* camera_ = nullptr;
     uint16_t webcam_frame_id_ = 0;

@@ -1045,7 +1045,8 @@ int main(int argc, char* argv[]) {
     // 1. Enable 1ms High-Resolution System Timer for 60-240 FPS low-latency pacing
     timeBeginPeriod(1);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    // Above-Normal avoids starving foreground fullscreen games while keeping capture/UDP responsive
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
 
     std::string client_ip = "127.0.0.1";

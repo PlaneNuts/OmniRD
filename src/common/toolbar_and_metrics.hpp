@@ -1,0 +1,306 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace sonic::common {
+
+struct ToolbarRect {
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+
+    bool Contains(float px, float py, float pad_x = 0.0f, float pad_bottom = 0.0f) const {
+        return (px >= x - pad_x && px <= x + w + pad_x &&
+                py >= y && py <= y + h + pad_bottom);
+    }
+};
+
+enum class SessionToolbarAction {
+    None = 0,
+    DragGrip,
+    Fullscreen,
+    Border,
+    Stats,
+    InputLock,
+    Disconnect
+};
+
+struct SessionToolbarButtonSpec {
+    SessionToolbarAction action = SessionToolbarAction::None;
+    ToolbarRect rect{};
+    const char* label = "";
+    float text_x = 0.0f;
+    float text_y = 0.0f;
+    bool active = false;
+    bool danger = false;
+};
+
+struct SessionToolbarLayout {
+    static constexpr float kFontCharW = 8.0f;
+    static constexpr float kFontCharH = 8.0f;
+    static constexpr float kBarHeight = 32.0f;
+    static constexpr float kButtonHeight = 24.0f;
+    static constexpr float kButtonY = 4.0f;
+    static constexpr float kPillWidth = 136.0f;
+    static constexpr float kPillHeight = 5.0f;
+    static constexpr float kPillTriggerHeight = 6.0f;
+
+    ToolbarRect bar_rect{};
+    ToolbarRect pill_rect{};
+    ToolbarRect grip_rect{};
+    float grip_text_x = 0.0f;
+    float grip_text_y = 0.0f;
+    const char* grip_label = ":: DRAG WINDOW ::";
+    SessionToolbarButtonSpec buttons[5]{};
+    int button_count = 5;
+};
+
+inline float CenteredTextX(const ToolbarRect& r, const char* label) {
+    float text_w = static_cast<float>(std::strlen(label)) * SessionToolbarLayout::kFontCharW;
+    return r.x + (r.w - text_w) * 0.5f;
+}
+
+inline float CenteredTextY(const ToolbarRect& r) {
+    return r.y + (r.h - SessionToolbarLayout::kFontCharH) * 0.5f;
+}
+
+// Single source of truth for top session bar geometry, hit-testing, and label margins.
+// Widths include >=10 px padding on both sides of 8px/char SDL debug text so labels never clip.
+inline SessionToolbarLayout ComputeSessionToolbarLayout(
+    int win_w,
+    bool is_fullscreen,
+    bool show_fps_hud,
+    bool input_locked) {
+    SessionToolbarLayout lay;
+
+    constexpr float kOuterPad = 6.0f;
+    constexpr float kGap = 6.0f;
+    constexpr float kGripW = 156.0f;      // ":: DRAG WINDOW ::" (17*8 = 136px + 20px)
+    constexpr float kFullscreenW = 104.0f; // "FULLSCREEN" / "EXIT FULL" (80px + 24px)
+    constexpr float kBorderW = 120.0f;     // "BORDER (F11)" (12*8 = 96px + 24px)
+    constexpr float kStatsW = 104.0f;      // "STATS (F7)" (10*8 = 80px + 24px)
+    constexpr float kInputW = 128.0f;      // "INPUT: ACTIVE"/"INPUT: LOCKED" (13*8 = 104px + 24px)
+    constexpr float kDisconnectW = 108.0f; // "DISCONNECT" (10*8 = 80px + 28px)
+
+    constexpr float kTotalBarW =
+        kOuterPad + kGripW + kGap +
+        kFullscreenW + kGap +
+        kBorderW + kGap +
+        kStatsW + kGap +
+        kInputW + kGap +
+        kDisconnectW + kOuterPad;
+
+    float fw = static_cast<float>((win_w > 0) ? win_w : 1280);
+    float bar_x = (fw - kTotalBarW) * 0.5f;
+
+    lay.bar_rect = { bar_x, 0.0f, kTotalBarW, SessionToolbarLayout::kBarHeight };
+    lay.pill_rect = {
+        (fw - SessionToolbarLayout::kPillWidth) * 0.5f,
+        0.0f,
+        SessionToolbarLayout::kPillWidth,
+        SessionToolbarLayout::kPillHeight
+    };
+
+    float cx = bar_x + kOuterPad;
+    lay.grip_rect = { cx, SessionToolbarLayout::kButtonY, kGripW, SessionToolbarLayout::kButtonHeight };
+    lay.grip_text_x = CenteredTextX(lay.grip_rect, lay.grip_label);
+    lay.grip_text_y = CenteredTextY(lay.grip_rect);
+    cx += kGripW + kGap;
+
+    auto make_btn = [&](int idx, SessionToolbarAction act, float w, const char* lbl, bool active, bool danger) {
+        ToolbarRect r{ cx, SessionToolbarLayout::kButtonY, w, SessionToolbarLayout::kButtonHeight };
+        lay.buttons[idx] = {
+            act,
+            r,
+            lbl,
+            CenteredTextX(r, lbl),
+            CenteredTextY(r),
+            active,
+            danger
+        };
+        cx += w + kGap;
+    };
+
+    make_btn(0, SessionToolbarAction::Fullscreen, kFullscreenW, is_fullscreen ? "EXIT FULL" : "FULLSCREEN", is_fullscreen, false);
+    make_btn(1, SessionToolbarAction::Border,     kBorderW,     "BORDER (F11)", false, false);
+    make_btn(2, SessionToolbarAction::Stats,      kStatsW,      "STATS (F7)",   show_fps_hud, false);
+    make_btn(3, SessionToolbarAction::InputLock,  kInputW,      input_locked ? "INPUT: LOCKED" : "INPUT: ACTIVE", !input_locked, input_locked);
+    make_btn(4, SessionToolbarAction::Disconnect, kDisconnectW, "DISCONNECT",   false, true);
+
+    return lay;
+}
+
+// Strict pill hover gate: only opens when cursor actually touches the small green top pill.
+inline bool UpdateToolbarOpenState(
+    bool currently_open,
+    bool relative_mouse_mode,
+    int win_w,
+    float mouse_x,
+    float mouse_y) {
+    if (relative_mouse_mode) {
+        return false;
+    }
+    auto lay = ComputeSessionToolbarLayout(win_w, false, false, false);
+    if (!currently_open) {
+        return lay.pill_rect.Contains(mouse_x, mouse_y, 0.0f,
+                                      SessionToolbarLayout::kPillTriggerHeight - SessionToolbarLayout::kPillHeight);
+    }
+    // Keep open while cursor remains over the expanded bar (+4px vertical grace)
+    return lay.bar_rect.Contains(mouse_x, mouse_y, 0.0f, 4.0f);
+}
+
+inline SessionToolbarAction HitTestSessionToolbarButton(
+    const SessionToolbarLayout& lay,
+    bool toolbar_open,
+    float px,
+    float py) {
+    if (!toolbar_open) return SessionToolbarAction::None;
+    if (lay.grip_rect.Contains(px, py)) return SessionToolbarAction::DragGrip;
+    for (int i = 0; i < lay.button_count; ++i) {
+        if (lay.buttons[i].rect.Contains(px, py)) {
+            return lay.buttons[i].action;
+        }
+    }
+    return SessionToolbarAction::None;
+}
+
+inline std::string FormatDurationHhMmSs(int64_t total_seconds) {
+    if (total_seconds < 0) total_seconds = 0;
+    int64_t hours = total_seconds / 3600;
+    int64_t mins = (total_seconds % 3600) / 60;
+    int64_t secs = total_seconds % 60;
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%02lld:%02lld:%02lld",
+                  static_cast<long long>(hours),
+                  static_cast<long long>(mins),
+                  static_cast<long long>(secs));
+    return std::string(buf);
+}
+
+struct SmoothnessSummary {
+    uint64_t samples = 0;
+    uint64_t rendered = 0;
+    uint64_t dropped_decode = 0;
+    uint64_t overwritten = 0;
+    uint64_t total_dropped = 0;
+    double drop_pct = 0.0;
+    double mean_ms = 0.0;
+    double p50_ms = 0.0;
+    double p95_ms = 0.0;
+    double p99_ms = 0.0;
+    double max_ms = 0.0;
+    double jitter_ms = 0.0;
+    uint64_t jank_25ms = 0;
+    uint64_t freeze_50ms = 0;
+    double smoothness_pct = 100.0;
+};
+
+class FramePacingTracker {
+public:
+    void RecordPresentInterval(double interval_ms) {
+        if (interval_ms <= 0.1 || interval_ms > 2000.0) {
+            return;
+        }
+        window_intervals_.push_back(interval_ms);
+        session_intervals_.push_back(interval_ms);
+        if (interval_ms > 25.0) {
+            window_jank_25ms_++;
+            session_jank_25ms_++;
+        }
+        if (interval_ms > 50.0) {
+            window_freeze_50ms_++;
+            session_freeze_50ms_++;
+        }
+        if (session_intervals_.size() > 36000) {
+            session_intervals_.erase(session_intervals_.begin(), session_intervals_.begin() + 18000);
+        }
+    }
+
+    static SmoothnessSummary ComputeStats(
+        const std::vector<double>& intervals,
+        uint64_t rendered,
+        uint64_t dropped_decode,
+        uint64_t overwritten,
+        uint64_t jank_25,
+        uint64_t freeze_50) {
+        SmoothnessSummary out;
+        out.rendered = rendered;
+        out.dropped_decode = dropped_decode;
+        out.overwritten = overwritten;
+        out.total_dropped = dropped_decode + overwritten;
+        uint64_t denom_drop = rendered + out.total_dropped;
+        out.drop_pct = (denom_drop > 0)
+            ? (100.0 * static_cast<double>(out.total_dropped) / static_cast<double>(denom_drop))
+            : 0.0;
+        out.jank_25ms = jank_25;
+        out.freeze_50ms = freeze_50;
+        out.samples = intervals.size();
+
+        if (!intervals.empty()) {
+            std::vector<double> sorted = intervals;
+            std::sort(sorted.begin(), sorted.end());
+            auto pct_at = [&](double p) -> double {
+                size_t idx = static_cast<size_t>(std::clamp(p, 0.0, 1.0) * static_cast<double>(sorted.size() - 1));
+                return sorted[idx];
+            };
+            double sum = 0.0;
+            for (double v : sorted) sum += v;
+            out.mean_ms = sum / static_cast<double>(sorted.size());
+            out.p50_ms = pct_at(0.50);
+            out.p95_ms = pct_at(0.95);
+            out.p99_ms = pct_at(0.99);
+            out.max_ms = sorted.back();
+
+            double var = 0.0;
+            for (double v : sorted) {
+                double d = v - out.mean_ms;
+                var += d * d;
+            }
+            out.jitter_ms = std::sqrt(var / static_cast<double>(sorted.size()));
+
+            double good = static_cast<double>(std::max<int64_t>(
+                0, static_cast<int64_t>(sorted.size()) - static_cast<int64_t>(jank_25)));
+            double total_events = static_cast<double>(sorted.size() + out.total_dropped);
+            out.smoothness_pct = (total_events > 0.0) ? (100.0 * good / total_events) : 100.0;
+        } else if (out.total_dropped > 0) {
+            out.smoothness_pct = 0.0;
+        }
+        return out;
+    }
+
+    SmoothnessSummary ConsumeWindow(uint64_t rendered, uint64_t dropped_decode, uint64_t overwritten) {
+        SmoothnessSummary s = ComputeStats(
+            window_intervals_, rendered, dropped_decode, overwritten, window_jank_25ms_, window_freeze_50ms_);
+        window_intervals_.clear();
+        window_jank_25ms_ = 0;
+        window_freeze_50ms_ = 0;
+        last_window_summary_ = s;
+        return s;
+    }
+
+    SmoothnessSummary GetSessionSummary(uint64_t total_rendered, uint64_t total_dropped_decode, uint64_t total_overwritten) const {
+        return ComputeStats(
+            session_intervals_, total_rendered, total_dropped_decode, total_overwritten,
+            session_jank_25ms_, session_freeze_50ms_);
+    }
+
+    const SmoothnessSummary& GetLastWindowSummary() const { return last_window_summary_; }
+
+private:
+    std::vector<double> window_intervals_;
+    std::vector<double> session_intervals_;
+    uint64_t window_jank_25ms_ = 0;
+    uint64_t window_freeze_50ms_ = 0;
+    uint64_t session_jank_25ms_ = 0;
+    uint64_t session_freeze_50ms_ = 0;
+    SmoothnessSummary last_window_summary_{};
+};
+
+} // namespace sonic::common

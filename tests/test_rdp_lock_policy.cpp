@@ -11,6 +11,7 @@
 #include "session_auth.hpp"
 #include "startup_manager.hpp"
 #include "theme_manager.hpp"
+#include "toolbar_and_metrics.hpp"
 #include "vdd_manager.hpp"
 
 namespace {
@@ -294,6 +295,68 @@ void TestShouldBlockLocalHardwareInput() {
                 "Raw local physical / Hyper-V VM mouse/keyboard input must be blocked during Privacy Mode");
 }
 
+void TestToolbarLayoutStrictPillAndMetrics() {
+    using namespace sonic::common;
+
+    const int kWinW = 1920;
+    auto lay = ComputeSessionToolbarLayout(kWinW, false, false, false);
+    SONIC_CHECK(lay.button_count == 5, "Top session toolbar must contain 5 buttons (CMD & LOGS removed)");
+
+    // Verify CMD / LOGS removed and all labels have >= 10px left/right padding (no text bleed)
+    float grip_w_text = static_cast<float>(std::strlen(lay.grip_label)) * SessionToolbarLayout::kFontCharW;
+    SONIC_CHECK(lay.grip_text_x >= lay.grip_rect.x + 8.0f &&
+                (lay.grip_text_x + grip_w_text) <= (lay.grip_rect.x + lay.grip_rect.w - 8.0f),
+                "Grip label must have generous left/right margin");
+    float prev_right = lay.grip_rect.x + lay.grip_rect.w;
+    for (int i = 0; i < lay.button_count; ++i) {
+        const auto& btn = lay.buttons[i];
+        std::string lbl(btn.label);
+        SONIC_CHECK(lbl.find("CMD") == std::string::npos && lbl.find("LOGS") == std::string::npos,
+                    "CMD and LOGS must not appear in top toolbar");
+        float text_w = static_cast<float>(lbl.size()) * SessionToolbarLayout::kFontCharW;
+        SONIC_CHECK(btn.rect.x > prev_right, "Toolbar buttons must never overlap");
+        SONIC_CHECK(btn.text_x >= btn.rect.x + 8.0f &&
+                    (btn.text_x + text_w) <= (btn.rect.x + btn.rect.w - 8.0f),
+                    "Toolbar button text must have >=8px padding inside box so text never bleeds");
+        prev_right = btn.rect.x + btn.rect.w;
+    }
+    SONIC_CHECK(prev_right < lay.bar_rect.x + lay.bar_rect.w, "Last button fits cleanly inside bar_rect");
+
+    // Strict pill hover gate: hovering over a browser tab near top (e.g. y=12, or pill center at y=10)
+    // must NOT open the bar; ONLY touching the actual pill (y<=6 inside pill X) opens it.
+    float pill_cx = lay.pill_rect.x + lay.pill_rect.w * 0.5f;
+    SONIC_CHECK(!UpdateToolbarOpenState(false, false, kWinW, pill_cx, 10.0f),
+                "Hovering below the small green pill (y=10) must NOT pop open the toolbar");
+    SONIC_CHECK(!UpdateToolbarOpenState(false, false, kWinW, lay.pill_rect.x - 10.0f, 3.0f),
+                "Hovering horizontally outside the green pill at y=3 must NOT pop open the toolbar");
+    SONIC_CHECK(UpdateToolbarOpenState(false, false, kWinW, pill_cx, 4.0f),
+                "Actually touching the green pill (y=4) MUST open the toolbar");
+    SONIC_CHECK(UpdateToolbarOpenState(true, false, kWinW, lay.bar_rect.x + 12.0f, 24.0f),
+                "Moving onto expanded toolbar buttons keeps toolbar open");
+    SONIC_CHECK(!UpdateToolbarOpenState(true, false, kWinW, pill_cx, 40.0f),
+                "Moving pointer below expanded toolbar collapses it immediately");
+    SONIC_CHECK(HitTestSessionToolbarButton(lay, false, lay.buttons[0].rect.x + 5.0f, 12.0f) == SessionToolbarAction::None,
+                "Collapsed toolbar must never intercept top-edge clicks");
+    SONIC_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[1].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Border,
+                "Expanded toolbar accurately hits BORDER (F11) button");
+
+    // Connection uptime formatting & FramePacingTracker percentiles
+    SONIC_CHECK(FormatDurationHhMmSs(0) == "00:00:00", "0s formats cleanly");
+    SONIC_CHECK(FormatDurationHhMmSs(3725) == "01:02:05", "3725s formats as 01:02:05");
+
+    FramePacingTracker tracker;
+    for (int i = 0; i < 98; ++i) tracker.RecordPresentInterval(16.5);
+    tracker.RecordPresentInterval(28.0); // 1 jank >25ms
+    tracker.RecordPresentInterval(55.0); // 1 freeze >50ms + >25ms
+    auto win_stats = tracker.ConsumeWindow(100, 1, 1); // 2 dropped
+    SONIC_CHECK(win_stats.total_dropped == 2, "Total dropped = decode drop + overwritten render");
+    SONIC_CHECK(win_stats.jank_25ms == 2 && win_stats.freeze_50ms == 1, "Jank/freeze counts tracked accurately");
+    SONIC_CHECK(win_stats.p50_ms >= 16.4 && win_stats.p50_ms <= 16.6, "P50 frametime reflects steady 60 FPS");
+    SONIC_CHECK(win_stats.p99_ms >= 28.0, "P99 captures tail spike");
+    SONIC_CHECK(win_stats.drop_pct > 1.9 && win_stats.drop_pct < 2.1, "DropPct = 2 / 102 ~= 1.96%");
+    SONIC_CHECK(win_stats.smoothness_pct > 95.0 && win_stats.smoothness_pct < 97.0, "Smoothness penalizes jank + drops");
+}
+
 } // namespace
 
 int main() {
@@ -309,6 +372,7 @@ int main() {
     TestThemeResolutionAndPersistence();
     TestMultiHostProfilePersistence();
     TestShouldBlockLocalHardwareInput();
+    TestToolbarLayoutStrictPillAndMetrics();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;
