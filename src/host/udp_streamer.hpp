@@ -30,6 +30,7 @@
 #include "time_utils.h"
 #include "desktop_utils.hpp"
 #include "vdd_manager.hpp"
+#include "../common/host_state.hpp"
 #include "../common/logger.hpp"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -779,10 +780,24 @@ private:
             if (msg_type == INPUT_MSG_AUTH_LOGON) {
                 if (recvd >= static_cast<int>(sizeof(SessionAuthRequestPacket))) {
                     const auto& req = *reinterpret_cast<const SessionAuthRequestPacket*>(buf);
+                    std::string client_hostname;
+                    std::string client_user;
+                    std::string client_version;
+                    if (recvd >= static_cast<int>(sizeof(SessionAuthExtendedPacket))) {
+                        const auto& ext = *reinterpret_cast<const SessionAuthExtendedPacket*>(buf);
+                        char hbuf[65] = {}, ubuf[65] = {}, vbuf[17] = {};
+                        std::memcpy(hbuf, ext.client_hostname, 64);
+                        std::memcpy(ubuf, ext.client_user, 64);
+                        std::memcpy(vbuf, ext.client_version, 16);
+                        client_hostname = hbuf;
+                        client_user     = ubuf;
+                        client_version  = vbuf;
+                    }
                     char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
                     inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
-                    SONIC_LOG_NET(LOG_LEVEL_INFO, "Connection request from %s (Mode: %s, User: '%s', Port: %u)",
-                                  ip_buf, (req.session_mode == SESSION_MODE_RDP_LOGON) ? "RDP_LOGON" : "MIRROR",
+                    SONIC_LOG_NET(LOG_LEVEL_INFO, "Connection request from %s (%s, Mode: %s, User: '%s', Port: %u)",
+                                  ip_buf, client_hostname.empty() ? "unknown" : client_hostname.c_str(),
+                                  (req.session_mode == SESSION_MODE_RDP_LOGON) ? "RDP_LOGON" : "MIRROR",
                                   req.username, req.client_video_port);
 
                     {
@@ -831,6 +846,9 @@ private:
                             has_active_client_.store(true, std::memory_order_release);
                             HostStartupManager::SaveActiveClientSession(
                                 ip_buf, vport, req_mons, SESSION_MODE_RDP_LOGON, req.username);
+                            sonic::common::RecordClientConnectionToHistory(
+                                client_hostname, ip_buf, client_user, client_version, req_mons,
+                                std::string("RDP User Logon (") + req.username + ")");
                             std::printf("[Auth] %s\n", auth_msg.c_str());
                             SONIC_LOG_NET(LOG_LEVEL_INFO, "Authentication succeeded for %s: %s (requested_monitors=%u)",
                                           req.username, auth_msg.c_str(), req_mons);
@@ -887,6 +905,9 @@ private:
                         has_active_client_.store(true, std::memory_order_release);
                         HostStartupManager::SaveActiveClientSession(
                             ip_buf, vport, req_mons, SESSION_MODE_MIRROR, "");
+                        sonic::common::RecordClientConnectionToHistory(
+                            client_hostname, ip_buf, client_user, client_version, req_mons,
+                            "Direct Mirror");
                         resp.status = AUTH_STATUS_OK;
                         strncpy_s(resp.message, sizeof(resp.message), "Direct Mirror Session Connected.", _TRUNCATE);
                         HostSessionManager::SetLocalLockScreenCurtain(false, "");

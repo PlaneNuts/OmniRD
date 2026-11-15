@@ -450,7 +450,7 @@ inline BOOL CALLBACK ThemeChildEnumProc(HWND child, LPARAM lparam) {
             // Disabling visual styles lets WM_CTLCOLOR* paint dark/light text & check labels cleanly
             SetWindowTheme(child, L"", L"");
         }
-    } else if (_stricmp(cls, "ListBox") == 0 || _stricmp(cls, "Edit") == 0) {
+    } else if (_stricmp(cls, "ListBox") == 0 || _stricmp(cls, "Edit") == 0 || _stricmp(cls, "SysListView32") == 0) {
         SetWindowTheme(child, is_dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
     } else if (_stricmp(cls, "ComboBox") == 0) {
         SetWindowTheme(child, is_dark ? L"DarkMode_CFD" : L"Explorer", nullptr);

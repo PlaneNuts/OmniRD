@@ -114,6 +114,14 @@ struct SessionAuthRequestPacket {
     uint8_t  requested_monitors;// Client requested monitor count (1..4)
 };
 
+// Optional extended authentication payload identifying the connecting Client PC
+struct SessionAuthExtendedPacket {
+    SessionAuthRequestPacket base;
+    char client_hostname[64]; // Local computer name of connecting Client
+    char client_user[64];     // Local Windows username on connecting Client
+    char client_version[16];  // Client Sonic_VD version string
+};
+
 struct SessionAuthResponsePacket {
     uint8_t  status;            // AuthStatus
     uint8_t  session_mode;      // SessionMode active

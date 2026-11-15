@@ -242,6 +242,10 @@ public:
         SendRawPeripheralPacket(&req, sizeof(req));
     }
 
+    void SendAuthRequest(const SessionAuthExtendedPacket& req) {
+        SendRawPeripheralPacket(&req, sizeof(req));
+    }
+
     void SendPing() {
         PingPacket ping = {};
         ping.msg_type = INPUT_MSG_PING;

@@ -27,15 +27,11 @@
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 // Control IDs
-constexpr int IDC_RADIO_BOTH      = 101;
-constexpr int IDC_RADIO_HOST      = 102;
-constexpr int IDC_RADIO_CLIENT    = 103;
 constexpr int IDC_CHK_VDD         = 104;
 constexpr int IDC_CHK_VIGEM       = 105;
 constexpr int IDC_CHK_VBCABLE     = 106;
 constexpr int IDC_CHK_FIREWALL    = 107;
 constexpr int IDC_CHK_SHORTCUTS   = 108;
-constexpr int IDC_EDIT_HOST_IP    = 109;
 constexpr int IDC_PROGRESS        = 110;
 constexpr int IDC_STATUS_TEXT     = 111;
 constexpr int IDC_BTN_INSTALL     = 112;
@@ -50,9 +46,6 @@ constexpr UINT WM_INSTALL_DONE    = WM_APP + 2;
 constexpr UINT WM_UNINSTALL_DONE  = WM_APP + 3;
 
 static HWND g_hwnd = nullptr;
-static HWND g_radio_both = nullptr;
-static HWND g_radio_host = nullptr;
-static HWND g_radio_client = nullptr;
 static HWND g_chk_vdd = nullptr;
 static HWND g_chk_vigem = nullptr;
 static HWND g_chk_vbcable = nullptr;
@@ -61,7 +54,6 @@ static HWND g_chk_firewall = nullptr;
 static HWND g_chk_shortcuts = nullptr;
 static HWND g_edit_dir = nullptr;
 static HWND g_btn_browse = nullptr;
-static HWND g_edit_ip = nullptr;
 static HWND g_progress = nullptr;
 static HWND g_status = nullptr;
 static HWND g_btn_install = nullptr;
@@ -199,6 +191,7 @@ static void CleanOldDesktopShortcuts() {
         char dir[MAX_PATH] = {};
         if (SUCCEEDED(SHGetFolderPathA(nullptr, csidl, nullptr, 0, dir))) {
             std::string base(dir);
+            DeleteFileA((base + "\\Sonic_VD.lnk").c_str());
             DeleteFileA((base + "\\Sonic_VD Host Server.lnk").c_str());
             DeleteFileA((base + "\\Sonic_VD Client.lnk").c_str());
         }
@@ -564,16 +557,11 @@ static void PerformInstallationThread(InstallOptions opts) {
         sonic::host::HostStartupManager::SetStartupEnabled(opts.run_at_startup, install_dir + "\\sonic_host.exe");
     }
 
-    // 7. Create Desktop Shortcuts & Helper Launch Scripts
+    // 7. Create unified Desktop Shortcut
     if (opts.create_shortcuts) {
-        PostStatus(95, "Creating Desktop & Start Menu shortcuts...");
+        PostStatus(95, "Creating unified Desktop shortcut...");
         CleanOldDesktopShortcuts();
-        if (opts.install_host) {
-            CreateDesktopShortcut(install_dir + "\\sonic_host.exe", "", "Sonic_VD Host Server", install_dir);
-        }
-        if (opts.install_client) {
-            CreateDesktopShortcut(install_dir + "\\sonic_client.exe", "", "Sonic_VD Client", install_dir);
-        }
+        CreateDesktopShortcut(install_dir + "\\sonic_client.exe", "", "Sonic_VD", install_dir);
     }
 
     // 8. Register Windows Add/Remove Programs uninstaller
@@ -594,14 +582,6 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             g_inst_brushes.Rebuild(g_inst_palette);
             g_inst_fonts.Rebuild(g_inst_palette.is_dark);
 
-            auto add_rad = [&](const char* txt, int x, int y, int w, int id, bool group) {
-                HWND h = CreateWindowExA(0, "BUTTON", txt,
-                                         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | (group ? WS_GROUP : 0),
-                                         x, y, w, 22, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
-                sonic::common::SetCtrlFont(h, g_inst_fonts, sonic::common::UiFontRole::Body);
-                sonic::common::TagControlSurface(h, 1);
-                return h;
-            };
             auto add_chk = [&](const char* txt, int x, int y, int w, int id) {
                 HWND h = CreateWindowExA(0, "BUTTON", txt, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                          x, y, w, 22, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
@@ -611,45 +591,46 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 return h;
             };
 
-            // Card 1: Deployment Role
-            g_radio_both   = add_rad("Full Suite (Install Both Host Server && Client Viewer)",          36, 88,  520, IDC_RADIO_BOTH, true);
-            g_radio_host   = add_rad("Host PC Only (Remote PC being streamed + Virtual Drivers)",    36, 114, 520, IDC_RADIO_HOST, false);
-            g_radio_client = add_rad("Client PC Only (Local PC viewing monitors && sending input)",  36, 140, 520, IDC_RADIO_CLIENT, false);
-            SendMessageA(g_radio_both, BM_SETCHECK, BST_CHECKED, 0);
+            // Card 1: Unified Application Suite
+            HWND lbl_suite = CreateWindowExA(0, "STATIC",
+                "Sonic_VD installs as a single unified application combining both the Remote Client Viewer "
+                "and the Background Host Server (managed from the Host tab inside Sonic_VD).",
+                WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                36, 86, 528, 52, hwnd, nullptr, nullptr, nullptr);
+            sonic::common::SetCtrlFont(lbl_suite, g_inst_fonts, sonic::common::UiFontRole::Body);
+            sonic::common::TagControlSurface(lbl_suite, 1);
 
             // Card 2: Automated Driver & System Provisioning
-            g_chk_vdd       = add_chk("Install Parsec Virtual Display Driver v0.45 (Virtual Monitors)",       36, 214, 520, IDC_CHK_VDD);
-            g_chk_vigem     = add_chk("Install ViGEmBus Kernel Driver v1.22 (Virtual Xbox 360 Gamepads)",     36, 240, 520, IDC_CHK_VIGEM);
-            g_chk_vbcable   = add_chk("Install VB-Audio Virtual Cable (Virtual Microphone Passthrough)",      36, 266, 520, IDC_CHK_VBCABLE);
-            g_chk_startup   = add_chk("Launch Host at Windows Boot (Pre-logon startup before user logs in)",  36, 292, 520, IDC_CHK_STARTUP);
-            g_chk_firewall  = add_chk("Automatically configure Windows Firewall UDP ports (48010 && 48011)",  36, 318, 520, IDC_CHK_FIREWALL);
-            g_chk_shortcuts = add_chk("Create Desktop Shortcuts for one-click launch",                        36, 344, 520, IDC_CHK_SHORTCUTS);
+            g_chk_vdd       = add_chk("Install Parsec Virtual Display Driver v0.45 (Virtual Monitors)",        36, 194, 528, IDC_CHK_VDD);
+            g_chk_vigem     = add_chk("Install ViGEmBus Kernel Driver v1.22 (Virtual Xbox 360 Gamepads)",      36, 220, 528, IDC_CHK_VIGEM);
+            g_chk_vbcable   = add_chk("Install VB-Audio Virtual Cable (Virtual Microphone Passthrough)",       36, 246, 528, IDC_CHK_VBCABLE);
+            g_chk_startup   = add_chk("Launch Host at Windows Boot (Pre-logon startup before user logs in)",   36, 272, 528, IDC_CHK_STARTUP);
+            g_chk_firewall  = add_chk("Automatically configure Windows Firewall UDP ports (48010 && 48011)",   36, 298, 528, IDC_CHK_FIREWALL);
+            g_chk_shortcuts = add_chk("Create unified Desktop Shortcut (Sonic_VD) for one-click launch",       36, 324, 528, IDC_CHK_SHORTCUTS);
 
-            // Card 3: Installation Directory & Default Host IP
+            // Card 3: Installation Directory & Architecture
             HWND lbl_dir = CreateWindowExA(0, "STATIC", "Install Folder:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
-                                           36, 420, 102, 20, hwnd, nullptr, nullptr, nullptr);
+                                           36, 404, 102, 20, hwnd, nullptr, nullptr, nullptr);
             sonic::common::SetCtrlFont(lbl_dir, g_inst_fonts, sonic::common::UiFontRole::Body);
             sonic::common::TagControlSurface(lbl_dir, 1);
 
             g_edit_dir = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "C:\\Program Files\\Sonic_VD",
                                          WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                         142, 417, 340, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_INSTALL_DIR), nullptr, nullptr);
+                                         142, 401, 340, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_INSTALL_DIR), nullptr, nullptr);
             sonic::common::SetCtrlFont(g_edit_dir, g_inst_fonts, sonic::common::UiFontRole::Body);
 
             g_btn_browse = CreateWindowExA(0, "BUTTON", "Browse...",
                                            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-                                           490, 415, 76, 28, hwnd, reinterpret_cast<HMENU>(IDC_BTN_BROWSE_DIR), nullptr, nullptr);
+                                           490, 399, 76, 28, hwnd, reinterpret_cast<HMENU>(IDC_BTN_BROWSE_DIR), nullptr, nullptr);
             sonic::common::SetCtrlFont(g_btn_browse, g_inst_fonts, sonic::common::UiFontRole::Small);
 
-            HWND lbl_ip = CreateWindowExA(0, "STATIC", "Default Host IP (Client shortcut):", WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
-                                          36, 460, 226, 22, hwnd, nullptr, nullptr, nullptr);
-            sonic::common::SetCtrlFont(lbl_ip, g_inst_fonts, sonic::common::UiFontRole::Body);
-            sonic::common::TagControlSurface(lbl_ip, 1);
-
-            g_edit_ip = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "127.0.0.1",
-                                        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                        268, 457, 298, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_HOST_IP), nullptr, nullptr);
-            sonic::common::SetCtrlFont(g_edit_ip, g_inst_fonts, sonic::common::UiFontRole::Body);
+            HWND lbl_arch = CreateWindowExA(0, "STATIC",
+                "Both the Host Engine and Client Viewer install together into one folder so any PC can "
+                "host or connect seamlessly from the same app.",
+                WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                36, 440, 528, 36, hwnd, nullptr, nullptr, nullptr);
+            sonic::common::SetCtrlFont(lbl_arch, g_inst_fonts, sonic::common::UiFontRole::Small);
+            sonic::common::TagControlSurface(lbl_arch, 1);
 
             // Progress Bar & Status
             g_progress = CreateWindowExA(0, PROGRESS_CLASSA, nullptr,
@@ -738,12 +719,12 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             sonic::common::DrawWindowChromeAndTopBar(
                 mem, rc_client.right, rc_client.bottom, 0,
                 top_lay, g_inst_palette, g_inst_theme_pref,
-                "SONIC_VD  //  ALL-IN-ONE SETUP WIZARD  v" SONIC_VD_VERSION_STR,
+                "SONIC_VD  //  UNIFIED SETUP  v" SONIC_VD_VERSION_STR,
                 g_inst_hovered_top, g_inst_fonts.title, g_inst_fonts.hint);
 
-            sonic::common::DrawTechCard(mem, { 20, 56,  kInstW - 20, 174 }, g_inst_palette, "1. SELECT DEPLOYMENT ROLE", g_inst_fonts.card);
-            sonic::common::DrawTechCard(mem, { 20, 184, kInstW - 20, 376 }, g_inst_palette, "2. AUTOMATED DRIVER & SYSTEM PROVISIONING", g_inst_fonts.card);
-            sonic::common::DrawTechCard(mem, { 20, 386, kInstW - 20, 498 }, g_inst_palette, "3. INSTALLATION DIRECTORY & TARGET", g_inst_fonts.card);
+            sonic::common::DrawTechCard(mem, { 20, 56,  kInstW - 20, 152 }, g_inst_palette, "1. UNIFIED SONIC_VD APPLICATION", g_inst_fonts.card);
+            sonic::common::DrawTechCard(mem, { 20, 162, kInstW - 20, 360 }, g_inst_palette, "2. AUTOMATED DRIVER & SYSTEM PROVISIONING", g_inst_fonts.card);
+            sonic::common::DrawTechCard(mem, { 20, 370, kInstW - 20, 488 }, g_inst_palette, "3. INSTALLATION DIRECTORY & ARCHITECTURE", g_inst_fonts.card);
 
             BitBlt(hdc, 0, 0, rc_client.right, rc_client.bottom, mem, 0, 0, SRCCOPY);
             SelectObject(mem, old_bmp);
@@ -776,17 +757,7 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
 
         case WM_COMMAND: {
             int id = LOWORD(wparam);
-            if (id == IDC_RADIO_CLIENT) {
-                EnableWindow(g_chk_vdd, FALSE);
-                EnableWindow(g_chk_vigem, FALSE);
-                EnableWindow(g_chk_vbcable, FALSE);
-                EnableWindow(g_chk_startup, FALSE);
-            } else if (id == IDC_RADIO_BOTH || id == IDC_RADIO_HOST) {
-                EnableWindow(g_chk_vdd, TRUE);
-                EnableWindow(g_chk_vigem, TRUE);
-                EnableWindow(g_chk_vbcable, TRUE);
-                EnableWindow(g_chk_startup, TRUE);
-            } else if (id == IDC_BTN_BROWSE_DIR) {
+            if (id == IDC_BTN_BROWSE_DIR) {
                 CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
                 BROWSEINFOA bi = {};
                 bi.hwndOwner = hwnd;
@@ -833,12 +804,8 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 EnableWindow(g_btn_browse, FALSE);
 
                 InstallOptions opts;
-                bool both = (SendMessageA(g_radio_both, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                bool host_only = (SendMessageA(g_radio_host, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                bool client_only = (SendMessageA(g_radio_client, BM_GETCHECK, 0, 0) == BST_CHECKED);
-
-                opts.install_host = both || host_only;
-                opts.install_client = both || client_only;
+                opts.install_host = true;
+                opts.install_client = true;
                 opts.install_vdd = (SendMessageA(g_chk_vdd, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 opts.install_vigem = (SendMessageA(g_chk_vigem, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 opts.install_vbcable = (SendMessageA(g_chk_vbcable, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -849,10 +816,6 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 char dir_buf[MAX_PATH] = "C:\\Program Files\\Sonic_VD";
                 GetWindowTextA(g_edit_dir, dir_buf, sizeof(dir_buf));
                 opts.install_dir = dir_buf;
-
-                char ip_buf[128] = "127.0.0.1";
-                GetWindowTextA(g_edit_ip, ip_buf, sizeof(ip_buf));
-                opts.target_host_ip = ip_buf;
 
                 std::thread(PerformInstallationThread, opts).detach();
             }
@@ -958,16 +921,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
 
     if (args.find("--silent") != std::string::npos) {
         InstallOptions opts;
-        if (args.find("--silent-host") != std::string::npos) {
-            opts.install_host = true;
-            opts.install_client = false;
-        } else if (args.find("--silent-client") != std::string::npos) {
-            opts.install_host = false;
-            opts.install_client = true;
-            opts.install_vdd = false;
-            opts.install_vigem = false;
-            opts.install_vbcable = false;
-        }
+        opts.install_host = true;
+        opts.install_client = true;
         size_t dir_pos = args.find("--install-dir");
         if (dir_pos != std::string::npos) {
             size_t val_start = args.find_first_not_of(' ', dir_pos + 13);
@@ -1005,7 +960,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     g_hwnd = CreateWindowExA(
         WS_EX_APPWINDOW,
         wc.lpszClassName,
-        "Sonic_VD All-In-One Installer v" SONIC_VD_VERSION_STR " (Host & Client)",
+        "Sonic_VD Unified Installer v" SONIC_VD_VERSION_STR,
         WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
         sx, sy, kInstW, kInstH,
         nullptr, nullptr, hInstance, nullptr);

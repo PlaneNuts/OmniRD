@@ -40,6 +40,7 @@
 #include "theme_manager.hpp"
 #include "themed_ui.hpp"
 #include "version.h"
+#include "../common/host_state.hpp"
 #include "../common/logger.hpp"
 
 #pragma comment(lib, "d3d11.lib")
@@ -724,8 +725,22 @@ static void MinimizeHostToTray(HWND hwnd) {
     ShowWindow(hwnd, SW_HIDE);
 }
 
-// Restores the Host Dashboard window from the System Tray onto the desktop
+// Launches the unified Sonic_VD application directly onto the Host tab if present alongside sonic_host.exe
+static bool LaunchUnifiedAppOnHostTab() {
+    char exe_dir[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, exe_dir, MAX_PATH);
+    if (char* sl = std::strrchr(exe_dir, '\\')) *sl = '\0';
+    std::string client_exe = std::string(exe_dir) + "\\sonic_client.exe";
+    if (GetFileAttributesA(client_exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    ShellExecuteA(nullptr, "open", client_exe.c_str(), "--tab host", exe_dir, SW_SHOWNORMAL);
+    return true;
+}
+
+// Restores the Host Dashboard window (or opens the unified Sonic_VD app Host tab)
 static void RestoreHostFromTray(HWND hwnd) {
+    if (LaunchUnifiedAppOnHostTab()) return;
     if (!hwnd) return;
     ApplyHostTheme(hwnd, sonic::common::LoadThemePreference(), false);
     ShowWindow(hwnd, SW_SHOW);
@@ -1080,6 +1095,7 @@ int main(int argc, char* argv[]) {
             is_service_mode = true;
         } else if (arg == "--agent") {
             is_agent_mode = true;
+            start_minimized_in_tray = true;
         } else if (arg == "--tray") {
             start_minimized_in_tray = true;
         } else if (arg == "--client-ip" && i + 1 < argc) {
@@ -1116,13 +1132,15 @@ int main(int argc, char* argv[]) {
         bool already_running = false;
         HANDLE hSingleInstanceMutex = HostStartupManager::CreateAgentSingleInstanceMutex(already_running);
         if (already_running) {
-            HostStartupManager::SignalShowDashboard();
+            if (!LaunchUnifiedAppOnHostTab()) {
+                HostStartupManager::SignalShowDashboard();
+            }
             if (hSingleInstanceMutex) CloseHandle(hSingleInstanceMutex);
             return 0;
         }
 
         // If launched interactively by a user (not `--agent`) and the Windows Service is installed,
-        // start the Windows Service so it spawns the persistent SYSTEM agent, then ask it to show Dashboard.
+        // start the Windows Service so it spawns the persistent SYSTEM agent, then open unified Sonic_VD Host tab.
         if (!is_agent_mode && HostStartupManager::TryStartServiceIfInstalled()) {
             if (hSingleInstanceMutex) CloseHandle(hSingleInstanceMutex);
             for (int wait_i = 0; wait_i < 20; ++wait_i) {
@@ -1131,7 +1149,9 @@ int main(int argc, char* argv[]) {
                 HANDLE hCheck = HostStartupManager::CreateAgentSingleInstanceMutex(agent_up);
                 if (hCheck) CloseHandle(hCheck);
                 if (agent_up) {
-                    HostStartupManager::SignalShowDashboard();
+                    if (!LaunchUnifiedAppOnHostTab()) {
+                        HostStartupManager::SignalShowDashboard();
+                    }
                     return 0;
                 }
             }
@@ -1142,6 +1162,11 @@ int main(int argc, char* argv[]) {
 
     // Initialize unified single host log file so all host sessions (SYSTEM, Winlogon, Desktop) append to sonic_host.log
     sonic::common::Logger::Instance().Init("sonic_host", /*single_log_file=*/true);
+    {
+        auto saved_host = sonic::common::ReadHostRuntimeSnapshot();
+        if (saved_host.verbose_log && !start_verbose_log) start_verbose_log = true;
+        if (saved_host.show_console && !start_console_visible && !is_agent_mode) start_console_visible = true;
+    }
     if (start_verbose_log) {
         sonic::common::Logger::Instance().SetEnhancedLogging(true);
     }
@@ -1370,6 +1395,76 @@ int main(int argc, char* argv[]) {
         }
     };
 
+    HANDLE hUiDisconnectEv = sonic::common::OpenOrCreateSharedEvent(sonic::common::kHostDisconnectEventName, TRUE, FALSE);
+    HANDLE hUiRefreshEv    = sonic::common::OpenOrCreateSharedEvent(sonic::common::kHostRefreshOptsEventName, TRUE, FALSE);
+    auto last_snap_tp = std::chrono::steady_clock::time_point{};
+    auto poll_ui_ipc_and_publish_state = [&](bool force_publish) {
+        if (hUiDisconnectEv && WaitForSingleObject(hUiDisconnectEv, 0) == WAIT_OBJECT_0) {
+            ResetEvent(hUiDisconnectEv);
+            SONIC_LOG_ACT("HostDisconnectClient: trigger=unified_ui");
+            net_engine.DisconnectCurrentClient("Session disconnected from Sonic_VD Host Tab");
+            HostSessionManager::SetLocalLockScreenCurtain(false, "");
+            if (g_lbl_status) {
+                SetWindowTextA(g_lbl_status, "Status: Remote client disconnected. Local console active.");
+            }
+        }
+        if (hUiRefreshEv && WaitForSingleObject(hUiRefreshEv, 0) == WAIT_OBJECT_0) {
+            auto opts = sonic::common::ReadHostRuntimeSnapshot();
+            sonic::common::Logger::Instance().SetEnhancedLogging(opts.verbose_log);
+            if (show_gui && !is_agent_mode) {
+                DebugConsole::SetVisible(opts.show_console);
+            }
+            if (g_chk_enhanced_log) {
+                SendMessageA(g_chk_enhanced_log, BM_SETCHECK, opts.verbose_log ? BST_CHECKED : BST_UNCHECKED, 0);
+            }
+            if (g_chk_console) {
+                SendMessageA(g_chk_console, BM_SETCHECK, opts.show_console ? BST_CHECKED : BST_UNCHECKED, 0);
+            }
+            // Note: do not clear hUiRefreshEv here unless service isn't installed so ServiceMain also sees it
+            SC_HANDLE hSCM = OpenSCManagerA(nullptr, nullptr, SC_MANAGER_CONNECT);
+            if (!hSCM) {
+                ResetEvent(hUiRefreshEv);
+            } else {
+                SC_HANDLE hSvc = OpenServiceA(hSCM, HostStartupManager::kServiceName, SERVICE_QUERY_STATUS);
+                if (!hSvc) ResetEvent(hUiRefreshEv);
+                else CloseServiceHandle(hSvc);
+                CloseServiceHandle(hSCM);
+            }
+        }
+
+        auto now_tp = std::chrono::steady_clock::now();
+        if (!force_publish && last_snap_tp.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_snap_tp).count() < 500) {
+            return;
+        }
+        last_snap_tp = now_tp;
+
+        sonic::common::HostRuntimeSnapshot snap;
+        snap.hostname         = g_dash_info.hostname;
+        snap.lan_ip           = g_dash_info.lan_ip;
+        snap.gpu_name         = g_dash_info.gpu_name;
+        snap.access_pin       = g_dash_info.access_code;
+        snap.connected_client = net_engine.GetConnectedClientIp();
+        snap.monitor_count    = static_cast<uint32_t>(pipeline.GetActiveStreamsCount());
+        snap.video_port       = video_port;
+        snap.input_port       = input_port;
+        snap.show_console     = DebugConsole::IsVisible();
+        snap.verbose_log      = sonic::common::Logger::Instance().IsEnhancedLoggingEnabled();
+        snap.frames_encoded   = pipeline.GetTotalEncodedFrames();
+        snap.bytes_sent       = net_engine.GetBytesSent();
+        snap.mic_pkts         = peripheral_mgr.GetMicPackets();
+        snap.gamepad_pkts     = peripheral_mgr.GetGamepadPackets();
+        if (!snap.connected_client.empty()) {
+            snap.status_text = "Connected & Streaming to " + snap.connected_client;
+        } else if (!IsInputDesktopDefault()) {
+            snap.status_text = "Listening (Pre-Logon / Lock Screen Active) on UDP :" + std::to_string(input_port);
+        } else {
+            snap.status_text = "Listening on UDP :" + std::to_string(input_port) + " (LAN Beacon Active)";
+        }
+        sonic::common::WriteHostRuntimeSnapshot(snap);
+    };
+    poll_ui_ipc_and_publish_state(true);
+
     if (show_gui) {
         // If started at cold boot or locked workstation (active desktop is "Winlogon"),
         // keep streaming & broadcasting the LAN beacon on Winlogon until a user unlocks "Default" desktop!
@@ -1381,6 +1476,7 @@ int main(int argc, char* argv[]) {
             }
             check_rdp_session_guard();
             log_periodic_perf();
+            poll_ui_ipc_and_publish_state(false);
             if (pipeline.GetActiveStreamsCount() == 0) {
                 pipeline.EnsureStreams(pipeline.GetDesiredMonitors(), net_engine.IsRdpSessionActive());
                 size_t cur_mon = pipeline.GetActiveStreamsCount();
@@ -1461,6 +1557,7 @@ int main(int argc, char* argv[]) {
                     }
                     check_rdp_session_guard();
                     log_periodic_perf();
+                    poll_ui_ipc_and_publish_state(false);
                     // 1. Check if user double-clicked Desktop shortcut to bring Dashboard up from Tray
                     if (g_show_dash_event && WaitForSingleObject(g_show_dash_event, 0) == WAIT_OBJECT_0) {
                         RestoreHostFromTray(g_host_hwnd);
@@ -1553,6 +1650,7 @@ int main(int argc, char* argv[]) {
             }
             check_rdp_session_guard();
             log_periodic_perf();
+            poll_ui_ipc_and_publish_state(false);
             std::this_thread::sleep_for(100ms);
             if (duration_seconds > 0) {
                 auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
@@ -1569,6 +1667,14 @@ int main(int argc, char* argv[]) {
     audio_capturer.Shutdown();
     net_engine.Shutdown(g_handoff_exit.load(std::memory_order_acquire));
     pipeline.StopAll();
+    if (hUiRefreshEv) {
+        CloseHandle(hUiRefreshEv);
+        hUiRefreshEv = nullptr;
+    }
+    if (hUiDisconnectEv) {
+        CloseHandle(hUiDisconnectEv);
+        hUiDisconnectEv = nullptr;
+    }
     if (g_graceful_exit_event) {
         CloseHandle(g_graceful_exit_event);
         g_graceful_exit_event = nullptr;

@@ -368,8 +368,10 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
         SDL_RenderLine(ren, 0.0f, static_cast<float>(gy), static_cast<float>(win_w), static_cast<float>(gy));
     }
 
-    float stage_w = std::clamp(static_cast<float>(win_w) - 80.0f, 380.0f, 700.0f);
-    float stage_h = std::clamp(static_cast<float>(win_h) - 80.0f, 240.0f, 305.0f);
+    float max_sw = std::max(240.0f, static_cast<float>(win_w) - 32.0f);
+    float max_sh = std::max(200.0f, static_cast<float>(win_h) - 32.0f);
+    float stage_w = std::min(700.0f, std::min(max_sw, std::max(320.0f, static_cast<float>(win_w) - 80.0f)));
+    float stage_h = std::min(305.0f, std::min(max_sh, std::max(240.0f, static_cast<float>(win_h) - 80.0f)));
     float sx = (static_cast<float>(win_w) - stage_w) * 0.5f;
     float sy = (static_cast<float>(win_h) - stage_h) * 0.5f;
 
@@ -380,6 +382,14 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     SDL_RenderRect(ren, &card);
     DrawSdlCornerBrackets(ren, sx, sy, stage_w, stage_h, 14.0f, pal.accent, 255);
 
+    SDL_Rect card_clip = {
+        static_cast<int>(sx + 2.0f),
+        static_cast<int>(sy + 2.0f),
+        std::max(1, static_cast<int>(stage_w - 4.0f)),
+        std::max(1, static_cast<int>(stage_h - 4.0f))
+    };
+    SDL_SetRenderClipRect(ren, &card_clip);
+
     double t_sec = static_cast<double>(SDL_GetTicks()) * 0.001;
 
     // Header strip inside connecting card
@@ -387,18 +397,20 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     SetSdlColor(ren, pal.bg_nav, 255);
     SDL_RenderFillRect(ren, &hdr);
     SetSdlColor(ren, pal.accent, 255);
-    SDL_RenderDebugText(ren, sx + 16.0f, sy + 10.0f, "SONIC_VD // LASER UPLINK HANDSHAKE");
+    SDL_RenderDebugText(ren, sx + 16.0f, sy + 10.0f, "SONIC_VD // UPLINK HANDSHAKE");
 
     char mon_badge[64];
     std::snprintf(mon_badge, sizeof(mon_badge), "STREAM %u", stream_id);
+    float badge_w = static_cast<float>(std::strlen(mon_badge)) * 8.0f;
     SetSdlColor(ren, pal.text_secondary, 255);
-    SDL_RenderDebugText(ren, sx + stage_w - 92.0f, sy + 10.0f, mon_badge);
+    SDL_RenderDebugText(ren, std::max(sx + 250.0f, sx + stage_w - 18.0f - badge_w), sy + 10.0f, mon_badge);
 
     // Host node (left, streaming data) & Client node (right, receiving display)
-    float node_w = 118.0f;
+    float side_pad = (stage_w < 420.0f) ? 16.0f : 32.0f;
+    float node_w = std::clamp((stage_w - 2.0f * side_pad - 64.0f) * 0.5f, 76.0f, 118.0f);
     float node_h = 84.0f;
-    float left_x  = sx + 32.0f;
-    float right_x = sx + stage_w - 32.0f - node_w;
+    float left_x  = sx + side_pad;
+    float right_x = sx + stage_w - side_pad - node_w;
     float node_y  = sy + 58.0f;
     float beam_x1 = left_x + node_w + 8.0f;
     float beam_x2 = right_x - 8.0f;
@@ -429,7 +441,7 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
         SetSdlColor(ren, pal.accent, static_cast<uint8_t>(160 + (bar == static_cast<int>(t_sec * 5.0) % 3 ? 95 : 0)));
         SDL_RenderFillRect(ren, &led_dot);
     }
-    SDL_RenderDebugText(ren, left_x + 40.0f, node_y + 62.0f, "HOST");
+    SDL_RenderDebugText(ren, left_x + std::max(4.0f, (node_w - 32.0f) * 0.5f), node_y + 62.0f, "HOST");
 
     // Client box (right) + terminal bezel geometry
     SDL_FRect c_box = { right_x, node_y, node_w, node_h };
@@ -437,12 +449,12 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     SDL_RenderFillRect(ren, &c_box);
     SetSdlColor(ren, pal.accent_dim, 255);
     SDL_RenderRect(ren, &c_box);
-    SDL_FRect c_scr = { right_x + 14.0f, node_y + 14.0f, node_w - 28.0f, 38.0f };
+    SDL_FRect c_scr = { right_x + 14.0f, node_y + 14.0f, std::max(16.0f, node_w - 28.0f), 38.0f };
     SetSdlColor(ren, pal.accent_soft, 255);
     SDL_RenderFillRect(ren, &c_scr);
     SetSdlColor(ren, pal.accent, 230);
     SDL_RenderRect(ren, &c_scr);
-    SDL_RenderDebugText(ren, right_x + 32.0f, node_y + 62.0f, "CLIENT");
+    SDL_RenderDebugText(ren, right_x + std::max(4.0f, (node_w - 48.0f) * 0.5f), node_y + 62.0f, "CLIENT");
 
     // Multi-layer glowing laser beam core (Host -> Client data stream)
     SDL_FRect outer_beam = { beam_x1, beam_y - 6.0f, beam_len, 12.0f };
@@ -465,19 +477,22 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     static constexpr double kPulseSpeeds[]  = { 1.85, 2.35, 1.65, 2.60, 2.10, 2.45, 1.95 };
     for (int i = 0; i < 7; ++i) {
         double phase = std::fmod(t_sec * kPulseSpeeds[i] + kPulseOffsets[i], 1.0);
-        float px = beam_x1 + static_cast<float>(phase) * (beam_len - 22.0f);
-        // Trailing bloom
-        SDL_FRect tail = { std::max(beam_x1, px - 24.0f), beam_y - 3.0f, 26.0f, 6.0f };
+        float px = beam_x1 + static_cast<float>(phase) * std::max(4.0f, beam_len - 22.0f);
+        // Trailing bloom clipped strictly within [beam_x1, beam_x2]
+        float tail_x = std::max(beam_x1, px - 24.0f);
+        float tail_w = std::min(26.0f, std::max(0.0f, beam_x2 - tail_x));
+        SDL_FRect tail = { tail_x, beam_y - 3.0f, tail_w, 6.0f };
         SetSdlColor(ren, pal.accent, 115);
         SDL_RenderFillRect(ren, &tail);
         // Bright laser bolt core
-        SDL_FRect head = { px, beam_y - 4.0f, 18.0f, 8.0f };
+        float head_w = std::min(18.0f, std::max(2.0f, beam_x2 - px));
+        SDL_FRect head = { px, beam_y - 4.0f, head_w, 8.0f };
         SetSdlColor(ren, pal.is_dark ? RGB(205, 255, 210) : pal.accent, 255);
         SDL_RenderFillRect(ren, &head);
 
         // Impact spark flash at Client node when a pulse arrives
         if (phase > 0.90) {
-            SDL_FRect spark = { beam_x2 - 2.0f, beam_y - 16.0f, 5.0f, 32.0f };
+            SDL_FRect spark = { beam_x2 - 2.0f, beam_y - 16.0f, 4.0f, 32.0f };
             SetSdlColor(ren, pal.accent, 210);
             SDL_RenderFillRect(ren, &spark);
         }
@@ -486,13 +501,22 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     // Fast return ACK blips (Client -> Host)
     for (int j = 0; j < 3; ++j) {
         double phase = std::fmod(t_sec * (1.45 + 0.35 * j) + j * 0.33, 1.0);
-        float rx = beam_x2 - static_cast<float>(phase) * (beam_len - 14.0f);
-        SDL_FRect ack = { rx - 12.0f, beam_y + 12.0f, 14.0f, 4.0f };
+        float rx = beam_x2 - static_cast<float>(phase) * std::max(4.0f, beam_len - 14.0f);
+        float ack_x = std::max(beam_x1, rx - 12.0f);
+        float ack_w = std::min(14.0f, std::max(2.0f, beam_x2 - ack_x));
+        SDL_FRect ack = { ack_x, beam_y + 12.0f, ack_w, 4.0f };
         SetSdlColor(ren, pal.accent, 210);
         SDL_RenderFillRect(ren, &ack);
     }
 
-    // Live connection status copy below stage beam
+    // Live connection status copy below stage beam (ellipsized to card width so text stays inside bounds)
+    auto fit_line = [&](const std::string& raw) -> std::string {
+        size_t max_chars = static_cast<size_t>(std::max(16.0f, (stage_w - 56.0f) / 8.0f));
+        if (raw.size() <= max_chars) return raw;
+        if (max_chars <= 3) return raw.substr(0, max_chars);
+        return raw.substr(0, max_chars - 3) + "...";
+    };
+
     int dots = static_cast<int>(t_sec * 3.0) % 4;
     std::string dot_str(static_cast<size_t>(dots), '.');
     double denom_ms = static_cast<double>(std::max<int64_t>(1000, target_anim_ms));
@@ -513,7 +537,7 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
                       host_label.c_str(), dot_str.c_str());
     }
     SetSdlColor(ren, pal.text_primary, 255);
-    SDL_RenderDebugText(ren, sx + 28.0f, sy + stage_h - 86.0f, wait_msg);
+    SDL_RenderDebugText(ren, sx + 28.0f, sy + stage_h - 86.0f, fit_line(wait_msg).c_str());
 
     SetSdlColor(ren, pal.text_secondary, 255);
     const char* tip = stream_ready
@@ -521,22 +545,26 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
                           : ((stream_id > 0)
                                  ? "Establishing multi-monitor channel (Host must be on Local Console / Winlogon)."
                                  : "Authenticating encrypted UDP telemetry, audio/mic, and input channels...");
-    SDL_RenderDebugText(ren, sx + 28.0f, sy + stage_h - 62.0f, tip);
+    SDL_RenderDebugText(ren, sx + 28.0f, sy + stage_h - 62.0f, fit_line(tip).c_str());
 
     // Uplink handshake neon progress bar (5.0s - 7.0s randomized showcase)
     float bar_x = sx + 28.0f;
     float bar_y = sy + stage_h - 34.0f;
-    float bar_w = stage_w - 56.0f;
+    float bar_w = std::max(40.0f, stage_w - 56.0f);
     float bar_h = 10.0f;
     SDL_FRect bar_track = { bar_x, bar_y, bar_w, bar_h };
     SetSdlColor(ren, pal.bg_card_alt, 255);
     SDL_RenderFillRect(ren, &bar_track);
     SetSdlColor(ren, pal.border, 255);
     SDL_RenderRect(ren, &bar_track);
-    float fill_w = std::max(4.0f, static_cast<float>(pct) * (bar_w - 4.0f));
-    SDL_FRect bar_fill = { bar_x + 2.0f, bar_y + 2.0f, fill_w, bar_h - 4.0f };
-    SetSdlColor(ren, pal.accent, 245);
-    SDL_RenderFillRect(ren, &bar_fill);
+    float fill_w = std::clamp(static_cast<float>(pct) * (bar_w - 4.0f), 0.0f, std::max(0.0f, bar_w - 4.0f));
+    if (fill_w > 0.5f) {
+        SDL_FRect bar_fill = { bar_x + 2.0f, bar_y + 2.0f, fill_w, bar_h - 4.0f };
+        SetSdlColor(ren, pal.accent, 245);
+        SDL_RenderFillRect(ren, &bar_fill);
+    }
+
+    SDL_SetRenderClipRect(ren, nullptr);
 }
 
 // Renders the smart-sized NV12 desktop texture + Developer FPS/Latency HUD + Top Session Control Bar
@@ -576,26 +604,36 @@ static void RenderStreamWindow(StreamRenderState* s,
     // Draw Developer FPS & Latency Overlay HUD (toggled via F7 or Top Bar "STATS (F7)")
     if (show_fps_hud) {
         SDL_SetRenderDrawBlendMode(s->renderer, SDL_BLENDMODE_BLEND);
-        float hw = std::max(s->hud_w, 620.0f);
-        float hh = std::max(s->hud_h, 92.0f);
-        SDL_FRect hud_bg = { s->hud_x, s->hud_y, hw, hh };
+        float max_hud_w = std::max(220.0f, static_cast<float>(win_w) - 16.0f);
+        float max_hud_h = std::max(92.0f, static_cast<float>(win_h) - 16.0f);
+        float hw = std::min(std::max(s->hud_w, 620.0f), max_hud_w);
+        float hh = std::min(std::max(s->hud_h, 92.0f), max_hud_h);
+        float hx = std::clamp(s->hud_x, 4.0f, std::max(4.0f, static_cast<float>(win_w) - hw - 4.0f));
+        float hy = std::clamp(s->hud_y, 4.0f, std::max(4.0f, static_cast<float>(win_h) - hh - 4.0f));
+        SDL_FRect hud_bg = { hx, hy, hw, hh };
 
         SetSdlColor(s->renderer, pal.bg_card, 236);
         SDL_RenderFillRect(s->renderer, &hud_bg);
 
-        SDL_FRect header_bg = { s->hud_x, s->hud_y, hw, 18.0f };
+        SDL_Rect hud_clip = {
+            static_cast<int>(hx + 1.0f), static_cast<int>(hy + 1.0f),
+            std::max(1, static_cast<int>(hw - 2.0f)), std::max(1, static_cast<int>(hh - 2.0f))
+        };
+        SDL_SetRenderClipRect(s->renderer, &hud_clip);
+
+        SDL_FRect header_bg = { hx, hy, hw, 18.0f };
         SetSdlColor(s->renderer, pal.bg_nav, 245);
         SDL_RenderFillRect(s->renderer, &header_bg);
 
         SetSdlColor(s->renderer, pal.accent, 255);
-        SDL_RenderDebugText(s->renderer, s->hud_x + 8.0f, s->hud_y + 3.0f, "::: STATS HUD (DRAG TO MOVE) :::");
+        SDL_RenderDebugText(s->renderer, hx + 8.0f, hy + 3.0f, "::: STATS HUD (DRAG TO MOVE) :::");
         SetSdlColor(s->renderer, pal.danger, 255);
-        SDL_RenderDebugText(s->renderer, s->hud_x + hw - 26.0f, s->hud_y + 3.0f, "[X]");
+        SDL_RenderDebugText(s->renderer, hx + hw - 26.0f, hy + 3.0f, "[X]");
 
         SetSdlColor(s->renderer, pal.accent_dim, 225);
         SDL_RenderRect(s->renderer, &hud_bg);
 
-        SDL_FRect resize_grip = { s->hud_x + hw - 14.0f, s->hud_y + hh - 14.0f, 12.0f, 12.0f };
+        SDL_FRect resize_grip = { hx + hw - 14.0f, hy + hh - 14.0f, 12.0f, 12.0f };
         SetSdlColor(s->renderer, pal.accent, 200);
         SDL_RenderRect(s->renderer, &resize_grip);
 
@@ -638,13 +676,14 @@ static void RenderStreamWindow(StreamRenderState* s,
                       pace.p50_ms, pace.p95_ms, pace.jitter_ms, pace.smoothness_pct);
 
         SetSdlColor(s->renderer, pal.accent, 255);
-        SDL_RenderDebugText(s->renderer, s->hud_x + 10.0f, s->hud_y + 22.0f, line1);
+        SDL_RenderDebugText(s->renderer, hx + 10.0f, hy + 22.0f, line1);
         SetSdlColor(s->renderer, pal.text_primary, 255);
-        SDL_RenderDebugText(s->renderer, s->hud_x + 10.0f, s->hud_y + 38.0f, line2);
+        SDL_RenderDebugText(s->renderer, hx + 10.0f, hy + 38.0f, line2);
         SetSdlColor(s->renderer, pal.text_secondary, 255);
-        SDL_RenderDebugText(s->renderer, s->hud_x + 10.0f, s->hud_y + 54.0f, line3);
+        SDL_RenderDebugText(s->renderer, hx + 10.0f, hy + 54.0f, line3);
         SetSdlColor(s->renderer, pal.accent_dim, 255);
-        SDL_RenderDebugText(s->renderer, s->hud_x + 10.0f, s->hud_y + 70.0f, line4);
+        SDL_RenderDebugText(s->renderer, hx + 10.0f, hy + 70.0f, line4);
+        SDL_SetRenderClipRect(s->renderer, nullptr);
     }
 
     // Draw Top-Center Floating Session Control Bar using shared layout geometry & strict pill hover
@@ -808,6 +847,7 @@ int main(int argc, char* argv[]) {
     std::string usbip_bus_id;
     int duration_seconds = 0;
     bool show_launcher_gui = true;
+    int initial_tab = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -847,13 +887,21 @@ int main(int argc, char* argv[]) {
             show_launcher_gui = false;
         } else if (arg == "--connect") {
             show_launcher_gui = false;
+        } else if (arg == "--host") {
+            initial_tab = 1;
+        } else if (arg == "--tab" && i + 1 < argc) {
+            std::string tab = argv[++i];
+            if (_stricmp(tab.c_str(), "host") == 0) initial_tab = 1;
+            else if (_stricmp(tab.c_str(), "settings") == 0) initial_tab = 2;
+            else if (_stricmp(tab.c_str(), "logs") == 0) initial_tab = 3;
+            else initial_tab = 0;
         }
     }
 
     if (duration_seconds > 0) {
         AttachConsole(ATTACH_PARENT_PROCESS);
     } else {
-        DebugConsole::Initialize("Sonic_VD Client v" SONIC_VD_VERSION_STR " - Debug Console (CMD)", show_debug_console);
+        DebugConsole::Initialize("Sonic_VD v" SONIC_VD_VERSION_STR " - Debug Console (CMD)", show_debug_console);
     }
 
     // Ensure clicking an unfocused monitor window (especially switching between multi-monitor
@@ -887,6 +935,8 @@ int main(int argc, char* argv[]) {
             cfg.rdp_user_logon = rdp_user_logon;
             cfg.win_username = win_username;
             cfg.win_password = win_password;
+            cfg.initial_tab = initial_tab;
+            initial_tab = 0; // subsequent disconnects return to Connect tab by default
 
             if (!ClientLauncherDialog::Show(cfg)) {
                 break; // User clicked Cancel or closed the Launcher Dialog
@@ -1033,8 +1083,9 @@ int main(int argc, char* argv[]) {
             break;
         }
 
-        // 2. Send Session Mode / Windows & Active Directory Logon Handshake
-        SessionAuthRequestPacket auth_req = {};
+        // 2. Send Session Mode / Windows & Active Directory Logon Handshake + Client Identity
+        SessionAuthExtendedPacket auth_ext = {};
+        SessionAuthRequestPacket& auth_req = auth_ext.base;
         auth_req.msg_type = INPUT_MSG_AUTH_LOGON;
         auth_req.session_mode = rdp_user_logon
             ? static_cast<uint8_t>(SESSION_MODE_RDP_LOGON)
@@ -1043,7 +1094,20 @@ int main(int argc, char* argv[]) {
         auth_req.requested_monitors = static_cast<uint8_t>(std::clamp(num_windows, 1, 4));
         std::snprintf(auth_req.username, sizeof(auth_req.username), "%s", win_username.c_str());
         std::snprintf(auth_req.password, sizeof(auth_req.password), "%s", win_password.c_str());
-        net_engine.SendAuthRequest(auth_req);
+
+        char local_comp[64] = {};
+        DWORD comp_sz = sizeof(local_comp);
+        if (!GetComputerNameA(local_comp, &comp_sz)) {
+            std::snprintf(local_comp, sizeof(local_comp), "Sonic-Client");
+        }
+        char local_user[64] = {};
+        DWORD user_sz = sizeof(local_user);
+        GetUserNameA(local_user, &user_sz);
+        std::snprintf(auth_ext.client_hostname, sizeof(auth_ext.client_hostname), "%s", local_comp);
+        std::snprintf(auth_ext.client_user, sizeof(auth_ext.client_user), "%s", local_user);
+        std::snprintf(auth_ext.client_version, sizeof(auth_ext.client_version), "%s", SONIC_VD_VERSION_STR);
+
+        net_engine.SendAuthRequest(auth_ext);
 
         if (rdp_user_logon) {
             std::printf("[Auth] Authenticating Windows/AD user '%s' with Host %s...\n",
@@ -1060,7 +1124,7 @@ int main(int argc, char* argv[]) {
                     break;
                 }
                 if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_retry).count() >= 400) {
-                    net_engine.SendAuthRequest(auth_req);
+                    net_engine.SendAuthRequest(auth_ext);
                     last_retry = now;
                 }
                 std::this_thread::sleep_for(15ms);

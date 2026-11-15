@@ -7,6 +7,7 @@
 
 #include "client_profiles.hpp"
 #include "clipboard_sync.hpp"
+#include "host_state.hpp"
 #include "input_routing.hpp"
 #include "protocol.h"
 #include "session_auth.hpp"
@@ -474,6 +475,67 @@ void TestLocalUnlockDisconnectPolicy() {
                 "Remote user unlocking or approving UAC on Winlogon must keep remote session active");
 }
 
+void TestHostClientHistoryAndProtocol() {
+    using namespace sonic::common;
+
+    SONIC_CHECK(sizeof(sonic::SessionAuthRequestPacket) == 212,
+                "Base SessionAuthRequestPacket must stay 212 bytes for backward compatibility");
+    SONIC_CHECK(sizeof(sonic::SessionAuthExtendedPacket) == sizeof(sonic::SessionAuthRequestPacket) + 144,
+                "Extended auth packet must append hostname/user/version cleanly");
+
+    std::vector<HostClientHistoryEntry> entries;
+    HostClientHistoryEntry e1;
+    e1.client_name = "Workstation-A|Dev\n";
+    e1.client_ip = "192.168.1.50";
+    e1.client_info = "192.168.1.50 | User: Alice | 2 Mon | v2.0.9";
+    e1.connection_type = "RDP Logon";
+    e1.last_connected_epoch = 1700000100;
+    e1.last_connected_str = "2023-11-14 22:15:00";
+    UpsertClientHistoryEntry(entries, e1);
+
+    HostClientHistoryEntry e2;
+    e2.client_name = "Laptop-B";
+    e2.client_ip = "192.168.1.60";
+    e2.client_info = "192.168.1.60 | 1 Mon | v2.0.9";
+    e2.connection_type = "Mirror";
+    e2.last_connected_epoch = 1700000200;
+    e2.last_connected_str = "2023-11-14 22:16:40";
+    UpsertClientHistoryEntry(entries, e2);
+
+    SONIC_CHECK(entries.size() == 2, "Two distinct clients produce two unique entries");
+    SONIC_CHECK(entries[0].client_name == "Laptop-B", "Most recent client must sort first");
+
+    // Reconnect first client (case-insensitive key match + sanitization check)
+    HostClientHistoryEntry e1_again;
+    e1_again.client_name = "workstation-a|dev\n";
+    e1_again.client_ip = "192.168.1.55";
+    e1_again.client_info = "192.168.1.55 | User: Alice | 1 Mon | v2.0.9";
+    e1_again.connection_type = "Mirror";
+    e1_again.last_connected_epoch = 1700000300;
+    e1_again.last_connected_str = "2023-11-14 22:18:20";
+    UpsertClientHistoryEntry(entries, e1_again);
+
+    SONIC_CHECK(entries.size() == 2, "Reconnecting same unique client must deduplicate rather than duplicate");
+    SONIC_CHECK(entries[0].client_ip == "192.168.1.55", "Updated unique client sorts to top");
+    SONIC_CHECK(entries[0].session_count == 2, "Session count increments for unique client");
+    SONIC_CHECK(entries[0].client_name.find('|') == std::string::npos &&
+                entries[0].client_name.find('\n') == std::string::npos,
+                "Sanitized client name must strip delimiter and newline characters");
+
+    char tmp_dir[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, tmp_dir);
+    std::string hist_path = std::string(tmp_dir) + "sonic_vd_test_client_history.ini";
+    SONIC_CHECK(SaveHostClientHistory(entries, hist_path), "SaveHostClientHistory succeeds");
+    auto loaded = LoadHostClientHistory(hist_path);
+    SONIC_CHECK(loaded.size() == 2 && loaded[0].connection_type == "Mirror" &&
+                loaded[0].last_connected_str == "2023-11-14 22:18:20" &&
+                loaded[1].client_name == "Laptop-B",
+                "LoadHostClientHistory restores exact unique entries & timestamps");
+    SONIC_CHECK(ClearHostClientHistory(hist_path), "ClearHostClientHistory succeeds");
+    SONIC_CHECK(LoadHostClientHistory(hist_path).empty(), "Cleared client history loads empty");
+    DeleteFileA(hist_path.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -493,6 +555,7 @@ int main() {
     TestConnectingAnimRandomRange();
     TestClipboardSyncProtocolAndLoopPrevention();
     TestLocalUnlockDisconnectPolicy();
+    TestHostClientHistoryAndProtocol();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

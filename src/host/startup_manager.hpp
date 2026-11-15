@@ -13,6 +13,8 @@
 #include <userenv.h>
 #include <tlhelp32.h>
 
+#include "../common/host_state.hpp"
+
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -445,7 +447,14 @@ public:
         sfa.lpsaActions = actions;
         ChangeServiceConfig2A(hSvc, SERVICE_CONFIG_FAILURE_ACTIONS, &sfa);
 
-        // Clear any manual stop flag and ensure the service is running now
+        // Clear any manual stop flag and grant desktop users Start/Stop control on the service
+        sonic::common::GrantUsersControlOnHostService(hSvc);
+        DWORD auto_dw = auto_start_on_boot ? 1 : 0;
+        if (HKEY hKey = OpenOrCreateSharedRegistryKey(KEY_READ | KEY_WRITE)) {
+            RegSetValueExA(hKey, "HostStartupAutoDesired", 0, REG_DWORD,
+                           reinterpret_cast<const BYTE*>(&auto_dw), sizeof(DWORD));
+            RegCloseKey(hKey);
+        }
         SetManualStopState(false);
 
         SERVICE_STATUS_PROCESS ssp = {};
@@ -777,6 +786,11 @@ private:
         HANDLE hShowEv = CreateOrOpenGlobalEvent(kShowDashEventName, FALSE, FALSE);
         HANDLE hStopEv = CreateOrOpenGlobalEvent(kManualStopEventName, TRUE, FALSE);
         HANDLE hGracefulEv = CreateOrOpenGlobalEvent(kGracefulExitEventName, TRUE, FALSE);
+        HANDLE hRefreshOptsEv = sonic::common::OpenOrCreateSharedEvent(
+            sonic::common::kHostRefreshOptsEventName, TRUE, FALSE);
+        HANDLE hDisconnectEv = sonic::common::OpenOrCreateSharedEvent(
+            sonic::common::kHostDisconnectEventName, TRUE, FALSE);
+        if (hDisconnectEv) ResetEvent(hDisconnectEv);
         if (hGracefulEv) ResetEvent(hGracefulEv);
 
         ReportServiceStatus(SERVICE_RUNNING);
@@ -784,6 +798,28 @@ private:
         HANDLE hAgentProc = nullptr;
         DWORD agent_session_id = 0xFFFFFFFF;
         bool agent_had_user = false;
+
+        auto apply_desired_startup_type = [&]() {
+            HKEY hKey = OpenOrCreateSharedRegistryKey(KEY_READ);
+            if (!hKey) return;
+            DWORD auto_dw = 0xFFFFFFFF, sz = sizeof(DWORD), type = 0;
+            if (RegQueryValueExA(hKey, "HostStartupAutoDesired", nullptr, &type,
+                                 reinterpret_cast<LPBYTE>(&auto_dw), &sz) == ERROR_SUCCESS &&
+                type == REG_DWORD) {
+                SC_HANDLE hSCM = OpenSCManagerA(nullptr, nullptr, SC_MANAGER_CONNECT);
+                if (hSCM) {
+                    SC_HANDLE hSvc = OpenServiceA(hSCM, kServiceName, SERVICE_CHANGE_CONFIG);
+                    if (hSvc) {
+                        DWORD st = (auto_dw != 0) ? SERVICE_AUTO_START : SERVICE_DEMAND_START;
+                        ChangeServiceConfigA(hSvc, SERVICE_NO_CHANGE, st, SERVICE_NO_CHANGE,
+                                             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                        CloseServiceHandle(hSvc);
+                    }
+                    CloseServiceHandle(hSCM);
+                }
+            }
+            RegCloseKey(hKey);
+        };
 
         auto stop_agent_gracefully = [&](DWORD wait_ms) {
             if (!hAgentProc) return;
@@ -799,6 +835,10 @@ private:
 
         HANDLE wait_handles[2] = { s_stop_event, s_wake_event };
         while (WaitForMultipleObjects(2, wait_handles, FALSE, 500) != WAIT_OBJECT_0) {
+            if (hRefreshOptsEv && WaitForSingleObject(hRefreshOptsEv, 0) == WAIT_OBJECT_0) {
+                apply_desired_startup_type();
+                ResetEvent(hRefreshOptsEv);
+            }
             // If user explicitly clicked "Stop Host Server" in the Dashboard, pause agent until restarted
             if (IsManualStopActive()) {
                 stop_agent_gracefully(1500);
@@ -838,6 +878,8 @@ private:
         }
 
         stop_agent_gracefully(2000);
+        if (hDisconnectEv) CloseHandle(hDisconnectEv);
+        if (hRefreshOptsEv) CloseHandle(hRefreshOptsEv);
         if (hGracefulEv) CloseHandle(hGracefulEv);
         if (s_wake_event) {
             CloseHandle(s_wake_event);
