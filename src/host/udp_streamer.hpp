@@ -51,7 +51,7 @@ public:
         monitors_req_cb_ = std::move(cb);
     }
 
-    void SetSessionModeCallback(std::function<void(bool rdp_virtual_only, uint8_t monitors)> cb) {
+    void SetSessionModeCallback(std::function<void(bool rdp_virtual_only, uint8_t monitors, bool lock_after_virtual_ready)> cb) {
         session_mode_cb_ = std::move(cb);
     }
 
@@ -742,25 +742,29 @@ private:
                             is_rdp_session_active_.store(true, std::memory_order_release);
                             HostSessionManager::SetLocalLockScreenCurtain(false, req.username);
 
-                            // Lock the active Host session to the Windows Login screen (Winlogon) on RDP_LOGON connect
-                            // when running under the SYSTEM service agent so the Host console cannot remain exposed unlocked.
+                            // Enforce virtual-only display isolation BEFORE locking the Host workstation when
+                            // unlocking from Default (and immediately even while on Winlogon), so the local physical
+                            // display stays shielded/detached across lock AND unlock with zero exposed desktop frames.
                             bool can_winlogon = HostStartupManager::CanAccessWinlogonDesktop();
                             bool is_default_desk = IsInputDesktopDefault();
                             auto lock_policy = ParsecVddManager::ComputeRdpConnectPolicy(can_winlogon, is_default_desk);
-                            if (lock_policy.should_lock_workstation) {
+                            if (lock_policy.enable_privacy_curtain) {
+                                ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
+                            }
+                            if (session_mode_cb_) {
+                                session_mode_cb_(lock_policy.allow_virtual_only_now,
+                                                 req_mons,
+                                                 lock_policy.should_lock_workstation);
+                            } else if (lock_policy.should_lock_workstation) {
                                 bool lock_ok = HostStartupManager::LockConsoleWorkStation();
-                                SONIC_LOG_ACT("HostSessionLockOnRdpLogon: user='%s' locked=%d can_winlogon=1",
+                                SONIC_LOG_ACT("HostSessionLockOnRdpLogon: user='%s' locked=%d can_winlogon=1 (no_pipeline_cb)",
                                               req.username, lock_ok ? 1 : 0);
-                                if (lock_ok && lock_policy.wait_for_winlogon_desktop) {
-                                    auto lock_deadline = std::chrono::steady_clock::now() + 450ms;
-                                    while (IsInputDesktopDefault() && std::chrono::steady_clock::now() < lock_deadline) {
-                                        std::this_thread::sleep_for(25ms);
-                                    }
-                                    SONIC_LOG_NET(LOG_LEVEL_INFO, "Winlogon desktop transition check: active_default=%d",
-                                                  IsInputDesktopDefault() ? 1 : 0);
-                                }
+                            }
+                            if (lock_policy.should_lock_workstation) {
+                                SONIC_LOG_ACT("HostSessionLockOnRdpLogon: user='%s' deferred_until_virtual_ready=1 can_winlogon=%d",
+                                              req.username, can_winlogon ? 1 : 0);
                             } else if (!is_default_desk) {
-                                SONIC_LOG_ACT("HostSessionLockOnRdpLogon: user='%s' already_on_winlogon=1", req.username);
+                                SONIC_LOG_ACT("HostSessionLockOnRdpLogon: user='%s' already_on_winlogon=1 pre_isolated=1", req.username);
                             } else {
                                 SONIC_LOG_WARN("[Security] Host process lacks SYSTEM Winlogon access (can_winlogon=%d); enforcing virtual-only privacy isolation for '%s'.",
                                                can_winlogon ? 1 : 0, req.username);
@@ -768,9 +772,6 @@ private:
                                               req.username);
                             }
 
-                            if (session_mode_cb_) {
-                                session_mode_cb_(true, req_mons);
-                            }
                             BroadcastTopology();
                             CheckAndSendCursorUpdate(true);
                             if (force_idr_cb_) force_idr_cb_();
@@ -793,7 +794,7 @@ private:
                         strncpy_s(resp.message, sizeof(resp.message), "Direct Mirror Session Connected.", _TRUNCATE);
                         HostSessionManager::SetLocalLockScreenCurtain(false, "");
                         if (was_rdp && session_mode_cb_) {
-                            session_mode_cb_(false, req_mons);
+                            session_mode_cb_(false, req_mons, false);
                         }
                         SendAuthResult(resp);
                         BroadcastTopology();
@@ -1198,7 +1199,7 @@ private:
     std::atomic<int64_t> last_idr_trigger_ms_{0};
     std::atomic<uint16_t> stream_wire_seq_[4] = {};
     std::function<void(uint8_t)> monitors_req_cb_;
-    std::function<void(bool, uint8_t)> session_mode_cb_;
+    std::function<void(bool, uint8_t, bool)> session_mode_cb_;
     std::function<void(bool, bool)> session_ended_cb_;
     HostPeripheralManager* peripheral_mgr_ = nullptr;
 

@@ -706,41 +706,54 @@ private:
             }
         }
 
-        bool content_changed = true;
+        bool content_changed = false;
         if (gdi_hdc_mem_ && gdi_dib_pixels_) {
             // Use pure SRCCOPY (without CAPTUREBLT) to prevent DWM composition invalidation and screen flickering!
             BOOL blt_ok = BitBlt(gdi_hdc_mem_, 0, 0, static_cast<int>(w), static_cast<int>(h),
                                  hdc_screen, src_x, src_y, SRCCOPY);
-            uint64_t cursor_sig = 0;
             if (!blt_ok) {
                 if (now_us - last_gdi_err_log_us >= 5'000'000) {
                     last_gdi_err_log_us = now_us;
-                    SONIC_LOG_CAP(LOG_LEVEL_WARN, "[Stream %u] BitBlt failed (err=%lu, src=%d,%d %ux%u)",
+                    SONIC_LOG_CAP(LOG_LEVEL_WARN, "[Stream %u] BitBlt failed (err=%lu, src=%d,%d %ux%u) - switching input desktop & retrying",
                                   info_.stream_id, GetLastError(), src_x, src_y, w, h);
                 }
-                // If BitBlt fails, desktop was locked or UAC prompt active: immediately re-attach desktop
+                // Desktop switched (Winlogon/UAC/Lock): release stale desktop DC, re-attach input desktop, and retry once
+                ReleaseDC(nullptr, hdc_screen);
+                hdc_screen = nullptr;
                 SwitchThreadToInputDesktop();
                 last_gdi_desktop_switch_us = now_us;
-            } else {
-                // Draw the live Host Mouse Cursor directly onto the captured frame only if within this monitor's bounds
-                CURSORINFO ci = { sizeof(ci) };
-                if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)) {
-                    int cur_x = ci.ptScreenPos.x - src_x;
-                    int cur_y = ci.ptScreenPos.y - src_y;
-                    if (cur_x >= 0 && cur_x < static_cast<int>(w) &&
-                        cur_y >= 0 && cur_y < static_cast<int>(h)) {
-                        cursor_sig = (static_cast<uint64_t>(static_cast<uint32_t>(cur_x)) << 32) ^
-                                     static_cast<uint64_t>(static_cast<uint32_t>(cur_y)) ^
-                                     reinterpret_cast<uintptr_t>(ci.hCursor);
-                        ICONINFO ii = {};
-                        if (GetIconInfo(ci.hCursor, &ii)) {
-                            DrawIconEx(gdi_hdc_mem_,
-                                       cur_x - static_cast<int>(ii.xHotspot),
-                                       cur_y - static_cast<int>(ii.yHotspot),
-                                       ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL | DI_DEFAULTSIZE);
-                            if (ii.hbmMask) DeleteObject(ii.hbmMask);
-                            if (ii.hbmColor) DeleteObject(ii.hbmColor);
-                        }
+                hdc_screen = GetDC(nullptr);
+                if (hdc_screen) {
+                    blt_ok = BitBlt(gdi_hdc_mem_, 0, 0, static_cast<int>(w), static_cast<int>(h),
+                                    hdc_screen, src_x, src_y, SRCCOPY);
+                }
+            }
+
+            if (!blt_ok) {
+                if (hdc_screen) ReleaseDC(nullptr, hdc_screen);
+                if (out_content_changed) *out_content_changed = false;
+                return false;
+            }
+
+            uint64_t cursor_sig = 0;
+            // Draw the live Host Mouse Cursor directly onto the captured frame only if within this monitor's bounds
+            CURSORINFO ci = { sizeof(ci) };
+            if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)) {
+                int cur_x = ci.ptScreenPos.x - src_x;
+                int cur_y = ci.ptScreenPos.y - src_y;
+                if (cur_x >= 0 && cur_x < static_cast<int>(w) &&
+                    cur_y >= 0 && cur_y < static_cast<int>(h)) {
+                    cursor_sig = (static_cast<uint64_t>(static_cast<uint32_t>(cur_x)) << 32) ^
+                                 static_cast<uint64_t>(static_cast<uint32_t>(cur_y)) ^
+                                 reinterpret_cast<uintptr_t>(ci.hCursor);
+                    ICONINFO ii = {};
+                    if (GetIconInfo(ci.hCursor, &ii)) {
+                        DrawIconEx(gdi_hdc_mem_,
+                                   cur_x - static_cast<int>(ii.xHotspot),
+                                   cur_y - static_cast<int>(ii.yHotspot),
+                                   ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL | DI_DEFAULTSIZE);
+                        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                        if (ii.hbmColor) DeleteObject(ii.hbmColor);
                     }
                 }
             }
@@ -755,7 +768,7 @@ private:
             }
         }
 
-        ReleaseDC(nullptr, hdc_screen);
+        if (hdc_screen) ReleaseDC(nullptr, hdc_screen);
         if (out_content_changed) *out_content_changed = content_changed;
         return true;
     }
@@ -975,27 +988,38 @@ private:
                 if (now_us - last_reinit_attempt_us >= 500'000) {
                     last_reinit_attempt_us = now_us;
                     SwitchThreadToInputDesktop();
-                    if (InitDxgiDuplication()) {
+                    if (IsInputDesktopDefault() && InitDxgiDuplication()) {
                         consec_dxgi_errors = 0;
                         continue;
                     }
                 }
-                // Stream cleanly at 60 FPS via GDI while DXGI is transitioning/re-acquiring
-                CaptureDesktopViaGdiToTexture();
-                {
-                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                    last_capture_us_ = now_us;
-                    uint64_t count = ++frame_counter_;
-                    if (frame_callback_) {
-                        frame_callback_(
-                            info_.stream_id,
-                            d3d_device_.Get(),
-                            d3d_context_.Get(),
-                            target_texture_.Get(),
-                            tex_desc_.Width,
-                            tex_desc_.Height,
-                            count,
-                            static_cast<uint64_t>(now_us));
+                // Stream cleanly via GDI while DXGI is transitioning/re-acquiring or on Winlogon;
+                // never dispatch blank/unreadable frames if BitBlt fails during desktop switches.
+                bool content_changed = false;
+                if (CaptureDesktopViaGdiToTexture(&content_changed)) {
+                    if (content_changed) {
+                        last_dirty_us_ = now_us;
+                    }
+                    bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
+                    int64_t idle_floor_us = sonic::common::ComputeIdleFloorIntervalUs(now_us - last_dirty_us_);
+                    bool in_active_window = content_changed || is_first || ((now_us - last_dirty_us_) < 100'000);
+                    bool due_for_idle_heartbeat = ((now_us - last_capture_us_) >= idle_floor_us);
+
+                    if (in_active_window || due_for_idle_heartbeat) {
+                        std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                        last_capture_us_ = now_us;
+                        uint64_t count = ++frame_counter_;
+                        if (frame_callback_) {
+                            frame_callback_(
+                                info_.stream_id,
+                                d3d_device_.Get(),
+                                d3d_context_.Get(),
+                                target_texture_.Get(),
+                                tex_desc_.Width,
+                                tex_desc_.Height,
+                                count,
+                                static_cast<uint64_t>(now_us));
+                        }
                     }
                 }
                 std::this_thread::sleep_for(15ms);
@@ -1084,7 +1108,6 @@ private:
                     } else if (acq_desc.Width >= 640 && acq_desc.Height >= 480) {
                         duplication_->ReleaseFrame();
                         duplication_.Reset();
-                        CaptureDesktopViaGdiToTexture();
                         continue;
                     }
                 }

@@ -30,18 +30,20 @@ void TestComputeRdpConnectPolicy() {
     using sonic::host::ParsecVddManager;
 
     // Case 1: Host runs as LocalSystem/Winlogon-capable and console desktop is currently unlocked
+    // Must attach virtual-only displays + raise privacy curtain BEFORE locking so the physical monitor never flashes unlocked.
     auto d1 = ParsecVddManager::ComputeRdpConnectPolicy(true, true);
     SONIC_CHECK(d1.should_lock_workstation == true, "SYSTEM on unlocked desktop must lock workstation");
     SONIC_CHECK(d1.wait_for_winlogon_desktop == true, "SYSTEM on unlocked desktop must wait for Winlogon");
-    SONIC_CHECK(d1.allow_virtual_only_now == false, "Should lock before activating virtual-only displays");
-    SONIC_CHECK(d1.enable_privacy_curtain == false, "SYSTEM Winlogon lock replaces software privacy curtain");
+    SONIC_CHECK(d1.allow_virtual_only_now == true, "Should activate virtual-only displays before locking workstation");
+    SONIC_CHECK(d1.enable_privacy_curtain == true, "Pre-unlock privacy curtain shields desktop on console fallback");
 
     // Case 2: Host has Winlogon access and is already on Winlogon (locked or boot before logon)
+    // Detach physical displays immediately so unlocking remotely does not reveal the session on local monitors.
     auto d2 = ParsecVddManager::ComputeRdpConnectPolicy(true, false);
     SONIC_CHECK(d2.should_lock_workstation == false, "Already on Winlogon should not re-lock");
     SONIC_CHECK(d2.wait_for_winlogon_desktop == false, "Already on Winlogon needs no wait");
-    SONIC_CHECK(d2.allow_virtual_only_now == false, "Virtual-only deferred while on Winlogon desktop");
-    SONIC_CHECK(d2.enable_privacy_curtain == false, "Locked SYSTEM host needs no software curtain");
+    SONIC_CHECK(d2.allow_virtual_only_now == true, "Virtual-only attaches immediately on Winlogon to detach physical monitors before unlock");
+    SONIC_CHECK(d2.enable_privacy_curtain == true, "Privacy curtain arms immediately on Winlogon before user signs in");
 
     // Case 3: Standard non-SYSTEM host on unlocked desktop -> fall back to virtual-only + privacy curtain
     auto d3 = ParsecVddManager::ComputeRdpConnectPolicy(false, true);

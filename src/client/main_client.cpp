@@ -109,10 +109,22 @@ struct StreamRenderState {
     uint32_t last_title_fh = 0;
     int last_title_w = 0;
     int last_title_h = 0;
+    bool ui_dirty = false;
+    std::chrono::steady_clock::time_point connect_start_tp = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last_ui_motion_tp = std::chrono::steady_clock::now();
     uint64_t perf_ren_frames = 0;
     uint64_t perf_ren_us = 0;
     uint64_t perf_overwritten_frames = 0;
 };
+
+static constexpr int64_t kMinConnectingAnimMs = 4000;
+
+static bool IsStreamInConnectingStage(const StreamRenderState* s,
+                                      std::chrono::steady_clock::time_point now) {
+    if (!s) return false;
+    if (!s->nv12_texture) return true;
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now - s->connect_start_tp).count() < kMinConnectingAnimMs;
+}
 
 static void UpdateStreamWindowTitle(StreamRenderState* s, const std::string& host_ip) {
     if (!s || !s->window) return;
@@ -319,12 +331,14 @@ static void DrawSdlCornerBrackets(SDL_Renderer* r, float x, float y, float w, fl
     SDL_RenderLine(r, x + w - len, y + h, x + w, y + h); SDL_RenderLine(r, x + w, y + h, x + w, y + h - len);
 }
 
-// Animated laser conduit + high-speed data pulses bridging Client and Host before first frame arrives
+// Animated laser conduit + high-speed data pulses bridging Client and Host (minimum 4-second showcase)
 static void RenderConnectingLaserStage(SDL_Renderer* ren,
                                        int win_w,
                                        int win_h,
                                        uint32_t stream_id,
                                        const std::string& host_label,
+                                       int64_t elapsed_ms,
+                                       bool stream_ready,
                                        const sonic::common::ThemePalette& pal) {
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     SetSdlColor(ren, pal.bg_window, 255);
@@ -340,7 +354,7 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     }
 
     float stage_w = std::clamp(static_cast<float>(win_w) - 80.0f, 380.0f, 700.0f);
-    float stage_h = std::clamp(static_cast<float>(win_h) - 80.0f, 220.0f, 290.0f);
+    float stage_h = std::clamp(static_cast<float>(win_h) - 80.0f, 240.0f, 305.0f);
     float sx = (static_cast<float>(win_w) - stage_w) * 0.5f;
     float sy = (static_cast<float>(win_h) - stage_h) * 0.5f;
 
@@ -370,7 +384,7 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     float node_h = 84.0f;
     float left_x  = sx + 32.0f;
     float right_x = sx + stage_w - 32.0f - node_w;
-    float node_y  = sy + 72.0f;
+    float node_y  = sy + 58.0f;
     float beam_x1 = left_x + node_w + 8.0f;
     float beam_x2 = right_x - 8.0f;
     float beam_y  = node_y + node_h * 0.5f;
@@ -466,24 +480,48 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     // Live connection status copy below stage beam
     int dots = static_cast<int>(t_sec * 3.0) % 4;
     std::string dot_str(static_cast<size_t>(dots), '.');
+    double pct = std::clamp(static_cast<double>(std::max<int64_t>(0, elapsed_ms)) /
+                            static_cast<double>(kMinConnectingAnimMs), 0.0, 1.0);
+    int pct_int = static_cast<int>(pct * 100.0 + 0.5);
     char wait_msg[192];
-    if (stream_id > 0) {
+    if (stream_ready) {
         std::snprintf(wait_msg, sizeof(wait_msg),
-                      "Target: %s  |  Syncing Virtual Display %u%s",
-                      host_label.c_str(), stream_id, dot_str.c_str());
+                      "Target: %s  |  Uplink Locked (%d%%) - Engaging Display%s",
+                      host_label.c_str(), pct_int, dot_str.c_str());
+    } else if (stream_id > 0) {
+        std::snprintf(wait_msg, sizeof(wait_msg),
+                      "Target: %s  |  Syncing Virtual Display %u (%d%%)%s",
+                      host_label.c_str(), stream_id, pct_int, dot_str.c_str());
     } else {
         std::snprintf(wait_msg, sizeof(wait_msg),
                       "Target: %s  |  Transmitting Uplink & Waiting for Video Stream%s",
                       host_label.c_str(), dot_str.c_str());
     }
     SetSdlColor(ren, pal.text_primary, 255);
-    SDL_RenderDebugText(ren, sx + 28.0f, sy + stage_h - 68.0f, wait_msg);
+    SDL_RenderDebugText(ren, sx + 28.0f, sy + stage_h - 86.0f, wait_msg);
 
     SetSdlColor(ren, pal.text_secondary, 255);
-    const char* tip = (stream_id > 0)
-                          ? "Establishing multi-monitor channel (Host must be on Local Console / Winlogon)."
-                          : "Authenticating encrypted UDP telemetry, audio/mic, and input channels...";
-    SDL_RenderDebugText(ren, sx + 28.0f, sy + stage_h - 42.0f, tip);
+    const char* tip = stream_ready
+                          ? "Encrypted video stream stabilized; warming up frame buffers..."
+                          : ((stream_id > 0)
+                                 ? "Establishing multi-monitor channel (Host must be on Local Console / Winlogon)."
+                                 : "Authenticating encrypted UDP telemetry, audio/mic, and input channels...");
+    SDL_RenderDebugText(ren, sx + 28.0f, sy + stage_h - 62.0f, tip);
+
+    // 4-second uplink handshake neon progress bar
+    float bar_x = sx + 28.0f;
+    float bar_y = sy + stage_h - 34.0f;
+    float bar_w = stage_w - 56.0f;
+    float bar_h = 10.0f;
+    SDL_FRect bar_track = { bar_x, bar_y, bar_w, bar_h };
+    SetSdlColor(ren, pal.bg_card_alt, 255);
+    SDL_RenderFillRect(ren, &bar_track);
+    SetSdlColor(ren, pal.border, 255);
+    SDL_RenderRect(ren, &bar_track);
+    float fill_w = std::max(4.0f, static_cast<float>(pct) * (bar_w - 4.0f));
+    SDL_FRect bar_fill = { bar_x + 2.0f, bar_y + 2.0f, fill_w, bar_h - 4.0f };
+    SetSdlColor(ren, pal.accent, 245);
+    SDL_RenderFillRect(ren, &bar_fill);
 }
 
 // Renders the smart-sized NV12 desktop texture + Developer FPS/Latency HUD + Top Session Control Bar
@@ -496,7 +534,12 @@ static void RenderStreamWindow(StreamRenderState* s,
     int win_w = 1280, win_h = 720;
     SDL_GetWindowSize(s->window, &win_w, &win_h);
 
-    if (s->nv12_texture) {
+    auto now_tp = std::chrono::steady_clock::now();
+    int64_t conn_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now_tp - s->connect_start_tp).count();
+    bool show_connecting_stage = (!s->nv12_texture || conn_elapsed_ms < kMinConnectingAnimMs);
+
+    if (!show_connecting_stage) {
         // Use pixel-exact NEAREST sampling when window size matches Host resolution 1:1 for razor-sharp text,
         // and smooth LINEAR filtering when custom-resized
         bool is_native_1to1 = (static_cast<uint32_t>(win_w) == s->tex_width &&
@@ -509,8 +552,10 @@ static void RenderStreamWindow(StreamRenderState* s,
 
         SDL_RenderTexture(s->renderer, s->nv12_texture, nullptr, nullptr);
     } else {
-        RenderConnectingLaserStage(s->renderer, win_w, win_h, s->stream_id, host_label, pal);
+        RenderConnectingLaserStage(s->renderer, win_w, win_h, s->stream_id, host_label,
+                                   conn_elapsed_ms, s->nv12_texture != nullptr, pal);
     }
+    s->ui_dirty = false;
 
     // Draw Developer FPS & Latency Overlay HUD (toggled via F7 or Top Bar "STATS (F7)")
     if (show_fps_hud) {
@@ -1206,7 +1251,6 @@ int main(int argc, char* argv[]) {
                 running = false;
                 break;
             }
-            bool force_ui_present = false;
             if (cursor_shape_dirty.exchange(false, std::memory_order_acq_rel) && !relative_mouse_mode) {
                 apply_cursor_if_changed(GetSdlCursorForRemoteType(g_remote_cursor_type.load(std::memory_order_acquire)));
             }
@@ -1298,13 +1342,15 @@ int main(int argc, char* argv[]) {
                             st->last_resize_event_tp = std::chrono::steady_clock::now();
                         }
                         UpdateStreamWindowTitle(st, host_ip);
-                        force_ui_present = true;
+                        st->ui_dirty = true;
                         break;
                     }
 
-                    case SDL_EVENT_WINDOW_EXPOSED:
-                        force_ui_present = true;
+                    case SDL_EVENT_WINDOW_EXPOSED: {
+                        int idx = find_stream_by_window_id(ev.window.windowID);
+                        streams[idx]->ui_dirty = true;
                         break;
+                    }
 
                     case SDL_EVENT_KEY_DOWN:
                     case SDL_EVENT_KEY_UP: {
@@ -1312,14 +1358,14 @@ int main(int argc, char* argv[]) {
                         int win_idx = find_stream_by_window_id(ev.key.windowID);
                         if (is_down && ev.key.key == SDLK_F6) {
                             ToggleStreamFullscreen(streams[win_idx].get(), borderless, net_engine);
-                            force_ui_present = true;
+                            streams[win_idx]->ui_dirty = true;
                             break;
                         }
                         if (is_down && ev.key.key == SDLK_F7) {
                             show_fps_hud = !show_fps_hud;
                             std::printf("[Client] Developer FPS & Latency HUD: %s\n", show_fps_hud ? "ON" : "OFF");
                             SONIC_LOG_ACT("StatsHud: %s (hotkey=F7 stream=%d)", show_fps_hud ? "ON" : "OFF", win_idx);
-                            force_ui_present = true;
+                            for (auto& s : streams) s->ui_dirty = true;
                             break;
                         }
                         if (is_down && ev.key.key == SDLK_F8) {
@@ -1327,10 +1373,10 @@ int main(int argc, char* argv[]) {
                             for (auto& s : streams) {
                                 s->relative_mouse_mode = relative_mouse_mode;
                                 SDL_SetWindowRelativeMouseMode(s->window, relative_mouse_mode);
+                                s->ui_dirty = true;
                             }
                             std::printf("[Input] Relative Mouse Mode: %s\n", relative_mouse_mode ? "ON" : "OFF");
                             SONIC_LOG_ACT("RelativeMouseLock: %s (hotkey=F8)", relative_mouse_mode ? "ON" : "OFF");
-                            force_ui_present = true;
                             break;
                         }
                         if (is_down && ev.key.key == SDLK_F9) {
@@ -1351,14 +1397,14 @@ int main(int argc, char* argv[]) {
                         }
                         if (is_down && ev.key.key == SDLK_F11) {
                             toggle_borderless_all();
-                            force_ui_present = true;
+                            for (auto& s : streams) s->ui_dirty = true;
                             break;
                         }
                         if (is_down && ev.key.key == SDLK_F12) {
                             bool new_vis = !DebugConsole::IsVisible();
                             DebugConsole::SetVisible(new_vis);
                             SONIC_LOG_ACT("DebugConsole: %s (hotkey=F12)", new_vis ? "ON" : "OFF");
-                            force_ui_present = true;
+                            for (auto& s : streams) s->ui_dirty = true;
                             break;
                         }
 
@@ -1386,8 +1432,15 @@ int main(int argc, char* argv[]) {
                         st->mouse_x = ev.motion.x;
                         st->mouse_y = ev.motion.y;
                         bool now_in_bar = (st->mouse_y <= 40.0f);
-                        if (was_in_bar != now_in_bar || now_in_bar) {
-                            force_ui_present = true;
+                        auto ui_now = std::chrono::steady_clock::now();
+                        if (was_in_bar != now_in_bar) {
+                            st->ui_dirty = true;
+                            st->last_ui_motion_tp = ui_now;
+                        } else if (now_in_bar &&
+                                   std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       ui_now - st->last_ui_motion_tp).count() >= 16) {
+                            st->ui_dirty = true;
+                            st->last_ui_motion_tp = ui_now;
                         }
 
                         int cur_w = 1280, cur_h = 720;
@@ -1397,13 +1450,21 @@ int main(int argc, char* argv[]) {
                         if (st->hud_dragging) {
                             st->hud_x = std::clamp(ev.motion.x - st->hud_drag_offset_x, 0.0f, static_cast<float>(cur_w) - 120.0f);
                             st->hud_y = std::clamp(ev.motion.y - st->hud_drag_offset_y, 0.0f, static_cast<float>(cur_h) - 40.0f);
-                            force_ui_present = true;
+                            if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    ui_now - st->last_ui_motion_tp).count() >= 16) {
+                                st->ui_dirty = true;
+                                st->last_ui_motion_tp = ui_now;
+                            }
                             break;
                         }
                         if (st->hud_resizing) {
                             st->hud_w = std::clamp(ev.motion.x - st->hud_x, 480.0f, static_cast<float>(cur_w) - st->hud_x);
                             st->hud_h = std::clamp(ev.motion.y - st->hud_y, 74.0f, static_cast<float>(cur_h) - st->hud_y);
-                            force_ui_present = true;
+                            if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    ui_now - st->last_ui_motion_tp).count() >= 16) {
+                                st->ui_dirty = true;
+                                st->last_ui_motion_tp = ui_now;
+                            }
                             break;
                         }
 
@@ -1509,7 +1570,7 @@ int main(int argc, char* argv[]) {
                                     if (ev.button.x >= st->hud_x + hw - 26.0f && ev.button.y <= st->hud_y + 20.0f) {
                                         show_fps_hud = false;
                                         SONIC_LOG_ACT("StatsHud: OFF (trigger=hud_close_btn stream=%d)", stream_idx);
-                                        force_ui_present = true;
+                                        for (auto& s : streams) s->ui_dirty = true;
                                         break;
                                     }
                                     // Clicked bottom-right resize grip
@@ -1533,7 +1594,7 @@ int main(int argc, char* argv[]) {
                                     }
                                     st->hud_dragging = false;
                                     st->hud_resizing = false;
-                                    force_ui_present = true;
+                                    st->ui_dirty = true;
                                     break;
                                 }
                             }
@@ -1549,30 +1610,30 @@ int main(int argc, char* argv[]) {
                                 float rel_x = ev.button.x - bar_x;
                                 if (rel_x >= 142.0f && rel_x <= 240.0f) {
                                     ToggleStreamFullscreen(streams[stream_idx].get(), borderless, net_engine);
-                                    force_ui_present = true;
+                                    st->ui_dirty = true;
                                 } else if (rel_x >= 244.0f && rel_x <= 340.0f) {
                                     toggle_borderless_all();
-                                    force_ui_present = true;
+                                    for (auto& s : streams) s->ui_dirty = true;
                                 } else if (rel_x >= 344.0f && rel_x <= 424.0f) {
                                     show_fps_hud = !show_fps_hud;
                                     SONIC_LOG_ACT("StatsHud: %s (trigger=toolbar stream=%d)", show_fps_hud ? "ON" : "OFF", stream_idx);
-                                    force_ui_present = true;
+                                    for (auto& s : streams) s->ui_dirty = true;
                                 } else if (rel_x >= 428.0f && rel_x <= 538.0f) {
                                     st->input_locked = !st->input_locked;
                                     std::printf("[Client] Stream %d Input Locked: %s\n",
                                                 stream_idx, st->input_locked ? "YES (LOCKED)" : "NO (ACTIVE)");
                                     SONIC_LOG_ACT("InputLock: stream=%d state=%s (trigger=toolbar)",
                                                   stream_idx, st->input_locked ? "LOCKED" : "ACTIVE");
-                                    force_ui_present = true;
+                                    st->ui_dirty = true;
                                 } else if (rel_x >= 542.0f && rel_x <= 618.0f) {
                                     bool new_vis = !DebugConsole::IsVisible();
                                     DebugConsole::SetVisible(new_vis);
                                     SONIC_LOG_ACT("DebugConsole: %s (trigger=toolbar)", new_vis ? "ON" : "OFF");
-                                    force_ui_present = true;
+                                    for (auto& s : streams) s->ui_dirty = true;
                                 } else if (rel_x >= 622.0f && rel_x <= 702.0f) {
                                     SONIC_LOG_ACT("OpenLogsFolder: trigger=toolbar");
                                     sonic::common::OpenLogsFolderInExplorer();
-                                    force_ui_present = true;
+                                    st->ui_dirty = true;
                                 } else if (rel_x >= 706.0f && rel_x <= 814.0f) {
                                     std::printf("[Client] Disconnecting from Host %s...\n", host_ip.c_str());
                                     SONIC_LOG_ACT("SessionDisconnect: reason=toolbar_button host=%s", host_ip.c_str());
@@ -1851,31 +1912,37 @@ int main(int argc, char* argv[]) {
                                       s->current_fps, s->current_latency_ms, s->current_bitrate_mbps,
                                       static_cast<unsigned long long>(s->fec_recovered));
                     }
-                } else if (force_ui_present) {
+                } else if (s->ui_dirty) {
                     RenderStreamWindow(s.get(), host_display_label, show_fps_hud, session_palette);
                     s->last_present_time = std::chrono::steady_clock::now();
+                    if (streams.size() > 1) {
+                        pump_sdl_events();
+                        if (!running) break;
+                    }
+                    continue;
                 }
 
                 // Drain & transmit input between multi-monitor presents so one stream never stalls mouse drags
-                if ((got_frame || force_ui_present) && streams.size() > 1) {
+                if (got_frame && streams.size() > 1) {
                     pump_sdl_events();
                     if (!running) break;
                 }
             }
 
             auto now = std::chrono::steady_clock::now();
-            // Drive smooth ~40 FPS laser/pulse connecting animation ONLY while a stream has no video frame yet;
+            // Drive smooth ~60 FPS laser/pulse connecting animation for the full 4-second showcase;
             // keep already-streaming idle windows on a lightweight 250ms UI redraw budget.
             bool any_connecting = false;
             for (const auto& s : streams) {
-                if (!s->nv12_texture) { any_connecting = true; break; }
+                if (IsStreamInConnectingStage(s.get(), now)) { any_connecting = true; break; }
             }
-            int64_t ui_redraw_ms = any_connecting ? 25 : 250;
+            int64_t ui_redraw_ms = any_connecting ? 16 : 250;
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ui_redraw).count() >= ui_redraw_ms) {
                 last_ui_redraw = now;
                 for (auto& s : streams) {
-                    int64_t per_stream_ms = (!s->nv12_texture) ? 25 : 250;
-                    if ((s->mouse_y <= 40.0f || !s->nv12_texture || show_fps_hud) &&
+                    bool conn_active = IsStreamInConnectingStage(s.get(), now);
+                    int64_t per_stream_ms = conn_active ? 16 : 250;
+                    if ((s->mouse_y <= 40.0f || conn_active || show_fps_hud) &&
                         std::chrono::duration_cast<std::chrono::milliseconds>(now - s->last_present_time).count() >= per_stream_ms) {
                         s->current_bitrate_mbps = measured_bitrate_mbps;
                         s->fec_recovered = net_engine.GetFecRecoveredCount();

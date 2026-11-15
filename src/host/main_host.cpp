@@ -190,19 +190,24 @@ struct HostStreamPipeline {
     bool IsEnsureWorkerActive() const { return ensure_worker_active_.load(std::memory_order_acquire); }
 
     void RequestMonitorsAsync(size_t requested_count) {
-        RequestModeAndMonitorsAsync(requested_count, pending_virtual_only_.load(std::memory_order_acquire));
+        RequestModeAndMonitorsAsync(requested_count, pending_virtual_only_.load(std::memory_order_acquire), false);
     }
 
-    void RequestModeAndMonitorsAsync(size_t requested_count, bool virtual_only) {
+    void RequestModeAndMonitorsAsync(size_t requested_count, bool virtual_only, bool lock_after_virtual_ready = false) {
         if (!g_running.load(std::memory_order_relaxed)) return;
         size_t clamped = std::clamp<size_t>(requested_count, 1, 3);
         desired_monitors_.store(clamped, std::memory_order_release);
         pending_target_monitors_.store(clamped, std::memory_order_release);
         pending_virtual_only_.store(virtual_only, std::memory_order_release);
+        if (lock_after_virtual_ready) {
+            pending_lock_after_vonly_.store(true, std::memory_order_release);
+        } else if (!virtual_only) {
+            pending_lock_after_vonly_.store(false, std::memory_order_release);
+        }
 
-        bool effective_vonly = (virtual_only && IsInputDesktopDefault());
-        // Fast-path: if mode and stream count are already satisfied, return immediately with zero thread/lock overhead
-        if (effective_vonly == current_virtual_only_.load(std::memory_order_acquire)) {
+        // Fast-path: if mode and stream count are already satisfied (and no pending lock), return cleanly
+        if (!pending_lock_after_vonly_.load(std::memory_order_acquire) &&
+            virtual_only == current_virtual_only_.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(pipeline_mutex);
             if (capturers.size() >= clamped) {
                 return;
@@ -222,38 +227,34 @@ struct HostStreamPipeline {
             while (g_running.load(std::memory_order_relaxed)) {
                 size_t target = pending_target_monitors_.load(std::memory_order_acquire);
                 bool want_vonly = pending_virtual_only_.load(std::memory_order_acquire);
-                if (want_vonly && !IsInputDesktopDefault()) {
-                    // Wait on native Winlogon lock screen without detaching displays until unlocked
-                    want_vonly = false;
-                }
-                if (want_vonly != current_virtual_only_.load(std::memory_order_acquire)) {
-                    ReconfigureStreams(target, want_vonly, false);
+                bool lock_after = pending_lock_after_vonly_.exchange(false, std::memory_order_acq_rel);
+                if (want_vonly != current_virtual_only_.load(std::memory_order_acquire) || lock_after) {
+                    ReconfigureStreams(target, want_vonly, lock_after);
                 } else {
                     EnsureStreams(target, want_vonly);
                 }
                 size_t latest = pending_target_monitors_.load(std::memory_order_acquire);
                 bool latest_vonly = pending_virtual_only_.load(std::memory_order_acquire);
-                if (latest_vonly && !IsInputDesktopDefault()) {
-                    latest_vonly = false;
-                }
+                bool latest_lock = pending_lock_after_vonly_.load(std::memory_order_acquire);
                 size_t cur_caps = 0;
                 {
                     std::lock_guard<std::mutex> lock(pipeline_mutex);
                     cur_caps = capturers.size();
                 }
-                if (latest_vonly == current_virtual_only_.load(std::memory_order_acquire)) {
-                    if (cur_caps >= latest) {
-                        break;
-                    }
-                    if (!ParsecVddManager::IsRemoteRdpSessionActive() && pnp_retry < 3) {
-                        ++pnp_retry;
-                        std::this_thread::sleep_for(400ms);
-                        std::lock_guard<std::mutex> life_lk(lifecycle_mutex_);
-                        last_ensure_attempt_ = std::chrono::steady_clock::time_point{};
-                        continue;
-                    }
+                if (latest_lock) {
+                    continue;
+                }
+                if (latest_vonly == current_virtual_only_.load(std::memory_order_acquire) && cur_caps >= latest) {
                     break;
                 }
+                if (!ParsecVddManager::IsRemoteRdpSessionActive() && pnp_retry < 2) {
+                    ++pnp_retry;
+                    std::this_thread::sleep_for(400ms);
+                    std::lock_guard<std::mutex> life_lk(lifecycle_mutex_);
+                    last_ensure_attempt_ = std::chrono::steady_clock::time_point{};
+                    continue;
+                }
+                break;
             }
             ensure_worker_active_.store(false, std::memory_order_release);
         });
@@ -263,6 +264,7 @@ struct HostStreamPipeline {
         desired_monitors_.store(1, std::memory_order_release);
         pending_target_monitors_.store(1, std::memory_order_release);
         pending_virtual_only_.store(false, std::memory_order_release);
+        pending_lock_after_vonly_.store(false, std::memory_order_release);
 
         std::lock_guard<std::mutex> life_lk(lifecycle_mutex_);
         StopStreamsOnlyLocked();
@@ -292,15 +294,15 @@ struct HostStreamPipeline {
         streams_running_.store(true, std::memory_order_release);
         last_ensure_attempt_ = std::chrono::steady_clock::time_point{};
         last_attempted_target_ = 0;
-        EnsureStreamsLocked(target_count, virtual_only);
+        EnsureStreamsLocked(target_count, virtual_only, virtual_only ? lock_workstation_after : false);
     }
 
     void EnsureStreams(size_t requested_count, bool virtual_only = false) {
         std::lock_guard<std::mutex> life_lk(lifecycle_mutex_);
-        EnsureStreamsLocked(requested_count, virtual_only);
+        EnsureStreamsLocked(requested_count, virtual_only, false);
     }
 
-    void EnsureStreamsLocked(size_t requested_count, bool virtual_only) {
+    void EnsureStreamsLocked(size_t requested_count, bool virtual_only, bool lock_after_virtual_ready = false) {
         if (in_ensure_streams_.exchange(true)) return;
         struct Guard {
             std::atomic<bool>& f;
@@ -315,14 +317,17 @@ struct HostStreamPipeline {
             std::lock_guard<std::mutex> lock(pipeline_mutex);
             cur_count = capturers.size();
             local_gpu_name = gpu_name;
-            if (cur_count >= target_count && virtual_only == current_virtual_only_.load(std::memory_order_acquire)) {
+            if (!lock_after_virtual_ready &&
+                cur_count >= target_count &&
+                virtual_only == current_virtual_only_.load(std::memory_order_acquire)) {
                 SyncTopologyFromDesktopLocked(false);
                 return; // Fast-path: requested streams & mode are already active; topology stays live-synced
             }
         }
 
         auto now = std::chrono::steady_clock::now();
-        if (cur_count > 0 &&
+        if (!lock_after_virtual_ready &&
+            cur_count > 0 &&
             virtual_only == current_virtual_only_.load(std::memory_order_acquire) &&
             target_count <= last_attempted_target_ &&
             last_ensure_attempt_.time_since_epoch().count() != 0 &&
@@ -334,7 +339,8 @@ struct HostStreamPipeline {
 
         SwitchThreadToInputDesktop();
 
-        // Provision Parsec Virtual Displays OUTSIDE pipeline_mutex so ForceIdrAll / UI never stall
+        // Provision Parsec Virtual Displays BEFORE locking workstation & starting capture so
+        // physical displays detach while still shielded and Winlogon opens strictly on Parsec VDD.
         SONIC_LOG_INFO("[Pipeline] Client requested %zu monitor(s) (virtual_only=%d). Active capturers: %zu. Ensuring dedicated Parsec VDD...",
                        requested_count, virtual_only ? 1 : 0, cur_count);
         std::printf("[Pipeline] Client requested %zu monitor(s) (%s). Ensuring dedicated Parsec Virtual Displays...\n",
@@ -346,6 +352,21 @@ struct HostStreamPipeline {
                               ParsecVddManager::Instance().IsVirtualOnlyActive() ||
                               !ParsecVddManager::FindAllParsecDisplayNames(true).empty();
         current_virtual_only_.store(virtual_only && vonly_achieved, std::memory_order_release);
+
+        if (lock_after_virtual_ready) {
+            bool lock_ok = HostStartupManager::LockConsoleWorkStation();
+            SONIC_LOG_ACT("HostSessionLockAfterVirtualReady: locked=%d vonly_achieved=%d",
+                          lock_ok ? 1 : 0, vonly_achieved ? 1 : 0);
+            if (lock_ok) {
+                auto lock_deadline = std::chrono::steady_clock::now() + 450ms;
+                while (IsInputDesktopDefault() && std::chrono::steady_clock::now() < lock_deadline) {
+                    std::this_thread::sleep_for(25ms);
+                }
+                SwitchThreadToInputDesktop();
+                SONIC_LOG_NET(LOG_LEVEL_INFO, "Post-virtual-detach Winlogon transition check: active_default=%d",
+                              IsInputDesktopDefault() ? 1 : 0);
+            }
+        }
 
         auto outputs = EnumerateActiveOutputs(&local_gpu_name, virtual_only);
         SONIC_LOG_INFO("[Pipeline] EnumerateActiveOutputs found %zu output(s) on GPU '%s'", outputs.size(), local_gpu_name.c_str());
@@ -651,6 +672,7 @@ struct HostStreamPipeline {
     std::atomic<bool> streams_running_{true};
     std::atomic<bool> current_virtual_only_{false};
     std::atomic<bool> pending_virtual_only_{false};
+    std::atomic<bool> pending_lock_after_vonly_{false};
     std::chrono::steady_clock::time_point last_ensure_attempt_{};
     size_t last_attempted_target_ = 0;
     std::atomic<size_t> desired_monitors_{1};
@@ -936,7 +958,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                           static_cast<unsigned>(LOWORD(lparam)),
                           static_cast<unsigned>(HIWORD(lparam)));
             if (g_pipeline_ptr && g_running.load(std::memory_order_relaxed)) {
-                bool want_vonly = (g_net_engine_ptr && g_net_engine_ptr->IsRdpSessionActive() && IsInputDesktopDefault());
+                bool want_vonly = (g_net_engine_ptr && g_net_engine_ptr->IsRdpSessionActive());
                 if (want_vonly) {
                     ParsecVddManager::Instance().RefreshPrivacyCurtain();
                 }
@@ -1168,7 +1190,8 @@ int main(int argc, char* argv[]) {
             HostStartupManager::ClearActiveClientSession();
             has_saved_session = false;
         } else {
-            start_virtual_only = IsInputDesktopDefault();
+            start_virtual_only = true;
+            ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
         }
     }
 
@@ -1212,8 +1235,11 @@ int main(int argc, char* argv[]) {
         pipeline.RequestMonitorsAsync(count);
     });
 
-    net_engine.SetSessionModeCallback([&pipeline](bool rdp_virtual_only, uint8_t monitors) {
-        pipeline.RequestModeAndMonitorsAsync(monitors, rdp_virtual_only);
+    net_engine.SetSessionModeCallback([&pipeline](bool rdp_virtual_only, uint8_t monitors, bool lock_after_virtual_ready) {
+        if (rdp_virtual_only) {
+            ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
+        }
+        pipeline.RequestModeAndMonitorsAsync(monitors, rdp_virtual_only, lock_after_virtual_ready);
     });
 
     net_engine.SetSessionEndedCallback([&pipeline](bool was_rdp, bool lock_ws) {
@@ -1251,6 +1277,7 @@ int main(int argc, char* argv[]) {
     std::printf("  -> Monitors    : %zu active on %s\n", g_dash_info.monitor_count, g_dash_info.gpu_name.c_str());
     std::printf("====================================================================\n\n");
 
+    auto last_vonly_retry_tp = std::chrono::steady_clock::time_point{};
     auto check_rdp_session_guard = [&]() {
         if (!net_engine.IsRdpSessionActive()) return;
         std::string actual_user = HostStartupManager::GetActiveConsoleUsername(
@@ -1261,12 +1288,18 @@ int main(int argc, char* argv[]) {
             net_engine.ForceDisconnectForOtherUser(actual_user);
             return;
         }
-        if (IsInputDesktopDefault() && !pipeline.IsVirtualOnlyActive()) {
-            if (!pipeline.IsEnsureWorkerActive()) {
-                SONIC_LOG_ACT("RdpSessionDesktopUnlocked: switching to virtual-only isolation (desired_monitors=%zu)",
-                              pipeline.GetDesiredMonitors());
+        if (!pipeline.IsVirtualOnlyActive()) {
+            ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
+            auto now_tp = std::chrono::steady_clock::now();
+            bool desktop_default = IsInputDesktopDefault();
+            if (!pipeline.IsEnsureWorkerActive() &&
+                (desktop_default || last_vonly_retry_tp.time_since_epoch().count() == 0 ||
+                 std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_vonly_retry_tp).count() >= 3)) {
+                last_vonly_retry_tp = now_tp;
+                SONIC_LOG_ACT("RdpSessionPrivacyIsolation: enforcing virtual-only display isolation (desired_monitors=%zu, desktop_default=%d)",
+                              pipeline.GetDesiredMonitors(), desktop_default ? 1 : 0);
+                pipeline.RequestModeAndMonitorsAsync(pipeline.GetDesiredMonitors(), true);
             }
-            pipeline.RequestModeAndMonitorsAsync(pipeline.GetDesiredMonitors(), true);
         }
     };
 
@@ -1319,7 +1352,7 @@ int main(int argc, char* argv[]) {
             check_rdp_session_guard();
             log_periodic_perf();
             if (pipeline.GetActiveStreamsCount() == 0) {
-                pipeline.EnsureStreams(pipeline.GetDesiredMonitors(), false);
+                pipeline.EnsureStreams(pipeline.GetDesiredMonitors(), net_engine.IsRdpSessionActive());
                 size_t cur_mon = pipeline.GetActiveStreamsCount();
                 if (cur_mon > 0) {
                     g_dash_info.monitor_count = cur_mon;
@@ -1337,10 +1370,11 @@ int main(int argc, char* argv[]) {
                     g_dash_info.gpu_name, static_cast<uint8_t>(std::max<size_t>(1, g_dash_info.monitor_count)),
                     input_port, video_port);
             }
-            std::this_thread::sleep_for(400ms);
+            std::this_thread::sleep_for(150ms);
         }
 
         if (g_running.load(std::memory_order_relaxed)) {
+            check_rdp_session_guard();
             // Attach GUI thread to the logged-in user's "Default" desktop
             SwitchThreadToInputDesktop();
 
@@ -1382,7 +1416,7 @@ int main(int argc, char* argv[]) {
                 ShowWindow(g_host_hwnd, SW_SHOW);
                 UpdateWindow(g_host_hwnd);
             }
-            SetTimer(g_host_hwnd, 1, 400, nullptr);
+            SetTimer(g_host_hwnd, 1, 150, nullptr);
 
             bool was_connected = initially_connected;
             MSG msg;
@@ -1403,7 +1437,7 @@ int main(int argc, char* argv[]) {
 
                     // 2. Re-check physical displays if 0 were active at early boot
                     if (pipeline.GetActiveStreamsCount() == 0) {
-                        bool want_vonly = net_engine.IsRdpSessionActive() && IsInputDesktopDefault();
+                        bool want_vonly = net_engine.IsRdpSessionActive();
                         pipeline.EnsureStreams(pipeline.GetDesiredMonitors(), want_vonly);
                     }
 

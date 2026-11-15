@@ -178,14 +178,21 @@ public:
     }
 
     // Determines Host locking & virtual-only behavior when authenticating a Windows Logon session.
+    // Virtual-only display isolation is ALWAYS engaged immediately (even before/at Winlogon) so
+    // unlocking Windows remotely never exposes the unlocked desktop on local physical outputs.
     static RdpLockPolicyDecision ComputeRdpConnectPolicy(bool can_access_winlogon,
                                                          bool is_desktop_default) {
         RdpLockPolicyDecision decision;
         if (can_access_winlogon && is_desktop_default) {
             decision.should_lock_workstation = true;
             decision.wait_for_winlogon_desktop = true;
-            decision.allow_virtual_only_now = false;
-            decision.enable_privacy_curtain = false;
+            decision.allow_virtual_only_now = true;
+            decision.enable_privacy_curtain = true;
+        } else if (can_access_winlogon && !is_desktop_default) {
+            decision.should_lock_workstation = false;
+            decision.wait_for_winlogon_desktop = false;
+            decision.allow_virtual_only_now = true;
+            decision.enable_privacy_curtain = true;
         } else if (!is_desktop_default) {
             decision.should_lock_workstation = false;
             decision.wait_for_winlogon_desktop = false;
@@ -220,7 +227,8 @@ public:
     }
 
     void ApplyPrivacyCurtainForNativeRectsLocked(const std::vector<NativeDisplayRect>& native_rects) {
-        auto safe_rects = FilterNonOverlappingNativeRects(native_rects, GetAttachedVirtualDisplayRects());
+        auto vrects = GetAttachedVirtualDisplayRects();
+        auto safe_rects = FilterNonOverlappingNativeRects(native_rects, vrects);
         if (safe_rects.size() < native_rects.size()) {
             SONIC_LOG_VDD(LOG_LEVEL_WARN,
                           "Skipped %zu native rect(s) overlapping Parsec Virtual Displays from LocalPrivacyCurtain.",
@@ -229,7 +237,26 @@ public:
         if (safe_rects.empty()) {
             local_curtain_.Clear();
         } else {
-            local_curtain_.Show(safe_rects);
+            // When Parsec virtual displays are attached, safe_rects are strictly disjoint from captured
+            // monitors so an opaque privacy lock never leaks into the remote stream even if WDA fails.
+            bool require_wda = vrects.empty();
+            local_curtain_.Show(safe_rects, require_wda);
+        }
+    }
+
+    // Pre-arms a local privacy shield on WinSta0\Default immediately on RDP_LOGON connect/unlock
+    // transitions so physical outputs never flash a single unlocked desktop frame locally.
+    void ArmPreUnlockPrivacyCurtain() {
+        std::lock_guard<std::mutex> lock(vdd_mutex_);
+        auto native_rects = FindNativeAttachedDisplayRects();
+        if (native_rects.empty()) {
+            local_curtain_.Clear();
+            return;
+        }
+        auto vrects = GetAttachedVirtualDisplayRects();
+        auto safe_rects = FilterNonOverlappingNativeRects(native_rects, vrects);
+        if (!safe_rects.empty()) {
+            local_curtain_.Show(safe_rects, vrects.empty());
         }
     }
 
@@ -878,9 +905,9 @@ public:
                         parsec_devs.size(), width, height, hz, native_rects.size(),
                         virtual_only ? "to detach" : "preserved");
 
-            auto apply_mode_size = [&](const char* dev_name, LONG req_w, LONG req_h, LONG pos_x, LONG pos_y, bool is_primary) -> LONG {
+            auto apply_mode_size = [&](const char* dev_name, LONG req_w, LONG req_h, int req_hz, LONG pos_x, LONG pos_y, bool is_primary) -> LONG {
                 DEVMODEA dm = {};
-                BuildTargetDevMode(dev_name, static_cast<int>(req_w), static_cast<int>(req_h), hz, pos_x, pos_y, dm);
+                BuildTargetDevMode(dev_name, static_cast<int>(req_w), static_cast<int>(req_h), req_hz, pos_x, pos_y, dm);
                 DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (is_primary ? CDS_SET_PRIMARY : 0);
                 LONG rc = ChangeDisplaySettingsExA(dev_name, &dm, nullptr, flags, nullptr);
                 SONIC_LOG_VDD(LOG_LEVEL_INFO, "ChangeDisplaySettingsExA('%s', %lux%lu@%lu, pos=(%ld,%ld), pri=%d) rc=%ld",
@@ -903,7 +930,7 @@ public:
                 return rc;
             };
             auto apply_mode = [&](const char* dev_name, LONG pos_x, LONG pos_y, bool is_primary) -> LONG {
-                return apply_mode_size(dev_name, width, height, pos_x, pos_y, is_primary);
+                return apply_mode_size(dev_name, width, height, hz, pos_x, pos_y, is_primary);
             };
 
             if (native_rects.empty() || virtual_only) {
@@ -918,7 +945,8 @@ public:
                 for (const auto& nr : native_rects) {
                     LONG nw = std::max<LONG>(640, nr.rect.right - nr.rect.left);
                     LONG nh = std::max<LONG>(480, nr.rect.bottom - nr.rect.top);
-                    apply_mode_size(nr.device_name.c_str(), nw, nh, next_x, 0, false);
+                    int nhz = static_cast<int>(nr.hz > 0 ? nr.hz : hz);
+                    apply_mode_size(nr.device_name.c_str(), nw, nh, nhz, next_x, 0, false);
                     next_x += nw;
                 }
             } else {
@@ -1098,7 +1126,7 @@ private:
     public:
         ~LocalPrivacyCurtain() { Shutdown(); }
 
-        void Show(const std::vector<NativeDisplayRect>& rects) {
+        void Show(const std::vector<NativeDisplayRect>& rects, bool require_capture_exclusion = true) {
             if (rects.empty()) {
                 Clear();
                 return;
@@ -1107,6 +1135,7 @@ private:
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 desired_rects_ = rects;
+                require_capture_exclusion_ = require_capture_exclusion;
             }
             if (tid_.load(std::memory_order_acquire) != 0) {
                 if (!PostThreadMessageA(tid_.load(std::memory_order_acquire), kMsgSyncCurtain, 0, 0)) {
@@ -1162,44 +1191,44 @@ private:
                     RECT rc = {};
                     GetClientRect(hwnd, &rc);
 
-                    HBRUSH bg = CreateSolidBrush(RGB(11, 17, 28));
+                    HBRUSH bg = CreateSolidBrush(RGB(8, 12, 10));
                     FillRect(hdc, &rc, bg);
                     DeleteObject(bg);
 
                     int w = rc.right - rc.left;
                     int h = rc.bottom - rc.top;
-                    int card_w = std::min(w - 40, 560);
-                    int card_h = 148;
+                    int card_w = std::min(w - 40, 580);
+                    int card_h = 156;
                     RECT card = { (w - card_w) / 2, (h - card_h) / 2, (w + card_w) / 2, (h + card_h) / 2 };
-                    HBRUSH card_bg = CreateSolidBrush(RGB(20, 30, 48));
+                    HBRUSH card_bg = CreateSolidBrush(RGB(13, 21, 17));
                     FillRect(hdc, &card, card_bg);
                     DeleteObject(card_bg);
 
                     RECT accent = { card.left, card.top, card.right, card.top + 4 };
-                    HBRUSH ac_br = CreateSolidBrush(RGB(37, 99, 235));
+                    HBRUSH ac_br = CreateSolidBrush(RGB(0, 230, 118));
                     FillRect(hdc, &accent, ac_br);
                     DeleteObject(ac_br);
 
                     SetBkMode(hdc, TRANSPARENT);
                     HFONT hTitleFont = CreateFontA(24, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
                                                    DEFAULT_PITCH, "Segoe UI");
                     HFONT hBodyFont = CreateFontA(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
                                                   DEFAULT_PITCH, "Segoe UI");
 
                     HGDIOBJ old_f = SelectObject(hdc, hTitleFont);
-                    SetTextColor(hdc, RGB(241, 245, 249));
-                    RECT r1 = { card.left + 20, card.top + 24, card.right - 20, card.top + 60 };
-                    DrawTextA(hdc, "Sonic_VD Privacy Lock Active", -1, &r1, DT_CENTER | DT_SINGLELINE);
+                    SetTextColor(hdc, RGB(236, 253, 245));
+                    RECT r1 = { card.left + 20, card.top + 26, card.right - 20, card.top + 62 };
+                    DrawTextA(hdc, "Host Display Locked - Remote Session Active", -1, &r1, DT_CENTER | DT_SINGLELINE);
 
                     SelectObject(hdc, hBodyFont);
-                    SetTextColor(hdc, RGB(148, 163, 184));
-                    RECT r2 = { card.left + 20, card.top + 68, card.right - 20, card.top + 96 };
-                    DrawTextA(hdc, "This Host screen is hidden during an active Windows Account Logon session.", -1, &r2, DT_CENTER | DT_SINGLELINE);
+                    SetTextColor(hdc, RGB(156, 175, 165));
+                    RECT r2 = { card.left + 20, card.top + 72, card.right - 20, card.top + 100 };
+                    DrawTextA(hdc, "This physical screen is locked for privacy during a remote Windows Logon session.", -1, &r2, DT_CENTER | DT_SINGLELINE);
 
-                    SetTextColor(hdc, RGB(96, 165, 250));
-                    RECT r3 = { card.left + 20, card.top + 102, card.right - 20, card.top + 130 };
+                    SetTextColor(hdc, RGB(74, 222, 128));
+                    RECT r3 = { card.left + 20, card.top + 106, card.right - 20, card.top + 134 };
                     DrawTextA(hdc, "Press Ctrl+Alt+Del to switch user or unlock locally.", -1, &r3, DT_CENTER | DT_SINGLELINE);
 
                     SelectObject(hdc, old_f);
@@ -1267,9 +1296,11 @@ private:
 
             auto sync_windows = [&]() {
                 std::vector<NativeDisplayRect> rects;
+                bool req_wda = true;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     rects = desired_rects_;
+                    req_wda = require_capture_exclusion_;
                 }
                 if (rects.empty()) {
                     destroy_list(hwnds);
@@ -1323,9 +1354,12 @@ private:
                     SetWindowPos(hwnd, HWND_TOPMOST, nd.rect.left, nd.rect.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                     bool excluded = (pSetDisplayAffinity && pSetDisplayAffinity(hwnd, kWdaExcludeFromCapture) != FALSE);
                     if (!excluded) {
-                        SONIC_LOG_VDD(LOG_LEVEL_WARN, "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) unavailable (err=%lu); skipping local privacy overlay.", GetLastError());
-                        DestroyWindow(hwnd);
-                        continue;
+                        if (req_wda) {
+                            SONIC_LOG_VDD(LOG_LEVEL_WARN, "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) unavailable (err=%lu); skipping overlapping privacy overlay.", GetLastError());
+                            DestroyWindow(hwnd);
+                            continue;
+                        }
+                        SONIC_LOG_VDD(LOG_LEVEL_INFO, "WDA_EXCLUDEFROMCAPTURE unavailable (err=%lu), keeping opaque curtain on non-captured physical display.", GetLastError());
                     }
                     InvalidateRect(hwnd, nullptr, TRUE);
                     new_hwnds.push_back(hwnd);
@@ -1361,6 +1395,7 @@ private:
         std::atomic<bool> started_{false};
         std::atomic<DWORD> tid_{0};
         std::vector<NativeDisplayRect> desired_rects_;
+        bool require_capture_exclusion_ = true;
         std::thread worker_;
     };
 
