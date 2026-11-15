@@ -1,5 +1,10 @@
 #include <winres.h>
 #include "installer_resources.h"
+#include "../common/version.h"
+
+#define SONIC_RC_STR2(x) #x
+#define SONIC_RC_STR(x) SONIC_RC_STR2(x)
+#define SONIC_RC_VERSION_STR SONIC_RC_STR(SONIC_VD_VERSION_MAJOR) "." SONIC_RC_STR(SONIC_VD_VERSION_MINOR) "." SONIC_RC_STR(SONIC_VD_VERSION_PATCH) ".0\0"
 
 1 ICON "sonic_vd.ico"
 
@@ -12,8 +17,8 @@ IDR_PAYLOAD_PARSEC_VDD RCDATA "parsec-vdd-setup.exe"
 IDR_PAYLOAD_VDD_ZIP    RCDATA "parsec-vdd-driver.zip"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,7,9,0
-PRODUCTVERSION  1,7,9,0
+FILEVERSION     SONIC_VD_VERSION_MAJOR,SONIC_VD_VERSION_MINOR,SONIC_VD_VERSION_PATCH,0
+PRODUCTVERSION  SONIC_VD_VERSION_MAJOR,SONIC_VD_VERSION_MINOR,SONIC_VD_VERSION_PATCH,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -26,12 +31,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Sonic_VD Project\0"
             VALUE "FileDescription",  "Sonic_VD Multi-Monitor Remote Desktop Suite Setup Wizard\0"
-            VALUE "FileVersion",      "1.7.9.0\0"
+            VALUE "FileVersion",      SONIC_RC_VERSION_STR
             VALUE "InternalName",     "Sonic_VD_Setup\0"
             VALUE "LegalCopyright",   "Copyright (C) 2026 Sonic_VD Project. All rights reserved.\0"
             VALUE "OriginalFilename", "Sonic_VD_Setup.exe\0"
             VALUE "ProductName",      "Sonic_VD Remote Desktop Suite\0"
-            VALUE "ProductVersion",   "1.7.9.0\0"
+            VALUE "ProductVersion",   SONIC_RC_VERSION_STR
         END
     END
     BLOCK "VarFileInfo"

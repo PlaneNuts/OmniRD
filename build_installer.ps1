@@ -1,5 +1,6 @@
 param(
-    [switch]$SkipSmokeTest
+    [switch]$SkipSmokeTest,
+    [switch]$NoBump
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,11 +10,35 @@ $completedDir = Join-Path $root "completed_builds"
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 New-Item -ItemType Directory -Force -Path $completedDir | Out-Null
 
-# Read semantic version from src/common/version.h
-$versionHeader = Get-Content (Join-Path $root "src\common\version.h") -Raw
-$version = "1.0.0"
-if ($versionHeader -match 'SONIC_VD_VERSION_STR\s+"([^"]+)"') {
-    $version = $Matches[1]
+# Read semantic version from src/common/version.h and auto-increment patch if that build already exists
+$versionPath = Join-Path $root "src\common\version.h"
+$versionHeader = Get-Content $versionPath -Raw
+$maj = 2; $min = 0; $pat = 0
+if ($versionHeader -match 'SONIC_VD_VERSION_MAJOR\s+(\d+)') { $maj = [int]$Matches[1] }
+if ($versionHeader -match 'SONIC_VD_VERSION_MINOR\s+(\d+)') { $min = [int]$Matches[1] }
+if ($versionHeader -match 'SONIC_VD_VERSION_PATCH\s+(\d+)') { $pat = [int]$Matches[1] }
+$version = "$maj.$min.$pat"
+
+if (-not $NoBump) {
+    $bumped = $false
+    while (Test-Path (Join-Path $completedDir ("Sonic_VD_Setup_v{0}.exe" -f $version))) {
+        $pat++
+        $version = "$maj.$min.$pat"
+        $bumped = $true
+    }
+    if ($bumped) {
+        $newContent = @(
+            "#pragma once",
+            "",
+            ("#define SONIC_VD_VERSION_MAJOR {0}" -f $maj),
+            ("#define SONIC_VD_VERSION_MINOR {0}" -f $min),
+            ("#define SONIC_VD_VERSION_PATCH {0}" -f $pat),
+            ('#define SONIC_VD_VERSION_STR   "{0}"' -f $version),
+            '#define SONIC_VD_FULL_TITLE    "Sonic_VD v" SONIC_VD_VERSION_STR'
+        ) -join "`r`n"
+        Set-Content -Path $versionPath -Value $newContent -Encoding ASCII
+        Write-Host ("[Version] Auto-bumped Sonic_VD build version to v{0}" -f $version) -ForegroundColor Yellow
+    }
 }
 
 $cmake = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
