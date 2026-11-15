@@ -281,6 +281,19 @@ void TestMultiHostProfilePersistence() {
     SONIC_CHECK(loaded.hosts.size() == 1 && loaded.hosts[0].is_default, "Remaining host promoted to default");
 }
 
+void TestShouldBlockLocalHardwareInput() {
+    using sonic::host::ParsecVddManager;
+
+    SONIC_CHECK(!ParsecVddManager::ShouldBlockLocalHardwareInput(false, false, 0, sonic::SONIC_INJECTED_INPUT_TAG),
+                "Physical local input must pass when Privacy Mode input lock is OFF");
+    SONIC_CHECK(!ParsecVddManager::ShouldBlockLocalHardwareInput(true, false, sonic::SONIC_INJECTED_INPUT_TAG, sonic::SONIC_INJECTED_INPUT_TAG),
+                "Sonic_VD tagged SendInput event must pass when Privacy Mode input lock is ON");
+    SONIC_CHECK(!ParsecVddManager::ShouldBlockLocalHardwareInput(true, true, 0, sonic::SONIC_INJECTED_INPUT_TAG),
+                "OS LLMHF_INJECTED / LLKHF_INJECTED synthetic input must pass");
+    SONIC_CHECK(ParsecVddManager::ShouldBlockLocalHardwareInput(true, false, 0, sonic::SONIC_INJECTED_INPUT_TAG),
+                "Raw local physical / Hyper-V VM mouse/keyboard input must be blocked during Privacy Mode");
+}
+
 } // namespace
 
 int main() {
@@ -295,6 +308,7 @@ int main() {
     TestCapturePacingIntervals();
     TestThemeResolutionAndPersistence();
     TestMultiHostProfilePersistence();
+    TestShouldBlockLocalHardwareInput();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

@@ -24,6 +24,7 @@
 #include "parsec-vdd.h"
 #include "startup_manager.hpp"
 #include "../common/logger.hpp"
+#include "../common/protocol.h"
 
 namespace sonic::host {
 
@@ -207,6 +208,24 @@ public:
         return decision;
     }
 
+    // Determines whether a low-level WH_MOUSE_LL / WH_KEYBOARD_LL event should be suppressed
+    // while Privacy Mode / virtual-only isolation is active on WinSta0\Default.
+    // Passes Sonic_VD remote-injected SendInput() events (expected_sonic_tag / is_injected_flag)
+    // and suppresses raw local physical hardware / VM-console input.
+    static bool ShouldBlockLocalHardwareInput(bool privacy_input_lock_enabled,
+                                              bool is_injected_flag,
+                                              ULONG_PTR extra_info,
+                                              ULONG_PTR expected_sonic_tag) {
+        if (!privacy_input_lock_enabled) return false;
+        if (extra_info == expected_sonic_tag || is_injected_flag) return false;
+        return true;
+    }
+
+    void SetPrivacyInputBlocked(bool blocked) {
+        std::lock_guard<std::mutex> lock(vdd_mutex_);
+        local_curtain_.SetLocalInputBlocked(blocked);
+    }
+
     static std::vector<RECT> GetAttachedVirtualDisplayRects() {
         std::vector<RECT> rects;
         for (const auto& pdev : FindAllParsecDisplayNames(true)) {
@@ -322,6 +341,7 @@ public:
 
     bool RestorePhysicalDisplays(bool remove_virtual_after = true) {
         std::lock_guard<std::mutex> lock(vdd_mutex_);
+        local_curtain_.SetLocalInputBlocked(false);
         local_curtain_.Clear();
         LoadPhysicalSnapshotFromRegistryLocked();
 
@@ -444,6 +464,7 @@ public:
         std::lock_guard<std::mutex> lock(vdd_mutex_);
         int needed_total = std::clamp(target_total, 1, 3);
         if (!virtual_only && (physical_displays_detached_.load() || HasDetachedPhysicalDisplaysInRegistry())) {
+            local_curtain_.SetLocalInputBlocked(false);
             local_curtain_.Clear();
             // Restore native physical displays before configuring Mirror topology
             LoadPhysicalSnapshotFromRegistryLocked();
@@ -1126,6 +1147,19 @@ private:
     public:
         ~LocalPrivacyCurtain() { Shutdown(); }
 
+        void SetLocalInputBlocked(bool blocked) {
+            s_block_local_input_.store(blocked, std::memory_order_release);
+            if (!blocked && !started_.load(std::memory_order_acquire)) {
+                return;
+            }
+            EnsureThreadStarted();
+            if (tid_.load(std::memory_order_acquire) != 0) {
+                if (!PostThreadMessageA(tid_.load(std::memory_order_acquire), kMsgSyncCurtain, 0, 0)) {
+                    SONIC_LOG_VDD(LOG_LEVEL_WARN, "PostThreadMessageA(kMsgSyncCurtain hook) failed err=%lu", GetLastError());
+                }
+            }
+        }
+
         void Show(const std::vector<NativeDisplayRect>& rects, bool require_capture_exclusion = true) {
             if (rects.empty()) {
                 Clear();
@@ -1158,6 +1192,7 @@ private:
         }
 
         void Shutdown() {
+            s_block_local_input_.store(false, std::memory_order_release);
             if (!started_.exchange(false)) return;
             DWORD t = tid_.load(std::memory_order_acquire);
             if (t != 0) {
@@ -1176,11 +1211,47 @@ private:
 #else
         static constexpr DWORD kWdaExcludeFromCapture = WDA_EXCLUDEFROMCAPTURE;
 #endif
+        static inline std::atomic<bool> s_block_local_input_{false};
+
+        static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wparam, LPARAM lparam) {
+            if (nCode == HC_ACTION && s_block_local_input_.load(std::memory_order_acquire)) {
+                const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
+                if (ms && ParsecVddManager::ShouldBlockLocalHardwareInput(
+                              true,
+                              (ms->flags & LLMHF_INJECTED) != 0,
+                              ms->dwExtraInfo,
+                              SONIC_INJECTED_INPUT_TAG)) {
+                    return 1;
+                }
+            }
+            return CallNextHookEx(nullptr, nCode, wparam, lparam);
+        }
+
+        static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wparam, LPARAM lparam) {
+            if (nCode == HC_ACTION && s_block_local_input_.load(std::memory_order_acquire)) {
+                const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
+                bool is_ctrl_alt_del = (kb && kb->vkCode == VK_DELETE &&
+                                        (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
+                                        (GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+                if (kb && !is_ctrl_alt_del &&
+                    ParsecVddManager::ShouldBlockLocalHardwareInput(
+                        true,
+                        (kb->flags & LLKHF_INJECTED) != 0,
+                        kb->dwExtraInfo,
+                        SONIC_INJECTED_INPUT_TAG)) {
+                    return 1;
+                }
+            }
+            return CallNextHookEx(nullptr, nCode, wparam, lparam);
+        }
 
         static LRESULT CALLBACK CurtainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             switch (msg) {
                 case WM_NCHITTEST:
-                    return HTTRANSPARENT;
+                    return HTCLIENT;
+                case WM_SETCURSOR:
+                    SetCursor(nullptr);
+                    return TRUE;
                 case WM_MOUSEACTIVATE:
                     return MA_NOACTIVATE;
                 case WM_ERASEBKGND:
@@ -1225,7 +1296,7 @@ private:
                     SelectObject(hdc, hBodyFont);
                     SetTextColor(hdc, RGB(156, 175, 165));
                     RECT r2 = { card.left + 20, card.top + 72, card.right - 20, card.top + 100 };
-                    DrawTextA(hdc, "This physical screen is locked for privacy during a remote Windows Logon session.", -1, &r2, DT_CENTER | DT_SINGLELINE);
+                    DrawTextA(hdc, "Local display & input are locked for privacy during a remote session.", -1, &r2, DT_CENTER | DT_SINGLELINE);
 
                     SetTextColor(hdc, RGB(74, 222, 128));
                     RECT r3 = { card.left + 20, card.top + 106, card.right - 20, card.top + 134 };
@@ -1253,7 +1324,8 @@ private:
         void ThreadMain() {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             HDESK hDesk = OpenDesktopA("Default", 0, FALSE,
-                                       DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS | DESKTOP_READOBJECTS);
+                                       DESKTOP_HOOKCONTROL | DESKTOP_CREATEWINDOW |
+                                       DESKTOP_WRITEOBJECTS | DESKTOP_READOBJECTS);
             if (!hDesk) {
                 hDesk = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
             }
@@ -1283,9 +1355,47 @@ private:
 
             std::vector<HWND> hwnds;
             std::vector<RECT> active_rects;
+            HHOOK mouse_hook = nullptr;
+            HHOOK kbd_hook = nullptr;
             using PfnSetDisplayAffinity = BOOL(WINAPI*)(HWND, DWORD);
             auto pSetDisplayAffinity = reinterpret_cast<PfnSetDisplayAffinity>(
                 GetProcAddress(GetModuleHandleA("user32.dll"), "SetWindowDisplayAffinity"));
+
+            auto sync_hooks = [&]() {
+                bool want = s_block_local_input_.load(std::memory_order_acquire);
+                if (want) {
+                    HMODULE hmod = GetModuleHandleA(nullptr);
+                    if (!mouse_hook) {
+                        mouse_hook = SetWindowsHookExA(WH_MOUSE_LL, LowLevelMouseProc, hmod, 0);
+                        if (!mouse_hook) {
+                            SONIC_LOG_VDD(LOG_LEVEL_WARN, "SetWindowsHookExA(WH_MOUSE_LL) failed err=%lu", GetLastError());
+                        }
+                    }
+                    if (!kbd_hook) {
+                        kbd_hook = SetWindowsHookExA(WH_KEYBOARD_LL, LowLevelKeyboardProc, hmod, 0);
+                        if (!kbd_hook) {
+                            SONIC_LOG_VDD(LOG_LEVEL_WARN, "SetWindowsHookExA(WH_KEYBOARD_LL) failed err=%lu", GetLastError());
+                        }
+                    }
+                    if (mouse_hook || kbd_hook) {
+                        SONIC_LOG_VDD(LOG_LEVEL_INFO, "Privacy local hardware input lock ARMED (mouse=%d kbd=%d).",
+                                      mouse_hook ? 1 : 0, kbd_hook ? 1 : 0);
+                    }
+                } else {
+                    bool had_any = (mouse_hook != nullptr || kbd_hook != nullptr);
+                    if (mouse_hook) {
+                        UnhookWindowsHookEx(mouse_hook);
+                        mouse_hook = nullptr;
+                    }
+                    if (kbd_hook) {
+                        UnhookWindowsHookEx(kbd_hook);
+                        kbd_hook = nullptr;
+                    }
+                    if (had_any) {
+                        SONIC_LOG_VDD(LOG_LEVEL_INFO, "Privacy local hardware input lock RELEASED.");
+                    }
+                }
+            };
 
             auto destroy_list = [](std::vector<HWND>& list) {
                 for (HWND h : list) {
@@ -1295,6 +1405,7 @@ private:
             };
 
             auto sync_windows = [&]() {
+                sync_hooks();
                 std::vector<NativeDisplayRect> rects;
                 bool req_wda = true;
                 {
@@ -1339,7 +1450,7 @@ private:
                     int w = std::max<int>(100, nd.rect.right - nd.rect.left);
                     int h = std::max<int>(100, nd.rect.bottom - nd.rect.top);
                     HWND hwnd = CreateWindowExA(
-                        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+                        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                         "SonicVDLocalPrivacyCurtainWnd",
                         "Sonic_VD Privacy Lock",
                         WS_POPUP,
@@ -1372,6 +1483,7 @@ private:
                 SONIC_LOG_VDD(LOG_LEVEL_INFO, "LocalPrivacyCurtain synced: %zu window(s) active (tid=%lu)", hwnds.size(), GetCurrentThreadId());
             };
 
+            sync_hooks();
             while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
                 if (msg.hwnd == nullptr && msg.message == kMsgSyncCurtain) {
                     sync_windows();
@@ -1381,6 +1493,14 @@ private:
                 DispatchMessageA(&msg);
             }
 
+            if (mouse_hook) {
+                UnhookWindowsHookEx(mouse_hook);
+                mouse_hook = nullptr;
+            }
+            if (kbd_hook) {
+                UnhookWindowsHookEx(kbd_hook);
+                kbd_hook = nullptr;
+            }
             destroy_list(hwnds);
             active_rects.clear();
             if (hDesk) {

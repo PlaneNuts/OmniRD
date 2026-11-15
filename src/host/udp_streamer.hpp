@@ -97,6 +97,10 @@ public:
         }
     }
 
+    static bool IsLoopbackClientIp(const std::string& ip) {
+        return ip.empty() || ip == "127.0.0.1" || ip == "::1" || ip.rfind("127.", 0) == 0;
+    }
+
     void ForceDisconnectForOtherUser(const std::string& actual_user) {
         std::string msg = "Another user (" + actual_user + ") logged in to the Host session. Your remote session was disconnected.";
         sockaddr_in dst = {};
@@ -112,6 +116,7 @@ public:
         }
         has_active_client_.store(false, std::memory_order_release);
         bool was_rdp = is_rdp_session_active_.exchange(false);
+        ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
         HostStartupManager::ClearActiveClientSession();
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
 
@@ -152,6 +157,7 @@ public:
             connected_client_ip_.clear();
             expected_rdp_user_.clear();
         }
+        ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
         HostStartupManager::ClearActiveClientSession();
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
         if (was_rdp && session_ended_cb_) {
@@ -290,7 +296,7 @@ public:
                              uint16_t video_port,
                              uint8_t session_mode = SESSION_MODE_MIRROR,
                              const std::string& session_user = "") {
-        if (client_ip.empty() || client_ip == "127.0.0.1") return;
+        if (IsLoopbackClientIp(client_ip)) return;
         std::lock_guard<std::mutex> lock(send_mutex_);
         inet_pton(AF_INET, client_ip.c_str(), &client_video_addr_.sin_addr);
         if (video_port > 0) {
@@ -299,9 +305,11 @@ public:
         connected_client_ip_ = (session_mode == SESSION_MODE_RDP_LOGON && !session_user.empty())
             ? (client_ip + " (RDP User: " + session_user + ")")
             : client_ip;
-        is_rdp_session_active_.store(session_mode == SESSION_MODE_RDP_LOGON, std::memory_order_release);
-        expected_rdp_user_ = (session_mode == SESSION_MODE_RDP_LOGON) ? session_user : "";
+        bool is_rdp = (session_mode == SESSION_MODE_RDP_LOGON);
+        is_rdp_session_active_.store(is_rdp, std::memory_order_release);
+        expected_rdp_user_ = is_rdp ? session_user : "";
         has_active_client_.store(true, std::memory_order_release);
+        ParsecVddManager::Instance().SetPrivacyInputBlocked(is_rdp);
     }
 
     void UpdateTopology(const TopologyPacket& topo) {
@@ -568,6 +576,7 @@ public:
     void Shutdown(bool preserve_session_for_handoff = false) {
         if (!running_.exchange(false)) return;
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
+        ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
         if (!preserve_session_for_handoff) {
             if (is_rdp_session_active_.exchange(false)) {
                 ParsecVddManager::Instance().RestorePhysicalDisplays(false);
@@ -650,6 +659,7 @@ private:
                     expected_rdp_user_.clear();
                 }
                 HostStartupManager::ClearActiveClientSession();
+                ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
                 if (is_rdp_session_active_.exchange(false)) {
                     HostSessionManager::SetLocalLockScreenCurtain(false, "");
                     if (session_ended_cb_) {
@@ -741,6 +751,7 @@ private:
 
                             is_rdp_session_active_.store(true, std::memory_order_release);
                             HostSessionManager::SetLocalLockScreenCurtain(false, req.username);
+                            ParsecVddManager::Instance().SetPrivacyInputBlocked(!IsLoopbackClientIp(ip_buf));
 
                             // Enforce virtual-only display isolation BEFORE locking the Host workstation when
                             // unlocking from Default (and immediately even while on Winlogon), so the local physical
@@ -793,6 +804,7 @@ private:
                         resp.status = AUTH_STATUS_OK;
                         strncpy_s(resp.message, sizeof(resp.message), "Direct Mirror Session Connected.", _TRUNCATE);
                         HostSessionManager::SetLocalLockScreenCurtain(false, "");
+                        ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
                         if (was_rdp && session_mode_cb_) {
                             session_mode_cb_(false, req_mons, false);
                         }
@@ -839,6 +851,7 @@ private:
                     expected_rdp_user_.clear();
                 }
                 HostStartupManager::ClearActiveClientSession();
+                ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
                 if (is_rdp_session_active_.exchange(false)) {
                     if (session_ended_cb_) {
                         session_ended_cb_(true, true);
@@ -1038,6 +1051,11 @@ private:
         }
 
         auto send_input_with_retry = [&](INPUT& in) -> UINT {
+            if (in.type == INPUT_MOUSE) {
+                in.mi.dwExtraInfo = SONIC_INJECTED_INPUT_TAG;
+            } else if (in.type == INPUT_KEYBOARD) {
+                in.ki.dwExtraInfo = SONIC_INJECTED_INPUT_TAG;
+            }
             UINT s = SendInput(1, &in, sizeof(INPUT));
             if (s == 0) {
                 SwitchThreadToInputDesktop();

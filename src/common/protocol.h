@@ -265,4 +265,8 @@ struct HostAudioPacket {
 
 #pragma pack(pop)
 
+// dwExtraInfo marker attached to Sonic_VD's remote-injected SendInput() events so
+// local-privacy WH_MOUSE_LL / WH_KEYBOARD_LL hooks distinguish remote vs physical Host hardware input.
+constexpr uintptr_t SONIC_INJECTED_INPUT_TAG = 0x534E5644u; // 'SNVD'
+
 } // namespace sonic
