@@ -411,6 +411,7 @@ struct HostStreamPipeline {
             auto cap = std::make_unique<DxgiDisplayCapturer>(outputs[i]);
             if (net_engine) {
                 cap->SetActiveClientFlag(net_engine->ActiveClientFlag());
+                cap->SetSharedInputActivityFlag(net_engine->InputActivityTimestampPtr());
             }
             if (!cap->Initialize()) {
                 SONIC_LOG_ERROR("[Pipeline] Failed to initialize capturer for Stream %u ('%S')",

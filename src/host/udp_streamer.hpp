@@ -174,6 +174,10 @@ public:
         return &has_active_client_;
     }
 
+    const std::atomic<int64_t>* InputActivityTimestampPtr() const {
+        return &last_input_activity_us_;
+    }
+
     void SetPeripheralManager(HostPeripheralManager* mgr) {
         peripheral_mgr_ = mgr;
         if (peripheral_mgr_) {
@@ -1035,6 +1039,13 @@ private:
                 }
             }
 
+            if (pkt.msg_type == INPUT_MSG_MOUSE_MOVE ||
+                pkt.msg_type == INPUT_MSG_MOUSE_BUTTON ||
+                pkt.msg_type == INPUT_MSG_MOUSE_WHEEL ||
+                pkt.msg_type == INPUT_MSG_KEY) {
+                last_input_activity_us_.store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
+            }
+
             // Coalesce consecutive mouse move packets queued in the UDP socket buffer
             // so rapid mouse sweeps jump straight to the latest cursor position with zero backlog lag!
             if (pkt.msg_type == INPUT_MSG_MOUSE_MOVE) {
@@ -1141,7 +1152,7 @@ private:
 
         INPUT input = {};
 
-        auto move_cursor_abs = [&](int32_t vx, int32_t vy) {
+        auto make_abs_move_input = [](int32_t vx, int32_t vy) -> INPUT {
             int vx_left  = GetSystemMetrics(SM_XVIRTUALSCREEN);
             int vy_top   = GetSystemMetrics(SM_YVIRTUALSCREEN);
             int v_width  = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
@@ -1154,7 +1165,12 @@ private:
             mi.mi.dx = std::clamp(static_cast<LONG>(nx), 0L, 65535L);
             mi.mi.dy = std::clamp(static_cast<LONG>(ny), 0L, 65535L);
             mi.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            mi.mi.dwExtraInfo = SONIC_INJECTED_INPUT_TAG;
+            return mi;
+        };
 
+        auto move_cursor_abs = [&](int32_t vx, int32_t vy) {
+            INPUT mi = make_abs_move_input(vx, vy);
             if (send_input_with_retry(mi) == 0) {
                 if (now_us - last_input_err_us >= 5'000'000) {
                     last_input_err_us = now_us;
@@ -1179,17 +1195,35 @@ private:
                 break;
             }
             case INPUT_MSG_MOUSE_BUTTON: {
-                if (!pkt.is_relative) {
-                    move_cursor_abs(pkt.virtual_x, pkt.virtual_y);
-                }
                 input.type = INPUT_MOUSE;
                 bool down = (pkt.button_or_state & 0x80) != 0;
                 uint8_t btn = pkt.button_or_state & 0x7F;
                 if (btn == 1) input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
                 else if (btn == 2) input.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
                 else if (btn == 3) input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
-                if (input.mi.dwFlags != 0) {
-                    send_input_with_retry(input);
+                input.mi.dwExtraInfo = SONIC_INJECTED_INPUT_TAG;
+
+                if (!pkt.is_relative && input.mi.dwFlags != 0) {
+                    // Dispatch cursor reposition + button transition in one atomic SendInput batch
+                    // so cross-display click-through never lands at stale cursor coordinates.
+                    INPUT batch[2] = { make_abs_move_input(pkt.virtual_x, pkt.virtual_y), input };
+                    UINT sent = SendInput(2, batch, sizeof(INPUT));
+                    if (sent != 2) {
+                        SwitchThreadToInputDesktop();
+                        last_input_desktop_switch_us = now_us;
+                        sent = SendInput(2, batch, sizeof(INPUT));
+                        if (sent != 2) {
+                            move_cursor_abs(pkt.virtual_x, pkt.virtual_y);
+                            send_input_with_retry(input);
+                        }
+                    }
+                } else {
+                    if (!pkt.is_relative) {
+                        move_cursor_abs(pkt.virtual_x, pkt.virtual_y);
+                    }
+                    if (input.mi.dwFlags != 0) {
+                        send_input_with_retry(input);
+                    }
                 }
                 break;
             }
@@ -1297,6 +1331,7 @@ private:
     std::atomic<uint64_t> packets_sent_{0};
     std::atomic<uint64_t> fec_packets_sent_{0};
     std::atomic<uint64_t> bytes_sent_{0};
+    std::atomic<int64_t> last_input_activity_us_{0};
 
     std::atomic<uint32_t> clipboard_tx_id_{1};
     sonic::common::ClipboardReassembler clipboard_reassembler_;

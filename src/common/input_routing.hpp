@@ -119,9 +119,21 @@ inline int64_t ComputeCaptureMinIntervalUs(uint32_t refresh_hz) {
     return std::max<int64_t>(3'500, (1'000'000 / static_cast<int64_t>(clamped_hz)) - 800);
 }
 
-// Adaptive idle heartbeat interval: keeps 60 FPS for 100ms tail after activity, then relaxes to 4 FPS.
-inline int64_t ComputeIdleFloorIntervalUs(int64_t us_since_last_dirty) {
-    return (us_since_last_dirty < 100'000) ? 16'000 : 250'000;
+// Returns microseconds since the most recent pixel change OR remote input event,
+// clamping negative clock skew cleanly to 0 so input immediately boosts active capture.
+inline int64_t ComputeEffectiveActivityAgeUs(int64_t now_us, int64_t last_dirty_us, int64_t last_input_us) {
+    int64_t dirty_age = (now_us >= last_dirty_us) ? (now_us - last_dirty_us) : 0;
+    if (last_input_us <= 0) {
+        return dirty_age;
+    }
+    int64_t input_age = (now_us >= last_input_us) ? (now_us - last_input_us) : 0;
+    return std::min(dirty_age, input_age);
+}
+
+// Adaptive idle heartbeat interval: holds smooth 60 FPS for 750ms after any pixel change or
+// user input event (covering full Windows minimize/restore/menu animations), then relaxes to 4 FPS.
+inline int64_t ComputeIdleFloorIntervalUs(int64_t us_since_last_activity) {
+    return (us_since_last_activity < 750'000) ? 16'000 : 250'000;
 }
 
 } // namespace sonic::common

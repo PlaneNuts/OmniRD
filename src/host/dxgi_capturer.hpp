@@ -152,6 +152,15 @@ public:
     }
 
     void SetActiveClientFlag(const std::atomic<bool>* flag) { active_client_flag_ = flag; }
+    void SetSharedInputActivityFlag(const std::atomic<int64_t>* flag) { shared_input_us_ = flag; }
+    void NotifyUserInput() {
+        last_input_us_.store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
+    }
+    int64_t GetLatestInputUs() const {
+        int64_t local_in = last_input_us_.load(std::memory_order_relaxed);
+        int64_t shared_in = shared_input_us_ ? shared_input_us_->load(std::memory_order_relaxed) : 0;
+        return std::max(local_in, shared_in);
+    }
     bool IsClientActive() const {
         return !active_client_flag_ || active_client_flag_->load(std::memory_order_relaxed);
     }
@@ -578,12 +587,28 @@ private:
         }
     }
 
+    static void SleepUntilQpcUs(int64_t target_us) {
+        for (;;) {
+            int64_t now_us = QpcClock::NowMicroseconds();
+            int64_t remain_us = target_us - now_us;
+            if (remain_us <= 0) break;
+            if (remain_us > 2200) {
+                std::this_thread::sleep_for(std::chrono::milliseconds((remain_us - 1200) / 1000));
+            } else if (remain_us > 150) {
+                std::this_thread::yield();
+            } else {
+                YieldProcessor();
+            }
+        }
+    }
+
     static uint64_t ComputeSparseDibHash(const uint8_t* pixels, uint32_t w, uint32_t h) {
         if (!pixels || w < 16 || h < 16) return 0;
         const size_t total_qwords = (static_cast<size_t>(w) * h) / 2; // 2 BGRA pixels per uint64_t
         if (total_qwords == 0) return 0;
         const uint64_t* qwords = reinterpret_cast<const uint64_t*>(pixels);
-        const size_t step = std::max<size_t>(1, total_qwords / 512);
+        // Sample 4096 pixel pairs (~32 KB across L1 cache, <0.01ms) so small UI hovers & minimize frames never miss
+        const size_t step = std::max<size_t>(1, total_qwords / 4096);
         uint64_t hash = 0x9E3779B97F4A7C15ULL;
         for (size_t i = 0; i < total_qwords; i += step) {
             hash ^= qwords[i] + 0x9E3779B97F4A7C15ULL + (hash << 6) + (hash >> 2);
@@ -784,11 +809,13 @@ private:
     void RunGdiLoop(std::atomic<bool>& running_flag) {
         last_capture_us_ = QpcClock::NowMicroseconds();
         last_dirty_us_ = last_capture_us_;
-        int64_t frame_interval_us = 1'000'000 / std::clamp<int64_t>(info_.refresh_hz, 60, 120);
+        const int64_t frame_interval_us = 1'000'000 / std::clamp<int64_t>(info_.refresh_hz, 60, 120);
+        int64_t next_tick_us = QpcClock::NowMicroseconds() + frame_interval_us;
 
         while (running_flag.load(std::memory_order_relaxed)) {
             if (!IsClientActive()) {
                 std::this_thread::sleep_for(50ms);
+                next_tick_us = QpcClock::NowMicroseconds() + frame_interval_us;
                 continue;
             }
             int64_t start_us = QpcClock::NowMicroseconds();
@@ -799,8 +826,10 @@ private:
             }
 
             bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
-            int64_t idle_floor_us = sonic::common::ComputeIdleFloorIntervalUs(start_us - last_dirty_us_);
-            bool in_active_window = content_changed || is_first || ((start_us - last_dirty_us_) < 100'000);
+            int64_t activity_age_us = sonic::common::ComputeEffectiveActivityAgeUs(
+                start_us, last_dirty_us_, GetLatestInputUs());
+            int64_t idle_floor_us = sonic::common::ComputeIdleFloorIntervalUs(activity_age_us);
+            bool in_active_window = content_changed || is_first || (idle_floor_us <= 20'000);
             bool due_for_idle_heartbeat = ((start_us - last_capture_us_) >= idle_floor_us);
 
             if (in_active_window || due_for_idle_heartbeat) {
@@ -829,14 +858,12 @@ private:
                 perf_cap_us_.fetch_add(cap_us, std::memory_order_relaxed);
             }
 
-            // Pace to target refresh (60-120 Hz) without busy-spinning
-            int64_t elapsed_us = QpcClock::NowMicroseconds() - start_us;
-            if (elapsed_us < frame_interval_us) {
-                int64_t remain_us = frame_interval_us - elapsed_us;
-                int64_t sleep_ms = remain_us / 1000;
-                if (sleep_ms > 0) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
-                }
+            // Precision QPC pacing eliminates 15.6ms/integer-ms drift during minimize & window animations
+            SleepUntilQpcUs(next_tick_us);
+            int64_t after_us = QpcClock::NowMicroseconds();
+            next_tick_us += frame_interval_us;
+            if (next_tick_us <= after_us) {
+                next_tick_us = after_us + frame_interval_us;
             }
         }
     }
@@ -909,7 +936,9 @@ private:
 
     void EmitIdleKeepaliveIfDue(int64_t now_us) {
         if (frame_counter_.load(std::memory_order_relaxed) == 0 || !frame_callback_) return;
-        int64_t floor_us = sonic::common::ComputeIdleFloorIntervalUs(now_us - last_dirty_us_);
+        int64_t activity_age_us = sonic::common::ComputeEffectiveActivityAgeUs(
+            now_us, last_dirty_us_, GetLatestInputUs());
+        int64_t floor_us = sonic::common::ComputeIdleFloorIntervalUs(activity_age_us);
         if (now_us - last_capture_us_ < floor_us) return;
         std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
         last_capture_us_ = now_us;
@@ -948,7 +977,9 @@ private:
                     CaptureDesktopViaGdiToTexture(&changed);
                     if (changed) last_dirty_us_ = now_us;
                     bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
-                    int64_t floor_us = sonic::common::ComputeIdleFloorIntervalUs(now_us - last_dirty_us_);
+                    int64_t activity_age_us = sonic::common::ComputeEffectiveActivityAgeUs(
+                        now_us, last_dirty_us_, GetLatestInputUs());
+                    int64_t floor_us = sonic::common::ComputeIdleFloorIntervalUs(activity_age_us);
                     if (changed || is_first || (now_us - last_capture_us_) >= floor_us) {
                         std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                         last_capture_us_ = now_us;
@@ -1009,8 +1040,10 @@ private:
                         last_dirty_us_ = now_us;
                     }
                     bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
-                    int64_t idle_floor_us = sonic::common::ComputeIdleFloorIntervalUs(now_us - last_dirty_us_);
-                    bool in_active_window = content_changed || is_first || ((now_us - last_dirty_us_) < 100'000);
+                    int64_t activity_age_us = sonic::common::ComputeEffectiveActivityAgeUs(
+                        now_us, last_dirty_us_, GetLatestInputUs());
+                    int64_t idle_floor_us = sonic::common::ComputeIdleFloorIntervalUs(activity_age_us);
+                    bool in_active_window = content_changed || is_first || (idle_floor_us <= 20'000);
                     bool due_for_idle_heartbeat = ((now_us - last_capture_us_) >= idle_floor_us);
 
                     if (in_active_window || due_for_idle_heartbeat) {
@@ -1030,7 +1063,7 @@ private:
                         }
                     }
                 }
-                std::this_thread::sleep_for(15ms);
+                SleepUntilQpcUs(now_us + 16'600);
                 continue;
             }
 
@@ -1185,6 +1218,8 @@ private:
 
     int64_t last_capture_us_ = 0;
     int64_t last_dirty_us_ = 0;
+    std::atomic<int64_t> last_input_us_{0};
+    const std::atomic<int64_t>* shared_input_us_ = nullptr;
     uint64_t last_mode_check_us_ = 0;
     uint64_t last_dib_hash_ = 0;
     uint64_t last_cursor_sig_ = 0;

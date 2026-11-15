@@ -187,6 +187,7 @@ void TestResolveClientMouseTarget() {
 
 void TestCapturePacingIntervals() {
     using sonic::common::ComputeCaptureMinIntervalUs;
+    using sonic::common::ComputeEffectiveActivityAgeUs;
     using sonic::common::ComputeIdleFloorIntervalUs;
 
     int64_t pace60 = ComputeCaptureMinIntervalUs(60);
@@ -195,8 +196,18 @@ void TestCapturePacingIntervals() {
     int64_t pace120 = ComputeCaptureMinIntervalUs(120);
     SONIC_CHECK(pace120 >= 7000 && pace120 <= 8334, "120 Hz pacing interval must support ~120 FPS");
 
-    SONIC_CHECK(ComputeIdleFloorIntervalUs(20'000) == 16'000, "Recent activity (<100ms) keeps 60 Hz floor");
-    SONIC_CHECK(ComputeIdleFloorIntervalUs(150'000) == 250'000, "Idle desktop (>=100ms) relaxes to 4 FPS (250ms)");
+    SONIC_CHECK(ComputeIdleFloorIntervalUs(20'000) == 16'000, "Recent activity (<750ms) keeps 60 Hz floor");
+    SONIC_CHECK(ComputeIdleFloorIntervalUs(400'000) == 16'000, "Active tail (400ms) keeps 60 Hz across minimize animations");
+    SONIC_CHECK(ComputeIdleFloorIntervalUs(800'000) == 250'000, "Idle desktop (>=750ms) relaxes to 4 FPS (250ms)");
+
+    // Remote mouse/key input wakes capture out of idle floor immediately even before dirty pixels appear
+    int64_t no_input_age = ComputeEffectiveActivityAgeUs(2'000'000, 500'000, 0);
+    SONIC_CHECK(no_input_age == 1'500'000 && ComputeIdleFloorIntervalUs(no_input_age) == 250'000,
+                "Without input boost, stale dirty frame remains idle");
+
+    int64_t input_boosted_age = ComputeEffectiveActivityAgeUs(2'000'000, 500'000, 1'980'000);
+    SONIC_CHECK(input_boosted_age == 20'000 && ComputeIdleFloorIntervalUs(input_boosted_age) == 16'000,
+                "Fresh remote input must immediately arm 60 Hz capture floor");
 }
 
 void TestThemeResolutionAndPersistence() {
