@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -302,5 +303,24 @@ private:
     uint64_t session_freeze_50ms_ = 0;
     SmoothnessSummary last_window_summary_{};
 };
+
+// Connecting laser animation duration: random value in [5.0s, 7.0s] in exact 0.1s (100ms) steps.
+constexpr int64_t kConnectAnimMinMs = 5000;
+constexpr int64_t kConnectAnimMaxMs = 7000;
+constexpr int64_t kConnectAnimStepMs = 100;
+constexpr int kConnectAnimStepCount = 21; // 5.0, 5.1, ..., 7.0
+
+inline int64_t ConnectingAnimStepToMs(int step) {
+    int clamped = std::clamp(step, 0, kConnectAnimStepCount - 1);
+    return kConnectAnimMinMs + static_cast<int64_t>(clamped) * kConnectAnimStepMs;
+}
+
+inline int64_t ComputeRandomConnectingAnimMs() {
+    std::random_device rd;
+    std::mt19937_64 rng(
+        (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()));
+    std::uniform_int_distribution<int> dist(0, kConnectAnimStepCount - 1);
+    return ConnectingAnimStepToMs(dist(rng));
+}
 
 } // namespace sonic::common

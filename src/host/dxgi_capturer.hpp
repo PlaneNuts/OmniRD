@@ -763,6 +763,9 @@ private:
                 }
             }
 
+            // Ensure all GDI BitBlt/DrawIconEx writes to gdi_dib_pixels_ are flushed before hashing/uploading
+            GdiFlush();
+
             uint64_t cur_hash = ComputeSparseDibHash(static_cast<const uint8_t*>(gdi_dib_pixels_), w, h);
             content_changed = (last_dib_hash_ == 0 || cur_hash != last_dib_hash_ || cursor_sig != last_cursor_sig_);
             if (content_changed) {

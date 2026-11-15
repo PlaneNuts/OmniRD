@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "clipboard_sync.hpp"
 #include "connection_dialog.hpp"
 #include "debug_console.hpp"
 #include "hw_decoder.hpp"
@@ -114,6 +115,7 @@ struct StreamRenderState {
     int last_title_w = 0;
     int last_title_h = 0;
     bool ui_dirty = false;
+    int64_t connecting_anim_target_ms = 5000;
     std::chrono::steady_clock::time_point connect_start_tp = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_ui_motion_tp = std::chrono::steady_clock::now();
     uint64_t perf_ren_frames = 0;
@@ -128,13 +130,14 @@ struct StreamRenderState {
     sonic::common::FramePacingTracker pacing_tracker;
 };
 
-static constexpr int64_t kMinConnectingAnimMs = 4000;
-
 static bool IsStreamInConnectingStage(const StreamRenderState* s,
                                       std::chrono::steady_clock::time_point now) {
     if (!s) return false;
     if (!s->nv12_texture) return true;
-    return std::chrono::duration_cast<std::chrono::milliseconds>(now - s->connect_start_tp).count() < kMinConnectingAnimMs;
+    int64_t target_ms = std::clamp<int64_t>(s->connecting_anim_target_ms,
+                                            sonic::common::kConnectAnimMinMs,
+                                            sonic::common::kConnectAnimMaxMs);
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now - s->connect_start_tp).count() < target_ms;
 }
 
 static void UpdateStreamWindowTitle(StreamRenderState* s, const std::string& host_ip) {
@@ -342,13 +345,14 @@ static void DrawSdlCornerBrackets(SDL_Renderer* r, float x, float y, float w, fl
     SDL_RenderLine(r, x + w - len, y + h, x + w, y + h); SDL_RenderLine(r, x + w, y + h, x + w, y + h - len);
 }
 
-// Animated laser conduit + high-speed data pulses bridging Client and Host (minimum 4-second showcase)
+// Animated laser conduit + high-speed data pulses bridging Client and Host (5.0s - 7.0s random showcase)
 static void RenderConnectingLaserStage(SDL_Renderer* ren,
                                        int win_w,
                                        int win_h,
                                        uint32_t stream_id,
                                        const std::string& host_label,
                                        int64_t elapsed_ms,
+                                       int64_t target_anim_ms,
                                        bool stream_ready,
                                        const sonic::common::ThemePalette& pal) {
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
@@ -491,8 +495,8 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     // Live connection status copy below stage beam
     int dots = static_cast<int>(t_sec * 3.0) % 4;
     std::string dot_str(static_cast<size_t>(dots), '.');
-    double pct = std::clamp(static_cast<double>(std::max<int64_t>(0, elapsed_ms)) /
-                            static_cast<double>(kMinConnectingAnimMs), 0.0, 1.0);
+    double denom_ms = static_cast<double>(std::max<int64_t>(1000, target_anim_ms));
+    double pct = std::clamp(static_cast<double>(std::max<int64_t>(0, elapsed_ms)) / denom_ms, 0.0, 1.0);
     int pct_int = static_cast<int>(pct * 100.0 + 0.5);
     char wait_msg[192];
     if (stream_ready) {
@@ -519,7 +523,7 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
                                  : "Authenticating encrypted UDP telemetry, audio/mic, and input channels...");
     SDL_RenderDebugText(ren, sx + 28.0f, sy + stage_h - 62.0f, tip);
 
-    // 4-second uplink handshake neon progress bar
+    // Uplink handshake neon progress bar (5.0s - 7.0s randomized showcase)
     float bar_x = sx + 28.0f;
     float bar_y = sy + stage_h - 34.0f;
     float bar_w = stage_w - 56.0f;
@@ -548,7 +552,7 @@ static void RenderStreamWindow(StreamRenderState* s,
     auto now_tp = std::chrono::steady_clock::now();
     int64_t conn_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         now_tp - s->connect_start_tp).count();
-    bool show_connecting_stage = (!s->nv12_texture || conn_elapsed_ms < kMinConnectingAnimMs);
+    bool show_connecting_stage = IsStreamInConnectingStage(s, now_tp);
 
     if (!show_connecting_stage) {
         // Use pixel-exact NEAREST sampling when window size matches Host resolution 1:1 for razor-sharp text,
@@ -564,7 +568,8 @@ static void RenderStreamWindow(StreamRenderState* s,
         SDL_RenderTexture(s->renderer, s->nv12_texture, nullptr, nullptr);
     } else {
         RenderConnectingLaserStage(s->renderer, win_w, win_h, s->stream_id, host_label,
-                                   conn_elapsed_ms, s->nv12_texture != nullptr, pal);
+                                   conn_elapsed_ms, s->connecting_anim_target_ms,
+                                   s->nv12_texture != nullptr, pal);
     }
     s->ui_dirty = false;
 
@@ -908,10 +913,12 @@ int main(int argc, char* argv[]) {
         std::printf("  Sonic_VD v%s SDL3 Client: Multi-Window Hardware Decode & Input Sync\n", SONIC_VD_VERSION_STR);
         std::printf("====================================================================\n");
 
-        SONIC_LOG_INFO("Connecting to host %s (video port %u, input port %u), monitors=%d, res=%dx%d, mode=%s",
+        int64_t session_connect_anim_ms = sonic::common::ComputeRandomConnectingAnimMs();
+        SONIC_LOG_INFO("Connecting to host %s (video port %u, input port %u), monitors=%d, res=%dx%d, mode=%s, connect_anim=%.1fs",
                        host_ip.c_str(), video_port, input_port, num_windows, win_width, win_height,
-                       rdp_user_logon ? "Windows/AD Logon" : "Mirror Session");
-        SONIC_LOG_ACT("SessionStart: host=%s monitors=%d req_res=%dx%d match_host_native=%s start_fullscreen=%s borderless=%s mic=%s webcam=%s stats_hud=%s console=%s enhanced_log=%s mode=%s usbip=%s",
+                       rdp_user_logon ? "Windows/AD Logon" : "Mirror Session",
+                       static_cast<double>(session_connect_anim_ms) / 1000.0);
+        SONIC_LOG_ACT("SessionStart: host=%s monitors=%d req_res=%dx%d match_host_native=%s start_fullscreen=%s borderless=%s mic=%s webcam=%s stats_hud=%s console=%s enhanced_log=%s mode=%s usbip=%s connect_anim_ms=%lld",
                       host_ip.c_str(), num_windows, win_width, win_height,
                       match_host_native ? "ON" : "OFF",
                       start_fullscreen ? "ON" : "OFF",
@@ -922,7 +929,8 @@ int main(int argc, char* argv[]) {
                       DebugConsole::IsVisible() ? "ON" : "OFF",
                       sonic::common::Logger::Instance().IsEnhancedLoggingEnabled() ? "ON" : "OFF",
                       rdp_user_logon ? "RDP_LOGON" : "MIRROR",
-                      usbip_bus_id.empty() ? "none" : usbip_bus_id.c_str());
+                      usbip_bus_id.empty() ? "none" : usbip_bus_id.c_str(),
+                      static_cast<long long>(session_connect_anim_ms));
 
         // 1. Initialize Cross-Monitor Input Mapper & Multiplexed UDP Receiver first
         CrossMonitorInputMapper input_mapper;
@@ -979,6 +987,15 @@ int main(int argc, char* argv[]) {
 
         std::vector<std::unique_ptr<StreamRenderState>> streams;
         std::vector<std::unique_ptr<AsyncStreamDecoder>> decoders;
+
+        std::mutex remote_clip_mutex;
+        std::string pending_remote_clip;
+        bool has_pending_remote_clip = false;
+        net_engine.SetClipboardCallback([&remote_clip_mutex, &pending_remote_clip, &has_pending_remote_clip](const std::string& utf8) {
+            std::lock_guard<std::mutex> lock(remote_clip_mutex);
+            pending_remote_clip = utf8;
+            has_pending_remote_clip = true;
+        });
 
         net_engine.SetFrameCallback([&decoders, &net_engine](
             uint8_t stream_id,
@@ -1083,6 +1100,7 @@ int main(int argc, char* argv[]) {
         for (int i = 0; i < num_windows; ++i) {
             auto state = std::make_unique<StreamRenderState>();
             state->stream_id = static_cast<uint32_t>(i);
+            state->connecting_anim_target_ms = session_connect_anim_ms;
             state->saved_w = win_width;
             state->saved_h = win_height;
             state->last_known_w = win_width;
@@ -1217,6 +1235,9 @@ int main(int argc, char* argv[]) {
         bool relative_mouse_mode = false;
         auto start_time = std::chrono::steady_clock::now();
         auto last_hello_time = start_time;
+        auto last_clipboard_poll = start_time;
+        sonic::common::ClipboardSyncState clipboard_sync;
+        clipboard_sync.SeedSequence(GetClipboardSequenceNumber());
         auto last_ui_redraw = start_time;
         auto last_bitrate_time = start_time;
         uint64_t last_bytes_received = net_engine.GetBytesReceived();
@@ -1736,6 +1757,39 @@ int main(int argc, char* argv[]) {
             pump_sdl_events();
             if (!running) break;
 
+            // Bidirectional Client <-> Host Clipboard Sync on UI thread
+            auto clip_now_tp = std::chrono::steady_clock::now();
+            int64_t clip_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(clip_now_tp.time_since_epoch()).count();
+            {
+                std::string to_apply;
+                bool do_apply = false;
+                {
+                    std::lock_guard<std::mutex> lock(remote_clip_mutex);
+                    if (has_pending_remote_clip) {
+                        to_apply.swap(pending_remote_clip);
+                        has_pending_remote_clip = false;
+                        do_apply = true;
+                    }
+                }
+                if (do_apply && clipboard_sync.ApplyRemoteText(to_apply, clip_now_ms)) {
+                    SONIC_LOG_ACT("ClipboardAppliedClientFromHost: bytes=%zu", to_apply.size());
+                }
+            }
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(clip_now_tp - last_clipboard_poll).count() >= 120) {
+                last_clipboard_poll = clip_now_tp;
+                bool any_unlocked = false;
+                for (const auto& s : streams) {
+                    if (!s->input_locked) { any_unlocked = true; break; }
+                }
+                if (any_unlocked) {
+                    std::string local_clip;
+                    if (clipboard_sync.PollLocalCopy(local_clip, clip_now_ms)) {
+                        net_engine.SendClipboardText(local_clip);
+                        SONIC_LOG_ACT("ClipboardSentClientToHost: bytes=%zu", local_clip.size());
+                    }
+                }
+            }
+
             // Update network bitrate & ping host every 500ms for Developer HUD true latency calculation
             auto now_tp = std::chrono::steady_clock::now();
             auto br_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_bitrate_time).count();
@@ -1990,7 +2044,7 @@ int main(int argc, char* argv[]) {
             }
 
             auto now = std::chrono::steady_clock::now();
-            // Drive smooth ~60 FPS laser/pulse connecting animation for the full 4-second showcase;
+            // Drive smooth ~60 FPS laser/pulse connecting animation for the randomized 5.0s - 7.0s showcase;
             // keep already-streaming idle windows on a lightweight 250ms UI redraw budget.
             bool any_connecting = false;
             for (const auto& s : streams) {

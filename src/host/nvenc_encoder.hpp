@@ -174,17 +174,19 @@ public:
         encode_config_.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         encode_config_.rcParams.averageBitRate = bitrate_bps;
         encode_config_.rcParams.maxBitRate = bitrate_bps + (bitrate_bps / 2);
-        encode_config_.rcParams.vbvBufferSize = std::max<uint32_t>(bitrate_bps / 60, 600'000);
+        // 3-frame VBV ceiling prevents single-frame CBR starvation banding on fast-motion video cuts
+        encode_config_.rcParams.vbvBufferSize = std::max<uint32_t>(bitrate_bps / 20, 1'200'000);
         encode_config_.rcParams.vbvInitialDelay = encode_config_.rcParams.vbvBufferSize;
         encode_config_.rcParams.lowDelayKeyFrameScale = 1;
         encode_config_.rcParams.zeroReorderDelay = 1;
 
-        // H.264 Specific: Repeat SPS/PPS headers on clean IDR keyframes (no conflicting Intra-Refresh wave)
+        // H.264 Specific: Repeat SPS/PPS headers on clean IDR keyframes & keep in-loop deblocking active
         auto& h264 = encode_config_.encodeCodecConfig.h264Config;
         h264.repeatSPSPPS = 1;
         h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
         h264.enableIntraRefresh = 0;
         h264.sliceMode = 0;
+        h264.disableDeblockingFilterIDC = 0;
         h264.chromaFormatIDC = 1;          // 4:2:0
 
         // 4. Initialize Encoder
@@ -266,7 +268,7 @@ public:
         pic_params.version = NV_ENC_PIC_PARAMS_VER;
         pic_params.inputWidth = width_;
         pic_params.inputHeight = height_;
-        pic_params.inputPitch = width_ * 4;
+        pic_params.inputPitch = 0; // NVENC uses registered DirectX texture stride automatically
         pic_params.inputBuffer = map_res.mappedResource;
         pic_params.outputBitstream = bitstream_buffer_;
         pic_params.bufferFmt = map_res.mappedBufferFmt;
@@ -576,16 +578,16 @@ private:
 
             VARIANT v_qvs = {};
             v_qvs.vt = VT_UI4;
-            v_qvs.ulVal = 0; // Maximum encode speed / lowest CPU latency on software CPU fallback
+            v_qvs.ulVal = 33; // Balanced low-latency speed without QVS=0 horizontal slice artifacts on video motion
             mf_codec_api_->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);
 
             VARIANT v_threads = {};
             v_threads.vt = VT_UI4;
-            v_threads.ulVal = 4; // Multi-thread software H.264 encode slices across VM/host cores
+            v_threads.ulVal = 2; // Keep multi-thread throughput while minimizing multi-slice seam artifacts
             mf_codec_api_->SetValue(&CODECAPI_AVEncNumWorkerThreads, &v_threads);
 
-            // Peak-constrained VBR + tight VBV buffer: keeps static desktops low-bandwidth (<1 Mbps)
-            // while capping IDR bursts so keyframes never explode into 1.2 MB UDP storms.
+            // Peak-constrained VBR + 250ms VBV buffer: keeps static desktops low-bandwidth (<1 Mbps)
+            // while absorbing fast YouTube/game cuts cleanly without horizontal macroblock QP spikes.
             uint32_t mf_bitrate = std::clamp<uint32_t>(bitrate_bps, 6'000'000, 18'000'000);
             VARIANT v_rc = {};
             v_rc.vt = VT_UI4;
@@ -604,7 +606,7 @@ private:
 
             VARIANT v_buf = {};
             v_buf.vt = VT_UI4;
-            v_buf.ulVal = mf_bitrate / 8; // 125ms tight VBV ceiling
+            v_buf.ulVal = mf_bitrate / 4; // 250ms VBV headroom for clean video playback
             mf_codec_api_->SetValue(&CODECAPI_AVEncCommonBufferSize, &v_buf);
 
             VARIANT v_cabac = {};

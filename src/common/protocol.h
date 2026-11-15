@@ -16,6 +16,7 @@ constexpr size_t MAX_UDP_PAYLOAD_SIZE = 1360;
 constexpr uint8_t STREAM_ID_WEBCAM      = 200; // Client -> Host Webcam Video Feed
 constexpr uint8_t STREAM_ID_MIC_AUDIO      = 201; // Client -> Host Microphone PCM Audio
 constexpr uint8_t STREAM_ID_HOST_AUDIO     = 202; // Host -> Client System Audio (Loopback)
+constexpr uint8_t STREAM_ID_CLIPBOARD      = 203; // Host -> Client Clipboard Text Sync
 constexpr uint8_t STREAM_ID_SESSION_NOTICE = 249; // Host -> Client Session Disconnect / Security Notice
 constexpr uint8_t STREAM_ID_CURSOR         = 250; // Host -> Client Mouse Cursor Shape Update
 constexpr uint8_t STREAM_ID_PONG        = 251; // Host -> Client High-Precision Clock Calibration Pong
@@ -88,6 +89,7 @@ enum InputMessageType : uint8_t {
     INPUT_MSG_CLIENT_DISCONNECT = 13, // Clean Client Session Disconnect Notification
     INPUT_MSG_PING              = 14, // Client -> Host high-precision latency clock synchronization ping
     INPUT_MSG_PONG              = 15, // Host -> Client ping reply with host timestamp
+    INPUT_MSG_CLIPBOARD         = 16, // Client -> Host clipboard text fragment
 };
 
 enum SessionMode : uint8_t {
@@ -262,6 +264,23 @@ struct HostAudioPacket {
     uint8_t  reserved[3];
     int16_t  pcm_samples[HOST_AUDIO_FRAMES_PER_PACKET * HOST_AUDIO_CHANNELS]; // Interleaved L, R int16
 };
+
+// 6. Bidirectional Clipboard Text Fragment (Client <-> Host)
+constexpr size_t CLIPBOARD_MAX_BYTES   = 65536;
+constexpr size_t CLIPBOARD_CHUNK_BYTES = 1200;
+
+struct ClipboardFragmentPacket {
+    uint8_t  msg_type;        // INPUT_MSG_CLIPBOARD (Client->Host) or 0 (Host->Client under VideoPacketHeader)
+    uint8_t  format;          // 0 = UTF-8 Plain Text
+    uint16_t fragment_idx;    // 0 .. total_fragments - 1
+    uint16_t total_fragments; // >= 1
+    uint16_t chunk_len;       // Actual valid bytes in data[]
+    uint32_t transfer_id;     // Monotonic per-sender transfer identifier
+    uint32_t total_bytes;     // Total UTF-8 payload size across all fragments (<= CLIPBOARD_MAX_BYTES)
+    uint64_t content_hash;    // FNV-1a 64-bit hash of complete UTF-8 payload (for integrity + echo suppression)
+    char     data[CLIPBOARD_CHUNK_BYTES];
+};
+constexpr size_t CLIPBOARD_FRAGMENT_HEADER_SIZE = sizeof(ClipboardFragmentPacket) - CLIPBOARD_CHUNK_BYTES;
 
 #pragma pack(pop)
 

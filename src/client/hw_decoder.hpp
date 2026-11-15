@@ -868,8 +868,9 @@ private:
                         d3d_ctx_->CopySubresourceRegion(staging_tex_.Get(), 0, 0, 0, 0, gpu_tex.Get(), subresource_idx, nullptr);
                         D3D11_MAPPED_SUBRESOURCE mapped = {};
                         if (SUCCEEDED(d3d_ctx_->Map(staging_tex_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                            uint32_t plane_h = std::max<uint32_t>(gdesc.Height, height_);
                             const uint8_t* y_plane = static_cast<const uint8_t*>(mapped.pData);
-                            const uint8_t* uv_plane = y_plane + static_cast<size_t>(mapped.RowPitch) * gdesc.Height;
+                            const uint8_t* uv_plane = y_plane + static_cast<size_t>(mapped.RowPitch) * plane_h;
                             decoded_frames_.fetch_add(1, std::memory_order_relaxed);
                             if (frame_cb_) {
                                 frame_cb_(stream_id_, y_plane, static_cast<int>(mapped.RowPitch),
@@ -914,7 +915,7 @@ private:
             BYTE* raw_ptr = nullptr;
             DWORD cur_len = 0;
             if (SUCCEEDED(buf->Lock(&raw_ptr, nullptr, &cur_len))) {
-                int eff_pitch = (stride_ > 0) ? stride_ : static_cast<int>(width_);
+                int eff_pitch = std::max<int>((stride_ > 0) ? stride_ : static_cast<int>(width_), static_cast<int>(width_));
                 uint32_t aligned_h = (cur_len * 2) / (static_cast<uint32_t>(eff_pitch) * 3);
                 if (aligned_h < height_) aligned_h = height_;
 

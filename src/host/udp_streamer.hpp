@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include "clipboard_sync.hpp"
 #include "peripheral_receiver.hpp"
 #include "protocol.h"
 #include "session_auth.hpp"
@@ -573,6 +574,37 @@ public:
         }
     }
 
+    void SendClipboardText(const std::string& utf8) {
+        if (!has_active_client_.load(std::memory_order_acquire) || utf8.empty()) return;
+        uint32_t tid = clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
+        auto pkts = sonic::common::BuildClipboardFragments(utf8, 0, tid);
+        if (pkts.empty()) return;
+
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        if (video_sock_ == INVALID_SOCKET || connected_client_ip_.empty()) return;
+
+        uint8_t wire[sizeof(VideoPacketHeader) + sizeof(ClipboardFragmentPacket)] = {};
+        VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(wire);
+        hdr->stream_id = STREAM_ID_CLIPBOARD;
+        hdr->frame_id = static_cast<uint16_t>(tid & 0xFFFFu);
+        hdr->total_fragments = static_cast<uint16_t>(pkts.size());
+        hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+
+        for (size_t i = 0; i < pkts.size(); ++i) {
+            hdr->fragment_idx = static_cast<uint16_t>(i);
+            hdr->flags = (i + 1 == pkts.size()) ? FLAG_END_OF_FRAME : FLAG_NONE;
+            std::memcpy(wire + sizeof(VideoPacketHeader), pkts[i].data(), pkts[i].size());
+            int sent = sendto(video_sock_, reinterpret_cast<const char*>(wire),
+                              static_cast<int>(sizeof(VideoPacketHeader) + pkts[i].size()), 0,
+                              reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
+            if (sent > 0) {
+                packets_sent_.fetch_add(1, std::memory_order_relaxed);
+                bytes_sent_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
+            }
+        }
+        SONIC_LOG_ACT("ClipboardSentHostToClient: bytes=%zu frags=%zu", utf8.size(), pkts.size());
+    }
+
     void Shutdown(bool preserve_session_for_handoff = false) {
         if (!running_.exchange(false)) return;
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
@@ -617,7 +649,9 @@ private:
         sockaddr_in sender_addr = {};
         int sender_len = sizeof(sender_addr);
         auto last_cursor_poll = std::chrono::steady_clock::now();
+        auto last_clipboard_poll = std::chrono::steady_clock::now();
         auto last_client_activity = std::chrono::steady_clock::now();
+        bool was_client_active_for_clip = false;
 
         bool has_pending_abs_move = false;
         ClientInputPacket pending_abs_pkt = {};
@@ -647,6 +681,25 @@ private:
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_cursor_poll).count() >= 25) {
                 last_cursor_poll = now;
                 CheckAndSendCursorUpdate();
+            }
+            bool clip_active_now = has_active_client_.load(std::memory_order_relaxed);
+            if (!clip_active_now) {
+                was_client_active_for_clip = false;
+            } else if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_clipboard_poll).count() >= 120) {
+                last_clipboard_poll = now;
+                if (IsInputDesktopDefault()) {
+                    SwitchThreadToInputDesktop();
+                    if (!was_client_active_for_clip) {
+                        was_client_active_for_clip = true;
+                        clipboard_sync_.SeedSequence(GetClipboardSequenceNumber());
+                    } else {
+                        std::string local_clip;
+                        int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+                        if (clipboard_sync_.PollLocalCopy(local_clip, now_ms)) {
+                            SendClipboardText(local_clip);
+                        }
+                    }
+                }
             }
 
             // Inactivity watchdog: if client drops without clean disconnect, pause streaming (restore displays & lock if RDP)
@@ -893,6 +946,20 @@ private:
                     char ip_str[INET_ADDRSTRLEN] = "127.0.0.1";
                     inet_ntop(AF_INET, &sender_addr.sin_addr, ip_str, sizeof(ip_str));
                     peripheral_mgr_->OnUsbIpControl(ip_str, *reinterpret_cast<const UsbIpControlPacket*>(buf));
+                }
+                continue;
+            }
+            if (msg_type == INPUT_MSG_CLIPBOARD) {
+                std::string clip_utf8;
+                if (clipboard_reassembler_.AcceptFragment(buf, static_cast<size_t>(recvd), clip_utf8)) {
+                    if (IsInputDesktopDefault()) {
+                        SwitchThreadToInputDesktop();
+                        int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                        if (clipboard_sync_.ApplyRemoteText(clip_utf8, now_ms)) {
+                            SONIC_LOG_ACT("ClipboardAppliedHostFromClient: bytes=%zu", clip_utf8.size());
+                        }
+                    }
                 }
                 continue;
             }
@@ -1230,6 +1297,10 @@ private:
     std::atomic<uint64_t> packets_sent_{0};
     std::atomic<uint64_t> fec_packets_sent_{0};
     std::atomic<uint64_t> bytes_sent_{0};
+
+    std::atomic<uint32_t> clipboard_tx_id_{1};
+    sonic::common::ClipboardReassembler clipboard_reassembler_;
+    sonic::common::ClipboardSyncState clipboard_sync_;
 };
 
 } // namespace sonic::host

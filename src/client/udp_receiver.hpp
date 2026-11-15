@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include "clipboard_sync.hpp"
 #include "protocol.h"
 #include "time_utils.h"
 
@@ -40,6 +41,7 @@ using RumbleUpdateCallback = std::function<void(const GamepadRumblePacket&)>;
 using AuthResultCallback = std::function<void(const SessionAuthResponsePacket&)>;
 using SessionNoticeCallback = std::function<void(const SessionNoticePacket&)>;
 using HostAudioCallback = std::function<void(const HostAudioPacket&)>;
+using ClipboardTextCallback = std::function<void(const std::string&)>;
 
 // Per-Stream Reassembly Slot + Striped XOR FEC (1 parity packet per <=16 data fragments)
 struct FrameReassemblySlot {
@@ -135,6 +137,19 @@ public:
     using CursorShapeCallback = std::function<void(const CursorShapePacket&)>;
     void SetCursorCallback(CursorShapeCallback cb) {
         cursor_cb_ = std::move(cb);
+    }
+
+    void SetClipboardCallback(ClipboardTextCallback cb) {
+        clipboard_cb_ = std::move(cb);
+    }
+
+    void SendClipboardText(const std::string& utf8) {
+        if (input_sock_ == INVALID_SOCKET || utf8.empty()) return;
+        uint32_t tid = clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
+        auto pkts = sonic::common::BuildClipboardFragments(utf8, INPUT_MSG_CLIPBOARD, tid);
+        for (const auto& p : pkts) {
+            SendRawPeripheralPacket(p.data(), p.size());
+        }
     }
 
     bool Initialize(const std::string& host_ip = "127.0.0.1",
@@ -352,6 +367,15 @@ private:
                     CursorShapePacket cur = {};
                     std::memcpy(&cur, payload, sizeof(CursorShapePacket));
                     cursor_cb_(cur);
+                }
+                continue;
+            }
+
+            // Handle Host -> Client Clipboard Text Sync Fragment
+            if (hdr->stream_id == STREAM_ID_CLIPBOARD) {
+                std::string clip_utf8;
+                if (clipboard_reassembler_.AcceptFragment(payload, payload_len, clip_utf8) && clipboard_cb_) {
+                    clipboard_cb_(clip_utf8);
                 }
                 continue;
             }
@@ -587,6 +611,9 @@ private:
     SessionNoticeCallback session_notice_cb_;
     CursorShapeCallback cursor_cb_;
     HostAudioCallback host_audio_cb_;
+    ClipboardTextCallback clipboard_cb_;
+    std::atomic<uint32_t> clipboard_tx_id_{1};
+    sonic::common::ClipboardReassembler clipboard_reassembler_;
 };
 
 } // namespace sonic::client

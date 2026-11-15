@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "client_profiles.hpp"
+#include "clipboard_sync.hpp"
 #include "input_routing.hpp"
 #include "protocol.h"
 #include "session_auth.hpp"
@@ -357,6 +358,67 @@ void TestToolbarLayoutStrictPillAndMetrics() {
     SONIC_CHECK(win_stats.smoothness_pct > 95.0 && win_stats.smoothness_pct < 97.0, "Smoothness penalizes jank + drops");
 }
 
+void TestConnectingAnimRandomRange() {
+    using namespace sonic::common;
+
+    SONIC_CHECK(ConnectingAnimStepToMs(-5) == 5000, "Underflow step clamps to 5000ms (5.0s)");
+    SONIC_CHECK(ConnectingAnimStepToMs(0) == 5000, "Step 0 equals 5000ms (5.0s)");
+    SONIC_CHECK(ConnectingAnimStepToMs(7) == 5700, "Step 7 equals 5700ms (5.7s)");
+    SONIC_CHECK(ConnectingAnimStepToMs(20) == 7000, "Step 20 equals 7000ms (7.0s)");
+    SONIC_CHECK(ConnectingAnimStepToMs(99) == 7000, "Overflow step clamps to 7000ms (7.0s)");
+
+    int64_t first = ComputeRandomConnectingAnimMs();
+    bool saw_variation = false;
+    for (int i = 0; i < 64; ++i) {
+        int64_t d = ComputeRandomConnectingAnimMs();
+        SONIC_CHECK(d >= 5000 && d <= 7000, "Randomized duration must stay within [5.0s, 7.0s]");
+        SONIC_CHECK((d % 100) == 0, "Randomized duration must be in 0.1s (100ms) steps");
+        if (d != first) saw_variation = true;
+    }
+    SONIC_CHECK(saw_variation, "Randomized connecting durations should vary across samples");
+}
+
+void TestClipboardSyncProtocolAndLoopPrevention() {
+    using namespace sonic::common;
+
+    // 1. Multi-fragment reassembly (125 * 28 = 3500B payload -> 3 fragments: 1200 + 1200 + 1100)
+    std::string big_text;
+    big_text.reserve(3500);
+    for (int i = 0; i < 125; ++i) {
+        big_text += "Sonic_VD clipboard <-> sync\n";
+    }
+    auto frags = BuildClipboardFragments(big_text, sonic::INPUT_MSG_CLIPBOARD, 42);
+    SONIC_CHECK(frags.size() == 3, "3500B payload splits cleanly into 3 fragments");
+
+    ClipboardReassembler reasm;
+    std::string out;
+    // Out-of-order fragment delivery (2, 0, 1)
+    SONIC_CHECK(!reasm.AcceptFragment(frags[2].data(), frags[2].size(), out), "Wait until all 3 fragments arrive");
+    SONIC_CHECK(!reasm.AcceptFragment(frags[0].data(), frags[0].size(), out), "Still missing fragment 1");
+    SONIC_CHECK(reasm.AcceptFragment(frags[1].data(), frags[1].size(), out), "Completes on last missing fragment");
+    SONIC_CHECK(out == big_text, "Reassembled UTF-8 text must match original byte-for-byte");
+
+    // 2. Echo loop suppression state machine
+    ClipboardSyncState sync;
+    sync.SeedSequence(10);
+    SONIC_CHECK(!sync.ShouldReadLocalOnSequence(10), "Unchanged sequence must not re-read clipboard");
+    uint64_t h_remote = ComputeClipboardFnv1a64("RemoteCopiedText");
+    sync.RecordRemoteApplied(h_remote, 11, 1000);
+    SONIC_CHECK(!sync.ShouldReadLocalOnSequence(11), "Sequence bump from remote apply is ignored");
+    uint64_t tmp_hash = 0;
+    // Even if another OS agent bumps sequence immediately with same remote payload, suppress echo!
+    SONIC_CHECK(!sync.ShouldSendReadText("RemoteCopiedText", 1200, tmp_hash),
+                "Recent remote clipboard apply must suppress loopback echo");
+    // New different local copy is sent immediately!
+    SONIC_CHECK(sync.ShouldSendReadText("LocalUserCopy", 1250, tmp_hash),
+                "Distinct local copy must transmit immediately");
+
+    // 3. Reject empty or oversized payloads cleanly
+    SONIC_CHECK(BuildClipboardFragments("", sonic::INPUT_MSG_CLIPBOARD, 1).empty(), "Empty clipboard not sent");
+    std::string oversized(sonic::CLIPBOARD_MAX_BYTES + 1, 'A');
+    SONIC_CHECK(BuildClipboardFragments(oversized, sonic::INPUT_MSG_CLIPBOARD, 1).empty(), "Oversized clipboard rejected");
+}
+
 } // namespace
 
 int main() {
@@ -373,6 +435,8 @@ int main() {
     TestMultiHostProfilePersistence();
     TestShouldBlockLocalHardwareInput();
     TestToolbarLayoutStrictPillAndMetrics();
+    TestConnectingAnimRandomRange();
+    TestClipboardSyncProtocolAndLoopPrevention();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;
