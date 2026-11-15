@@ -13,7 +13,10 @@ $clientExe = Join-Path $BinDir "sonic_client.exe"
 if (-not (Test-Path $hostExe)) { throw "Missing $hostExe" }
 if (-not (Test-Path $clientExe)) { throw "Missing $clientExe" }
 
-$logDir = Join-Path $env:ProgramData "Sonic_VD\logs"
+$logDir = Join-Path $env:TEMP ("SonicVD_SmoothLogs_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$prevSonicLogDir = $env:SONIC_VD_LOG_DIR
+$env:SONIC_VD_LOG_DIR = $logDir
 
 function Start-SmoothnessStressPattern {
     # Renders a high-frequency moving gradient + scrolling text grid (~60 Hz) to force every frame dirty
@@ -119,6 +122,7 @@ try {
     }
 }
 finally {
+    $env:SONIC_VD_LOG_DIR = $prevSonicLogDir
     if ($patternProc -and -not $patternProc.HasExited) { $patternProc | Stop-Process -Force -ErrorAction SilentlyContinue }
     if ($cProc -and -not $cProc.HasExited) { $cProc | Stop-Process -Force -ErrorAction SilentlyContinue }
     if ($hProc -and -not $hProc.HasExited) { $hProc | Stop-Process -Force -ErrorAction SilentlyContinue }

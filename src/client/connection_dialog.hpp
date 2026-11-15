@@ -122,6 +122,7 @@ public:
         InitCommonControlsEx(&icc);
 
         WNDCLASSEXA wc = { sizeof(wc) };
+        wc.style = CS_DBLCLKS;
         wc.lpfnWndProc = DialogWndProc;
         wc.hInstance = GetModuleHandleA(nullptr);
         wc.hIcon = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(1));
@@ -130,17 +131,27 @@ public:
         wc.lpszClassName = "SonicVDClientLauncherV2";
         RegisterClassExA(&wc);
 
-        int screen_w = GetSystemMetrics(SM_CXSCREEN);
-        int screen_h = GetSystemMetrics(SM_CYSCREEN);
-        int pos_x = std::max(0, (screen_w - kWinW) / 2);
-        int pos_y = std::max(0, (screen_h - kWinH) / 2);
+        RECT work_rc = {};
+        SystemParametersInfoA(SPI_GETWORKAREA, 0, &work_rc, 0);
+        int work_w = std::max(kMinWinW, static_cast<int>(work_rc.right - work_rc.left));
+        int work_h = std::max(kMinWinH, static_cast<int>(work_rc.bottom - work_rc.top));
+        int init_w = kMinWinW;
+        int init_h = kMinWinH;
+        LoadSavedWindowSize(init_w, init_h);
+        init_w = std::clamp(init_w, kMinWinW, work_w);
+        init_h = std::clamp(init_h, kMinWinH, work_h);
+        s_win_w_ = init_w;
+        s_win_h_ = init_h;
+
+        int pos_x = work_rc.left + std::max(0, (work_w - init_w) / 2);
+        int pos_y = work_rc.top  + std::max(0, (work_h - init_h) / 2);
 
         HWND hwnd = CreateWindowExA(
             WS_EX_APPWINDOW,
             wc.lpszClassName,
             "Sonic_VD v" SONIC_VD_VERSION_STR,
-            WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
-            pos_x, pos_y, kWinW, kWinH,
+            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
+            pos_x, pos_y, init_w, init_h,
             nullptr, nullptr, wc.hInstance, nullptr);
 
         s_hwnd_ = hwnd;
@@ -173,13 +184,89 @@ public:
         return s_config_.accepted;
     }
 
+    static constexpr int kMinWinW   = 860;
+    static constexpr int kMinWinH   = 680;
+    static constexpr int kTopBarH   = 42;
+    static constexpr int kSidebarW  = 176;
+
+    struct DialogLayout {
+        int cw = kMinWinW;
+        int ch = kMinWinH;
+        int dw = 0;
+        int dh = 0;
+        int main_x = kSidebarW + 16;
+        int main_r = kMinWinW - 16;
+        int main_w = 652;
+        int footer_y = kMinWinH - 74;
+        RECT side_card{};
+        RECT side_txt{};
+        RECT h_card1l{}, h_card1r{}, h_card2{}, h_card3{};
+        RECT hs_card1{}, hs_card2{}, hs_card3{};
+        RECT s_card1{}, s_card2{}, s_card3{};
+        RECT l_card1{};
+    };
+
+    static DialogLayout ComputeDialogLayout(int cw, int ch) {
+        DialogLayout lay;
+        lay.cw = std::max(kMinWinW, cw);
+        lay.ch = std::max(kMinWinH, ch);
+        lay.dw = lay.cw - kMinWinW;
+        lay.dh = lay.ch - kMinWinH;
+        lay.main_x = kSidebarW + 16;
+        lay.main_r = lay.cw - 16;
+        lay.main_w = lay.main_r - lay.main_x;
+        lay.footer_y = lay.ch - 74;
+        lay.side_card = { 12, lay.ch - 176, kSidebarW - 12, lay.ch - 14 };
+        lay.side_txt  = { 22, lay.ch - 146, kSidebarW - 22, lay.ch - 22 };
+
+        int left_w = (lay.main_w - 10 + 1) / 2;
+        int card1_b = 204 + lay.dh;
+        lay.h_card1l = { lay.main_x, 56, lay.main_x + left_w, card1_b };
+        lay.h_card1r = { lay.main_x + left_w + 10, 56, lay.main_r, card1_b };
+        lay.h_card2  = { lay.main_x, 216 + lay.dh, lay.main_r, 384 + lay.dh };
+        lay.h_card3  = { lay.main_x, 396 + lay.dh, lay.main_r, 584 + lay.dh };
+
+        lay.hs_card1 = { lay.main_x, 56,  lay.main_r, 214 };
+        lay.hs_card2 = { lay.main_x, 224, lay.main_r, 338 };
+        lay.hs_card3 = { lay.main_x, 348, lay.main_r, lay.ch - 88 };
+
+        lay.s_card1  = { lay.main_x, 56,  lay.main_r, 224 };
+        lay.s_card2  = { lay.main_x, 238, lay.main_r, 404 };
+        lay.s_card3  = { lay.main_x, 418, lay.main_r, lay.ch - 96 };
+
+        lay.l_card1  = { lay.main_x, 56,  lay.main_r, lay.ch - 96 };
+        return lay;
+    }
+
 private:
     enum class Tab { Hosts = 0, HostServer = 1, Settings = 2, Logs = 3 };
 
-    static constexpr int kWinW      = 860;
-    static constexpr int kWinH      = 680;
-    static constexpr int kTopBarH   = 42;
-    static constexpr int kSidebarW  = 176;
+    static void LoadSavedWindowSize(int& w, int& h) {
+        HKEY hk = nullptr;
+        if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Sonic_VD", 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+            DWORD vw = 0, vh = 0, sz = sizeof(DWORD), t = 0;
+            if (RegQueryValueExA(hk, "LauncherWinW", nullptr, &t, reinterpret_cast<LPBYTE>(&vw), &sz) == ERROR_SUCCESS && t == REG_DWORD) {
+                w = static_cast<int>(vw);
+            }
+            sz = sizeof(DWORD); t = 0;
+            if (RegQueryValueExA(hk, "LauncherWinH", nullptr, &t, reinterpret_cast<LPBYTE>(&vh), &sz) == ERROR_SUCCESS && t == REG_DWORD) {
+                h = static_cast<int>(vh);
+            }
+            RegCloseKey(hk);
+        }
+    }
+
+    static void SaveWindowSize(int w, int h) {
+        if (w < kMinWinW || h < kMinWinH) return;
+        HKEY hk = nullptr;
+        if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Sonic_VD", 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+            DWORD vw = static_cast<DWORD>(w);
+            DWORD vh = static_cast<DWORD>(h);
+            RegSetValueExA(hk, "LauncherWinW", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&vw), sizeof(DWORD));
+            RegSetValueExA(hk, "LauncherWinH", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&vh), sizeof(DWORD));
+            RegCloseKey(hk);
+        }
+    }
 
     // Navigation IDs
     static constexpr int IDC_NAV_HOSTS       = 3001;
@@ -467,7 +554,7 @@ private:
         s_palette_ = sonic::common::ResolveThemePalette(pref, sonic::common::DetectOsLightTheme());
         s_brushes_.Rebuild(s_palette_);
         s_fonts_.Rebuild(s_palette_.is_dark);
-        sonic::common::ApplyModernWindowChrome(hwnd, s_palette_, 14, true);
+        sonic::common::ApplyModernWindowChrome(hwnd, s_palette_, 14, !IsZoomed(hwnd));
         sonic::common::ApplyFontsRecursive(hwnd, s_fonts_);
         sonic::common::ApplyControlThemeRecursive(hwnd, s_palette_.is_dark);
         ApplyHostListViewTheme();
@@ -626,10 +713,10 @@ private:
                                             206, 86, 294, 72, hwnd, reinterpret_cast<HMENU>(IDC_SAVED_LIST), nullptr, nullptr));
         sonic::common::SetCtrlFont(s_list_saved_, s_fonts_, sonic::common::UiFontRole::Small);
 
-        reg(AddOwnerBtn(hwnd, "+ New",      IDC_BTN_NEW_HOST,  206, 165, 66, 28, sonic::common::UiFontRole::Small));
-        reg(AddOwnerBtn(hwnd, "Save Host",  IDC_BTN_SAVE_HOST, 276, 165, 84, 28, sonic::common::UiFontRole::Small));
-        reg(AddOwnerBtn(hwnd, "Set Default",IDC_BTN_DEF_HOST,  364, 165, 76, 28, sonic::common::UiFontRole::Small));
-        reg(AddOwnerBtn(hwnd, "Delete",     IDC_BTN_DEL_HOST,  444, 165, 56, 28, sonic::common::UiFontRole::Small));
+        s_btn_new_host_   = reg(AddOwnerBtn(hwnd, "+ New",       IDC_BTN_NEW_HOST,   206, 165, 66, 28, sonic::common::UiFontRole::Small));
+        s_btn_save_host_  = reg(AddOwnerBtn(hwnd, "Save Host",   IDC_BTN_SAVE_HOST,  276, 165, 84, 28, sonic::common::UiFontRole::Small));
+        s_btn_def_host_   = reg(AddOwnerBtn(hwnd, "Set Default", IDC_BTN_DEF_HOST,   364, 165, 76, 28, sonic::common::UiFontRole::Small));
+        s_btn_del_host_   = reg(AddOwnerBtn(hwnd, "Delete",      IDC_BTN_DEL_HOST,   444, 165, 56, 28, sonic::common::UiFontRole::Small));
 
         // Card 1R: LAN Discovery
         s_list_hosts_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", nullptr,
@@ -637,19 +724,19 @@ private:
                                             536, 86, 294, 72, hwnd, reinterpret_cast<HMENU>(IDC_LAN_LIST), nullptr, nullptr));
         sonic::common::SetCtrlFont(s_list_hosts_, s_fonts_, sonic::common::UiFontRole::Small);
 
-        reg(AddOwnerBtn(hwnd, "Scan LAN",          IDC_BTN_SCAN,       536, 165, 118, 28, sonic::common::UiFontRole::Small));
-        reg(AddOwnerBtn(hwnd, "+ Import to Saved", IDC_BTN_IMPORT_LAN, 660, 165, 170, 28, sonic::common::UiFontRole::Small));
+        s_btn_scan_       = reg(AddOwnerBtn(hwnd, "Scan LAN",          IDC_BTN_SCAN,       536, 165, 118, 28, sonic::common::UiFontRole::Small));
+        s_btn_import_lan_ = reg(AddOwnerBtn(hwnd, "+ Import to Saved", IDC_BTN_IMPORT_LAN, 660, 165, 170, 28, sonic::common::UiFontRole::Small));
 
         // Card 2: Target Connection & Authentication
-        reg(AddLabel(hwnd, "Custom Name:", 206, 250, 96, 20));
+        s_lbl_name_ = reg(AddLabel(hwnd, "Custom Name:", 206, 250, 96, 20));
         s_edit_name_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.host_custom_name.c_str(),
                                            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                                            304, 248, 166, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_NAME), nullptr, nullptr));
-        reg(AddLabel(hwnd, "Host IP:", 482, 250, 56, 20));
+        s_lbl_ip_ = reg(AddLabel(hwnd, "Host IP:", 482, 250, 56, 20));
         s_edit_ip_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.host_ip.c_str(),
                                          WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                                          540, 248, 138, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_IP), nullptr, nullptr));
-        reg(AddLabel(hwnd, "PIN:", 688, 250, 32, 20));
+        s_lbl_pin_ = reg(AddLabel(hwnd, "PIN:", 688, 250, 32, 20));
         s_edit_pin_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.access_code.c_str(),
                                           WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                                           722, 248, 106, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_PIN), nullptr, nullptr));
@@ -668,28 +755,28 @@ private:
         sonic::common::TagControlSurface(s_rad_mirror_, 1);
         sonic::common::TagControlSurface(s_rad_rdp_, 1);
 
-        reg(AddLabel(hwnd, "User / Domain:", 206, 320, 100, 20));
+        s_lbl_user_ = reg(AddLabel(hwnd, "User / Domain:", 206, 320, 100, 20));
         s_edit_user_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.win_username.c_str(),
                                            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                                            308, 318, 201, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_USER), nullptr, nullptr));
-        reg(AddLabel(hwnd, "Password:", 522, 320, 68, 20));
+        s_lbl_pass_ = reg(AddLabel(hwnd, "Password:", 522, 320, 68, 20));
         s_edit_pass_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
                                            WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP,
                                            592, 318, 236, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_PASS), nullptr, nullptr));
         sonic::common::SetCtrlFont(s_edit_user_, s_fonts_, sonic::common::UiFontRole::Body);
         sonic::common::SetCtrlFont(s_edit_pass_, s_fonts_, sonic::common::UiFontRole::Body);
 
-        reg(AddLabel(hwnd, "Saves custom name, IP, PIN, mode & username per host (passwords are prompted securely at connect).",
-                     206, 352, 624, 20, 1, sonic::common::UiFontRole::Small));
+        s_lbl_auth_tip_ = reg(AddLabel(hwnd, "Saves custom name, IP, PIN, mode & username per host (passwords are prompted securely at connect).",
+                                       206, 352, 624, 20, 1, sonic::common::UiFontRole::Small));
 
         // Card 3: Per-Host Display & Peripheral Defaults
-        reg(AddLabel(hwnd, "Monitors to Open:", 206, 434, 122, 20));
+        s_lbl_mons_ = reg(AddLabel(hwnd, "Monitors to Open:", 206, 434, 122, 20));
         s_cmb_mons_ = reg(CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
                                           332, 430, 128, 120, hwnd, reinterpret_cast<HMENU>(IDC_CMB_MONS), nullptr, nullptr));
         sonic::common::SetCtrlFont(s_cmb_mons_, s_fonts_, sonic::common::UiFontRole::Body);
         PopulateMonitorsCombo(s_cmb_mons_, s_config_.num_monitors);
 
-        reg(AddLabel(hwnd, "Display Mode:", 480, 434, 96, 20));
+        s_lbl_res_ = reg(AddLabel(hwnd, "Display Mode:", 480, 434, 96, 20));
         s_cmb_res_ = reg(CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
                                          580, 430, 248, 160, hwnd, reinterpret_cast<HMENU>(IDC_CMB_RES), nullptr, nullptr));
         sonic::common::SetCtrlFont(s_cmb_res_, s_fonts_, sonic::common::UiFontRole::Body);
@@ -715,8 +802,8 @@ private:
                                         206, 540, 620, 20, 1, sonic::common::UiFontRole::Small));
 
         // Footer
-        reg(AddOwnerBtn(hwnd, "CONNECT TO HOST", IDC_BTN_CONNECT, 566, 606, 170, 40, sonic::common::UiFontRole::Title));
-        reg(AddOwnerBtn(hwnd, "Cancel",          IDC_BTN_CANCEL,  746, 606, 98,  40, sonic::common::UiFontRole::Body));
+        s_btn_connect_ = reg(AddOwnerBtn(hwnd, "CONNECT TO HOST", IDC_BTN_CONNECT, 566, 606, 170, 40, sonic::common::UiFontRole::Title));
+        s_btn_cancel_  = reg(AddOwnerBtn(hwnd, "Cancel",          IDC_BTN_CANCEL,  746, 606, 98,  40, sonic::common::UiFontRole::Body));
 
         // Populate initial form values from default/first profile
         int def_idx = sonic::common::FindHostIndexById(s_store_.hosts, s_selected_host_id_);
@@ -754,8 +841,8 @@ private:
         SendMessageA(s_rad_theme_dark_,  BM_SETCHECK, s_theme_pref_ == sonic::common::ThemePreference::Dark ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageA(s_rad_theme_light_, BM_SETCHECK, s_theme_pref_ == sonic::common::ThemePreference::Light ? BST_CHECKED : BST_UNCHECKED, 0);
 
-        reg(AddLabel(hwnd, "Applies rounded theme styling across Client, Host Dashboard, Installer, and stream HUD.",
-                     208, 186, 615, 20, 1, sonic::common::UiFontRole::Small));
+        s_lbl_theme_hint_ = reg(AddLabel(hwnd, "Applies rounded theme styling across Client, Host Dashboard, Installer, and stream HUD.",
+                                         208, 186, 615, 20, 1, sonic::common::UiFontRole::Small));
 
         // Card 2: Defaults for Newly Added Hosts
         reg(AddLabel(hwnd, "Default Monitors:", 208, 282, 118, 20));
@@ -810,7 +897,7 @@ private:
         sonic::common::TagControlSurface(s_chk_enhanced_log_, 1);
 
         s_lbl_set_status_ = reg(AddLabel(hwnd, "", 208, 616, 400, 22, 0, sonic::common::UiFontRole::Small));
-        reg(AddOwnerBtn(hwnd, "Save Settings", IDC_BTN_SAVE_SET, 654, 606, 188, 38, sonic::common::UiFontRole::Title));
+        s_btn_save_set_   = reg(AddOwnerBtn(hwnd, "Save Settings", IDC_BTN_SAVE_SET, 654, 606, 188, 38, sonic::common::UiFontRole::Title));
     }
 
     static void CreateLogsControls(HWND hwnd) {
@@ -822,9 +909,9 @@ private:
                                                206, 110, 622, 460, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_LOG_VIEW), nullptr, nullptr));
         sonic::common::SetCtrlFont(s_edit_log_view_, s_fonts_, sonic::common::UiFontRole::Mono);
 
-        reg(AddOwnerBtn(hwnd, "Refresh Preview", IDC_BTN_REFRESH_LOG, 194, 606, 150, 38));
-        reg(AddOwnerBtn(hwnd, "Open Logs Folder", IDC_BTN_LOGS_DIR,   354, 606, 165, 38));
-        s_btn_clear_logs_ = reg(AddOwnerBtn(hwnd, "Clear Logs", IDC_BTN_CLEAR_LOGS, 529, 606, 130, 38));
+        s_btn_refresh_log_ = reg(AddOwnerBtn(hwnd, "Refresh Preview",  IDC_BTN_REFRESH_LOG, 194, 606, 150, 38));
+        s_btn_logs_dir_    = reg(AddOwnerBtn(hwnd, "Open Logs Folder", IDC_BTN_LOGS_DIR,    354, 606, 165, 38));
+        s_btn_clear_logs_  = reg(AddOwnerBtn(hwnd, "Clear Logs",       IDC_BTN_CLEAR_LOGS,  529, 606, 130, 38));
     }
 
     static HWND AddEllipsisLabel(HWND parent, const char* text, int x, int y, int w, int h,
@@ -843,13 +930,13 @@ private:
         s_lbl_host_status_   = reg(AddEllipsisLabel(hwnd, "Status: Checking Host Service...", 206, 88, 344, 20));
         s_lbl_host_ip_port_  = reg(AddEllipsisLabel(hwnd, "LAN IP: --  (UDP 48010/48011)", 558, 88, 272, 20));
         s_lbl_host_displays_ = reg(AddEllipsisLabel(hwnd, "Displays: --  |  GPU: --", 206, 113, 344, 20));
-        reg(AddLabel(hwnd, "Session PIN:", 558, 113, 86, 20, 1));
+        s_lbl_host_pin_lbl_  = reg(AddLabel(hwnd, "Session PIN:", 558, 113, 86, 20, 1));
         s_lbl_host_pin_      = reg(AddEllipsisLabel(hwnd, "----", 648, 111, 182, 24, sonic::common::UiFontRole::Title));
         s_lbl_host_telemetry_ = reg(AddEllipsisLabel(hwnd, "Telemetry: Waiting for connection...", 206, 139, 624, 20, sonic::common::UiFontRole::Small));
 
         s_btn_host_toggle_  = reg(AddOwnerBtn(hwnd, "Start Host Server", IDC_BTN_HOST_TOGGLE,   206, 166, 178, 34, sonic::common::UiFontRole::Body));
         s_btn_host_disconn_ = reg(AddOwnerBtn(hwnd, "Disconnect Client", IDC_BTN_HOST_DISCONN,  396, 166, 164, 34, sonic::common::UiFontRole::Body));
-        reg(AddOwnerBtn(hwnd, "Copy IP & PIN", IDC_BTN_HOST_COPY_PIN, 572, 166, 140, 34, sonic::common::UiFontRole::Body));
+        s_btn_host_copy_pin_ = reg(AddOwnerBtn(hwnd, "Copy IP & PIN", IDC_BTN_HOST_COPY_PIN, 572, 166, 140, 34, sonic::common::UiFontRole::Body));
         s_lbl_host_action_msg_ = reg(AddEllipsisLabel(hwnd, "", 722, 173, 108, 20, sonic::common::UiFontRole::Small));
 
         // Card 2: Host Server Options ({ 192, 224, 844, 338 })
@@ -869,7 +956,7 @@ private:
         sonic::common::TagControlSurface(s_chk_host_console_, 1);
         sonic::common::TagControlSurface(s_chk_host_verbose_, 1);
 
-        reg(AddOwnerBtn(hwnd, "Open Host Log", IDC_BTN_HOST_OPEN_LOG, 676, 276, 154, 34, sonic::common::UiFontRole::Small));
+        s_btn_host_open_log_ = reg(AddOwnerBtn(hwnd, "Open Host Log", IDC_BTN_HOST_OPEN_LOG, 676, 276, 154, 34, sonic::common::UiFontRole::Small));
 
         // Card 3: Unique Client Connection History ({ 192, 348, 844, 592 })
         s_lv_host_history_ = reg(CreateWindowExA(
@@ -894,9 +981,135 @@ private:
         add_col(3, "Last Connected",  130);
 
         // Footer ({ 192..844, y=606 })
-        reg(AddOwnerBtn(hwnd, "Refresh Status",       IDC_BTN_HOST_REFRESH,    194, 606, 150, 38));
-        reg(AddOwnerBtn(hwnd, "Clear Client History", IDC_BTN_HOST_CLEAR_HIST, 354, 606, 180, 38));
-        reg(AddOwnerBtn(hwnd, "Close",                IDC_BTN_HOST_CLOSE,      746, 606, 98,  38));
+        s_btn_host_refresh_    = reg(AddOwnerBtn(hwnd, "Refresh Status",       IDC_BTN_HOST_REFRESH,    194, 606, 150, 38));
+        s_btn_host_clear_hist_ = reg(AddOwnerBtn(hwnd, "Clear Client History", IDC_BTN_HOST_CLEAR_HIST, 354, 606, 180, 38));
+        s_btn_host_close_      = reg(AddOwnerBtn(hwnd, "Close",                IDC_BTN_HOST_CLOSE,      746, 606, 98,  38));
+    }
+
+    static void LayoutDialogControls(HWND hwnd, int cw, int ch) {
+        if (!hwnd || !s_btn_connect_) return;
+        DialogLayout lay = ComputeDialogLayout(cw, ch);
+        int dw = lay.dw;
+        int dh = lay.dh;
+
+        HDWP hdwp = BeginDeferWindowPos(64);
+        auto mv = [&](HWND h, int x, int y, int w, int ht) {
+            if (!h) return;
+            if (hdwp) {
+                hdwp = DeferWindowPos(hdwp, h, nullptr, x, y, w, ht, SWP_NOZORDER | SWP_NOACTIVATE);
+            } else {
+                SetWindowPos(h, nullptr, x, y, w, ht, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        };
+
+        // 1. Connect Tab
+        int c1l_x = lay.h_card1l.left + 14;
+        int c1l_w = (lay.h_card1l.right - lay.h_card1l.left) - 28;
+        mv(s_list_saved_, c1l_x, 86, c1l_w, 72 + dh);
+        int btn_y1 = 165 + dh;
+        int gap_s = 4;
+        int w_new  = 66 + (dw / 12);
+        int w_save = 84 + (dw / 10);
+        int w_def  = 76 + (dw / 10);
+        int w_del  = std::max(56, c1l_w - (w_new + w_save + w_def + gap_s * 3));
+        mv(s_btn_new_host_,  c1l_x, btn_y1, w_new, 28);
+        mv(s_btn_save_host_, c1l_x + w_new + gap_s, btn_y1, w_save, 28);
+        mv(s_btn_def_host_,  c1l_x + w_new + w_save + gap_s * 2, btn_y1, w_def, 28);
+        mv(s_btn_del_host_,  c1l_x + w_new + w_save + w_def + gap_s * 3, btn_y1, w_del, 28);
+
+        int c1r_x = lay.h_card1r.left + 12;
+        int c1r_w = (lay.h_card1r.right - lay.h_card1r.left) - 26;
+        mv(s_list_hosts_, c1r_x, 86, c1r_w, 72 + dh);
+        int w_scan = std::max(118, (c1r_w - 6) * 41 / 100);
+        int w_imp  = std::max(150, c1r_w - 6 - w_scan);
+        mv(s_btn_scan_,       c1r_x, btn_y1, w_scan, 28);
+        mv(s_btn_import_lan_, c1r_x + w_scan + 6, btn_y1, w_imp, 28);
+
+        int dw_name = (dw * 45) / 100;
+        int dw_ip   = (dw * 35) / 100;
+        int dw_pin  = dw - dw_name - dw_ip;
+        int x_ip_lbl  = 482 + dw_name;
+        int x_ip_ed   = 540 + dw_name;
+        int x_pin_lbl = 688 + dw_name + dw_ip;
+        int x_pin_ed  = 722 + dw_name + dw_ip;
+        mv(s_lbl_name_, 206, 250 + dh, 96, 20);
+        mv(s_edit_name_, 304, 248 + dh, 166 + dw_name, 24);
+        mv(s_lbl_ip_, x_ip_lbl, 250 + dh, 56, 20);
+        mv(s_edit_ip_, x_ip_ed, 248 + dh, 138 + dw_ip, 24);
+        mv(s_lbl_pin_, x_pin_lbl, 250 + dh, 32, 20);
+        mv(s_edit_pin_, x_pin_ed, 248 + dh, 106 + dw_pin, 24);
+
+        mv(s_rad_mirror_, 206, 286 + dh, 234, 22);
+        mv(s_rad_rdp_,    446 + dw / 4, 286 + dh, std::max(388, lay.main_r - (446 + dw / 4) - 10), 22);
+
+        int dw_u = dw / 2;
+        int dw_p = dw - dw_u;
+        mv(s_lbl_user_,  206, 320 + dh, 100, 20);
+        mv(s_edit_user_, 308, 318 + dh, 201 + dw_u, 24);
+        mv(s_lbl_pass_,  522 + dw_u, 320 + dh, 68, 20);
+        mv(s_edit_pass_, 592 + dw_u, 318 + dh, 236 + dw_p, 24);
+        mv(s_lbl_auth_tip_, 206, 352 + dh, lay.main_w - 28, 20);
+
+        mv(s_lbl_mons_,  206, 434 + dh, 122, 20);
+        mv(s_cmb_mons_,  332, 430 + dh, 128, 120);
+        mv(s_lbl_res_,   480, 434 + dh, 96, 20);
+        mv(s_cmb_res_,   580, 430 + dh, 248 + dw, 160);
+        mv(s_chk_border_, 206, 470 + dh, 190, 22);
+        mv(s_chk_mic_,    412 + dw / 4, 470 + dh, 320, 22);
+        mv(s_chk_webcam_, 206, 500 + dh, 340, 22);
+        mv(s_lbl_host_hint_, 206, 540 + dh, lay.main_w - 28, 20);
+        mv(s_btn_connect_, lay.main_r - 278, lay.footer_y, 170, 40);
+        mv(s_btn_cancel_,  lay.main_r - 98,  lay.footer_y, 98,  40);
+
+        // 2. Host Tab
+        int col2_x = 558 + dw / 2;
+        int left_col_w = col2_x - 206 - 8;
+        int right_col_w = std::max(272, lay.main_r - col2_x - 14);
+        mv(s_lbl_host_status_,    206, 88,  left_col_w, 20);
+        mv(s_lbl_host_ip_port_,   col2_x, 88, right_col_w, 20);
+        mv(s_lbl_host_displays_,  206, 113, left_col_w, 20);
+        mv(s_lbl_host_pin_lbl_,   col2_x, 113, 86, 20);
+        mv(s_lbl_host_pin_,       col2_x + 90, 111, std::max(140, lay.main_r - (col2_x + 90) - 14), 24);
+        mv(s_lbl_host_telemetry_, 206, 139, lay.main_w - 28, 20);
+        mv(s_btn_host_toggle_,    206, 166, 178, 34);
+        mv(s_btn_host_disconn_,   396, 166, 164, 34);
+        mv(s_btn_host_copy_pin_,  572, 166, 140, 34);
+        mv(s_lbl_host_action_msg_,722, 173, std::max(90, lay.main_r - 722 - 14), 20);
+        mv(s_btn_host_open_log_,  lay.main_r - 168, 276, 154, 34);
+
+        int lv_w = lay.main_w - 28;
+        int lv_h = std::max(140, static_cast<int>(lay.hs_card3.bottom - 380 - 14));
+        mv(s_lv_host_history_, 206, 380, lv_w, lv_h);
+        mv(s_btn_host_refresh_,    lay.main_x + 2,   lay.footer_y, 150, 38);
+        mv(s_btn_host_clear_hist_, lay.main_x + 162, lay.footer_y, 180, 38);
+        mv(s_btn_host_close_,      lay.main_r - 98,  lay.footer_y, 98,  38);
+
+        // 3. Settings Tab
+        mv(s_lbl_theme_hint_, 208, 186, lay.main_w - 37, 20);
+        mv(s_cmb_def_res_,    578, 278, 248 + dw, 160);
+        mv(s_lbl_set_status_, 208, lay.footer_y + 10, std::max(160, lay.main_w - 220), 22);
+        mv(s_btn_save_set_,   lay.main_r - 190, lay.footer_y, 188, 38);
+
+        // 4. Logs Tab
+        mv(s_lbl_log_path_,    206, 86,  lay.main_w - 30, 20);
+        mv(s_edit_log_view_,   206, 110, lay.main_w - 30, std::max(200, static_cast<int>(lay.l_card1.bottom - 110 - 14)));
+        mv(s_btn_refresh_log_, lay.main_x + 2,   lay.footer_y, 150, 38);
+        mv(s_btn_logs_dir_,    lay.main_x + 162, lay.footer_y, 165, 38);
+        mv(s_btn_clear_logs_,  lay.main_x + 337, lay.footer_y, 130, 38);
+
+        if (hdwp) EndDeferWindowPos(hdwp);
+
+        if (s_lv_host_history_) {
+            int col_total = std::max(580, lv_w - 4);
+            int c0 = (col_total * 24) / 100;
+            int c1 = (col_total * 34) / 100;
+            int c2 = (col_total * 21) / 100;
+            int c3 = std::max(80, col_total - c0 - c1 - c2);
+            ListView_SetColumnWidth(s_lv_host_history_, 0, c0);
+            ListView_SetColumnWidth(s_lv_host_history_, 1, c1);
+            ListView_SetColumnWidth(s_lv_host_history_, 2, c2);
+            ListView_SetColumnWidth(s_lv_host_history_, 3, c3);
+        }
     }
 
     static void RefreshHostTab(bool sync_checkboxes) {
@@ -1032,7 +1245,10 @@ private:
     }
 
     static LRESULT CALLBACK DialogWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
-        sonic::common::TopBarLayout top_lay = sonic::common::ComputeTopBarLayout(kWinW, kTopBarH, true);
+        RECT cur_rc = {};
+        GetClientRect(hwnd, &cur_rc);
+        int cur_w = std::max(kMinWinW, static_cast<int>(cur_rc.right));
+        sonic::common::TopBarLayout top_lay = sonic::common::ComputeTopBarLayout(cur_w, kTopBarH, true);
 
         switch (msg) {
             case WM_CREATE: {
@@ -1047,13 +1263,61 @@ private:
                 CreateHostServerControls(hwnd);
                 CreateSettingsControls(hwnd);
                 CreateLogsControls(hwnd);
+                LayoutDialogControls(hwnd, s_win_w_, s_win_h_);
                 SwitchTab(s_active_tab_);
                 return 0;
+            }
+
+            case WM_GETMINMAXINFO: {
+                auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+                if (mmi) {
+                    mmi->ptMinTrackSize.x = kMinWinW;
+                    mmi->ptMinTrackSize.y = kMinWinH;
+                    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    MONITORINFO mi = { sizeof(mi) };
+                    if (GetMonitorInfoA(mon, &mi)) {
+                        mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                        mmi->ptMaxPosition.y = mi.rcWork.top  - mi.rcMonitor.top;
+                        mmi->ptMaxSize.x     = mi.rcWork.right - mi.rcWork.left;
+                        mmi->ptMaxSize.y     = mi.rcWork.bottom - mi.rcWork.top;
+                    }
+                }
+                return 0;
+            }
+
+            case WM_NCCALCSIZE: {
+                if (wparam == TRUE) {
+                    if (IsZoomed(hwnd)) {
+                        auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+                        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        MONITORINFO mi = { sizeof(mi) };
+                        if (GetMonitorInfoA(mon, &mi)) {
+                            params->rgrc[0] = mi.rcWork;
+                        }
+                    }
+                    return 0;
+                }
+                break;
             }
 
             case WM_NCHITTEST: {
                 POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
                 ScreenToClient(hwnd, &pt);
+                if (!IsZoomed(hwnd)) {
+                    constexpr int kGrip = 8;
+                    bool l = (pt.x < kGrip);
+                    bool r = (pt.x >= cur_rc.right - kGrip);
+                    bool t = (pt.y < kGrip);
+                    bool b = (pt.y >= cur_rc.bottom - kGrip);
+                    if (t && l) return HTTOPLEFT;
+                    if (t && r) return HTTOPRIGHT;
+                    if (b && l) return HTBOTTOMLEFT;
+                    if (b && r) return HTBOTTOMRIGHT;
+                    if (l) return HTLEFT;
+                    if (r) return HTRIGHT;
+                    if (t) return HTTOP;
+                    if (b) return HTBOTTOM;
+                }
                 if (pt.y >= 0 && pt.y < kTopBarH &&
                     sonic::common::HitTestTopBarButtons(top_lay, pt) == sonic::common::TopBarBtn::None) {
                     return HTCAPTION;
@@ -1061,10 +1325,33 @@ private:
                 return HTCLIENT;
             }
 
+            case WM_SIZE: {
+                if (wparam != SIZE_MINIMIZED) {
+                    int nw = LOWORD(lparam);
+                    int nh = HIWORD(lparam);
+                    if (nw >= kMinWinW && nh >= kMinWinH) {
+                        s_win_w_ = nw;
+                        s_win_h_ = nh;
+                        if (IsZoomed(hwnd)) {
+                            SetWindowRgn(hwnd, nullptr, TRUE);
+                        } else {
+                            SaveWindowSize(nw, nh);
+                            HRGN rgn = CreateRoundRectRgn(0, 0, nw + 1, nh + 1, 28, 28);
+                            if (rgn && SetWindowRgn(hwnd, rgn, TRUE) == 0) {
+                                DeleteObject(rgn);
+                            }
+                        }
+                        LayoutDialogControls(hwnd, nw, nh);
+                        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
+                    }
+                }
+                return 0;
+            }
+
             case WM_NCMOUSEMOVE:
                 if (s_hovered_top_ != sonic::common::TopBarBtn::None) {
                     s_hovered_top_ = sonic::common::TopBarBtn::None;
-                    RECT bar_rc = { 0, 0, kWinW, kTopBarH };
+                    RECT bar_rc = { 0, 0, cur_w, kTopBarH };
                     InvalidateRect(hwnd, &bar_rc, FALSE);
                 }
                 return 0;
@@ -1074,7 +1361,7 @@ private:
                 auto h = sonic::common::HitTestTopBarButtons(top_lay, pt);
                 if (h != s_hovered_top_) {
                     s_hovered_top_ = h;
-                    RECT bar_rc = { 0, 0, kWinW, kTopBarH };
+                    RECT bar_rc = { 0, 0, cur_w, kTopBarH };
                     InvalidateRect(hwnd, &bar_rc, FALSE);
                 }
                 return 0;
@@ -1116,9 +1403,9 @@ private:
                     "SONIC_VD  //  REMOTE DESKTOP  v" SONIC_VD_VERSION_STR,
                     s_hovered_top_, s_fonts_.title, s_fonts_.hint);
 
-                // Sidebar bottom info block
-                RECT side_card = { 12, 504, kSidebarW - 12, kWinH - 14 };
-                sonic::common::DrawTechCard(mem, side_card, s_palette_, "UPLINK SPEC", s_fonts_.card);
+                // Sidebar bottom info block + responsive card layout
+                DialogLayout lay = ComputeDialogLayout(rc_client.right, rc_client.bottom);
+                sonic::common::DrawTechCard(mem, lay.side_card, s_palette_, "UPLINK SPEC", s_fonts_.card);
                 SetBkMode(mem, TRANSPARENT);
                 SetTextColor(mem, s_palette_.text_secondary);
                 HGDIOBJ old_sf = SelectObject(mem, s_fonts_.hint);
@@ -1129,25 +1416,36 @@ private:
                                        (s_config_.host_custom_name.empty() ? s_config_.host_ip : s_config_.host_custom_name) +
                                        "\n\nMachine IP:\n" + local_ip_disp +
                                        "\n\nClients Connected:\n" + std::to_string(connected_cnt);
-                RECT side_txt_rc = { 22, 534, kSidebarW - 22, kWinH - 22 };
-                DrawTextA(mem, info_txt.c_str(), -1, &side_txt_rc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DrawTextA(mem, info_txt.c_str(), -1, &lay.side_txt, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
                 SelectObject(mem, old_sf);
 
                 if (s_active_tab_ == Tab::Hosts) {
-                    sonic::common::DrawTechCard(mem, { 192, 56, 514, 204 }, s_palette_, "SAVED HOST PROFILES", s_fonts_.card);
-                    sonic::common::DrawTechCard(mem, { 524, 56, 844, 204 }, s_palette_, "LAN AUTO-DISCOVERY", s_fonts_.card);
-                    sonic::common::DrawTechCard(mem, { 192, 216, 844, 384 }, s_palette_, "TARGET IDENTITY & AUTHENTICATION", s_fonts_.card);
-                    sonic::common::DrawTechCard(mem, { 192, 396, 844, 584 }, s_palette_, "PER-HOST DISPLAY & PERIPHERAL DEFAULTS", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, lay.h_card1l, s_palette_, "SAVED HOST PROFILES", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, lay.h_card1r, s_palette_, "LAN AUTO-DISCOVERY", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, lay.h_card2,  s_palette_, "TARGET IDENTITY & AUTHENTICATION", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, lay.h_card3,  s_palette_, "PER-HOST DISPLAY & PERIPHERAL DEFAULTS", s_fonts_.card);
                 } else if (s_active_tab_ == Tab::HostServer) {
-                    sonic::common::DrawTechCard(mem, { 192, 56,  844, 214 }, s_palette_, "LOCAL HOST SERVER & TELEMETRY", s_fonts_.card);
-                    sonic::common::DrawTechCard(mem, { 192, 224, 844, 338 }, s_palette_, "HOST SERVER OPTIONS", s_fonts_.card);
-                    sonic::common::DrawTechCard(mem, { 192, 348, 844, 592 }, s_palette_, "UNIQUE CLIENT CONNECTION HISTORY", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, lay.hs_card1, s_palette_, "LOCAL HOST SERVER & TELEMETRY", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, lay.hs_card2, s_palette_, "HOST SERVER OPTIONS", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, lay.hs_card3, s_palette_, "UNIQUE CLIENT CONNECTION HISTORY", s_fonts_.card);
                 } else if (s_active_tab_ == Tab::Settings) {
-                    sonic::common::DrawTechCard(mem, { 192, 56, 844, 224 }, s_palette_, "APPEARANCE & THEME", s_fonts_.card);
-                    sonic::common::DrawTechCard(mem, { 192, 238, 844, 404 }, s_palette_, "DEFAULTS FOR NEW HOSTS", s_fonts_.card);
-                    sonic::common::DrawTechCard(mem, { 192, 418, 844, 584 }, s_palette_, "DEVELOPER & TELEMETRY OPTIONS", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, lay.s_card1, s_palette_, "APPEARANCE & THEME", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, lay.s_card2, s_palette_, "DEFAULTS FOR NEW HOSTS", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, lay.s_card3, s_palette_, "DEVELOPER & TELEMETRY OPTIONS", s_fonts_.card);
                 } else {
-                    sonic::common::DrawTechCard(mem, { 192, 56, 844, 584 }, s_palette_, "LIVE DIAGNOSTIC LOGS", s_fonts_.card);
+                    sonic::common::DrawTechCard(mem, lay.l_card1, s_palette_, "LIVE DIAGNOSTIC LOGS", s_fonts_.card);
+                }
+
+                // Subtle bottom-right resize grip indicator when window is not maximized
+                if (!IsZoomed(hwnd)) {
+                    for (int g = 0; g < 3; ++g) {
+                        for (int h_idx = 0; h_idx <= g; ++h_idx) {
+                            int gx = rc_client.right - 8 - h_idx * 4;
+                            int gy = rc_client.bottom - 8 - (g - h_idx) * 4;
+                            RECT dot = { gx, gy, gx + 2, gy + 2 };
+                            sonic::common::FillSolidRectColor(mem, dot, s_palette_.accent_dim);
+                        }
+                    }
                 }
 
                 BitBlt(hdc, 0, 0, rc_client.right, rc_client.bottom, mem, 0, 0, SRCCOPY);
@@ -1204,11 +1502,12 @@ private:
                     }
                     bool host_active = s_host_snap_.agent_running || s_host_snap_.service_running;
                     int conn_cnt = (host_active && !s_host_snap_.connected_client.empty()) ? 1 : 0;
-                    std::string side_sig = GetLocalMachineDisplayIp() + "|" + std::to_string(conn_cnt);
+                    std::string def_disp = s_config_.host_custom_name.empty() ? s_config_.host_ip : s_config_.host_custom_name;
+                    std::string side_sig = def_disp + "|" + GetLocalMachineDisplayIp() + "|" + std::to_string(conn_cnt);
                     if (side_sig != s_prev_side_sig_) {
                         s_prev_side_sig_ = std::move(side_sig);
-                        RECT side_rc = { 12, 504, kSidebarW - 12, kWinH - 14 };
-                        InvalidateRect(hwnd, &side_rc, FALSE);
+                        DialogLayout lay = ComputeDialogLayout(cur_w, std::max(kMinWinH, static_cast<int>(cur_rc.bottom)));
+                        InvalidateRect(hwnd, &lay.side_card, FALSE);
                     }
                 }
                 if (s_clear_feedback_ticks_ > 0 && --s_clear_feedback_ticks_ == 0 && s_btn_clear_logs_) {
@@ -1521,6 +1820,8 @@ private:
     static inline sonic::common::TopBarBtn s_hovered_top_ = sonic::common::TopBarBtn::None;
     static inline Tab s_active_tab_ = Tab::Hosts;
     static inline HWND s_hwnd_ = nullptr;
+    static inline int s_win_w_ = kMinWinW;
+    static inline int s_win_h_ = kMinWinH;
 
     static inline SOCKET s_disc_sock_ = INVALID_SOCKET;
     static inline std::vector<HostDiscoveryBeacon> s_hosts_;
@@ -1537,23 +1838,40 @@ private:
 
     static inline HWND s_list_saved_ = nullptr;
     static inline HWND s_list_hosts_ = nullptr;
+    static inline HWND s_btn_new_host_ = nullptr;
+    static inline HWND s_btn_save_host_ = nullptr;
+    static inline HWND s_btn_def_host_ = nullptr;
+    static inline HWND s_btn_del_host_ = nullptr;
+    static inline HWND s_btn_scan_ = nullptr;
+    static inline HWND s_btn_import_lan_ = nullptr;
+    static inline HWND s_lbl_name_ = nullptr;
     static inline HWND s_edit_name_ = nullptr;
+    static inline HWND s_lbl_ip_ = nullptr;
     static inline HWND s_edit_ip_ = nullptr;
+    static inline HWND s_lbl_pin_ = nullptr;
     static inline HWND s_edit_pin_ = nullptr;
     static inline HWND s_rad_mirror_ = nullptr;
     static inline HWND s_rad_rdp_ = nullptr;
+    static inline HWND s_lbl_user_ = nullptr;
     static inline HWND s_edit_user_ = nullptr;
+    static inline HWND s_lbl_pass_ = nullptr;
     static inline HWND s_edit_pass_ = nullptr;
+    static inline HWND s_lbl_auth_tip_ = nullptr;
+    static inline HWND s_lbl_mons_ = nullptr;
     static inline HWND s_cmb_mons_ = nullptr;
+    static inline HWND s_lbl_res_ = nullptr;
     static inline HWND s_cmb_res_ = nullptr;
     static inline HWND s_chk_border_ = nullptr;
     static inline HWND s_chk_mic_ = nullptr;
     static inline HWND s_chk_webcam_ = nullptr;
     static inline HWND s_lbl_host_hint_ = nullptr;
+    static inline HWND s_btn_connect_ = nullptr;
+    static inline HWND s_btn_cancel_ = nullptr;
 
     static inline HWND s_rad_theme_sys_ = nullptr;
     static inline HWND s_rad_theme_dark_ = nullptr;
     static inline HWND s_rad_theme_light_ = nullptr;
+    static inline HWND s_lbl_theme_hint_ = nullptr;
     static inline HWND s_cmb_def_mons_ = nullptr;
     static inline HWND s_cmb_def_res_ = nullptr;
     static inline HWND s_chk_def_border_ = nullptr;
@@ -1563,24 +1881,33 @@ private:
     static inline HWND s_chk_console_ = nullptr;
     static inline HWND s_chk_enhanced_log_ = nullptr;
     static inline HWND s_lbl_set_status_ = nullptr;
+    static inline HWND s_btn_save_set_ = nullptr;
 
     static inline HWND s_lbl_log_path_ = nullptr;
     static inline HWND s_edit_log_view_ = nullptr;
+    static inline HWND s_btn_refresh_log_ = nullptr;
+    static inline HWND s_btn_logs_dir_ = nullptr;
     static inline HWND s_btn_clear_logs_ = nullptr;
     static inline int s_clear_feedback_ticks_ = 0;
 
     static inline HWND s_lbl_host_status_ = nullptr;
     static inline HWND s_lbl_host_ip_port_ = nullptr;
     static inline HWND s_lbl_host_displays_ = nullptr;
+    static inline HWND s_lbl_host_pin_lbl_ = nullptr;
     static inline HWND s_lbl_host_pin_ = nullptr;
     static inline HWND s_lbl_host_telemetry_ = nullptr;
     static inline HWND s_lbl_host_action_msg_ = nullptr;
     static inline HWND s_btn_host_toggle_ = nullptr;
     static inline HWND s_btn_host_disconn_ = nullptr;
+    static inline HWND s_btn_host_copy_pin_ = nullptr;
     static inline HWND s_chk_host_startup_ = nullptr;
     static inline HWND s_chk_host_console_ = nullptr;
     static inline HWND s_chk_host_verbose_ = nullptr;
+    static inline HWND s_btn_host_open_log_ = nullptr;
     static inline HWND s_lv_host_history_ = nullptr;
+    static inline HWND s_btn_host_refresh_ = nullptr;
+    static inline HWND s_btn_host_clear_hist_ = nullptr;
+    static inline HWND s_btn_host_close_ = nullptr;
     static inline sonic::common::HostRuntimeSnapshot s_host_snap_{};
     static inline std::vector<std::string> s_local_ips_cache_;
     static inline bool s_host_running_cached_ = false;

@@ -8,6 +8,8 @@
 #endif
 
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <share.h>
 #include <cstdarg>
@@ -21,6 +23,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#pragma comment(lib, "advapi32.lib")
 
 namespace sonic::common {
 
@@ -41,14 +45,75 @@ inline const char* LogLevelToString(LogLevel l) {
     }
 }
 
+// Ensures BUILTIN\Users can read, append, and maintain shared log files/folders created by SYSTEM or Administrators.
+inline void GrantUsersModifyAcl(const std::string& path, bool is_directory) {
+    if (path.empty() || GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+
+    PSID users_sid = nullptr;
+    if (!ConvertStringSidToSidA("S-1-5-32-545", &users_sid) || !users_sid) {
+        return;
+    }
+
+    PACL old_dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    DWORD err = GetNamedSecurityInfoA(
+        path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, &old_dacl, nullptr, &sd);
+    if (err == ERROR_SUCCESS) {
+        EXPLICIT_ACCESSA ea{};
+        ea.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE;
+        ea.grfAccessMode = GRANT_ACCESS;
+        ea.grfInheritance = is_directory ? (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) : NO_INHERITANCE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+        ea.Trustee.ptstrName = static_cast<LPSTR>(users_sid);
+
+        PACL new_dacl = nullptr;
+        if (SetEntriesInAclA(1, &ea, old_dacl, &new_dacl) == ERROR_SUCCESS && new_dacl) {
+            SetNamedSecurityInfoA(
+                const_cast<LPSTR>(path.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, new_dacl, nullptr);
+            LocalFree(new_dacl);
+        }
+    }
+    if (sd) LocalFree(sd);
+    LocalFree(users_sid);
+}
+
+inline std::string GetFallbackUserLogsDirectory() {
+    char local_app[MAX_PATH] = {};
+    DWORD len = GetEnvironmentVariableA("LOCALAPPDATA", local_app, MAX_PATH);
+    std::string base = (len > 0) ? std::string(local_app) : ".";
+    std::string dir = base + "\\Sonic_VD\\logs";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
+
 inline std::string GetLogsDirectory() {
+    char override_dir[MAX_PATH] = {};
+    DWORD ov_len = GetEnvironmentVariableA("SONIC_VD_LOG_DIR", override_dir, MAX_PATH);
+    if (ov_len > 0 && ov_len < MAX_PATH) {
+        std::string custom_dir(override_dir);
+        std::error_code ec;
+        std::filesystem::create_directories(custom_dir, ec);
+        return custom_dir;
+    }
+
     char progdata[MAX_PATH] = {};
     DWORD len = GetEnvironmentVariableA("PROGRAMDATA", progdata, MAX_PATH);
     std::string base = (len > 0) ? std::string(progdata) : "C:\\ProgramData";
     std::string dir = base + "\\Sonic_VD\\logs";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
+    GrantUsersModifyAcl(dir, true);
     return dir;
+}
+
+inline void EnsureSharedLogsDirectoryAcl() {
+    std::string dir = GetLogsDirectory();
+    GrantUsersModifyAcl(dir, true);
+    GrantUsersModifyAcl(dir + "\\sonic_host.log", false);
 }
 
 inline void OpenLogsFolderInExplorer() {
@@ -83,7 +148,7 @@ public:
         }
     }
 
-    ~Logger() {
+    void Shutdown() {
         if (writer_running_.exchange(false)) {
             queue_cv_.notify_all();
             if (writer_thread_.joinable()) {
@@ -92,6 +157,10 @@ public:
         }
         std::lock_guard<std::mutex> lock(mutex_);
         CloseCurrentFile();
+    }
+
+    ~Logger() {
+        Shutdown();
     }
 
     void SetEnhancedLogging(bool enabled) {
@@ -322,6 +391,21 @@ private:
             // append cleanly to one unified sonic_host.log without sharing violations.
             file_ = _fsopen(current_log_path_.c_str(), "a", _SH_DENYNO);
             if (file_) {
+                GrantUsersModifyAcl(current_log_path_, false);
+            } else {
+                // Fallback if an older SYSTEM/Admin service created sonic_host.log without Users write permission
+                std::string user_path = dir + "\\" + app_name_ + "_user.log";
+                file_ = _fsopen(user_path.c_str(), "a", _SH_DENYNO);
+                if (file_) {
+                    current_log_path_ = user_path;
+                } else {
+                    std::string local_dir = GetFallbackUserLogsDirectory();
+                    std::string local_path = local_dir + "\\" + app_name_ + ".log";
+                    file_ = _fsopen(local_path.c_str(), "a", _SH_DENYNO);
+                    if (file_) current_log_path_ = local_path;
+                }
+            }
+            if (file_) {
                 std::error_code post_ec;
                 auto sz = std::filesystem::file_size(current_log_path_, post_ec);
                 if (!post_ec) {
@@ -361,6 +445,12 @@ private:
         // Open with _fsopen using _SH_DENYNO so other processes (Notepad, VS Code, tail tools)
         // can open and read the log simultaneously without "file in use by another process" errors!
         file_ = _fsopen(current_log_path_.c_str(), "a", _SH_DENYNO);
+        if (!file_) {
+            std::string local_dir = GetFallbackUserLogsDirectory();
+            std::string local_path = local_dir + "\\" + app_name_ + "_" + file_stamp + ".log";
+            file_ = _fsopen(local_path.c_str(), "a", _SH_DENYNO);
+            if (file_) current_log_path_ = local_path;
+        }
         if (file_) {
             current_file_bytes_ = 0;
             char time_buf[64] = {};

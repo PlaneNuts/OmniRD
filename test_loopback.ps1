@@ -12,7 +12,10 @@ $clientExe = Join-Path $BinDir "sonic_client.exe"
 if (-not (Test-Path $hostExe)) { throw "Missing $hostExe" }
 if (-not (Test-Path $clientExe)) { throw "Missing $clientExe" }
 
-$logDir = Join-Path $env:ProgramData "Sonic_VD\logs"
+$logDir = Join-Path $env:TEMP ("SonicVD_LoopbackLogs_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$prevSonicLogDir = $env:SONIC_VD_LOG_DIR
+$env:SONIC_VD_LOG_DIR = $logDir
 $unifiedHostLog = Join-Path $logDir "sonic_host.log"
 $hostLogOffset = if (Test-Path $unifiedHostLog) { (Get-Item $unifiedHostLog).Length } else { 0L }
 $testStart = Get-Date

@@ -12,7 +12,10 @@ $clientExe = Join-Path $BinDir "sonic_client.exe"
 if (-not (Test-Path $hostExe)) { throw "Missing $hostExe" }
 if (-not (Test-Path $clientExe)) { throw "Missing $clientExe" }
 
-$logDir = Join-Path $env:ProgramData "Sonic_VD\logs"
+$logDir = Join-Path $env:TEMP ("SonicVD_SpeedTestLogs_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$prevSonicLogDir = $env:SONIC_VD_LOG_DIR
+$env:SONIC_VD_LOG_DIR = $logDir
 
 function Start-MotionPatternWindow {
     # Spawns a separate lightweight PowerShell STA child rendering a 60 Hz moving bar so capture sees live motion
@@ -307,3 +310,4 @@ if ($cFsAct -lt 1 -or $hResReq -lt 1 -or $hResMatch -lt 1) {
 }
 
 Write-Host "`n[SpeedAndActions] ALL CHECKS PASSED!" -ForegroundColor Green
+$env:SONIC_VD_LOG_DIR = $prevSonicLogDir

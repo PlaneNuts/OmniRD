@@ -29,7 +29,10 @@ Write-Host "`n[RdpLockTest 2/2] Running live Host UDP SESSION_MODE_RDP_LOGON han
 $hostExe = Join-Path $BinDir "sonic_host.exe"
 if (-not (Test-Path $hostExe)) { throw "Missing $hostExe" }
 
-$logDir = Join-Path $env:ProgramData "Sonic_VD\logs"
+$logDir = Join-Path $env:TEMP ("SonicVD_RdpTestLogs_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$prevSonicLogDir = $env:SONIC_VD_LOG_DIR
+$env:SONIC_VD_LOG_DIR = $logDir
 $unifiedHostLog = Join-Path $logDir "sonic_host.log"
 $hostLogOffset = if (Test-Path $unifiedHostLog) { (Get-Item $unifiedHostLog).Length } else { 0L }
 $testStart = Get-Date
@@ -137,6 +140,7 @@ try {
         throw "[RdpLockTest] FAIL: AuthResponse contained an empty error message"
     }
 } finally {
+    $env:SONIC_VD_LOG_DIR = $prevSonicLogDir
     if ($udp) { $udp.Close() }
     if ($hostProc -and -not $hostProc.HasExited) {
         [void]$hostProc.WaitForExit(15000)

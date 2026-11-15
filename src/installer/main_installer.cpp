@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "installer_resources.h"
+#include "../common/logger.hpp"
 #include "../common/theme_manager.hpp"
 #include "../common/themed_ui.hpp"
 #include "../common/version.h"
@@ -449,6 +450,7 @@ static void PerformInstallationThread(InstallOptions opts) {
     PostStatus(10, create_msg.c_str());
     SHCreateDirectoryExA(nullptr, install_dir.c_str(), nullptr);
     CreateDirectoryA(install_dir.c_str(), nullptr);
+    sonic::common::EnsureSharedLogsDirectoryAcl();
 
     // 1. Extract / Copy Core Binaries
     if (opts.install_host) {

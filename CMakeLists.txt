@@ -43,6 +43,7 @@ target_link_libraries(sonic_host PRIVATE
     ole32
     wtsapi32
     shell32
+    advapi32
 )
 
 # ============================================================================
@@ -76,6 +77,7 @@ target_link_libraries(sonic_client PRIVATE
     comctl32
     ole32
     shell32
+    advapi32
 )
 
 # ============================================================================
@@ -120,6 +122,7 @@ add_executable(sonic_vd_tests
 target_include_directories(sonic_vd_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/common
     ${CMAKE_CURRENT_SOURCE_DIR}/src/host
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/client
     ${CMAKE_CURRENT_SOURCE_DIR}/parsec-vdd-main/parsec-vdd/core
 )
 
@@ -129,12 +132,15 @@ target_link_libraries(sonic_vd_tests PRIVATE
     user32
     gdi32
     dwmapi
+    uxtheme
+    comctl32
     setupapi
     cfgmgr32
     ws2_32
     ole32
     wtsapi32
     shell32
+    advapi32
 )
 
 if(MSVC)

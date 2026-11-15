@@ -7,8 +7,10 @@
 
 #include "client_profiles.hpp"
 #include "clipboard_sync.hpp"
+#include "connection_dialog.hpp"
 #include "host_state.hpp"
 #include "input_routing.hpp"
+#include "logger.hpp"
 #include "protocol.h"
 #include "session_auth.hpp"
 #include "startup_manager.hpp"
@@ -547,6 +549,87 @@ void TestHostClientHistoryAndProtocol() {
                 "Remote LAN host must NOT be filtered as self");
 }
 
+void TestUnifiedHostLoggerAndOverride() {
+    using sonic::common::Logger;
+
+    char tmp_dir[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, tmp_dir);
+    std::string test_dir = std::string(tmp_dir) + "sonic_vd_logger_test_" + std::to_string(GetCurrentProcessId());
+    std::error_code ec;
+    std::filesystem::remove_all(test_dir, ec);
+
+    char prev_buf[MAX_PATH] = {};
+    DWORD prev_len = GetEnvironmentVariableA("SONIC_VD_LOG_DIR", prev_buf, MAX_PATH);
+    SetEnvironmentVariableA("SONIC_VD_LOG_DIR", test_dir.c_str());
+
+    std::string expected_log = test_dir + "\\sonic_host.log";
+    Logger::Instance().Init("sonic_host", /*single_log_file=*/true);
+    SONIC_CHECK(Logger::Instance().GetCurrentLogPath() == expected_log,
+                "SONIC_VD_LOG_DIR override must direct unified log to custom test directory");
+    SONIC_LOG_INFO("Logger session #1 line");
+    Logger::Instance().Shutdown();
+
+    Logger::Instance().Init("sonic_host", /*single_log_file=*/true);
+    SONIC_LOG_INFO("Logger session #2 line");
+    Logger::Instance().Shutdown();
+
+    FILE* fp = nullptr;
+    fopen_s(&fp, expected_log.c_str(), "rb");
+    SONIC_CHECK(fp != nullptr, "Unified sonic_host.log must exist and be readable");
+    std::string content;
+    if (fp) {
+        char buf[512];
+        while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
+            content.append(buf, n);
+        }
+        std::fclose(fp);
+    }
+    SONIC_CHECK(content.find("Logger session #1 line") != std::string::npos,
+                "Unified log must preserve session #1 lines across restarts");
+    SONIC_CHECK(content.find("Logger session #2 line") != std::string::npos,
+                "Unified log must append session #2 lines into same file");
+
+    if (prev_len > 0) {
+        SetEnvironmentVariableA("SONIC_VD_LOG_DIR", prev_buf);
+    } else {
+        SetEnvironmentVariableA("SONIC_VD_LOG_DIR", nullptr);
+    }
+    std::filesystem::remove_all(test_dir, ec);
+}
+
+void TestLauncherDialogResizeLayout() {
+    using Dlg = sonic::client::ClientLauncherDialog;
+
+    auto lay_small = Dlg::ComputeDialogLayout(640, 480);
+    SONIC_CHECK(lay_small.cw == Dlg::kMinWinW && lay_small.ch == Dlg::kMinWinH,
+                "ComputeDialogLayout must clamp sizes below kMinWinW/kMinWinH");
+
+    auto lay_min = Dlg::ComputeDialogLayout(Dlg::kMinWinW, Dlg::kMinWinH);
+    auto lay_mid = Dlg::ComputeDialogLayout(1120, 820);
+    auto lay_big = Dlg::ComputeDialogLayout(1920, 1080);
+
+    SONIC_CHECK(lay_min.h_card1l.right < lay_min.h_card1r.left,
+                "Connect dual list cards must remain horizontally separated");
+    SONIC_CHECK(lay_mid.main_w > lay_min.main_w && lay_big.main_w > lay_mid.main_w,
+                "Main panel width must scale monotonically as window widens");
+    SONIC_CHECK((lay_mid.h_card1l.bottom - lay_mid.h_card1l.top) >
+                (lay_min.h_card1l.bottom - lay_min.h_card1l.top),
+                "Saved/LAN list cards must expand vertically as height increases");
+    SONIC_CHECK((lay_big.hs_card3.bottom - lay_big.hs_card3.top) >
+                (lay_mid.hs_card3.bottom - lay_mid.hs_card3.top),
+                "Host history card must expand vertically with window height");
+    SONIC_CHECK((lay_big.s_card3.bottom - lay_big.s_card3.top) >
+                (lay_mid.s_card3.bottom - lay_mid.s_card3.top),
+                "Settings developer card must expand vertically with window height");
+    SONIC_CHECK((lay_big.l_card1.bottom - lay_big.l_card1.top) >
+                (lay_mid.l_card1.bottom - lay_mid.l_card1.top),
+                "Logs viewer card must expand vertically with window height");
+    SONIC_CHECK(lay_big.side_card.bottom < lay_big.ch &&
+                lay_big.footer_y < lay_big.ch &&
+                lay_big.h_card3.bottom < lay_big.footer_y,
+                "Sidebar, footer, and Connect bottom card must stay cleanly within client bounds");
+}
+
 } // namespace
 
 int main() {
@@ -567,6 +650,8 @@ int main() {
     TestClipboardSyncProtocolAndLoopPrevention();
     TestLocalUnlockDisconnectPolicy();
     TestHostClientHistoryAndProtocol();
+    TestUnifiedHostLoggerAndOverride();
+    TestLauncherDialogResizeLayout();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;
