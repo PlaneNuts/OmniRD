@@ -30,7 +30,22 @@ $hostExe = Join-Path $BinDir "sonic_host.exe"
 if (-not (Test-Path $hostExe)) { throw "Missing $hostExe" }
 
 $logDir = Join-Path $env:ProgramData "Sonic_VD\logs"
+$unifiedHostLog = Join-Path $logDir "sonic_host.log"
+$hostLogOffset = if (Test-Path $unifiedHostLog) { (Get-Item $unifiedHostLog).Length } else { 0L }
 $testStart = Get-Date
+
+function Read-LogTailFromOffset([string]$Path, [long]$Offset) {
+    if (-not (Test-Path $Path)) { return "" }
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        if ($fs.Length -lt $Offset) { $Offset = 0L }
+        $fs.Seek($Offset, [System.IO.SeekOrigin]::Begin) | Out-Null
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+        return $sr.ReadToEnd()
+    } finally {
+        $fs.Dispose()
+    }
+}
 
 $hostProc = Start-Process -FilePath $hostExe -ArgumentList "--client-ip 127.0.0.1 --port $VideoPort --input-port $InputPort --duration 8" -PassThru -WindowStyle Hidden
 
@@ -40,16 +55,10 @@ try {
     $hostReady = $false
     while ((Get-Date) -lt $deadline) {
         if ($hostProc.HasExited) { break }
-        $liveHostLog = Get-ChildItem $logDir -Filter "sonic_host_*.log" -ErrorAction SilentlyContinue |
-            Where-Object { $_.LastWriteTime -ge $testStart.AddSeconds(-2) } |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
-        if ($liveHostLog) {
-            $liveContent = Get-Content $liveHostLog.FullName -Raw -ErrorAction SilentlyContinue
-            if ($liveContent -and ($liveContent -match "EnumerateActiveOutputs|Started ===")) {
-                $hostReady = $true
-                break
-            }
+        $liveContent = Read-LogTailFromOffset $unifiedHostLog $hostLogOffset
+        if ($liveContent -and ($liveContent -match "EnumerateActiveOutputs|Started ===")) {
+            $hostReady = $true
+            break
         }
         Start-Sleep -Milliseconds 150
     }
@@ -142,13 +151,10 @@ if ($hostProc.ExitCode -ne 0) {
 }
 
 Start-Sleep -Milliseconds 250
-$hostLog = Get-ChildItem $logDir -Filter "sonic_host_*.log" |
-    Where-Object { $_.LastWriteTime -ge $testStart.AddSeconds(-2) } |
-    Sort-Object LastWriteTime -Descending |
-    Select-Object -First 1
+$hostLog = Get-Item $unifiedHostLog -ErrorAction SilentlyContinue
 
 if (-not $hostLog) { throw "[RdpLockTest] FAIL: No host log file generated!" }
-$hostContent = Get-Content $hostLog.FullName -Raw
+$hostContent = Read-LogTailFromOffset $hostLog.FullName $hostLogOffset
 $hostErrors = ([regex]::Matches($hostContent, "\[ERROR\]")).Count
 if ($hostErrors -gt 0) {
     throw "[RdpLockTest] FAIL: Host recorded $hostErrors [ERROR] entries in $($hostLog.FullName)"

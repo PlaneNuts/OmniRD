@@ -1073,10 +1073,11 @@ private:
                 }
             }
 
-            if (pkt.msg_type == INPUT_MSG_MOUSE_MOVE ||
-                pkt.msg_type == INPUT_MSG_MOUSE_BUTTON ||
+            if (pkt.msg_type == INPUT_MSG_MOUSE_BUTTON ||
                 pkt.msg_type == INPUT_MSG_MOUSE_WHEEL ||
                 pkt.msg_type == INPUT_MSG_KEY) {
+                // Only discrete actions (clicks/wheel/keys) wake idle capture; continuous mouse motion
+                // already streams on the cursor channel and real hover/drag pixel updates mark DXGI dirty.
                 uint32_t act_sid = (pkt.stream_id < 4) ? pkt.stream_id : 0;
                 stream_input_activity_us_[act_sid].store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
                 if ((pkt.msg_type == INPUT_MSG_MOUSE_BUTTON || pkt.msg_type == INPUT_MSG_KEY) &&

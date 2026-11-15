@@ -70,11 +70,12 @@ public:
         return s_instance;
     }
 
-    void Init(const std::string& app_name) {
+    void Init(const std::string& app_name, bool single_log_file = false) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             app_name_ = app_name;
-            OpenNewTimestampedLogFile();
+            single_log_file_ = single_log_file;
+            OpenLogFileLocked(false);
             LogWindowsSystemEvents();
         }
         if (!writer_running_.exchange(true)) {
@@ -132,8 +133,14 @@ public:
         GetTimestampString(time_buf, sizeof(time_buf));
 
         char line_buf[2560] = {};
-        int written = snprintf(line_buf, sizeof(line_buf), "[%s] [TID %5lu] [%s] [%-5s] [%s:%d] %s\n",
+        int written = 0;
+        if (single_log_file_.load(std::memory_order_relaxed)) {
+            written = snprintf(line_buf, sizeof(line_buf), "[%s] [PID %5lu] [TID %5lu] [%s] [%-5s] [%s:%d] %s\n",
+                               time_buf, GetCurrentProcessId(), GetCurrentThreadId(), lvl_str, cat_str, base_file, line, msg_buf);
+        } else {
+            written = snprintf(line_buf, sizeof(line_buf), "[%s] [TID %5lu] [%s] [%-5s] [%s:%d] %s\n",
                                time_buf, GetCurrentThreadId(), lvl_str, cat_str, base_file, line, msg_buf);
+        }
 
         if (written > 0) {
             if (writer_running_.load(std::memory_order_relaxed)) {
@@ -234,7 +241,7 @@ public:
             }
         }
         if (had_app) {
-            OpenNewTimestampedLogFile();
+            OpenLogFileLocked(false);
             if (file_) {
                 char time_buf[64] = {};
                 GetTimestampString(time_buf, sizeof(time_buf));
@@ -296,10 +303,50 @@ private:
         }
     }
 
-    void OpenNewTimestampedLogFile() {
+    void OpenLogFileLocked(bool force_rotate) {
         CloseCurrentFile();
 
         std::string dir = GetLogsDirectory();
+        bool unified = single_log_file_.load(std::memory_order_relaxed);
+        if (unified) {
+            current_log_path_ = dir + "\\" + app_name_ + ".log";
+            std::error_code ec;
+            auto existing_bytes = std::filesystem::file_size(current_log_path_, ec);
+            bool rotated = false;
+            if (force_rotate || (!ec && existing_bytes >= kMaxFileBytes)) {
+                std::string prev_path = dir + "\\" + app_name_ + "_prev.log";
+                rotated = (MoveFileExA(current_log_path_.c_str(), prev_path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0);
+            }
+
+            // Open with _fsopen using _SH_DENYNO and append ("a") so all Host sessions/PIDs
+            // append cleanly to one unified sonic_host.log without sharing violations.
+            file_ = _fsopen(current_log_path_.c_str(), "a", _SH_DENYNO);
+            if (file_) {
+                std::error_code post_ec;
+                auto sz = std::filesystem::file_size(current_log_path_, post_ec);
+                if (!post_ec) {
+                    current_file_bytes_ = static_cast<size_t>(sz);
+                    // If rotation was blocked because another concurrent PID held the file,
+                    // back off 5 MB before attempting rotation again rather than spinning.
+                    if (!rotated && current_file_bytes_ >= kMaxFileBytes) {
+                        current_file_bytes_ = kMaxFileBytes - (5 * 1024 * 1024);
+                    }
+                } else {
+                    current_file_bytes_ = 0;
+                }
+                char time_buf[64] = {};
+                GetTimestampString(time_buf, sizeof(time_buf));
+                std::fprintf(file_, "================================================================================\n");
+                std::fprintf(file_, "=== %s Log Session Started at %s (PID: %lu) ===\n",
+                             app_name_.c_str(), time_buf, GetCurrentProcessId());
+                std::fprintf(file_, "=== Log File: %s (Unified Single Log, Max: 20 MB Rotation) ===\n",
+                             current_log_path_.c_str());
+                std::fprintf(file_, "================================================================================\n");
+                std::fflush(file_);
+            }
+            return;
+        }
+
         char file_stamp[64] = {};
         auto now = std::chrono::system_clock::now();
         auto now_c = std::chrono::system_clock::to_time_t(now);
@@ -344,7 +391,7 @@ private:
         std::fwrite(line_str, 1, len, file_);
         current_file_bytes_ += len;
         if (current_file_bytes_ >= kMaxFileBytes) {
-            OpenNewTimestampedLogFile();
+            OpenLogFileLocked(true);
         }
     }
 
@@ -382,6 +429,7 @@ private:
     std::thread writer_thread_;
     std::atomic<bool> writer_running_{false};
     std::atomic<bool> enhanced_logging_{false};
+    std::atomic<bool> single_log_file_{false};
     FILE* file_ = nullptr;
     size_t current_file_bytes_ = 0;
     std::string app_name_;

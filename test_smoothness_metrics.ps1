@@ -73,6 +73,22 @@ Write-Host "====================================================================
 $patternProc = Start-SmoothnessStressPattern
 Start-Sleep -Milliseconds 450
 
+$unifiedHostLog = Join-Path $logDir "sonic_host.log"
+$hostLogOffset = if (Test-Path $unifiedHostLog) { (Get-Item $unifiedHostLog).Length } else { 0L }
+
+function Read-LogTailFromOffset([string]$Path, [long]$Offset) {
+    if (-not (Test-Path $Path)) { return "" }
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        if ($fs.Length -lt $Offset) { $Offset = 0L }
+        $fs.Seek($Offset, [System.IO.SeekOrigin]::Begin) | Out-Null
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+        return $sr.ReadToEnd()
+    } finally {
+        $fs.Dispose()
+    }
+}
+
 $startTime = Get-Date
 $hostDur = $DurationSeconds + 2
 $hProc = $null
@@ -84,8 +100,8 @@ try {
     $deadline = (Get-Date).AddSeconds(6)
     while ((Get-Date) -lt $deadline) {
         if ($hProc.HasExited) { break }
-        $hl = Get-ChildItem $logDir -Filter "sonic_host_*.log" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $startTime.AddSeconds(-2) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($hl -and ((Get-Content $hl.FullName -Raw -ErrorAction SilentlyContinue) -match "EnumerateActiveOutputs|Started ===")) {
+        $liveHost = Read-LogTailFromOffset $unifiedHostLog $hostLogOffset
+        if ($liveHost -and ($liveHost -match "EnumerateActiveOutputs|Started ===")) {
             break
         }
         Start-Sleep -Milliseconds 150
@@ -108,14 +124,14 @@ finally {
     if ($hProc -and -not $hProc.HasExited) { $hProc | Stop-Process -Force -ErrorAction SilentlyContinue }
 }
 
-$hLog = Get-ChildItem $logDir -Filter "sonic_host_*.log" | Where-Object { $_.LastWriteTime -ge $startTime.AddSeconds(-2) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$hLog = Get-Item $unifiedHostLog -ErrorAction SilentlyContinue
 $cLog = Get-ChildItem $logDir -Filter "sonic_client_*.log" | Where-Object { $_.LastWriteTime -ge $startTime.AddSeconds(-2) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 
 if (-not $hLog -or -not $cLog) {
     throw "Missing host or client log files after benchmark run"
 }
 
-$hText = Get-Content $hLog.FullName -Raw
+$hText = Read-LogTailFromOffset $hLog.FullName $hostLogOffset
 $cText = Get-Content $cLog.FullName -Raw
 
 $hostPerfMatches = [regex]::Matches($hText, '\[Stream 0[^\]]+\] CapFps=([0-9.]+) CapAvgMs=([0-9.]+)[^\r\n]*EncFps=([0-9.]+) EncAvgMs=([0-9.]+)[^\r\n]*\(([^)]+)\)')

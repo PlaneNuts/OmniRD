@@ -196,9 +196,9 @@ void TestCapturePacingIntervals() {
     int64_t pace120 = ComputeCaptureMinIntervalUs(120);
     SONIC_CHECK(pace120 >= 7000 && pace120 <= 8334, "120 Hz pacing interval must support ~120 FPS");
 
-    SONIC_CHECK(ComputeIdleFloorIntervalUs(20'000) == 16'000, "Recent activity (<750ms) keeps 60 Hz floor");
-    SONIC_CHECK(ComputeIdleFloorIntervalUs(400'000) == 16'000, "Active tail (400ms) keeps 60 Hz across minimize animations");
-    SONIC_CHECK(ComputeIdleFloorIntervalUs(800'000) == 250'000, "Idle desktop (>=750ms) relaxes to 4 FPS (250ms)");
+    SONIC_CHECK(ComputeIdleFloorIntervalUs(20'000) == 16'000, "Recent activity (<250ms) keeps 60 Hz floor");
+    SONIC_CHECK(ComputeIdleFloorIntervalUs(200'000) == 16'000, "Active tail (200ms) keeps 60 Hz across animation gaps");
+    SONIC_CHECK(ComputeIdleFloorIntervalUs(260'000) == 250'000, "Idle desktop (>=250ms) relaxes to 4 FPS (250ms)");
 
     // Remote mouse/key input wakes capture out of idle floor immediately even before dirty pixels appear
     int64_t no_input_age = ComputeEffectiveActivityAgeUs(2'000'000, 500'000, 0);

@@ -130,10 +130,10 @@ inline int64_t ComputeEffectiveActivityAgeUs(int64_t now_us, int64_t last_dirty_
     return std::min(dirty_age, input_age);
 }
 
-// Adaptive idle heartbeat interval: holds smooth 60 FPS for 750ms after any pixel change or
-// user input event (covering full Windows minimize/restore/menu animations), then relaxes to 4 FPS.
+// Adaptive idle heartbeat interval: holds smooth 60 FPS for 250ms after any pixel change or
+// discrete user input event (covering animation frame-to-frame gaps), then relaxes to 4 FPS.
 inline int64_t ComputeIdleFloorIntervalUs(int64_t us_since_last_activity) {
-    return (us_since_last_activity < 750'000) ? 16'000 : 250'000;
+    return (us_since_last_activity < 250'000) ? 16'000 : 250'000;
 }
 
 } // namespace sonic::common

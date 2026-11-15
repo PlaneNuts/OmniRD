@@ -60,6 +60,19 @@ $closeTimer.Start()
     return Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -STA -EncodedCommand $encoded" -PassThru -WindowStyle Hidden
 }
 
+function Read-LogTailFromOffset([string]$Path, [long]$Offset) {
+    if (-not (Test-Path $Path)) { return "" }
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        if ($fs.Length -lt $Offset) { $Offset = 0L }
+        $fs.Seek($Offset, [System.IO.SeekOrigin]::Begin) | Out-Null
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+        return $sr.ReadToEnd()
+    } finally {
+        $fs.Dispose()
+    }
+}
+
 function Run-SonicSession {
     param(
         [string]$Label,
@@ -71,6 +84,8 @@ function Run-SonicSession {
 
     $vp = $VideoPort + $PortOffset
     $ip = $InputPort + $PortOffset
+    $unifiedHostLog = Join-Path $logDir "sonic_host.log"
+    $hostLogOffset = if (Test-Path $unifiedHostLog) { (Get-Item $unifiedHostLog).Length } else { 0L }
     $startTime = Get-Date
 
     Write-Host "`n[$Label] Launching Host ($HostSeconds s) & Client ($ClientSeconds s) on :$vp/:$ip..." -ForegroundColor Cyan
@@ -79,8 +94,8 @@ function Run-SonicSession {
     $deadline = (Get-Date).AddSeconds(6)
     while ((Get-Date) -lt $deadline) {
         if ($hProc.HasExited) { break }
-        $hl = Get-ChildItem $logDir -Filter "sonic_host_*.log" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $startTime.AddSeconds(-2) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($hl -and ((Get-Content $hl.FullName -Raw -ErrorAction SilentlyContinue) -match "EnumerateActiveOutputs|Started ===")) {
+        $liveHost = Read-LogTailFromOffset $unifiedHostLog $hostLogOffset
+        if ($liveHost -and ($liveHost -match "EnumerateActiveOutputs|Started ===")) {
             break
         }
         Start-Sleep -Milliseconds 150
@@ -104,14 +119,14 @@ function Run-SonicSession {
     }
 
     Start-Sleep -Milliseconds 300
-    $hLog = Get-ChildItem $logDir -Filter "sonic_host_*.log" | Where-Object { $_.LastWriteTime -ge $startTime.AddSeconds(-2) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    $hLog = Get-Item $unifiedHostLog -ErrorAction SilentlyContinue
     $cLog = Get-ChildItem $logDir -Filter "sonic_client_*.log" | Where-Object { $_.LastWriteTime -ge $startTime.AddSeconds(-2) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not $hLog -or -not $cLog) { throw "[$Label] FAIL: Missing generated logs" }
 
     return [PSCustomObject]@{
         HostLogPath   = $hLog.FullName
         ClientLogPath = $cLog.FullName
-        HostText      = (Get-Content $hLog.FullName -Raw)
+        HostText      = (Read-LogTailFromOffset $hLog.FullName $hostLogOffset)
         ClientText    = (Get-Content $cLog.FullName -Raw)
     }
 }

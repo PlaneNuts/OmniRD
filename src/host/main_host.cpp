@@ -1140,8 +1140,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // Initialize file logger ONLY for the actual active Host instance (never for short-lived tray wake helpers)
-    sonic::common::Logger::Instance().Init("sonic_host");
+    // Initialize unified single host log file so all host sessions (SYSTEM, Winlogon, Desktop) append to sonic_host.log
+    sonic::common::Logger::Instance().Init("sonic_host", /*single_log_file=*/true);
     if (start_verbose_log) {
         sonic::common::Logger::Instance().SetEnhancedLogging(true);
     }
