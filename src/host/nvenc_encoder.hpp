@@ -466,22 +466,9 @@ public:
     }
 
 private:
-    void StopMfWorker() {
-        mf_worker_running_.store(false, std::memory_order_release);
-        mf_queue_cv_.notify_all();
-        if (mf_worker_thread_.joinable()) {
-            mf_worker_thread_.join();
-        }
-        {
-            std::lock_guard<std::mutex> qlk(mf_queue_mutex_);
-            mf_queued_has_frame_ = false;
-        }
-    }
-
     void ShutdownLocked() {
         initialized_ = false;
         use_mf_fallback_ = false;
-        StopMfWorker();
 
         if (encoder_) {
             if (registered_resource_) {
@@ -593,7 +580,7 @@ private:
 
             VARIANT v_qvs = {};
             v_qvs.vt = VT_UI4;
-            v_qvs.ulVal = 20; // Fast low-latency encode while preserving clean macroblock quality without slice seams
+            v_qvs.ulVal = 33; // Balanced low-latency speed without saturating VM vCPUs
             mf_codec_api_->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);
 
             VARIANT v_threads = {};
@@ -673,8 +660,6 @@ private:
 
         DWORD nv12_bytes = static_cast<DWORD>(static_cast<size_t>(enc_w_) * enc_h_ * 3 / 2);
         nv12_buf_.resize(nv12_bytes);
-        mf_queued_nv12_.resize(nv12_bytes);
-        mf_work_nv12_.resize(nv12_bytes);
         if (SUCCEEDED(MFCreateMemoryBuffer(nv12_bytes, mf_in_buf_.GetAddressOf())) && mf_in_buf_) {
             if (SUCCEEDED(MFCreateSample(mf_in_sample_.GetAddressOf())) && mf_in_sample_) {
                 mf_in_sample_->AddBuffer(mf_in_buf_.Get());
@@ -691,10 +676,7 @@ private:
             }
         }
 
-        mf_worker_running_.store(true, std::memory_order_release);
-        mf_worker_thread_ = std::thread([this]() { MfEncodeWorkerLoop(); });
-
-        std::printf("[Encoder %u] Initialized VM-Compatible Media Foundation H.264 Encoder (%ux%u @ %u fps, Pipelined Worker)\n",
+        std::printf("[Encoder %u] Initialized VM-Compatible Media Foundation H.264 Encoder (%ux%u @ %u fps)\n",
                     stream_id_, enc_w_, enc_h_, fps);
         return true;
     }
@@ -812,98 +794,55 @@ private:
             return false;
         }
 
-        // Convert BGRA32 -> NV12 via SSE2 into scratch CPU buffer on capture thread, then hand off
-        // asynchronously to mf_worker_thread_ so 60Hz capture pacing never stalls on H.264 compression.
-        const size_t nv12_bytes = static_cast<size_t>(enc_w_) * enc_h_ * 3 / 2;
-        if (nv12_buf_.size() != nv12_bytes) {
-            nv12_buf_.resize(nv12_bytes);
+        auto enc_t0 = std::chrono::steady_clock::now();
+        const size_t nv12_bytes_sz = static_cast<size_t>(enc_w_) * enc_h_ * 3 / 2;
+        DWORD nv12_bytes = static_cast<DWORD>(nv12_bytes_sz);
+        if (!mf_in_buf_ || !mf_in_sample_) {
+            MFCreateMemoryBuffer(nv12_bytes, mf_in_buf_.GetAddressOf());
+            MFCreateSample(mf_in_sample_.GetAddressOf());
+            if (mf_in_sample_ && mf_in_buf_) mf_in_sample_->AddBuffer(mf_in_buf_.Get());
         }
-        ConvertBgraToNv12Sse2(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, nv12_buf_.data(), enc_w_, enc_h_);
+
+        // Convert BGRA32 -> NV12 via SSE2 directly into Media Foundation's sample buffer
+        // without allocating an intermediate queue copy per frame.
+        BYTE* mf_dst = nullptr;
+        bool wrote_direct = false;
+        if (mf_in_buf_ && SUCCEEDED(mf_in_buf_->Lock(&mf_dst, nullptr, nullptr)) && mf_dst) {
+            ConvertBgraToNv12Sse2(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, mf_dst, enc_w_, enc_h_);
+            mf_in_buf_->Unlock();
+            mf_in_buf_->SetCurrentLength(nv12_bytes);
+            wrote_direct = true;
+        }
         d3d_context_->Unmap(staging_texture_.Get(), 0);
+        if (!wrote_direct) return false;
 
-        {
-            std::lock_guard<std::mutex> qlk(mf_queue_mutex_);
-            mf_queued_nv12_.swap(nv12_buf_);
-            mf_queued_frame_id_ = frame_id;
-            mf_queued_qpc_us_ = capture_qpc_us;
-            mf_queued_has_frame_ = true;
+        if (frame_id == 1 || force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 1200 == 0)) {
+            if (mf_codec_api_) {
+                VARIANT v_idr = {};
+                v_idr.vt = VT_UI4;
+                v_idr.ulVal = 1;
+                mf_codec_api_->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_idr);
+            }
         }
-        mf_queue_cv_.notify_one();
-        return true;
-    }
 
-    void MfEncodeWorkerLoop() {
-        HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        mf_in_sample_->SetSampleTime(static_cast<LONGLONG>(capture_qpc_us * 10));
+        mf_in_sample_->SetSampleDuration(166666);
 
-        while (true) {
-            uint64_t frame_id = 0;
-            uint64_t capture_qpc_us = 0;
-            {
-                std::unique_lock<std::mutex> qlk(mf_queue_mutex_);
-                mf_queue_cv_.wait(qlk, [this]() {
-                    return mf_queued_has_frame_ || !mf_worker_running_.load(std::memory_order_acquire);
-                });
-                if (!mf_worker_running_.load(std::memory_order_acquire)) {
-                    break;
-                }
-                mf_work_nv12_.swap(mf_queued_nv12_);
-                frame_id = mf_queued_frame_id_;
-                capture_qpc_us = mf_queued_qpc_us_;
-                mf_queued_has_frame_ = false;
-            }
-
-            if (!mf_encoder_ || mf_work_nv12_.empty()) continue;
-            auto enc_t0 = std::chrono::steady_clock::now();
-
-            DWORD nv12_bytes = static_cast<DWORD>(mf_work_nv12_.size());
-            if (!mf_in_buf_ || !mf_in_sample_) {
-                MFCreateMemoryBuffer(nv12_bytes, mf_in_buf_.GetAddressOf());
-                MFCreateSample(mf_in_sample_.GetAddressOf());
-                if (mf_in_sample_ && mf_in_buf_) mf_in_sample_->AddBuffer(mf_in_buf_.Get());
-            }
-
-            BYTE* mf_dst = nullptr;
-            bool wrote_direct = false;
-            if (mf_in_buf_ && SUCCEEDED(mf_in_buf_->Lock(&mf_dst, nullptr, nullptr)) && mf_dst) {
-                std::memcpy(mf_dst, mf_work_nv12_.data(), nv12_bytes);
-                mf_in_buf_->Unlock();
-                mf_in_buf_->SetCurrentLength(nv12_bytes);
-                wrote_direct = true;
-            }
-            if (!wrote_direct) continue;
-
-            if (frame_id == 1 || force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 1200 == 0)) {
-                if (mf_codec_api_) {
-                    VARIANT v_idr = {};
-                    v_idr.vt = VT_UI4;
-                    v_idr.ulVal = 1;
-                    mf_codec_api_->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_idr);
-                }
-            }
-
-            mf_in_sample_->SetSampleTime(static_cast<LONGLONG>(capture_qpc_us * 10));
-            mf_in_sample_->SetSampleDuration(166666);
-
-            HRESULT hr_in = mf_encoder_->ProcessInput(0, mf_in_sample_.Get(), 0);
-            if (hr_in == MF_E_NOTACCEPTING) {
-                DrainMfOutput(frame_id, capture_qpc_us);
-                hr_in = mf_encoder_->ProcessInput(0, mf_in_sample_.Get(), 0);
-            }
-            if (FAILED(hr_in) && (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000)) {
-                last_mf_err_log_us_ = capture_qpc_us;
-                SONIC_LOG_ENC(LOG_LEVEL_WARN, "[MF Stream %u] ProcessInput failed: hr=0x%08X",
-                              stream_id_, static_cast<uint32_t>(hr_in));
-            }
+        HRESULT hr_in = mf_encoder_->ProcessInput(0, mf_in_sample_.Get(), 0);
+        if (hr_in == MF_E_NOTACCEPTING) {
             DrainMfOutput(frame_id, capture_qpc_us);
-            uint64_t enc_us = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - enc_t0).count());
-            perf_enc_us_.fetch_add(enc_us, std::memory_order_relaxed);
+            hr_in = mf_encoder_->ProcessInput(0, mf_in_sample_.Get(), 0);
         }
-
-        if (SUCCEEDED(hr_com)) {
-            CoUninitialize();
+        if (FAILED(hr_in) && (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000)) {
+            last_mf_err_log_us_ = capture_qpc_us;
+            SONIC_LOG_ENC(LOG_LEVEL_WARN, "[MF Stream %u] ProcessInput failed: hr=0x%08X",
+                          stream_id_, static_cast<uint32_t>(hr_in));
         }
+        DrainMfOutput(frame_id, capture_qpc_us);
+        uint64_t enc_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - enc_t0).count());
+        perf_enc_us_.fetch_add(enc_us, std::memory_order_relaxed);
+        return SUCCEEDED(hr_in);
     }
 
     uint32_t stream_id_ = 0;
@@ -928,15 +867,6 @@ private:
     ComPtr<IMFMediaBuffer> mf_out_buf_;
     ComPtr<IMFSample> mf_out_sample_;
     std::vector<uint8_t> nv12_buf_;
-    std::vector<uint8_t> mf_queued_nv12_;
-    std::vector<uint8_t> mf_work_nv12_;
-    std::mutex mf_queue_mutex_;
-    std::condition_variable mf_queue_cv_;
-    std::thread mf_worker_thread_;
-    std::atomic<bool> mf_worker_running_{false};
-    bool mf_queued_has_frame_ = false;
-    uint64_t mf_queued_frame_id_ = 0;
-    uint64_t mf_queued_qpc_us_ = 0;
     std::vector<uint8_t> sps_pps_header_;
     HMODULE nvenc_dll_ = nullptr;
     NV_ENCODE_API_FUNCTION_LIST fn_{};

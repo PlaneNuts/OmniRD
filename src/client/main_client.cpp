@@ -394,7 +394,7 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     SetSdlColor(ren, pal.text_secondary, 255);
     SDL_RenderDebugText(ren, sx + stage_w - 92.0f, sy + 10.0f, mon_badge);
 
-    // Client node (left) & Host node (right)
+    // Host node (left, streaming data) & Client node (right, receiving display)
     float node_w = 118.0f;
     float node_h = 84.0f;
     float left_x  = sx + 32.0f;
@@ -408,43 +408,43 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     // Pulsing aura around endpoints synced with laser burst phase
     float pulse_glow = 0.5f + 0.5f * static_cast<float>(std::sin(t_sec * 6.0));
     uint8_t aura_alpha = static_cast<uint8_t>(40 + pulse_glow * 75.0f);
-    SDL_FRect c_aura = { left_x - 4.0f, node_y - 4.0f, node_w + 8.0f, node_h + 8.0f };
-    SDL_FRect h_aura = { right_x - 4.0f, node_y - 4.0f, node_w + 8.0f, node_h + 8.0f };
+    SDL_FRect h_aura = { left_x - 4.0f, node_y - 4.0f, node_w + 8.0f, node_h + 8.0f };
+    SDL_FRect c_aura = { right_x - 4.0f, node_y - 4.0f, node_w + 8.0f, node_h + 8.0f };
     SetSdlColor(ren, pal.accent, aura_alpha);
-    SDL_RenderRect(ren, &c_aura);
     SDL_RenderRect(ren, &h_aura);
+    SDL_RenderRect(ren, &c_aura);
 
-    // Client box + terminal bezel geometry
-    SDL_FRect c_box = { left_x, node_y, node_w, node_h };
-    SetSdlColor(ren, pal.bg_card_alt, 255);
-    SDL_RenderFillRect(ren, &c_box);
-    SetSdlColor(ren, pal.accent_dim, 255);
-    SDL_RenderRect(ren, &c_box);
-    SDL_FRect c_scr = { left_x + 14.0f, node_y + 14.0f, node_w - 28.0f, 38.0f };
-    SetSdlColor(ren, pal.accent_soft, 255);
-    SDL_RenderFillRect(ren, &c_scr);
-    SetSdlColor(ren, pal.accent, 230);
-    SDL_RenderRect(ren, &c_scr);
-    SDL_RenderDebugText(ren, left_x + 32.0f, node_y + 62.0f, "CLIENT");
-
-    // Host box + parallel rack bars geometry
-    SDL_FRect h_box = { right_x, node_y, node_w, node_h };
+    // Host box (left) + parallel rack LED bars geometry
+    SDL_FRect h_box = { left_x, node_y, node_w, node_h };
     SetSdlColor(ren, pal.bg_card_alt, 255);
     SDL_RenderFillRect(ren, &h_box);
     SetSdlColor(ren, pal.accent_dim, 255);
     SDL_RenderRect(ren, &h_box);
     for (int bar = 0; bar < 3; ++bar) {
         float by = node_y + 16.0f + static_cast<float>(bar) * 13.0f;
-        SDL_FRect led_bar = { right_x + 16.0f, by, node_w - 32.0f, 7.0f };
+        SDL_FRect led_bar = { left_x + 16.0f, by, node_w - 32.0f, 7.0f };
         SetSdlColor(ren, pal.accent_soft, 255);
         SDL_RenderFillRect(ren, &led_bar);
-        SDL_FRect led_dot = { right_x + 20.0f, by + 2.0f, 10.0f, 3.0f };
+        SDL_FRect led_dot = { left_x + 20.0f, by + 2.0f, 10.0f, 3.0f };
         SetSdlColor(ren, pal.accent, static_cast<uint8_t>(160 + (bar == static_cast<int>(t_sec * 5.0) % 3 ? 95 : 0)));
         SDL_RenderFillRect(ren, &led_dot);
     }
-    SDL_RenderDebugText(ren, right_x + 40.0f, node_y + 62.0f, "HOST");
+    SDL_RenderDebugText(ren, left_x + 40.0f, node_y + 62.0f, "HOST");
 
-    // Multi-layer glowing laser beam core (Client -> Host)
+    // Client box (right) + terminal bezel geometry
+    SDL_FRect c_box = { right_x, node_y, node_w, node_h };
+    SetSdlColor(ren, pal.bg_card_alt, 255);
+    SDL_RenderFillRect(ren, &c_box);
+    SetSdlColor(ren, pal.accent_dim, 255);
+    SDL_RenderRect(ren, &c_box);
+    SDL_FRect c_scr = { right_x + 14.0f, node_y + 14.0f, node_w - 28.0f, 38.0f };
+    SetSdlColor(ren, pal.accent_soft, 255);
+    SDL_RenderFillRect(ren, &c_scr);
+    SetSdlColor(ren, pal.accent, 230);
+    SDL_RenderRect(ren, &c_scr);
+    SDL_RenderDebugText(ren, right_x + 32.0f, node_y + 62.0f, "CLIENT");
+
+    // Multi-layer glowing laser beam core (Host -> Client data stream)
     SDL_FRect outer_beam = { beam_x1, beam_y - 6.0f, beam_len, 12.0f };
     SetSdlColor(ren, pal.accent, pal.is_dark ? 32 : 45);
     SDL_RenderFillRect(ren, &outer_beam);
@@ -456,11 +456,11 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     SetSdlColor(ren, pal.accent, 230);
     SDL_RenderLine(ren, beam_x1, beam_y, beam_x2, beam_y);
 
-    // Subtle secondary return telemetry track (Host -> Client)
+    // Subtle secondary return telemetry track (Client -> Host ACK/input)
     SetSdlColor(ren, pal.accent_dim, 110);
     SDL_RenderLine(ren, beam_x1, beam_y + 14.0f, beam_x2, beam_y + 14.0f);
 
-    // High-speed forward laser pulses + trailing photon tails (Client -> Host)
+    // High-speed forward laser pulses + trailing photon tails (Host -> Client)
     static constexpr double kPulseOffsets[] = { 0.00, 0.17, 0.31, 0.49, 0.64, 0.78, 0.91 };
     static constexpr double kPulseSpeeds[]  = { 1.85, 2.35, 1.65, 2.60, 2.10, 2.45, 1.95 };
     for (int i = 0; i < 7; ++i) {
@@ -475,7 +475,7 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
         SetSdlColor(ren, pal.is_dark ? RGB(205, 255, 210) : pal.accent, 255);
         SDL_RenderFillRect(ren, &head);
 
-        // Impact spark flash at Host node when a pulse arrives
+        // Impact spark flash at Client node when a pulse arrives
         if (phase > 0.90) {
             SDL_FRect spark = { beam_x2 - 2.0f, beam_y - 16.0f, 5.0f, 32.0f };
             SetSdlColor(ren, pal.accent, 210);
@@ -483,7 +483,7 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
         }
     }
 
-    // Fast return ACK blips (Host -> Client)
+    // Fast return ACK blips (Client -> Host)
     for (int j = 0; j < 3; ++j) {
         double phase = std::fmod(t_sec * (1.45 + 0.35 * j) + j * 0.33, 1.0);
         float rx = beam_x2 - static_cast<float>(phase) * (beam_len - 14.0f);
@@ -501,15 +501,15 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     char wait_msg[192];
     if (stream_ready) {
         std::snprintf(wait_msg, sizeof(wait_msg),
-                      "Target: %s  |  Uplink Locked (%d%%) - Engaging Display%s",
+                      "Source: %s  |  Host Stream Locked (%d%%) - Engaging Display%s",
                       host_label.c_str(), pct_int, dot_str.c_str());
     } else if (stream_id > 0) {
         std::snprintf(wait_msg, sizeof(wait_msg),
-                      "Target: %s  |  Syncing Virtual Display %u (%d%%)%s",
+                      "Source: %s  |  Receiving Virtual Display %u (%d%%)%s",
                       host_label.c_str(), stream_id, pct_int, dot_str.c_str());
     } else {
         std::snprintf(wait_msg, sizeof(wait_msg),
-                      "Target: %s  |  Transmitting Uplink & Waiting for Video Stream%s",
+                      "Source: %s  |  Receiving Host Video Stream & Telemetry%s",
                       host_label.c_str(), dot_str.c_str());
     }
     SetSdlColor(ren, pal.text_primary, 255);
@@ -994,10 +994,12 @@ int main(int argc, char* argv[]) {
 
         std::mutex remote_clip_mutex;
         std::string pending_remote_clip;
+        uint8_t pending_remote_clip_format = sonic::CLIPBOARD_FORMAT_TEXT;
         bool has_pending_remote_clip = false;
-        net_engine.SetClipboardCallback([&remote_clip_mutex, &pending_remote_clip, &has_pending_remote_clip](const std::string& utf8) {
+        net_engine.SetClipboardCallback([&remote_clip_mutex, &pending_remote_clip, &pending_remote_clip_format, &has_pending_remote_clip](const std::string& payload, uint8_t format) {
             std::lock_guard<std::mutex> lock(remote_clip_mutex);
-            pending_remote_clip = utf8;
+            pending_remote_clip = payload;
+            pending_remote_clip_format = format;
             has_pending_remote_clip = true;
         });
 
@@ -1761,22 +1763,25 @@ int main(int argc, char* argv[]) {
             pump_sdl_events();
             if (!running) break;
 
-            // Bidirectional Client <-> Host Clipboard Sync on UI thread
+            // Bidirectional Client <-> Host Clipboard Sync (Text & Files) on UI thread
             auto clip_now_tp = std::chrono::steady_clock::now();
             int64_t clip_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(clip_now_tp.time_since_epoch()).count();
             {
                 std::string to_apply;
+                uint8_t apply_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
                 bool do_apply = false;
                 {
                     std::lock_guard<std::mutex> lock(remote_clip_mutex);
                     if (has_pending_remote_clip) {
                         to_apply.swap(pending_remote_clip);
+                        apply_fmt = pending_remote_clip_format;
                         has_pending_remote_clip = false;
                         do_apply = true;
                     }
                 }
-                if (do_apply && clipboard_sync.ApplyRemoteText(to_apply, clip_now_ms)) {
-                    SONIC_LOG_ACT("ClipboardAppliedClientFromHost: bytes=%zu", to_apply.size());
+                if (do_apply && clipboard_sync.ApplyRemotePayload(to_apply, apply_fmt, clip_now_ms)) {
+                    SONIC_LOG_ACT("ClipboardAppliedClientFromHost: fmt=%u bytes=%zu",
+                                  static_cast<unsigned>(apply_fmt), to_apply.size());
                 }
             }
             if (std::chrono::duration_cast<std::chrono::milliseconds>(clip_now_tp - last_clipboard_poll).count() >= 120) {
@@ -1787,9 +1792,11 @@ int main(int argc, char* argv[]) {
                 }
                 if (any_unlocked) {
                     std::string local_clip;
-                    if (clipboard_sync.PollLocalCopy(local_clip, clip_now_ms)) {
-                        net_engine.SendClipboardText(local_clip);
-                        SONIC_LOG_ACT("ClipboardSentClientToHost: bytes=%zu", local_clip.size());
+                    uint8_t local_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
+                    if (clipboard_sync.PollLocalPayload(local_clip, local_fmt, clip_now_ms)) {
+                        net_engine.SendClipboardPayload(local_clip, local_fmt);
+                        SONIC_LOG_ACT("ClipboardSentClientToHost: fmt=%u bytes=%zu",
+                                      static_cast<unsigned>(local_fmt), local_clip.size());
                     }
                 }
             }

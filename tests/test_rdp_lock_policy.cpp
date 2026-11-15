@@ -426,8 +426,52 @@ void TestClipboardSyncProtocolAndLoopPrevention() {
 
     // 3. Reject empty or oversized payloads cleanly
     SONIC_CHECK(BuildClipboardFragments("", sonic::INPUT_MSG_CLIPBOARD, 1).empty(), "Empty clipboard not sent");
-    std::string oversized(sonic::CLIPBOARD_MAX_BYTES + 1, 'A');
-    SONIC_CHECK(BuildClipboardFragments(oversized, sonic::INPUT_MSG_CLIPBOARD, 1).empty(), "Oversized clipboard rejected");
+    std::string oversized_text(sonic::common::CLIPBOARD_TEXT_MAX_BYTES + 1, 'A');
+    SONIC_CHECK(BuildClipboardFragments(oversized_text, sonic::INPUT_MSG_CLIPBOARD, 1, sonic::CLIPBOARD_FORMAT_TEXT).empty(),
+                "Oversized clipboard text rejected");
+
+    // 4. Multi-fragment File-Drop (CF_HDROP serialization) round-trip + path safety checks
+    SONIC_CHECK(!IsSafeRelativeClipboardPath("../evil.exe"), "Reject parent traversal path");
+    SONIC_CHECK(!IsSafeRelativeClipboardPath("C:\\Windows\\system.ini"), "Reject drive-rooted path");
+    SONIC_CHECK(!IsSafeRelativeClipboardPath("/etc/passwd"), "Reject leading slash path");
+    SONIC_CHECK(IsSafeRelativeClipboardPath("Docs/report_final.pdf"), "Accept clean relative subpath");
+
+    std::vector<std::string> tx_roots = { "hello.txt", "SubDir" };
+    std::vector<ClipboardFileEntry> tx_files = {
+        { "hello.txt", std::string(1800, 'H') },
+        { "SubDir/nested.bin", std::string(2400, 'N') }
+    };
+    std::string file_blob;
+    SONIC_CHECK(SerializeClipboardFiles(tx_roots, tx_files, file_blob), "Serialize files for CF_HDROP sync");
+    auto ffrags = BuildClipboardFragments(file_blob, sonic::INPUT_MSG_CLIPBOARD, 99, sonic::CLIPBOARD_FORMAT_FILES);
+    SONIC_CHECK(ffrags.size() >= 3, "Packed file payload splits cleanly into multiple fragments");
+
+    ClipboardReassembler file_reasm;
+    std::string rx_blob;
+    uint8_t rx_fmt = 255;
+    bool completed = false;
+    for (size_t i = ffrags.size(); i > 0; --i) {
+        completed = file_reasm.AcceptFragment(ffrags[i - 1].data(), ffrags[i - 1].size(), rx_blob, &rx_fmt);
+    }
+    SONIC_CHECK(completed, "Out-of-order file fragments reassemble completely");
+    SONIC_CHECK(rx_fmt == sonic::CLIPBOARD_FORMAT_FILES, "Reassembled format must equal CLIPBOARD_FORMAT_FILES");
+    std::vector<std::string> rx_roots;
+    std::vector<ClipboardFileEntry> rx_files;
+    SONIC_CHECK(DeserializeClipboardFiles(rx_blob, rx_roots, rx_files), "Deserialize reassembled file blob");
+    SONIC_CHECK(rx_roots == tx_roots && rx_files.size() == 2 && rx_files[1].content == tx_files[1].content,
+                "Round-tripped file names and bytes must match byte-for-byte");
+}
+
+void TestLocalUnlockDisconnectPolicy() {
+    using namespace sonic::host;
+    SONIC_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(false, true, false),
+                "Mirror session does not disconnect on local unlock");
+    SONIC_CHECK(HostSessionManager::ShouldDisconnectOnLocalUnlock(true, false, true),
+                "Different user at local console must always disconnect remote session");
+    SONIC_CHECK(HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, false),
+                "Same user unlocking locally without recent remote Winlogon input must disconnect remote session");
+    SONIC_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, true),
+                "Remote user unlocking or approving UAC on Winlogon must keep remote session active");
 }
 
 } // namespace
@@ -448,6 +492,7 @@ int main() {
     TestToolbarLayoutStrictPillAndMetrics();
     TestConnectingAnimRandomRange();
     TestClipboardSyncProtocolAndLoopPrevention();
+    TestLocalUnlockDisconnectPolicy();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

@@ -3,17 +3,182 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
 #include "protocol.h"
 
 namespace sonic::common {
+
+constexpr size_t CLIPBOARD_TEXT_MAX_BYTES = 65536;
+
+struct ClipboardFileEntry {
+    std::string rel_path_utf8;
+    std::string content;
+};
+
+inline std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string out(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+inline std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
+    return out;
+}
+
+inline bool IsSafeRelativeClipboardPath(const std::string& rel) {
+    if (rel.empty() || rel.size() > 512) return false;
+    if (rel.front() == '/' || rel.front() == '\\') return false;
+    if (rel.find(':') != std::string::npos || rel.find('\0') != std::string::npos) return false;
+    size_t pos = 0;
+    while (pos <= rel.size()) {
+        size_t next = rel.find_first_of("/\\", pos);
+        std::string comp = (next == std::string::npos) ? rel.substr(pos) : rel.substr(pos, next - pos);
+        if (comp.empty() || comp == "." || comp == "..") return false;
+        if (next == std::string::npos) break;
+        pos = next + 1;
+    }
+    return true;
+}
+
+inline void AppendUint16Le(std::string& buf, uint16_t v) {
+    buf.push_back(static_cast<char>(v & 0xFFu));
+    buf.push_back(static_cast<char>((v >> 8) & 0xFFu));
+}
+
+inline void AppendUint32Le(std::string& buf, uint32_t v) {
+    for (int i = 0; i < 4; ++i) buf.push_back(static_cast<char>((v >> (i * 8)) & 0xFFu));
+}
+
+inline void AppendUint64Le(std::string& buf, uint64_t v) {
+    for (int i = 0; i < 8; ++i) buf.push_back(static_cast<char>((v >> (i * 8)) & 0xFFu));
+}
+
+inline bool ReadUint16Le(const std::string& buf, size_t& off, uint16_t& out) {
+    if (off + 2 > buf.size()) return false;
+    out = static_cast<uint16_t>(static_cast<unsigned char>(buf[off])) |
+          (static_cast<uint16_t>(static_cast<unsigned char>(buf[off + 1])) << 8);
+    off += 2;
+    return true;
+}
+
+inline bool ReadUint32Le(const std::string& buf, size_t& off, uint32_t& out) {
+    if (off + 4 > buf.size()) return false;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) {
+        v |= (static_cast<uint32_t>(static_cast<unsigned char>(buf[off + i])) << (i * 8));
+    }
+    off += 4;
+    out = v;
+    return true;
+}
+
+inline bool ReadUint64Le(const std::string& buf, size_t& off, uint64_t& out) {
+    if (off + 8 > buf.size()) return false;
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v |= (static_cast<uint64_t>(static_cast<unsigned char>(buf[off + i])) << (i * 8));
+    }
+    off += 8;
+    out = v;
+    return true;
+}
+
+inline bool SerializeClipboardFiles(
+    const std::vector<std::string>& roots,
+    const std::vector<ClipboardFileEntry>& files,
+    std::string& out_blob) {
+    out_blob.clear();
+    if (roots.empty() || roots.size() > 128 || files.size() > 2048) return false;
+
+    std::string blob;
+    blob.reserve(4096);
+    blob.append("SNFL", 4);
+    AppendUint32Le(blob, static_cast<uint32_t>(roots.size()));
+    for (const auto& r : roots) {
+        if (!IsSafeRelativeClipboardPath(r) || r.size() > 512) return false;
+        AppendUint16Le(blob, static_cast<uint16_t>(r.size()));
+        blob.append(r);
+        if (blob.size() > CLIPBOARD_MAX_BYTES) return false;
+    }
+
+    AppendUint32Le(blob, static_cast<uint32_t>(files.size()));
+    for (const auto& f : files) {
+        if (!IsSafeRelativeClipboardPath(f.rel_path_utf8) || f.rel_path_utf8.size() > 512) return false;
+        if (blob.size() + 10 + f.rel_path_utf8.size() + f.content.size() > CLIPBOARD_MAX_BYTES) {
+            return false;
+        }
+        AppendUint16Le(blob, static_cast<uint16_t>(f.rel_path_utf8.size()));
+        AppendUint64Le(blob, static_cast<uint64_t>(f.content.size()));
+        blob.append(f.rel_path_utf8);
+        blob.append(f.content);
+    }
+
+    out_blob = std::move(blob);
+    return out_blob.size() <= CLIPBOARD_MAX_BYTES;
+}
+
+inline bool DeserializeClipboardFiles(
+    const std::string& blob,
+    std::vector<std::string>& out_roots,
+    std::vector<ClipboardFileEntry>& out_files) {
+    out_roots.clear();
+    out_files.clear();
+    if (blob.size() < 12 || blob.size() > CLIPBOARD_MAX_BYTES) return false;
+    if (std::memcmp(blob.data(), "SNFL", 4) != 0) return false;
+
+    size_t off = 4;
+    uint32_t root_count = 0;
+    if (!ReadUint32Le(blob, off, root_count) || root_count == 0 || root_count > 128) return false;
+    out_roots.reserve(root_count);
+    for (uint32_t i = 0; i < root_count; ++i) {
+        uint16_t len = 0;
+        if (!ReadUint16Le(blob, off, len) || off + len > blob.size()) return false;
+        std::string r = blob.substr(off, len);
+        off += len;
+        if (!IsSafeRelativeClipboardPath(r)) return false;
+        out_roots.push_back(std::move(r));
+    }
+
+    uint32_t file_count = 0;
+    if (!ReadUint32Le(blob, off, file_count) || file_count > 2048) return false;
+    out_files.reserve(file_count);
+    for (uint32_t i = 0; i < file_count; ++i) {
+        uint16_t path_len = 0;
+        uint64_t sz = 0;
+        if (!ReadUint16Le(blob, off, path_len) || !ReadUint64Le(blob, off, sz)) return false;
+        if (off + path_len > blob.size()) return false;
+        std::string rel = blob.substr(off, path_len);
+        off += path_len;
+        if (!IsSafeRelativeClipboardPath(rel)) return false;
+        if (sz > CLIPBOARD_MAX_BYTES || off + sz > blob.size()) return false;
+        ClipboardFileEntry entry;
+        entry.rel_path_utf8 = std::move(rel);
+        entry.content.assign(blob.data() + off, static_cast<size_t>(sz));
+        off += static_cast<size_t>(sz);
+        out_files.push_back(std::move(entry));
+    }
+    return off == blob.size();
+}
 
 inline uint64_t ComputeClipboardFnv1a64(const std::string& text) {
     uint64_t h = 14695981039346656037ULL;
@@ -49,9 +214,9 @@ inline bool Win32GetClipboardTextUtf8(std::string& out_utf8) {
             if (utf8_len > 1) {
                 std::string raw(static_cast<size_t>(utf8_len - 1), '\0');
                 WideCharToMultiByte(CP_UTF8, 0, wstr, -1, raw.data(), utf8_len - 1, nullptr, nullptr);
-                if (raw.size() > CLIPBOARD_MAX_BYTES) {
+                if (raw.size() > CLIPBOARD_TEXT_MAX_BYTES) {
                     // Trim cleanly on UTF-8 leading-byte boundary
-                    size_t cut = CLIPBOARD_MAX_BYTES;
+                    size_t cut = CLIPBOARD_TEXT_MAX_BYTES;
                     while (cut > 0 && (static_cast<unsigned char>(raw[cut]) & 0xC0u) == 0x80u) {
                         --cut;
                     }
@@ -68,7 +233,7 @@ inline bool Win32GetClipboardTextUtf8(std::string& out_utf8) {
 }
 
 inline bool Win32SetClipboardTextUtf8(const std::string& utf8) {
-    if (utf8.empty() || utf8.size() > CLIPBOARD_MAX_BYTES) {
+    if (utf8.empty() || utf8.size() > CLIPBOARD_TEXT_MAX_BYTES) {
         return false;
     }
 
@@ -88,12 +253,12 @@ inline bool Win32SetClipboardTextUtf8(const std::string& utf8) {
     GlobalUnlock(hmem);
 
     bool opened = false;
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    for (int attempt = 0; attempt < 6; ++attempt) {
         if (OpenClipboard(nullptr)) {
             opened = true;
             break;
         }
-        Sleep(3);
+        Sleep(4);
     }
     if (!opened) {
         GlobalFree(hmem);
@@ -111,35 +276,273 @@ inline bool Win32SetClipboardTextUtf8(const std::string& utf8) {
     return true;
 }
 
+inline bool Win32GetClipboardFilesPayload(std::string& out_blob) {
+    out_blob.clear();
+    if (!IsClipboardFormatAvailable(CF_HDROP)) {
+        return false;
+    }
+
+    bool opened = false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (OpenClipboard(nullptr)) {
+            opened = true;
+            break;
+        }
+        Sleep(3);
+    }
+    if (!opened) return false;
+
+    std::vector<std::filesystem::path> src_paths;
+    HDROP hdrop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+    if (hdrop) {
+        UINT count = DragQueryFileW(hdrop, 0xFFFFFFFFu, nullptr, 0);
+        for (UINT i = 0; i < count && i < 128; ++i) {
+            UINT len = DragQueryFileW(hdrop, i, nullptr, 0);
+            if (len > 0 && len < 32768) {
+                std::wstring buf(len + 1, L'\0');
+                if (DragQueryFileW(hdrop, i, buf.data(), len + 1) > 0) {
+                    buf.resize(len);
+                    src_paths.emplace_back(std::move(buf));
+                }
+            }
+        }
+    }
+    CloseClipboard();
+
+    if (src_paths.empty()) return false;
+
+    std::vector<std::string> roots;
+    std::vector<ClipboardFileEntry> entries;
+    size_t est_bytes = 64;
+
+    auto read_file_into_entry = [&](const std::filesystem::path& full_path, const std::string& rel_utf8) -> bool {
+        std::error_code ec;
+        auto sz = std::filesystem::file_size(full_path, ec);
+        if (ec || sz > CLIPBOARD_MAX_BYTES || est_bytes + 520 + static_cast<size_t>(sz) > CLIPBOARD_MAX_BYTES) {
+            return false;
+        }
+        std::ifstream ifs(full_path, std::ios::binary);
+        if (!ifs) return false;
+        ClipboardFileEntry entry;
+        entry.rel_path_utf8 = rel_utf8;
+        entry.content.resize(static_cast<size_t>(sz));
+        if (sz > 0) {
+            ifs.read(entry.content.data(), static_cast<std::streamsize>(sz));
+            if (!ifs) return false;
+        }
+        est_bytes += 10 + entry.rel_path_utf8.size() + entry.content.size();
+        entries.push_back(std::move(entry));
+        return true;
+    };
+
+    for (const auto& p : src_paths) {
+        std::error_code ec;
+        std::wstring fname_w = p.filename().wstring();
+        std::string root_utf8 = WideToUtf8(fname_w);
+        if (!IsSafeRelativeClipboardPath(root_utf8)) continue;
+
+        if (std::filesystem::is_regular_file(p, ec)) {
+            if (!read_file_into_entry(p, root_utf8)) return false;
+            roots.push_back(std::move(root_utf8));
+        } else if (std::filesystem::is_directory(p, ec)) {
+            roots.push_back(root_utf8);
+            std::filesystem::path base_parent = p.parent_path();
+            for (std::filesystem::recursive_directory_iterator it(
+                     p, std::filesystem::directory_options::skip_permission_denied, ec);
+                 !ec && it != std::filesystem::recursive_directory_iterator();
+                 it.increment(ec)) {
+                if (it->is_symlink(ec)) continue;
+                if (it->is_regular_file(ec)) {
+                    std::filesystem::path rel_p = std::filesystem::relative(it->path(), base_parent, ec);
+                    if (ec) continue;
+                    std::string rel_utf8 = WideToUtf8(rel_p.generic_wstring());
+                    if (!IsSafeRelativeClipboardPath(rel_utf8)) continue;
+                    if (!read_file_into_entry(it->path(), rel_utf8)) return false;
+                }
+            }
+        }
+    }
+
+    if (roots.empty()) return false;
+    return SerializeClipboardFiles(roots, entries, out_blob);
+}
+
+inline std::filesystem::path GetClipboardDropStagingRoot() {
+    std::error_code ec;
+    std::filesystem::path prog_data("C:\\ProgramData\\Sonic_VD\\clipboard_drop");
+    std::filesystem::create_directories(prog_data, ec);
+    if (!ec && std::filesystem::exists(prog_data, ec)) {
+        return prog_data;
+    }
+    wchar_t tmp_buf[MAX_PATH] = {};
+    DWORD len = GetTempPathW(MAX_PATH, tmp_buf);
+    std::filesystem::path fallback = (len > 0)
+        ? (std::filesystem::path(tmp_buf) / L"Sonic_VD_Drop")
+        : std::filesystem::path(L"C:\\Temp\\Sonic_VD_Drop");
+    std::filesystem::create_directories(fallback, ec);
+    return fallback;
+}
+
+inline bool Win32SetClipboardFilesPayload(const std::string& blob) {
+    std::vector<std::string> roots;
+    std::vector<ClipboardFileEntry> files;
+    if (!DeserializeClipboardFiles(blob, roots, files) || roots.empty()) {
+        return false;
+    }
+
+    static std::atomic<uint64_t> s_drop_seq{1};
+    std::filesystem::path stage_root = GetClipboardDropStagingRoot();
+    std::error_code ec;
+
+    // Prune older transfer directories beyond the 4 newest to keep disk footprint bounded
+    std::vector<std::filesystem::directory_entry> old_dirs;
+    for (const auto& de : std::filesystem::directory_iterator(stage_root, ec)) {
+        if (de.is_directory(ec)) {
+            old_dirs.push_back(de);
+        }
+    }
+    if (old_dirs.size() > 4) {
+        std::sort(old_dirs.begin(), old_dirs.end(), [](const auto& a, const auto& b) {
+            std::error_code e1, e2;
+            return a.last_write_time(e1) < b.last_write_time(e2);
+        });
+        for (size_t i = 0; i + 4 < old_dirs.size(); ++i) {
+            std::filesystem::remove_all(old_dirs[i].path(), ec);
+        }
+    }
+
+    std::wstring xfer_name = L"xfer_" + std::to_wstring(GetTickCount64()) + L"_" +
+                             std::to_wstring(s_drop_seq.fetch_add(1, std::memory_order_relaxed));
+    std::filesystem::path xfer_dir = stage_root / xfer_name;
+    if (!std::filesystem::create_directories(xfer_dir, ec) && ec) {
+        return false;
+    }
+
+    for (const auto& r : roots) {
+        std::filesystem::path rp = xfer_dir / Utf8ToWide(r);
+        bool is_root_file = false;
+        for (const auto& f : files) {
+            if (f.rel_path_utf8 == r) {
+                is_root_file = true;
+                break;
+            }
+        }
+        if (!is_root_file) {
+            std::filesystem::create_directories(rp, ec);
+        }
+    }
+
+    for (const auto& f : files) {
+        std::filesystem::path dst_path = xfer_dir / Utf8ToWide(f.rel_path_utf8);
+        std::filesystem::create_directories(dst_path.parent_path(), ec);
+        std::ofstream ofs(dst_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        if (!f.content.empty()) {
+            ofs.write(f.content.data(), static_cast<std::streamsize>(f.content.size()));
+            if (!ofs) return false;
+        }
+    }
+
+    std::wstring multi_sz;
+    for (const auto& r : roots) {
+        std::filesystem::path drop_item = xfer_dir / Utf8ToWide(r);
+        if (!std::filesystem::exists(drop_item, ec)) continue;
+        multi_sz += drop_item.wstring();
+        multi_sz.push_back(L'\0');
+    }
+    if (multi_sz.empty()) return false;
+    multi_sz.push_back(L'\0');
+
+    size_t drop_bytes = sizeof(DROPFILES) + multi_sz.size() * sizeof(wchar_t);
+    HGLOBAL hdrop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, drop_bytes);
+    if (!hdrop) return false;
+
+    void* ptr = GlobalLock(hdrop);
+    if (!ptr) {
+        GlobalFree(hdrop);
+        return false;
+    }
+    auto* df = reinterpret_cast<DROPFILES*>(ptr);
+    df->pFiles = sizeof(DROPFILES);
+    df->pt = { 0, 0 };
+    df->fNC = FALSE;
+    df->fWide = TRUE;
+    std::memcpy(static_cast<uint8_t*>(ptr) + sizeof(DROPFILES),
+                multi_sz.data(),
+                multi_sz.size() * sizeof(wchar_t));
+    GlobalUnlock(hdrop);
+
+    HGLOBAL heffect = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+    if (heffect) {
+        DWORD* p_eff = static_cast<DWORD*>(GlobalLock(heffect));
+        if (p_eff) {
+            *p_eff = DROPEFFECT_COPY;
+            GlobalUnlock(heffect);
+        }
+    }
+
+    bool opened = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (OpenClipboard(nullptr)) {
+            opened = true;
+            break;
+        }
+        Sleep(5);
+    }
+    if (!opened) {
+        GlobalFree(hdrop);
+        if (heffect) GlobalFree(heffect);
+        return false;
+    }
+
+    EmptyClipboard();
+    if (!SetClipboardData(CF_HDROP, hdrop)) {
+        CloseClipboard();
+        GlobalFree(hdrop);
+        if (heffect) GlobalFree(heffect);
+        return false;
+    }
+    if (heffect) {
+        UINT cf_drop_effect = RegisterClipboardFormatA("Preferred DropEffect");
+        if (!cf_drop_effect || !SetClipboardData(cf_drop_effect, heffect)) {
+            GlobalFree(heffect);
+        }
+    }
+    CloseClipboard();
+    return true;
+}
+
 inline std::vector<std::vector<uint8_t>> BuildClipboardFragments(
-    const std::string& utf8,
+    const std::string& payload,
     uint8_t msg_type,
-    uint32_t transfer_id) {
+    uint32_t transfer_id,
+    uint8_t format = CLIPBOARD_FORMAT_TEXT) {
     std::vector<std::vector<uint8_t>> packets;
-    if (utf8.empty() || utf8.size() > CLIPBOARD_MAX_BYTES) {
+    size_t max_allowed = (format == CLIPBOARD_FORMAT_TEXT) ? CLIPBOARD_TEXT_MAX_BYTES : CLIPBOARD_MAX_BYTES;
+    if (payload.empty() || payload.size() > max_allowed) {
         return packets;
     }
 
-    uint16_t total_frags = static_cast<uint16_t>((utf8.size() + CLIPBOARD_CHUNK_BYTES - 1) / CLIPBOARD_CHUNK_BYTES);
-    uint64_t hash = ComputeClipboardFnv1a64(utf8);
-    uint32_t total_bytes = static_cast<uint32_t>(utf8.size());
+    uint16_t total_frags = static_cast<uint16_t>((payload.size() + CLIPBOARD_CHUNK_BYTES - 1) / CLIPBOARD_CHUNK_BYTES);
+    uint64_t hash = ComputeClipboardFnv1a64(payload);
+    uint32_t total_bytes = static_cast<uint32_t>(payload.size());
     packets.reserve(total_frags);
 
     for (uint16_t i = 0; i < total_frags; ++i) {
         size_t offset = static_cast<size_t>(i) * CLIPBOARD_CHUNK_BYTES;
-        uint16_t chunk_len = static_cast<uint16_t>(std::min<size_t>(CLIPBOARD_CHUNK_BYTES, utf8.size() - offset));
+        uint16_t chunk_len = static_cast<uint16_t>(std::min<size_t>(CLIPBOARD_CHUNK_BYTES, payload.size() - offset));
 
         std::vector<uint8_t> pkt_bytes(CLIPBOARD_FRAGMENT_HEADER_SIZE + chunk_len, 0);
         auto* pkt = reinterpret_cast<ClipboardFragmentPacket*>(pkt_bytes.data());
         pkt->msg_type = msg_type;
-        pkt->format = 0;
+        pkt->format = format;
         pkt->fragment_idx = i;
         pkt->total_fragments = total_frags;
         pkt->chunk_len = chunk_len;
         pkt->transfer_id = transfer_id;
         pkt->total_bytes = total_bytes;
         pkt->content_hash = hash;
-        std::memcpy(pkt_bytes.data() + CLIPBOARD_FRAGMENT_HEADER_SIZE, utf8.data() + offset, chunk_len);
+        std::memcpy(pkt_bytes.data() + CLIPBOARD_FRAGMENT_HEADER_SIZE, payload.data() + offset, chunk_len);
         packets.push_back(std::move(pkt_bytes));
     }
     return packets;
@@ -147,14 +550,15 @@ inline std::vector<std::vector<uint8_t>> BuildClipboardFragments(
 
 class ClipboardReassembler {
 public:
-    bool AcceptFragment(const uint8_t* raw, size_t raw_len, std::string& out_complete_utf8) {
-        out_complete_utf8.clear();
+    bool AcceptFragment(const uint8_t* raw, size_t raw_len, std::string& out_complete_payload, uint8_t* out_format = nullptr) {
+        out_complete_payload.clear();
         if (!raw || raw_len < CLIPBOARD_FRAGMENT_HEADER_SIZE) return false;
 
         ClipboardFragmentPacket hdr = {};
         std::memcpy(&hdr, raw, CLIPBOARD_FRAGMENT_HEADER_SIZE);
 
-        if (hdr.format != 0 || hdr.total_fragments == 0 ||
+        if ((hdr.format != CLIPBOARD_FORMAT_TEXT && hdr.format != CLIPBOARD_FORMAT_FILES) ||
+            hdr.total_fragments == 0 ||
             hdr.fragment_idx >= hdr.total_fragments ||
             hdr.total_bytes == 0 || hdr.total_bytes > CLIPBOARD_MAX_BYTES ||
             hdr.chunk_len == 0 || hdr.chunk_len > CLIPBOARD_CHUNK_BYTES) {
@@ -169,10 +573,12 @@ public:
         }
 
         if (!active_ || active_transfer_id_ != hdr.transfer_id ||
+            active_format_ != hdr.format ||
             total_bytes_ != hdr.total_bytes || total_fragments_ != hdr.total_fragments ||
             expected_hash_ != hdr.content_hash) {
             active_ = true;
             active_transfer_id_ = hdr.transfer_id;
+            active_format_ = hdr.format;
             total_bytes_ = hdr.total_bytes;
             total_fragments_ = hdr.total_fragments;
             expected_hash_ = hdr.content_hash;
@@ -196,7 +602,8 @@ public:
         if (ComputeClipboardFnv1a64(buffer_) != expected_hash_) {
             return false;
         }
-        out_complete_utf8.swap(buffer_);
+        if (out_format) *out_format = active_format_;
+        out_complete_payload.swap(buffer_);
         return true;
     }
 
@@ -210,6 +617,7 @@ public:
 private:
     bool active_ = false;
     uint32_t active_transfer_id_ = 0;
+    uint8_t active_format_ = 0;
     uint32_t total_bytes_ = 0;
     uint16_t total_fragments_ = 0;
     uint16_t received_count_ = 0;
@@ -231,7 +639,7 @@ public:
         last_seq_ = post_set_seq;
         has_suppressed_remote_ = true;
         suppressed_remote_hash_ = remote_hash;
-        suppressed_until_ms_ = now_ms + 1200;
+        suppressed_until_ms_ = now_ms + 2500;
     }
 
     // Returns true if a local clipboard change should be evaluated & sent to peer
@@ -249,9 +657,9 @@ public:
     }
 
     // Filters out echoes triggered by recently applied remote content
-    bool ShouldSendReadText(const std::string& utf8, int64_t now_ms, uint64_t& out_hash) {
-        if (utf8.empty() || utf8.size() > CLIPBOARD_MAX_BYTES) return false;
-        out_hash = ComputeClipboardFnv1a64(utf8);
+    bool ShouldSendReadPayload(const std::string& payload, int64_t now_ms, uint64_t& out_hash) {
+        if (payload.empty() || payload.size() > CLIPBOARD_MAX_BYTES) return false;
+        out_hash = ComputeClipboardFnv1a64(payload);
         if (has_suppressed_remote_ && now_ms <= suppressed_until_ms_ && out_hash == suppressed_remote_hash_) {
             return false;
         }
@@ -265,36 +673,63 @@ public:
         return true;
     }
 
-    // Apply incoming peer text safely and suppress echo back to peer
-    bool ApplyRemoteText(const std::string& utf8, int64_t now_ms) {
-        if (utf8.empty() || utf8.size() > CLIPBOARD_MAX_BYTES) return false;
-        uint64_t h = ComputeClipboardFnv1a64(utf8);
+    bool ShouldSendReadText(const std::string& utf8, int64_t now_ms, uint64_t& out_hash) {
+        return ShouldSendReadPayload(utf8, now_ms, out_hash);
+    }
+
+    bool ApplyRemotePayload(const std::string& payload, uint8_t format, int64_t now_ms) {
+        if (payload.empty() || payload.size() > CLIPBOARD_MAX_BYTES) return false;
+        uint64_t h = ComputeClipboardFnv1a64(payload);
         if (has_suppressed_remote_ && h == suppressed_remote_hash_ && now_ms <= suppressed_until_ms_) {
             return true; // Duplicate/retransmit already applied
         }
-        if (!Win32SetClipboardTextUtf8(utf8)) {
+        bool ok = (format == CLIPBOARD_FORMAT_FILES)
+            ? Win32SetClipboardFilesPayload(payload)
+            : Win32SetClipboardTextUtf8(payload);
+        if (!ok) {
             return false;
         }
         RecordRemoteApplied(h, GetClipboardSequenceNumber(), now_ms);
         return true;
     }
 
-    // Poll Win32 clipboard sequence; if local user copied new text, emit out_utf8 for transmission
-    bool PollLocalCopy(std::string& out_utf8, int64_t now_ms) {
-        out_utf8.clear();
+    // Apply incoming peer text safely and suppress echo back to peer
+    bool ApplyRemoteText(const std::string& utf8, int64_t now_ms) {
+        return ApplyRemotePayload(utf8, CLIPBOARD_FORMAT_TEXT, now_ms);
+    }
+
+    bool PollLocalPayload(std::string& out_payload, uint8_t& out_format, int64_t now_ms) {
+        out_payload.clear();
+        out_format = CLIPBOARD_FORMAT_TEXT;
         DWORD seq = GetClipboardSequenceNumber();
         if (!ShouldReadLocalOnSequence(seq)) {
             return false;
         }
-        std::string txt;
-        if (!Win32GetClipboardTextUtf8(txt)) {
+        std::string payload;
+        uint8_t fmt = CLIPBOARD_FORMAT_TEXT;
+        if (Win32GetClipboardFilesPayload(payload)) {
+            fmt = CLIPBOARD_FORMAT_FILES;
+        } else if (Win32GetClipboardTextUtf8(payload)) {
+            fmt = CLIPBOARD_FORMAT_TEXT;
+        } else {
             return false;
         }
         uint64_t h = 0;
-        if (!ShouldSendReadText(txt, now_ms, h)) {
+        if (!ShouldSendReadPayload(payload, now_ms, h)) {
             return false;
         }
-        out_utf8 = std::move(txt);
+        out_payload = std::move(payload);
+        out_format = fmt;
+        return true;
+    }
+
+    // Poll Win32 clipboard sequence; if local user copied new text, emit out_utf8 for transmission
+    bool PollLocalCopy(std::string& out_utf8, int64_t now_ms) {
+        uint8_t fmt = CLIPBOARD_FORMAT_TEXT;
+        if (!PollLocalPayload(out_utf8, fmt, now_ms) || fmt != CLIPBOARD_FORMAT_TEXT) {
+            out_utf8.clear();
+            return false;
+        }
         return true;
     }
 

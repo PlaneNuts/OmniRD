@@ -61,6 +61,18 @@ public:
         return !ba.empty() && ba == bb;
     }
 
+    // Determines whether a local unlock / logon transition must disconnect the active remote session:
+    // - Always disconnect if a different Windows user is now active at the local console.
+    // - Also disconnect if the same user unlocked locally without recent remote discrete Winlogon input.
+    static bool ShouldDisconnectOnLocalUnlock(
+        bool is_rdp_active,
+        bool same_user,
+        bool recent_remote_winlogon_input) {
+        if (!is_rdp_active) return false;
+        if (!same_user) return true;
+        return !recent_remote_winlogon_input;
+    }
+
     static AuthStatus AuthenticateWindowsUser(
         const std::string& raw_username,
         const std::string& raw_domain,

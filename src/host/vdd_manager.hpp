@@ -1230,10 +1230,14 @@ private:
         static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wparam, LPARAM lparam) {
             if (nCode == HC_ACTION && s_block_local_input_.load(std::memory_order_acquire)) {
                 const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
-                bool is_ctrl_alt_del = (kb && kb->vkCode == VK_DELETE &&
-                                        (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
-                                        (GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
-                if (kb && !is_ctrl_alt_del &&
+                bool ctrl_alt = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
+                                (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                bool is_ctrl_alt_del = (kb && kb->vkCode == VK_DELETE && ctrl_alt);
+                bool is_ctrl_alt_end = (kb && kb->vkCode == VK_END && ctrl_alt);
+                bool win_held = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
+                                (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+                bool is_win_lock = (kb && kb->vkCode == 'L' && win_held);
+                if (kb && !is_ctrl_alt_del && !is_ctrl_alt_end && !is_win_lock &&
                     ParsecVddManager::ShouldBlockLocalHardwareInput(
                         true,
                         (kb->flags & LLKHF_INJECTED) != 0,
@@ -1300,7 +1304,7 @@ private:
 
                     SetTextColor(hdc, RGB(74, 222, 128));
                     RECT r3 = { card.left + 20, card.top + 106, card.right - 20, card.top + 134 };
-                    DrawTextA(hdc, "Press Ctrl+Alt+Del to switch user or unlock locally.", -1, &r3, DT_CENTER | DT_SINGLELINE);
+                    DrawTextA(hdc, "Press Ctrl+Alt+Del (or Ctrl+Alt+End) to Sign In Locally.", -1, &r3, DT_CENTER | DT_SINGLELINE);
 
                     SelectObject(hdc, old_f);
                     DeleteObject(hTitleFont);

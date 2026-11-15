@@ -41,6 +41,8 @@ target_link_libraries(sonic_host PRIVATE
     cfgmgr32
     ws2_32
     ole32
+    wtsapi32
+    shell32
 )
 
 # ============================================================================
@@ -73,6 +75,7 @@ target_link_libraries(sonic_client PRIVATE
     uxtheme
     comctl32
     ole32
+    shell32
 )
 
 # ============================================================================
@@ -130,6 +133,8 @@ target_link_libraries(sonic_vd_tests PRIVATE
     cfgmgr32
     ws2_32
     ole32
+    wtsapi32
+    shell32
 )
 
 if(MSVC)

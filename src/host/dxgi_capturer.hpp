@@ -588,17 +588,9 @@ private:
     }
 
     static void SleepUntilQpcUs(int64_t target_us) {
-        for (;;) {
-            int64_t now_us = QpcClock::NowMicroseconds();
-            int64_t remain_us = target_us - now_us;
-            if (remain_us <= 0) break;
-            if (remain_us > 2200) {
-                std::this_thread::sleep_for(std::chrono::milliseconds((remain_us - 1200) / 1000));
-            } else if (remain_us > 150) {
-                std::this_thread::yield();
-            } else {
-                YieldProcessor();
-            }
+        int64_t remain_us = target_us - QpcClock::NowMicroseconds();
+        if (remain_us >= 1500) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(remain_us / 1000));
         }
     }
 

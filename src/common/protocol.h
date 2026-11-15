@@ -265,19 +265,21 @@ struct HostAudioPacket {
     int16_t  pcm_samples[HOST_AUDIO_FRAMES_PER_PACKET * HOST_AUDIO_CHANNELS]; // Interleaved L, R int16
 };
 
-// 6. Bidirectional Clipboard Text Fragment (Client <-> Host)
-constexpr size_t CLIPBOARD_MAX_BYTES   = 65536;
-constexpr size_t CLIPBOARD_CHUNK_BYTES = 1200;
+// 6. Bidirectional Clipboard Text & File Drop Fragment (Client <-> Host)
+constexpr uint8_t CLIPBOARD_FORMAT_TEXT  = 0;
+constexpr uint8_t CLIPBOARD_FORMAT_FILES = 1;
+constexpr size_t CLIPBOARD_MAX_BYTES     = 16 * 1024 * 1024;
+constexpr size_t CLIPBOARD_CHUNK_BYTES   = 1200;
 
 struct ClipboardFragmentPacket {
     uint8_t  msg_type;        // INPUT_MSG_CLIPBOARD (Client->Host) or 0 (Host->Client under VideoPacketHeader)
-    uint8_t  format;          // 0 = UTF-8 Plain Text
+    uint8_t  format;          // CLIPBOARD_FORMAT_TEXT (0) or CLIPBOARD_FORMAT_FILES (1)
     uint16_t fragment_idx;    // 0 .. total_fragments - 1
     uint16_t total_fragments; // >= 1
     uint16_t chunk_len;       // Actual valid bytes in data[]
     uint32_t transfer_id;     // Monotonic per-sender transfer identifier
-    uint32_t total_bytes;     // Total UTF-8 payload size across all fragments (<= CLIPBOARD_MAX_BYTES)
-    uint64_t content_hash;    // FNV-1a 64-bit hash of complete UTF-8 payload (for integrity + echo suppression)
+    uint32_t total_bytes;     // Total payload size across all fragments (<= CLIPBOARD_MAX_BYTES)
+    uint64_t content_hash;    // FNV-1a 64-bit hash of complete payload (for integrity + echo suppression)
     char     data[CLIPBOARD_CHUNK_BYTES];
 };
 constexpr size_t CLIPBOARD_FRAGMENT_HEADER_SIZE = sizeof(ClipboardFragmentPacket) - CLIPBOARD_CHUNK_BYTES;

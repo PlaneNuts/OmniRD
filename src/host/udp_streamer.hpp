@@ -102,8 +102,10 @@ public:
         return ip.empty() || ip == "127.0.0.1" || ip == "::1" || ip.rfind("127.", 0) == 0;
     }
 
-    void ForceDisconnectForOtherUser(const std::string& actual_user) {
-        std::string msg = "Another user (" + actual_user + ") logged in to the Host session. Your remote session was disconnected.";
+    void ForceDisconnectForOtherUser(const std::string& actual_user, bool same_user_local_takeover = false) {
+        std::string msg = same_user_local_takeover
+            ? ("User '" + actual_user + "' logged in locally on the Host. Your remote session was disconnected.")
+            : ("Another user (" + actual_user + ") logged in to the Host session. Your remote session was disconnected.");
         sockaddr_in dst = {};
         bool can_send = false;
         {
@@ -174,8 +176,15 @@ public:
         return &has_active_client_;
     }
 
-    const std::atomic<int64_t>* InputActivityTimestampPtr() const {
-        return &last_input_activity_us_;
+    const std::atomic<int64_t>* InputActivityTimestampPtr(uint32_t stream_id = 0) const {
+        return &stream_input_activity_us_[(stream_id < 4) ? stream_id : 0];
+    }
+
+    bool WasRecentRemoteWinlogonActivity(int64_t window_us = 5'000'000) const {
+        int64_t last_us = last_winlogon_remote_input_us_.load(std::memory_order_acquire);
+        if (last_us <= 0) return false;
+        int64_t now_us = QpcClock::NowMicroseconds();
+        return (now_us >= last_us) && ((now_us - last_us) <= window_us);
     }
 
     void SetPeripheralManager(HostPeripheralManager* mgr) {
@@ -578,14 +587,20 @@ public:
         }
     }
 
-    void SendClipboardText(const std::string& utf8) {
-        if (!has_active_client_.load(std::memory_order_acquire) || utf8.empty()) return;
+    void SendClipboardPayload(const std::string& payload, uint8_t format = sonic::CLIPBOARD_FORMAT_TEXT) {
+        if (!has_active_client_.load(std::memory_order_acquire) || payload.empty()) return;
         uint32_t tid = clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
-        auto pkts = sonic::common::BuildClipboardFragments(utf8, 0, tid);
+        auto pkts = sonic::common::BuildClipboardFragments(payload, 0, tid, format);
         if (pkts.empty()) return;
 
-        std::lock_guard<std::mutex> lock(send_mutex_);
-        if (video_sock_ == INVALID_SOCKET || connected_client_ip_.empty()) return;
+        sockaddr_in dst = {};
+        SOCKET sock = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> lock(send_mutex_);
+            if (video_sock_ == INVALID_SOCKET || connected_client_ip_.empty()) return;
+            dst = client_video_addr_;
+            sock = video_sock_;
+        }
 
         uint8_t wire[sizeof(VideoPacketHeader) + sizeof(ClipboardFragmentPacket)] = {};
         VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(wire);
@@ -598,15 +613,28 @@ public:
             hdr->fragment_idx = static_cast<uint16_t>(i);
             hdr->flags = (i + 1 == pkts.size()) ? FLAG_END_OF_FRAME : FLAG_NONE;
             std::memcpy(wire + sizeof(VideoPacketHeader), pkts[i].data(), pkts[i].size());
-            int sent = sendto(video_sock_, reinterpret_cast<const char*>(wire),
+            int sent = 0;
+            {
+                std::lock_guard<std::mutex> lock(send_mutex_);
+                if (video_sock_ == INVALID_SOCKET || connected_client_ip_.empty()) break;
+                sent = sendto(sock, reinterpret_cast<const char*>(wire),
                               static_cast<int>(sizeof(VideoPacketHeader) + pkts[i].size()), 0,
-                              reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
+                              reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+            }
             if (sent > 0) {
                 packets_sent_.fetch_add(1, std::memory_order_relaxed);
                 bytes_sent_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
             }
+            if ((i & 31) == 31 && i + 1 < pkts.size()) {
+                Sleep(1);
+            }
         }
-        SONIC_LOG_ACT("ClipboardSentHostToClient: bytes=%zu frags=%zu", utf8.size(), pkts.size());
+        SONIC_LOG_ACT("ClipboardSentHostToClient: fmt=%u bytes=%zu frags=%zu",
+                      static_cast<unsigned>(format), payload.size(), pkts.size());
+    }
+
+    void SendClipboardText(const std::string& utf8) {
+        SendClipboardPayload(utf8, sonic::CLIPBOARD_FORMAT_TEXT);
     }
 
     void Shutdown(bool preserve_session_for_handoff = false) {
@@ -698,9 +726,10 @@ private:
                         clipboard_sync_.SeedSequence(GetClipboardSequenceNumber());
                     } else {
                         std::string local_clip;
+                        uint8_t local_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
                         int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-                        if (clipboard_sync_.PollLocalCopy(local_clip, now_ms)) {
-                            SendClipboardText(local_clip);
+                        if (clipboard_sync_.PollLocalPayload(local_clip, local_fmt, now_ms)) {
+                            SendClipboardPayload(local_clip, local_fmt);
                         }
                     }
                 }
@@ -954,14 +983,19 @@ private:
                 continue;
             }
             if (msg_type == INPUT_MSG_CLIPBOARD) {
-                std::string clip_utf8;
-                if (clipboard_reassembler_.AcceptFragment(buf, static_cast<size_t>(recvd), clip_utf8)) {
+                std::string clip_payload;
+                uint8_t clip_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
+                if (clipboard_reassembler_.AcceptFragment(buf, static_cast<size_t>(recvd), clip_payload, &clip_fmt)) {
                     if (IsInputDesktopDefault()) {
                         SwitchThreadToInputDesktop();
                         int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
-                        if (clipboard_sync_.ApplyRemoteText(clip_utf8, now_ms)) {
-                            SONIC_LOG_ACT("ClipboardAppliedHostFromClient: bytes=%zu", clip_utf8.size());
+                        if (clipboard_sync_.ApplyRemotePayload(clip_payload, clip_fmt, now_ms)) {
+                            SONIC_LOG_ACT("ClipboardAppliedHostFromClient: fmt=%u bytes=%zu",
+                                          static_cast<unsigned>(clip_fmt), clip_payload.size());
+                        } else {
+                            SONIC_LOG_WARN("[Clipboard] Failed to apply clipboard payload on Host (fmt=%u bytes=%zu err=%lu)",
+                                           static_cast<unsigned>(clip_fmt), clip_payload.size(), GetLastError());
                         }
                     }
                 }
@@ -1043,7 +1077,12 @@ private:
                 pkt.msg_type == INPUT_MSG_MOUSE_BUTTON ||
                 pkt.msg_type == INPUT_MSG_MOUSE_WHEEL ||
                 pkt.msg_type == INPUT_MSG_KEY) {
-                last_input_activity_us_.store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
+                uint32_t act_sid = (pkt.stream_id < 4) ? pkt.stream_id : 0;
+                stream_input_activity_us_[act_sid].store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
+                if ((pkt.msg_type == INPUT_MSG_MOUSE_BUTTON || pkt.msg_type == INPUT_MSG_KEY) &&
+                    !IsInputDesktopDefault()) {
+                    last_winlogon_remote_input_us_.store(QpcClock::NowMicroseconds(), std::memory_order_release);
+                }
             }
 
             // Coalesce consecutive mouse move packets queued in the UDP socket buffer
@@ -1331,7 +1370,8 @@ private:
     std::atomic<uint64_t> packets_sent_{0};
     std::atomic<uint64_t> fec_packets_sent_{0};
     std::atomic<uint64_t> bytes_sent_{0};
-    std::atomic<int64_t> last_input_activity_us_{0};
+    std::atomic<int64_t> stream_input_activity_us_[4] = {};
+    std::atomic<int64_t> last_winlogon_remote_input_us_{0};
 
     std::atomic<uint32_t> clipboard_tx_id_{1};
     sonic::common::ClipboardReassembler clipboard_reassembler_;

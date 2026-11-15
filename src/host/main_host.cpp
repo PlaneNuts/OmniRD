@@ -12,6 +12,7 @@
 #include <shellapi.h>
 #include <mmsystem.h>
 #include <iphlpapi.h>
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <atomic>
@@ -49,6 +50,7 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "wtsapi32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using namespace std::chrono_literals;
@@ -76,6 +78,7 @@ static bool g_tray_added = false;
 static HANDLE g_show_dash_event = nullptr;
 static HANDLE g_graceful_exit_event = nullptr;
 static std::atomic<bool> g_handoff_exit{false};
+static std::atomic<bool> g_local_unlock_event{false};
 
 // Helper to determine the Host PC's primary LAN IPv4 address
 static std::string GetLocalLanIp() {
@@ -411,7 +414,7 @@ struct HostStreamPipeline {
             auto cap = std::make_unique<DxgiDisplayCapturer>(outputs[i]);
             if (net_engine) {
                 cap->SetActiveClientFlag(net_engine->ActiveClientFlag());
-                cap->SetSharedInputActivityFlag(net_engine->InputActivityTimestampPtr());
+                cap->SetSharedInputActivityFlag(net_engine->InputActivityTimestampPtr(sid));
             }
             if (!cap->Initialize()) {
                 SONIC_LOG_ERROR("[Pipeline] Failed to initialize capturer for Stream %u ('%S')",
@@ -500,7 +503,7 @@ struct HostStreamPipeline {
 
             DxgiDisplayCapturer* cap_ptr = cap.get();
             capture_threads.emplace_back([this, cap_ptr]() {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 cap_ptr->RunCaptureLoop(streams_running_);
             });
 
@@ -1031,7 +1034,16 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             MinimizeHostToTray(hwnd);
             return 0;
 
+        case WM_WTSSESSION_CHANGE: {
+            if (wparam == WTS_SESSION_UNLOCK || wparam == WTS_CONSOLE_CONNECT) {
+                g_local_unlock_event.store(true, std::memory_order_release);
+                PostMessageA(hwnd, WM_TIMER, 1, 0);
+            }
+            return 0;
+        }
+
         case WM_DESTROY:
+            WTSUnRegisterSessionNotification(hwnd);
             RemoveTrayIcon();
             g_host_brushes.Release();
             g_host_fonts.Release();
@@ -1280,20 +1292,36 @@ int main(int argc, char* argv[]) {
     std::printf("====================================================================\n\n");
 
     auto last_vonly_retry_tp = std::chrono::steady_clock::time_point{};
+    bool prev_desktop_was_winlogon = !IsInputDesktopDefault();
     auto check_rdp_session_guard = [&]() {
-        if (!net_engine.IsRdpSessionActive()) return;
+        bool desktop_default = IsInputDesktopDefault();
+        bool wts_unlocked = g_local_unlock_event.exchange(false, std::memory_order_acq_rel);
+        if (!net_engine.IsRdpSessionActive()) {
+            prev_desktop_was_winlogon = !desktop_default;
+            return;
+        }
         std::string actual_user = HostStartupManager::GetActiveConsoleUsername(
             HostStartupManager::GetCurrentSessionId());
         std::string expected_user = net_engine.GetExpectedRdpUser();
-        if (!actual_user.empty() && !expected_user.empty() &&
-            !HostSessionManager::UsersMatch(actual_user, expected_user)) {
-            net_engine.ForceDisconnectForOtherUser(actual_user);
+        bool same_user = HostSessionManager::UsersMatch(actual_user, expected_user);
+        if (!actual_user.empty() && !expected_user.empty() && !same_user) {
+            prev_desktop_was_winlogon = !desktop_default;
+            net_engine.ForceDisconnectForOtherUser(actual_user, false);
             return;
         }
+        if ((prev_desktop_was_winlogon && desktop_default) || (wts_unlocked && desktop_default)) {
+            bool recent_remote = net_engine.WasRecentRemoteWinlogonActivity(5'000'000);
+            if (HostSessionManager::ShouldDisconnectOnLocalUnlock(true, same_user, recent_remote)) {
+                prev_desktop_was_winlogon = false;
+                std::string takeover_user = !actual_user.empty() ? actual_user : expected_user;
+                net_engine.ForceDisconnectForOtherUser(takeover_user, true);
+                return;
+            }
+        }
+        prev_desktop_was_winlogon = !desktop_default;
         if (!pipeline.IsVirtualOnlyActive()) {
             ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
             auto now_tp = std::chrono::steady_clock::now();
-            bool desktop_default = IsInputDesktopDefault();
             if (!pipeline.IsEnsureWorkerActive() &&
                 (desktop_default || last_vonly_retry_tp.time_since_epoch().count() == 0 ||
                  std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_vonly_retry_tp).count() >= 3)) {
@@ -1409,6 +1437,7 @@ int main(int argc, char* argv[]) {
                 nullptr, nullptr, wc.hInstance, nullptr);
             sonic::common::ApplyModernWindowChrome(g_host_hwnd, g_host_palette, 14, true);
             sonic::common::ApplyControlThemeRecursive(g_host_hwnd, g_host_palette.is_dark);
+            WTSRegisterSessionNotification(g_host_hwnd, NOTIFY_FOR_THIS_SESSION);
 
             // If a remote client is already connected or `--tray` was requested, start minimized in the System Tray
             bool initially_connected = !net_engine.GetConnectedClientIp().empty();
