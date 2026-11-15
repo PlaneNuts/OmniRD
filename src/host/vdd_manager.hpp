@@ -184,26 +184,17 @@ public:
     static RdpLockPolicyDecision ComputeRdpConnectPolicy(bool can_access_winlogon,
                                                          bool is_desktop_default) {
         RdpLockPolicyDecision decision;
-        if (can_access_winlogon && is_desktop_default) {
-            decision.should_lock_workstation = true;
-            decision.wait_for_winlogon_desktop = true;
-            decision.allow_virtual_only_now = true;
-            decision.enable_privacy_curtain = true;
-        } else if (can_access_winlogon && !is_desktop_default) {
-            decision.should_lock_workstation = false;
-            decision.wait_for_winlogon_desktop = false;
-            decision.allow_virtual_only_now = true;
-            decision.enable_privacy_curtain = true;
-        } else if (!is_desktop_default) {
-            decision.should_lock_workstation = false;
-            decision.wait_for_winlogon_desktop = false;
+        // Never lock the workstation or flash LocalPrivacyCurtain on initial connect:
+        // attach virtual displays and detach local physical monitors directly so the host
+        // screen is disconnected during the session. Workstation lock runs on disconnect
+        // right before restoring the physical monitors.
+        decision.should_lock_workstation = false;
+        decision.wait_for_winlogon_desktop = false;
+        decision.enable_privacy_curtain = false;
+        if (!can_access_winlogon && !is_desktop_default) {
             decision.allow_virtual_only_now = false;
-            decision.enable_privacy_curtain = false;
         } else {
-            decision.should_lock_workstation = false;
-            decision.wait_for_winlogon_desktop = false;
             decision.allow_virtual_only_now = true;
-            decision.enable_privacy_curtain = true;
         }
         return decision;
     }

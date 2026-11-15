@@ -38,6 +38,23 @@ inline bool IsInputDesktopDefault() {
     return is_default;
 }
 
+// Returns true ONLY when OpenInputDesktop succeeds AND the active desktop is "Winlogon".
+// Prevents transient OpenInputDesktop failures during display mode switches from masquerading as Winlogon.
+inline bool IsInputDesktopWinlogon() {
+    HDESK hInput = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+    if (!hInput) {
+        hInput = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    }
+    if (!hInput) return false;
+    char name[128] = {};
+    bool is_winlogon = false;
+    if (GetDesktopName(hInput, name, sizeof(name))) {
+        is_winlogon = (_stricmp(name, "Winlogon") == 0);
+    }
+    CloseDesktop(hInput);
+    return is_winlogon;
+}
+
 // Attaches the caller thread to whichever Windows desktop is currently active
 // (e.g., switches seamlessly between "Default" and the "Winlogon" Secure/Login Desktop)
 inline bool SwitchThreadToInputDesktop() {

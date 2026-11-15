@@ -21,6 +21,65 @@
 
 namespace sonic::common {
 
+inline int ScaleDpi(int val96, int dpi) {
+    int safe_dpi = (dpi > 0) ? dpi : 96;
+    return MulDiv(val96, safe_dpi, 96);
+}
+
+inline int UnscaleDpi(int px, int dpi) {
+    int safe_dpi = (dpi > 0) ? dpi : 96;
+    return MulDiv(px, 96, safe_dpi);
+}
+
+inline RECT ScaleRectDpi(const RECT& r96, int dpi) {
+    return RECT{
+        ScaleDpi(r96.left, dpi),
+        ScaleDpi(r96.top, dpi),
+        ScaleDpi(r96.right, dpi),
+        ScaleDpi(r96.bottom, dpi)
+    };
+}
+
+inline int GetPointMonitorDpi(POINT pt) {
+    using PfnGetDpiForMonitor = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static PfnGetDpiForMonitor pGetDpiForMonitor = []() -> PfnGetDpiForMonitor {
+        HMODULE hShcore = LoadLibraryA("Shcore.dll");
+        return hShcore ? reinterpret_cast<PfnGetDpiForMonitor>(GetProcAddress(hShcore, "GetDpiForMonitor")) : nullptr;
+    }();
+    if (pGetDpiForMonitor) {
+        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+        UINT dx = 96, dy = 96;
+        if (SUCCEEDED(pGetDpiForMonitor(mon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx > 0) {
+            return static_cast<int>(dx);
+        }
+    }
+    HDC hdc = GetDC(nullptr);
+    int dpi = hdc ? GetDeviceCaps(hdc, LOGPIXELSX) : 96;
+    if (hdc) ReleaseDC(nullptr, hdc);
+    return (dpi > 0) ? dpi : 96;
+}
+
+inline int GetWindowDpiSafe(HWND hwnd) {
+    using PfnGetDpiForWindow = UINT(WINAPI*)(HWND);
+    static PfnGetDpiForWindow pGetDpiForWindow = []() -> PfnGetDpiForWindow {
+        HMODULE hUser32 = GetModuleHandleA("user32.dll");
+        return hUser32 ? reinterpret_cast<PfnGetDpiForWindow>(GetProcAddress(hUser32, "GetDpiForWindow")) : nullptr;
+    }();
+    if (hwnd && pGetDpiForWindow) {
+        UINT d = pGetDpiForWindow(hwnd);
+        if (d > 0) return static_cast<int>(d);
+    }
+    POINT pt = { 0, 0 };
+    if (hwnd) {
+        RECT rc{};
+        if (GetWindowRect(hwnd, &rc)) {
+            pt.x = (rc.left + rc.right) / 2;
+            pt.y = (rc.top + rc.bottom) / 2;
+        }
+    }
+    return GetPointMonitorDpi(pt);
+}
+
 enum class ThemedBtnKind {
     Primary = 0,
     Secondary = 1,
@@ -97,22 +156,22 @@ struct UiFontSet {
         }
     }
 
-    void Rebuild(bool is_dark) {
+    void Rebuild(bool is_dark, int dpi = 96) {
         Release();
         // Grayscale AA avoids Windows GDI ClearType dark-on-light RGB subpixel fringes on dark backgrounds
         // while ClearType Natural keeps light-mode dark ink razor-sharp with symmetrical metrics.
         DWORD q = is_dark ? ANTIALIASED_QUALITY : CLEARTYPE_NATURAL_QUALITY;
-        title = CreateFontA(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        title = CreateFontA(-ScaleDpi(16, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, q, DEFAULT_PITCH, "Segoe UI");
-        card  = CreateFontA(-13, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        card  = CreateFontA(-ScaleDpi(13, dpi), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, q, DEFAULT_PITCH, "Segoe UI");
-        body  = CreateFontA(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        body  = CreateFontA(-ScaleDpi(14, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, q, DEFAULT_PITCH, "Segoe UI");
-        hint  = CreateFontA(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        hint  = CreateFontA(-ScaleDpi(12, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, q, DEFAULT_PITCH, "Segoe UI");
-        mono  = CreateFontA(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        mono  = CreateFontA(-ScaleDpi(13, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, q, FIXED_PITCH, "Consolas");
-        code  = CreateFontA(-28, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        code  = CreateFontA(-ScaleDpi(28, dpi), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, q, FIXED_PITCH, "Consolas");
     }
 };
@@ -167,13 +226,15 @@ struct ThemedBrushSet {
     }
 };
 
-inline TopBarLayout ComputeTopBarLayout(int client_w, int bar_h = 42, bool show_theme_pill = true) {
+inline TopBarLayout ComputeTopBarLayout(int client_w, int bar_h = 42, bool show_theme_pill = true, int dpi = 96) {
     TopBarLayout lay;
     lay.height = bar_h;
-    lay.close_rc = { client_w - 42, 6, client_w - 10, bar_h - 6 };
-    lay.min_rc   = { client_w - 78, 6, client_w - 46, bar_h - 6 };
+    int m6 = ScaleDpi(6, dpi);
+    int m8 = ScaleDpi(8, dpi);
+    lay.close_rc = { client_w - ScaleDpi(42, dpi), m6, client_w - ScaleDpi(10, dpi), bar_h - m6 };
+    lay.min_rc   = { client_w - ScaleDpi(78, dpi), m6, client_w - ScaleDpi(46, dpi), bar_h - m6 };
     if (show_theme_pill) {
-        lay.theme_rc = { client_w - 196, 8, client_w - 86, bar_h - 8 };
+        lay.theme_rc = { client_w - ScaleDpi(196, dpi), m8, client_w - ScaleDpi(86, dpi), bar_h - m8 };
     } else {
         lay.theme_rc = { 0, 0, 0, 0 };
     }
@@ -205,8 +266,8 @@ inline void DrawRoundRectFilled(HDC hdc, const RECT& rc, int radius, COLORREF fi
     DeleteObject(br);
 }
 
-inline void DrawCornerTicks(HDC hdc, const RECT& rc, COLORREF col, int len = 7) {
-    HPEN pen = CreatePen(PS_SOLID, 2, col);
+inline void DrawCornerTicks(HDC hdc, const RECT& rc, COLORREF col, int len = 7, int pen_w = 2) {
+    HPEN pen = CreatePen(PS_SOLID, (std::max)(1, pen_w), col);
     HGDIOBJ old = SelectObject(hdc, pen);
     // Top-left
     MoveToEx(hdc, rc.left, rc.top + len, nullptr);
@@ -228,34 +289,37 @@ inline void DrawCornerTicks(HDC hdc, const RECT& rc, COLORREF col, int len = 7) 
     DeleteObject(pen);
 }
 
-inline void DrawTechCard(HDC hdc, const RECT& rc, const ThemePalette& pal, const char* header_text, HFONT font_header) {
-    DrawRoundRectFilled(hdc, rc, 10, pal.bg_card, pal.border);
-    DrawCornerTicks(hdc, rc, pal.accent_dim, 6);
+inline void DrawTechCard(HDC hdc, const RECT& rc, const ThemePalette& pal, const char* header_text, HFONT font_header, int dpi = 96) {
+    DrawRoundRectFilled(hdc, rc, ScaleDpi(10, dpi), pal.bg_card, pal.border);
+    DrawCornerTicks(hdc, rc, pal.accent_dim, ScaleDpi(6, dpi), ScaleDpi(2, dpi));
     if (header_text && header_text[0] != '\0') {
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, pal.text_accent);
         HGDIOBJ old_f = SelectObject(hdc, font_header);
-        RECT trc = { rc.left + 14, rc.top + 8, rc.right - 12, rc.top + 28 };
+        RECT trc = { rc.left + ScaleDpi(14, dpi), rc.top + ScaleDpi(8, dpi), rc.right - ScaleDpi(12, dpi), rc.top + ScaleDpi(28, dpi) };
         DrawTextA(hdc, header_text, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(hdc, old_f);
     }
 }
 
 // Geometric 3-pulse vector mark (non-figurative tech emblem)
-inline void DrawGeometricSignalMark(HDC hdc, int x, int y, COLORREF accent, COLORREF dim) {
-    HPEN p_accent = CreatePen(PS_SOLID, 2, accent);
-    HPEN p_dim    = CreatePen(PS_SOLID, 2, dim);
+inline void DrawGeometricSignalMark(HDC hdc, int x, int y, COLORREF accent, COLORREF dim, int dpi = 96) {
+    int pw = (std::max)(1, ScaleDpi(2, dpi));
+    HPEN p_accent = CreatePen(PS_SOLID, pw, accent);
+    HPEN p_dim    = CreatePen(PS_SOLID, pw, dim);
     HGDIOBJ old   = SelectObject(hdc, p_accent);
 
+    int y2  = y + ScaleDpi(2, dpi);
+    int y14 = y + ScaleDpi(14, dpi);
     // Three angled parallel bars / signal chevrons
-    MoveToEx(hdc, x, y + 14, nullptr);
-    LineTo(hdc, x + 6, y + 2);
-    MoveToEx(hdc, x + 7, y + 14, nullptr);
-    LineTo(hdc, x + 13, y + 2);
+    MoveToEx(hdc, x, y14, nullptr);
+    LineTo(hdc, x + ScaleDpi(6, dpi), y2);
+    MoveToEx(hdc, x + ScaleDpi(7, dpi), y14, nullptr);
+    LineTo(hdc, x + ScaleDpi(13, dpi), y2);
 
     SelectObject(hdc, p_dim);
-    MoveToEx(hdc, x + 14, y + 14, nullptr);
-    LineTo(hdc, x + 20, y + 2);
+    MoveToEx(hdc, x + ScaleDpi(14, dpi), y14, nullptr);
+    LineTo(hdc, x + ScaleDpi(20, dpi), y2);
 
     SelectObject(hdc, old);
     DeleteObject(p_accent);
@@ -272,7 +336,8 @@ inline void DrawWindowChromeAndTopBar(HDC hdc,
                                       const char* title,
                                       TopBarBtn hovered_btn,
                                       HFONT font_title,
-                                      HFONT font_small) {
+                                      HFONT font_small,
+                                      int dpi = 96) {
     RECT full_rc = { 0, 0, client_w, client_h };
     FillSolidRectColor(hdc, full_rc, pal.bg_window);
 
@@ -302,19 +367,19 @@ inline void DrawWindowChromeAndTopBar(HDC hdc,
     DeleteObject(p_line);
 
     // Geometric emblem & title text
-    DrawGeometricSignalMark(hdc, 14, (top_lay.height - 16) / 2, pal.accent, pal.accent_dim);
+    DrawGeometricSignalMark(hdc, ScaleDpi(14, dpi), (top_lay.height - ScaleDpi(16, dpi)) / 2, pal.accent, pal.accent_dim, dpi);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, pal.text_primary);
     HGDIOBJ old_f = SelectObject(hdc, font_title);
-    int right_limit = (top_lay.theme_rc.left > 0) ? (top_lay.theme_rc.left - 8) : (top_lay.min_rc.left - 8);
-    RECT title_rc = { 44, 0, right_limit, top_lay.height };
+    int right_limit = (top_lay.theme_rc.left > 0) ? (top_lay.theme_rc.left - ScaleDpi(8, dpi)) : (top_lay.min_rc.left - ScaleDpi(8, dpi));
+    RECT title_rc = { ScaleDpi(44, dpi), 0, right_limit, top_lay.height };
     DrawTextA(hdc, title, -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     SelectObject(hdc, old_f);
 
     // Theme Cycle Pill button
     if (top_lay.theme_rc.right > top_lay.theme_rc.left) {
         bool hov = (hovered_btn == TopBarBtn::Theme);
-        DrawRoundRectFilled(hdc, top_lay.theme_rc, 10,
+        DrawRoundRectFilled(hdc, top_lay.theme_rc, ScaleDpi(10, dpi),
                             hov ? pal.bg_btn_hover : pal.accent_soft,
                             hov ? pal.accent : pal.accent_dim);
         HGDIOBJ old_sf = SelectObject(hdc, font_small);
@@ -325,18 +390,20 @@ inline void DrawWindowChromeAndTopBar(HDC hdc,
         SelectObject(hdc, old_sf);
     }
 
+    int glyph_pen_w = (std::max)(1, ScaleDpi(2, dpi));
+    int r8 = ScaleDpi(8, dpi);
     // Minimize button
     {
         bool hov = (hovered_btn == TopBarBtn::Minimize);
-        DrawRoundRectFilled(hdc, top_lay.min_rc, 8,
+        DrawRoundRectFilled(hdc, top_lay.min_rc, r8,
                             hov ? pal.bg_btn_hover : pal.bg_nav,
                             hov ? pal.accent_dim : pal.bg_nav);
-        HPEN pm = CreatePen(PS_SOLID, 2, pal.text_primary);
+        HPEN pm = CreatePen(PS_SOLID, glyph_pen_w, pal.text_primary);
         HGDIOBJ op = SelectObject(hdc, pm);
         int cx = (top_lay.min_rc.left + top_lay.min_rc.right) / 2;
-        int cy = (top_lay.min_rc.top + top_lay.min_rc.bottom) / 2 + 2;
-        MoveToEx(hdc, cx - 5, cy, nullptr);
-        LineTo(hdc, cx + 6, cy);
+        int cy = (top_lay.min_rc.top + top_lay.min_rc.bottom) / 2 + ScaleDpi(2, dpi);
+        MoveToEx(hdc, cx - ScaleDpi(5, dpi), cy, nullptr);
+        LineTo(hdc, cx + ScaleDpi(6, dpi), cy);
         SelectObject(hdc, op);
         DeleteObject(pm);
     }
@@ -344,17 +411,19 @@ inline void DrawWindowChromeAndTopBar(HDC hdc,
     // Close button
     {
         bool hov = (hovered_btn == TopBarBtn::Close);
-        DrawRoundRectFilled(hdc, top_lay.close_rc, 8,
+        DrawRoundRectFilled(hdc, top_lay.close_rc, r8,
                             hov ? pal.danger : pal.bg_nav,
                             hov ? pal.danger : pal.bg_nav);
-        HPEN px = CreatePen(PS_SOLID, 2, hov ? RGB(255, 255, 255) : pal.text_primary);
+        HPEN px = CreatePen(PS_SOLID, glyph_pen_w, hov ? RGB(255, 255, 255) : pal.text_primary);
         HGDIOBJ op = SelectObject(hdc, px);
         int cx = (top_lay.close_rc.left + top_lay.close_rc.right) / 2;
         int cy = (top_lay.close_rc.top + top_lay.close_rc.bottom) / 2;
-        MoveToEx(hdc, cx - 4, cy - 4, nullptr);
-        LineTo(hdc, cx + 5, cy + 5);
-        MoveToEx(hdc, cx + 4, cy - 4, nullptr);
-        LineTo(hdc, cx - 5, cy + 5);
+        int d4 = ScaleDpi(4, dpi);
+        int d5 = ScaleDpi(5, dpi);
+        MoveToEx(hdc, cx - d4, cy - d4, nullptr);
+        LineTo(hdc, cx + d5, cy + d5);
+        MoveToEx(hdc, cx + d4, cy - d4, nullptr);
+        LineTo(hdc, cx - d5, cy + d5);
         SelectObject(hdc, op);
         DeleteObject(px);
     }
@@ -364,7 +433,8 @@ inline void DrawWindowChromeAndTopBar(HDC hdc,
     HBRUSH h_null = static_cast<HBRUSH>(GetStockObject(NULL_BRUSH));
     HGDIOBJ ob = SelectObject(hdc, h_null);
     HGDIOBJ oo = SelectObject(hdc, p_outer);
-    RoundRect(hdc, 0, 0, client_w, client_h, 24, 24);
+    int r24 = ScaleDpi(24, dpi);
+    RoundRect(hdc, 0, 0, client_w, client_h, r24, r24);
     SelectObject(hdc, oo);
     SelectObject(hdc, ob);
     DeleteObject(p_outer);
@@ -373,7 +443,8 @@ inline void DrawWindowChromeAndTopBar(HDC hdc,
 inline void DrawOwnerButton(const DRAWITEMSTRUCT* dis,
                             const ThemePalette& pal,
                             ThemedBtnKind kind,
-                            HFONT font) {
+                            HFONT font,
+                            int dpi = 96) {
     if (!dis) return;
     HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
@@ -412,11 +483,12 @@ inline void DrawOwnerButton(const DRAWITEMSTRUCT* dis,
                           ? pal.bg_nav : pal.bg_window;
     FillSolidRectColor(hdc, rc, behind);
 
-    int radius = (kind == ThemedBtnKind::NavTabActive || kind == ThemedBtnKind::NavTabIdle) ? 8 : 10;
+    int radius = ScaleDpi((kind == ThemedBtnKind::NavTabActive || kind == ThemedBtnKind::NavTabIdle) ? 8 : 10, dpi);
     DrawRoundRectFilled(hdc, rc, radius, fill, border);
 
     if (kind == ThemedBtnKind::NavTabActive) {
-        RECT bar = { rc.left + 2, rc.top + 6, rc.left + 6, rc.bottom - 6 };
+        int m6 = ScaleDpi(6, dpi);
+        RECT bar = { rc.left + ScaleDpi(2, dpi), rc.top + m6, rc.left + ScaleDpi(6, dpi), rc.bottom - m6 };
         FillSolidRectColor(hdc, bar, pal.accent);
     }
 
@@ -429,7 +501,7 @@ inline void DrawOwnerButton(const DRAWITEMSTRUCT* dis,
     RECT trc = rc;
     UINT fmt = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
     if (kind == ThemedBtnKind::NavTabActive || kind == ThemedBtnKind::NavTabIdle) {
-        trc.left += 14;
+        trc.left += ScaleDpi(14, dpi);
         fmt |= DT_LEFT;
     } else {
         fmt |= DT_CENTER;

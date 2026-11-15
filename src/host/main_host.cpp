@@ -272,12 +272,20 @@ struct HostStreamPipeline {
 
         std::lock_guard<std::mutex> life_lk(lifecycle_mutex_);
         StopStreamsOnlyLocked();
+        if (lock_workstation_after) {
+            bool lock_ok = HostStartupManager::LockConsoleWorkStation();
+            SONIC_LOG_ACT("HostSessionLockOnDisconnect: locked=%d", lock_ok ? 1 : 0);
+            if (lock_ok) {
+                auto lock_deadline = std::chrono::steady_clock::now() + 450ms;
+                while (IsInputDesktopDefault() && std::chrono::steady_clock::now() < lock_deadline) {
+                    std::this_thread::sleep_for(25ms);
+                }
+                SwitchThreadToInputDesktop();
+            }
+        }
         ParsecVddManager::Instance().RestorePhysicalDisplays(true);
         ParsecVddManager::Instance().RemoveAllVirtualDisplays();
         current_virtual_only_.store(false, std::memory_order_release);
-        if (lock_workstation_after) {
-            HostStartupManager::LockConsoleWorkStation();
-        }
         streams_running_.store(true, std::memory_order_release);
         last_ensure_attempt_ = std::chrono::steady_clock::time_point{};
         last_attempted_target_ = 0;
@@ -1050,7 +1058,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             return 0;
 
         case WM_WTSSESSION_CHANGE: {
-            if (wparam == WTS_SESSION_UNLOCK || wparam == WTS_CONSOLE_CONNECT) {
+            if (wparam == WTS_SESSION_UNLOCK) {
                 g_local_unlock_event.store(true, std::memory_order_release);
                 PostMessageA(hwnd, WM_TIMER, 1, 0);
             }
@@ -1275,9 +1283,6 @@ int main(int argc, char* argv[]) {
     });
 
     net_engine.SetSessionModeCallback([&pipeline](bool rdp_virtual_only, uint8_t monitors, bool lock_after_virtual_ready) {
-        if (rdp_virtual_only) {
-            ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
-        }
         pipeline.RequestModeAndMonitorsAsync(monitors, rdp_virtual_only, lock_after_virtual_ready);
     });
 
@@ -1317,24 +1322,36 @@ int main(int argc, char* argv[]) {
     std::printf("====================================================================\n\n");
 
     auto last_vonly_retry_tp = std::chrono::steady_clock::time_point{};
-    bool prev_desktop_was_winlogon = !IsInputDesktopDefault();
+    bool prev_desktop_was_winlogon = IsInputDesktopWinlogon();
+    bool prev_rdp_active = false;
     auto check_rdp_session_guard = [&]() {
         bool desktop_default = IsInputDesktopDefault();
+        bool desktop_winlogon = IsInputDesktopWinlogon();
         bool wts_unlocked = g_local_unlock_event.exchange(false, std::memory_order_acq_rel);
-        if (!net_engine.IsRdpSessionActive()) {
-            prev_desktop_was_winlogon = !desktop_default;
+        bool rdp_active = net_engine.IsRdpSessionActive();
+        if (!rdp_active) {
+            prev_rdp_active = false;
+            prev_desktop_was_winlogon = desktop_winlogon;
             return;
+        }
+        if (!prev_rdp_active) {
+            prev_rdp_active = true;
+            prev_desktop_was_winlogon = desktop_winlogon;
+            wts_unlocked = false;
         }
         std::string actual_user = HostStartupManager::GetActiveConsoleUsername(
             HostStartupManager::GetCurrentSessionId());
         std::string expected_user = net_engine.GetExpectedRdpUser();
         bool same_user = HostSessionManager::UsersMatch(actual_user, expected_user);
         if (!actual_user.empty() && !expected_user.empty() && !same_user) {
-            prev_desktop_was_winlogon = !desktop_default;
+            prev_desktop_was_winlogon = desktop_winlogon;
             net_engine.ForceDisconnectForOtherUser(actual_user, false);
             return;
         }
-        if ((prev_desktop_was_winlogon && desktop_default) || (wts_unlocked && desktop_default)) {
+        bool in_startup_grace = net_engine.IsInRdpStartupGraceWindow(4'000'000) ||
+                                pipeline.IsEnsureWorkerActive();
+        if (!in_startup_grace &&
+            ((prev_desktop_was_winlogon && desktop_default) || (wts_unlocked && desktop_default))) {
             bool recent_remote = net_engine.WasRecentRemoteWinlogonActivity(5'000'000);
             if (HostSessionManager::ShouldDisconnectOnLocalUnlock(true, same_user, recent_remote)) {
                 prev_desktop_was_winlogon = false;
@@ -1343,9 +1360,8 @@ int main(int argc, char* argv[]) {
                 return;
             }
         }
-        prev_desktop_was_winlogon = !desktop_default;
+        prev_desktop_was_winlogon = desktop_winlogon;
         if (!pipeline.IsVirtualOnlyActive()) {
-            ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
             auto now_tp = std::chrono::steady_clock::now();
             if (!pipeline.IsEnsureWorkerActive() &&
                 (desktop_default || last_vonly_retry_tp.time_since_epoch().count() == 0 ||

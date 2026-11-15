@@ -35,27 +35,27 @@ void TestComputeRdpConnectPolicy() {
     using sonic::host::ParsecVddManager;
 
     // Case 1: Host runs as LocalSystem/Winlogon-capable and console desktop is currently unlocked
-    // Must attach virtual-only displays + raise privacy curtain BEFORE locking so the physical monitor never flashes unlocked.
+    // Must attach virtual-only displays & detach local physical monitors WITHOUT locking workstation or flashing curtain on connect.
     auto d1 = ParsecVddManager::ComputeRdpConnectPolicy(true, true);
-    SONIC_CHECK(d1.should_lock_workstation == true, "SYSTEM on unlocked desktop must lock workstation");
-    SONIC_CHECK(d1.wait_for_winlogon_desktop == true, "SYSTEM on unlocked desktop must wait for Winlogon");
-    SONIC_CHECK(d1.allow_virtual_only_now == true, "Should activate virtual-only displays before locking workstation");
-    SONIC_CHECK(d1.enable_privacy_curtain == true, "Pre-unlock privacy curtain shields desktop on console fallback");
+    SONIC_CHECK(d1.should_lock_workstation == false, "Connect must NOT lock workstation before disconnect");
+    SONIC_CHECK(d1.wait_for_winlogon_desktop == false, "Connect must NOT wait for Winlogon");
+    SONIC_CHECK(d1.allow_virtual_only_now == true, "Should activate virtual-only displays and detach local monitors immediately");
+    SONIC_CHECK(d1.enable_privacy_curtain == false, "Connect must NOT flash LocalPrivacyCurtain before detaching physical displays");
 
     // Case 2: Host has Winlogon access and is already on Winlogon (locked or boot before logon)
-    // Detach physical displays immediately so unlocking remotely does not reveal the session on local monitors.
+    // Detach physical displays immediately without extra lock or pre-detach curtain flash.
     auto d2 = ParsecVddManager::ComputeRdpConnectPolicy(true, false);
     SONIC_CHECK(d2.should_lock_workstation == false, "Already on Winlogon should not re-lock");
     SONIC_CHECK(d2.wait_for_winlogon_desktop == false, "Already on Winlogon needs no wait");
-    SONIC_CHECK(d2.allow_virtual_only_now == true, "Virtual-only attaches immediately on Winlogon to detach physical monitors before unlock");
-    SONIC_CHECK(d2.enable_privacy_curtain == true, "Privacy curtain arms immediately on Winlogon before user signs in");
+    SONIC_CHECK(d2.allow_virtual_only_now == true, "Virtual-only attaches immediately on Winlogon to detach physical monitors");
+    SONIC_CHECK(d2.enable_privacy_curtain == false, "No pre-detach curtain flash on Winlogon");
 
-    // Case 3: Standard non-SYSTEM host on unlocked desktop -> fall back to virtual-only + privacy curtain
+    // Case 3: Standard non-SYSTEM host on unlocked desktop -> attach virtual-only directly (DetachPhysicalDisplaysLocked handles curtain fallback only if OS refuses detach)
     auto d3 = ParsecVddManager::ComputeRdpConnectPolicy(false, true);
     SONIC_CHECK(d3.should_lock_workstation == false, "Non-SYSTEM host must not lock self out of Winlogon");
     SONIC_CHECK(d3.wait_for_winlogon_desktop == false, "Non-SYSTEM host must not wait for Winlogon");
-    SONIC_CHECK(d3.allow_virtual_only_now == true, "Non-SYSTEM host enables virtual-only with privacy curtain");
-    SONIC_CHECK(d3.enable_privacy_curtain == true, "Non-SYSTEM host must raise capture-excluded privacy curtain");
+    SONIC_CHECK(d3.allow_virtual_only_now == true, "Non-SYSTEM host enables virtual-only directly");
+    SONIC_CHECK(d3.enable_privacy_curtain == false, "No premature curtain flash on connect");
 
     // Case 4: Non-SYSTEM host when input desktop is already non-Default
     auto d4 = ParsecVddManager::ComputeRdpConnectPolicy(false, false);
@@ -628,6 +628,30 @@ void TestLauncherDialogResizeLayout() {
                 lay_big.footer_y < lay_big.ch &&
                 lay_big.h_card3.bottom < lay_big.footer_y,
                 "Sidebar, footer, and Connect bottom card must stay cleanly within client bounds");
+
+    // Per-monitor DPI scaling (150% = 144 DPI, 200% = 192 DPI)
+    SONIC_CHECK(sonic::common::ScaleDpi(100, 96) == 100, "ScaleDpi at 100% DPI must be 1:1");
+    SONIC_CHECK(sonic::common::ScaleDpi(100, 144) == 150, "ScaleDpi at 150% DPI must scale by 1.5x");
+    SONIC_CHECK(sonic::common::ScaleDpi(100, 192) == 200, "ScaleDpi at 200% DPI must scale by 2.0x");
+    SONIC_CHECK(sonic::common::UnscaleDpi(200, 192) == 100, "UnscaleDpi must round-trip physical pixels to DIPs");
+
+    auto lay_150 = Dlg::ComputeDialogLayout(sonic::common::ScaleDpi(Dlg::kMinWinW, 144),
+                                            sonic::common::ScaleDpi(Dlg::kMinWinH, 144), 144);
+    auto lay_200 = Dlg::ComputeDialogLayout(sonic::common::ScaleDpi(Dlg::kMinWinW, 192),
+                                            sonic::common::ScaleDpi(Dlg::kMinWinH, 192), 192);
+    SONIC_CHECK(lay_150.sidebar_w == sonic::common::ScaleDpi(Dlg::kSidebarW, 144) &&
+                lay_200.sidebar_w == sonic::common::ScaleDpi(Dlg::kSidebarW, 192),
+                "Sidebar width must scale with Windows monitor DPI");
+    SONIC_CHECK(lay_150.top_bar_h == sonic::common::ScaleDpi(Dlg::kTopBarH, 144) &&
+                lay_200.top_bar_h == sonic::common::ScaleDpi(Dlg::kTopBarH, 192),
+                "Top bar height must scale with Windows monitor DPI");
+    SONIC_CHECK(lay_150.h_card1l.right < lay_150.h_card1r.left &&
+                lay_200.h_card1l.right < lay_200.h_card1r.left,
+                "Scaled cards must preserve non-overlapping margins at 150% and 200% DPI");
+    SONIC_CHECK(lay_200.side_card.bottom < lay_200.ch &&
+                lay_200.footer_y < lay_200.ch &&
+                lay_200.h_card3.bottom < lay_200.footer_y,
+                "Scaled layout at 200% DPI must remain inside client bounds");
 }
 
 } // namespace

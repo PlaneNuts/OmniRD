@@ -147,7 +147,10 @@ public:
         SONIC_LOG_NET(LOG_LEVEL_WARN, "%s", msg.c_str());
         if (was_rdp && session_ended_cb_) {
             // Restore physical displays WITHOUT locking since another user is actively logged in locally
+            rdp_session_started_us_.store(0, std::memory_order_release);
             session_ended_cb_(true, false);
+        } else {
+            rdp_session_started_us_.store(0, std::memory_order_release);
         }
     }
 
@@ -156,6 +159,7 @@ public:
         std::printf("[Host] Disconnecting client: %s\n", reason);
         has_active_client_.store(false, std::memory_order_release);
         bool was_rdp = is_rdp_session_active_.exchange(false);
+        rdp_session_started_us_.store(0, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(send_mutex_);
             connected_client_ip_.clear();
@@ -167,6 +171,14 @@ public:
         if (was_rdp && session_ended_cb_) {
             session_ended_cb_(true, lock_on_rdp);
         }
+    }
+
+    bool IsInRdpStartupGraceWindow(int64_t grace_us = 4'000'000) const {
+        if (!is_rdp_session_active_.load(std::memory_order_acquire)) return false;
+        int64_t started_us = rdp_session_started_us_.load(std::memory_order_acquire);
+        if (started_us <= 0) return false;
+        int64_t now_us = QpcClock::NowMicroseconds();
+        return (now_us >= started_us) && ((now_us - started_us) <= grace_us);
     }
 
     bool HasActiveClient() const {
@@ -322,6 +334,7 @@ public:
             : client_ip;
         bool is_rdp = (session_mode == SESSION_MODE_RDP_LOGON);
         is_rdp_session_active_.store(is_rdp, std::memory_order_release);
+        rdp_session_started_us_.store(is_rdp ? QpcClock::NowMicroseconds() : 0, std::memory_order_release);
         expected_rdp_user_ = is_rdp ? session_user : "";
         has_active_client_.store(true, std::memory_order_release);
         ParsecVddManager::Instance().SetPrivacyInputBlocked(is_rdp);
@@ -748,14 +761,15 @@ private:
                 HostStartupManager::ClearActiveClientSession();
                 ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
                 if (is_rdp_session_active_.exchange(false)) {
+                    rdp_session_started_us_.store(0, std::memory_order_release);
                     HostSessionManager::SetLocalLockScreenCurtain(false, "");
                     if (session_ended_cb_) {
                         session_ended_cb_(true, true);
                     } else {
-                        ParsecVddManager::Instance().RestorePhysicalDisplays(true);
                         HostStartupManager::LockConsoleWorkStation();
+                        ParsecVddManager::Instance().RestorePhysicalDisplays(true);
                     }
-                    std::printf("[Host] Remote client inactive/disconnected; physical display restored & Windows workstation locked securely.\n");
+                    std::printf("[Host] Remote client inactive/disconnected; Windows workstation locked & physical display restored.\n");
                 } else {
                     std::printf("[Host] Remote client timed out after 20s inactivity; stream paused.\n");
                 }
@@ -854,12 +868,12 @@ private:
                                           req.username, auth_msg.c_str(), req_mons);
 
                             is_rdp_session_active_.store(true, std::memory_order_release);
+                            rdp_session_started_us_.store(QpcClock::NowMicroseconds(), std::memory_order_release);
                             HostSessionManager::SetLocalLockScreenCurtain(false, req.username);
                             ParsecVddManager::Instance().SetPrivacyInputBlocked(!IsLoopbackClientIp(ip_buf));
 
-                            // Enforce virtual-only display isolation BEFORE locking the Host workstation when
-                            // unlocking from Default (and immediately even while on Winlogon), so the local physical
-                            // display stays shielded/detached across lock AND unlock with zero exposed desktop frames.
+                            // Attach Parsec Virtual Displays and detach local physical displays directly
+                            // without locking the workstation or flashing LocalPrivacyCurtain first.
                             bool can_winlogon = HostStartupManager::CanAccessWinlogonDesktop();
                             bool is_default_desk = IsInputDesktopDefault();
                             auto lock_policy = ParsecVddManager::ComputeRdpConnectPolicy(can_winlogon, is_default_desk);
@@ -870,22 +884,13 @@ private:
                                 session_mode_cb_(lock_policy.allow_virtual_only_now,
                                                  req_mons,
                                                  lock_policy.should_lock_workstation);
-                            } else if (lock_policy.should_lock_workstation) {
-                                bool lock_ok = HostStartupManager::LockConsoleWorkStation();
-                                SONIC_LOG_ACT("HostSessionLockOnRdpLogon: user='%s' locked=%d can_winlogon=1 (no_pipeline_cb)",
-                                              req.username, lock_ok ? 1 : 0);
                             }
-                            if (lock_policy.should_lock_workstation) {
-                                SONIC_LOG_ACT("HostSessionLockOnRdpLogon: user='%s' deferred_until_virtual_ready=1 can_winlogon=%d",
-                                              req.username, can_winlogon ? 1 : 0);
-                            } else if (!is_default_desk) {
-                                SONIC_LOG_ACT("HostSessionLockOnRdpLogon: user='%s' already_on_winlogon=1 pre_isolated=1", req.username);
-                            } else {
-                                SONIC_LOG_WARN("[Security] Host process lacks SYSTEM Winlogon access (can_winlogon=%d); enforcing virtual-only privacy isolation for '%s'.",
-                                               can_winlogon ? 1 : 0, req.username);
-                                SONIC_LOG_ACT("HostSessionLockOnRdpLogon: user='%s' locked=0 can_winlogon=0 (virtual_only_isolation=1)",
-                                              req.username);
-                            }
+                            SONIC_LOG_ACT("HostSessionConnectDisplayIsolation: user='%s' allow_vonly=%d lock_on_connect=%d can_winlogon=%d default_desk=%d",
+                                          req.username,
+                                          lock_policy.allow_virtual_only_now ? 1 : 0,
+                                          lock_policy.should_lock_workstation ? 1 : 0,
+                                          can_winlogon ? 1 : 0,
+                                          is_default_desk ? 1 : 0);
 
                             BroadcastTopology();
                             CheckAndSendCursorUpdate(true);
@@ -897,6 +902,7 @@ private:
                     } else {
                         uint16_t vport = req.client_video_port > 0 ? req.client_video_port : ntohs(default_video_port_);
                         bool was_rdp = is_rdp_session_active_.exchange(false);
+                        rdp_session_started_us_.store(0, std::memory_order_release);
                         {
                             std::lock_guard<std::mutex> lock(send_mutex_);
                             connected_client_ip_ = ip_buf;
@@ -960,13 +966,14 @@ private:
                 HostStartupManager::ClearActiveClientSession();
                 ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
                 if (is_rdp_session_active_.exchange(false)) {
+                    rdp_session_started_us_.store(0, std::memory_order_release);
                     if (session_ended_cb_) {
                         session_ended_cb_(true, true);
                     } else {
-                        ParsecVddManager::Instance().RestorePhysicalDisplays(true);
                         HostStartupManager::LockConsoleWorkStation();
+                        ParsecVddManager::Instance().RestorePhysicalDisplays(true);
                     }
-                    std::printf("[Host] Remote user disconnected; physical display restored & Windows workstation locked securely.\n");
+                    std::printf("[Host] Remote user disconnected; Windows workstation locked & physical display restored.\n");
                 } else {
                     std::printf("[Host] Client disconnected cleanly.\n");
                 }
@@ -1384,6 +1391,7 @@ private:
     HostPeripheralManager* peripheral_mgr_ = nullptr;
 
     std::atomic<bool> is_rdp_session_active_{false};
+    std::atomic<int64_t> rdp_session_started_us_{0};
     std::string expected_rdp_user_;
     HostCursorTracker cursor_tracker_;
     RemoteCursorType last_cursor_type_ = CURSOR_TYPE_ARROW;
