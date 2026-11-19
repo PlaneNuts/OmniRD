@@ -91,6 +91,7 @@ enum InputMessageType : uint8_t {
     INPUT_MSG_PING              = 14, // Client -> Host high-precision latency clock synchronization ping
     INPUT_MSG_PONG              = 15, // Host -> Client ping reply with host timestamp
     INPUT_MSG_CLIPBOARD         = 16, // Client -> Host clipboard text fragment
+    INPUT_MSG_WEBCAM_ENABLE     = 17, // Client -> Host toggle Virtual Webcam visibility in Device Manager & apps
 };
 
 enum SessionMode : uint8_t {
@@ -255,6 +256,13 @@ struct WebcamFragmentHeader {
 struct WebcamControlPacket {
     uint8_t want_stream; // 1 = Host app actively requesting camera frames, 0 = Idle (keep local camera closed)
     uint8_t reserved[7];
+};
+
+// Client -> Host Toggle Virtual Camera Presence (matches Connection Bar CAM: ON / CAM: OFF)
+struct WebcamEnablePacket {
+    uint8_t msg_type;    // INPUT_MSG_WEBCAM_ENABLE
+    uint8_t enabled;     // 1 = Attach/Start Virtual Webcam on Host, 0 = Stop & Remove Virtual Webcam from Host
+    uint8_t reserved[2];
 };
 
 // 4. Generic USB/IP Device Passthrough Control Packet (Smartcards, YubiKey, 3DConnexion, HOTAS)

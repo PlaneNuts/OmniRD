@@ -45,14 +45,16 @@ inline const char* LogLevelToString(LogLevel l) {
     }
 }
 
-// Ensures BUILTIN\Users can read, append, and maintain shared log files/folders created by SYSTEM or Administrators.
+// Ensures BUILTIN\Users and NT AUTHORITY\LOCAL SERVICE (FrameServer) can read/append shared logs.
 inline void GrantUsersModifyAcl(const std::string& path, bool is_directory) {
     if (path.empty() || GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
 
     PSID users_sid = nullptr;
+    PSID ls_sid = nullptr;
     if (!ConvertStringSidToSidA("S-1-5-32-545", &users_sid) || !users_sid) {
         return;
     }
+    ConvertStringSidToSidA("S-1-5-19", &ls_sid);
 
     PACL old_dacl = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -60,16 +62,23 @@ inline void GrantUsersModifyAcl(const std::string& path, bool is_directory) {
         path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
         nullptr, nullptr, &old_dacl, nullptr, &sd);
     if (err == ERROR_SUCCESS) {
-        EXPLICIT_ACCESSA ea{};
-        ea.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE;
-        ea.grfAccessMode = GRANT_ACCESS;
-        ea.grfInheritance = is_directory ? (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) : NO_INHERITANCE;
-        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-        ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
-        ea.Trustee.ptstrName = static_cast<LPSTR>(users_sid);
+        EXPLICIT_ACCESSA ea[2]{};
+        DWORD ea_count = 1;
+        ea[0].grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE;
+        ea[0].grfAccessMode = GRANT_ACCESS;
+        ea[0].grfInheritance = is_directory ? (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) : NO_INHERITANCE;
+        ea[0].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea[0].Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+        ea[0].Trustee.ptstrName = static_cast<LPSTR>(users_sid);
+
+        if (ls_sid) {
+            ea[1] = ea[0];
+            ea[1].Trustee.ptstrName = static_cast<LPSTR>(ls_sid);
+            ea_count = 2;
+        }
 
         PACL new_dacl = nullptr;
-        if (SetEntriesInAclA(1, &ea, old_dacl, &new_dacl) == ERROR_SUCCESS && new_dacl) {
+        if (SetEntriesInAclA(ea_count, ea, old_dacl, &new_dacl) == ERROR_SUCCESS && new_dacl) {
             SetNamedSecurityInfoA(
                 const_cast<LPSTR>(path.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
                 nullptr, nullptr, new_dacl, nullptr);
@@ -77,6 +86,7 @@ inline void GrantUsersModifyAcl(const std::string& path, bool is_directory) {
         }
     }
     if (sd) LocalFree(sd);
+    if (ls_sid) LocalFree(ls_sid);
     LocalFree(users_sid);
 }
 

@@ -498,9 +498,8 @@ static void PerformInstallationThread(InstallOptions opts) {
         ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_HOST, src_dir + "\\sonic_host.exe", install_dir + "\\sonic_host.exe");
         std::string vcam_dest = install_dir + "\\sonic_vcam.dll";
         if (ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_VCAM, src_dir + "\\sonic_vcam.dll", vcam_dest)) {
-            RunCommandHidden("regsvr32.exe /s \"" + vcam_dest + "\"");
-            // Provision persistent Windows Virtual Camera from elevated interactive installer session
-            // so FrameServer registers 'Sonic_VD Virtual Webcam' in Device Manager & all camera apps.
+            // Clear any leftover System-lifetime registration from earlier versions before re-registering COM DLL,
+            // so sonic_host.exe owns a clean Session+AllUsers handle without 0xA00F4243 conflicts.
             HMODULE hMfPlat = LoadLibraryA("mfplat.dll");
             HMODULE hSg = LoadLibraryA("mfsensorgroup.dll");
             if (hMfPlat && hSg) {
@@ -521,7 +520,8 @@ static void PerformInstallationThread(InstallOptions opts) {
                                               sonic::common::kSonicVCamClsidStrW,
                                               nullptr, 0, &vcam);
                     if (SUCCEEDED(hrc) && vcam) {
-                        vcam->Start(nullptr);
+                        vcam->Stop();
+                        vcam->Remove();
                         vcam->Shutdown();
                     }
                     if (pStop) pStop();
@@ -529,6 +529,7 @@ static void PerformInstallationThread(InstallOptions opts) {
             }
             if (hSg) FreeLibrary(hSg);
             if (hMfPlat) FreeLibrary(hMfPlat);
+            RunCommandHidden("regsvr32.exe /s \"" + vcam_dest + "\"");
         }
     }
 

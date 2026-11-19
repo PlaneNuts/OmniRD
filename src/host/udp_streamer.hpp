@@ -1050,6 +1050,13 @@ private:
                 }
                 continue;
             }
+            if (msg_type == INPUT_MSG_WEBCAM_ENABLE) {
+                if (recvd >= static_cast<int>(sizeof(WebcamEnablePacket)) && peripheral_mgr_) {
+                    const auto* pkt = reinterpret_cast<const WebcamEnablePacket*>(buf);
+                    peripheral_mgr_->SetVirtualCameraEnabled(pkt->enabled != 0);
+                }
+                continue;
+            }
             if (msg_type == INPUT_MSG_USBIP_ATTACH) {
                 if (recvd >= static_cast<int>(sizeof(UsbIpControlPacket)) && peripheral_mgr_) {
                     char ip_str[INET_ADDRSTRLEN] = "127.0.0.1";

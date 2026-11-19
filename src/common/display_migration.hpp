@@ -74,4 +74,26 @@ inline MigratedWindowRect ComputeMigratedWindowPlacement(
     return MigratedWindowRect{ nx, ny, w, h };
 }
 
+// Converts effective Windows monitor DPI (96=100%, 120=125%, 144=150%, etc.) to 25% step units
+inline int32_t DpiToQuarterStepIndex(uint32_t dpi) {
+    if (dpi < 96) dpi = 96;
+    double pct = (static_cast<double>(dpi) * 100.0) / 96.0;
+    return static_cast<int32_t>((pct + 12.5) / 25.0); // 100%->4, 125%->5, 150%->6, 200%->8
+}
+
+// Computes the Windows DisplayConfig relative DPI step (type -4) to match target_dpi on a virtual display
+inline int32_t ComputeTargetDpiScaleRel(
+    uint32_t target_dpi,
+    uint32_t cur_dpi,
+    int32_t cur_scale_rel,
+    int32_t min_rel,
+    int32_t max_rel) {
+    int32_t delta = DpiToQuarterStepIndex(target_dpi) - DpiToQuarterStepIndex(cur_dpi);
+    int32_t next_rel = cur_scale_rel + delta;
+    if (min_rel <= max_rel) {
+        next_rel = std::clamp(next_rel, min_rel, max_rel);
+    }
+    return next_rel;
+}
+
 } // namespace sonic::common

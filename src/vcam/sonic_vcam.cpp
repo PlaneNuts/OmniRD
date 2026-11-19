@@ -22,7 +22,9 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -55,6 +57,28 @@ HMODULE g_module_handle = nullptr;
 
 inline void ModuleAddRef() { g_module_ref_count.fetch_add(1, std::memory_order_relaxed); }
 inline void ModuleRelease() { g_module_ref_count.fetch_sub(1, std::memory_order_release); }
+
+std::mutex g_vcam_log_mutex;
+inline void VCamLog(const char* fmt, ...) {
+    char msg[512] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    std::lock_guard<std::mutex> lk(g_vcam_log_mutex);
+    CreateDirectoryA("C:\\ProgramData\\Sonic_VD", nullptr);
+    CreateDirectoryA("C:\\ProgramData\\Sonic_VD\\logs", nullptr);
+    FILE* f = nullptr;
+    if (fopen_s(&f, "C:\\ProgramData\\Sonic_VD\\logs\\sonic_vcam.log", "a") == 0 && f) {
+        std::fprintf(f, "[%04u-%02u-%02u %02u:%02u:%02u.%03u] [PID %lu TID %lu] %s\n",
+                     st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                     GetCurrentProcessId(), GetCurrentThreadId(), msg);
+        std::fclose(f);
+    }
+}
 
 class SonicVCamMediaSource;
 
@@ -102,15 +126,17 @@ void BgraToNv12Scaled(
     uint32_t src_stride,
     uint8_t* dst_nv12,
     uint32_t dst_w,
-    uint32_t dst_h) {
+    uint32_t dst_h,
+    int32_t dst_stride_in = 0) {
+    int32_t pitch = (dst_stride_in > 0) ? dst_stride_in : static_cast<int32_t>(dst_w);
     uint8_t* dst_y  = dst_nv12;
-    uint8_t* dst_uv = dst_nv12 + static_cast<size_t>(dst_w) * dst_h;
+    uint8_t* dst_uv = dst_nv12 + static_cast<size_t>(pitch) * dst_h;
 
     for (uint32_t y = 0; y < dst_h; ++y) {
         uint32_t sy = (y * src_h) / dst_h;
         if (sy >= src_h) sy = src_h - 1;
         const uint8_t* srow = src_bgra + static_cast<size_t>(sy) * src_stride;
-        uint8_t* yrow = dst_y + static_cast<size_t>(y) * dst_w;
+        uint8_t* yrow = dst_y + static_cast<size_t>(y) * pitch;
 
         for (uint32_t x = 0; x < dst_w; ++x) {
             uint32_t sx = (x * src_w) / dst_w;
@@ -131,7 +157,7 @@ void BgraToNv12Scaled(
         if (sy1 >= src_h) sy1 = src_h - 1;
         const uint8_t* srow0 = src_bgra + static_cast<size_t>(sy0) * src_stride;
         const uint8_t* srow1 = src_bgra + static_cast<size_t>(sy1) * src_stride;
-        uint8_t* uvrow = dst_uv + static_cast<size_t>(y / 2) * dst_w;
+        uint8_t* uvrow = dst_uv + static_cast<size_t>(y / 2) * pitch;
 
         for (uint32_t x = 0; x < dst_w; x += 2) {
             uint32_t sx0 = (x * src_w) / dst_w;
@@ -163,8 +189,10 @@ void BgraToRgb32Scaled(
     uint32_t src_stride,
     uint8_t* dst_rgb32,
     uint32_t dst_w,
-    uint32_t dst_h) {
-    if (src_w == dst_w && src_h == dst_h && src_stride == dst_w * 4) {
+    uint32_t dst_h,
+    int32_t dst_stride_in = 0) {
+    int32_t pitch = (dst_stride_in != 0) ? dst_stride_in : static_cast<int32_t>(dst_w * 4);
+    if (src_w == dst_w && src_h == dst_h && src_stride == dst_w * 4 && pitch == static_cast<int32_t>(dst_w * 4)) {
         std::memcpy(dst_rgb32, src_bgra, static_cast<size_t>(dst_w) * dst_h * 4);
         return;
     }
@@ -172,7 +200,7 @@ void BgraToRgb32Scaled(
         uint32_t sy = (y * src_h) / dst_h;
         if (sy >= src_h) sy = src_h - 1;
         const uint8_t* srow = src_bgra + static_cast<size_t>(sy) * src_stride;
-        uint8_t* drow = dst_rgb32 + static_cast<size_t>(y) * dst_w * 4;
+        uint8_t* drow = dst_rgb32 + static_cast<ptrdiff_t>(y) * pitch;
         for (uint32_t x = 0; x < dst_w; ++x) {
             uint32_t sx = (x * src_w) / dst_w;
             if (sx >= src_w) sx = src_w - 1;
@@ -216,7 +244,7 @@ void RenderStandbyBgraFrame(std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, 
     }
 }
 
-class SonicVCamMediaStream final : public IMFMediaStream, public IKsControl {
+class SonicVCamMediaStream final : public IMFMediaStream, public IKsControl, public IMFSampleAllocatorControl {
 public:
     SonicVCamMediaStream(IMFMediaSource* parent_source, IMFStreamDescriptor* sd)
         : parent_source_(parent_source), sd_(sd) {
@@ -236,6 +264,8 @@ public:
             *ppv = static_cast<IMFMediaStream*>(this);
         } else if (riid == __uuidof(IKsControl)) {
             *ppv = static_cast<IKsControl*>(this);
+        } else if (riid == __uuidof(IMFSampleAllocatorControl)) {
+            *ppv = static_cast<IMFSampleAllocatorControl*>(this);
         } else {
             *ppv = nullptr;
             return E_NOINTERFACE;
@@ -345,6 +375,33 @@ public:
                          ULONG /*DataLength*/, ULONG* BytesReturned) override {
         if (BytesReturned) *BytesReturned = 0;
         return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
+    }
+
+    // IMFSampleAllocatorControl
+    STDMETHODIMP SetDefaultAllocator(DWORD dwOutputStreamID, IUnknown* pAllocator) override {
+        if (dwOutputStreamID != 0) return MF_E_INVALIDSTREAMNUMBER;
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (is_shutdown_) return MF_E_SHUTDOWN;
+        allocator_ex_.Reset();
+        allocator_.Reset();
+        if (pAllocator) {
+            if (FAILED(pAllocator->QueryInterface(__uuidof(IMFVideoSampleAllocatorEx),
+                                                  reinterpret_cast<void**>(allocator_ex_.GetAddressOf())))) {
+                pAllocator->QueryInterface(__uuidof(IMFVideoSampleAllocator),
+                                           reinterpret_cast<void**>(allocator_.GetAddressOf()));
+            }
+        }
+        VCamLog("Stream::SetDefaultAllocator(p=%p, ex=%d, base=%d)",
+                pAllocator, allocator_ex_ ? 1 : 0, allocator_ ? 1 : 0);
+        return S_OK;
+    }
+
+    STDMETHODIMP GetAllocatorUsage(DWORD dwOutputStreamID, DWORD* pdwInputStreamID, MFSampleAllocatorUsage* peUsage) override {
+        if (dwOutputStreamID != 0) return MF_E_INVALIDSTREAMNUMBER;
+        if (!pdwInputStreamID || !peUsage) return E_POINTER;
+        *pdwInputStreamID = 0;
+        *peUsage = MFSampleAllocatorUsage_UsesProvidedAllocator;
+        return S_OK;
     }
 
     HRESULT Start(const PROPVARIANT* pvarStartPosition, UINT32 out_w, UINT32 out_h, const GUID& out_subtype) {
@@ -584,34 +641,109 @@ private:
 
             ComPtr<IMFSample> sample;
             ComPtr<IMFMediaBuffer> buffer;
-            if (SUCCEEDED(MFCreateSample(&sample)) && SUCCEEDED(MFCreateMemoryBuffer(dst_len, &buffer))) {
-                BYTE* dst_ptr = nullptr;
-                DWORD max_len = 0;
-                if (SUCCEEDED(buffer->Lock(&dst_ptr, &max_len, nullptr)) && dst_ptr && max_len >= dst_len) {
-                    if (subtype == MFVideoFormat_NV12) {
-                        BgraToNv12Scaled(src_ptr, src_w, src_h, src_stride, dst_ptr, w, h);
-                    } else {
-                        BgraToRgb32Scaled(src_ptr, src_w, src_h, src_stride, dst_ptr, w, h);
-                    }
-                    buffer->Unlock();
-                    buffer->SetCurrentLength(dst_len);
-                    sample->AddBuffer(buffer.Get());
-                    sample->SetSampleTime(MFGetSystemTime());
-                    sample->SetSampleDuration(333333);
-                    sample->SetUINT32(MFSampleExtension_CleanPoint, TRUE);
-                    if (token) {
-                        sample->SetUnknown(MFSampleExtension_Token, token.Get());
-                    }
+            {
+                ComPtr<IMFVideoSampleAllocatorEx> alloc_ex;
+                ComPtr<IMFVideoSampleAllocator> alloc_base;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    alloc_ex = allocator_ex_;
+                    alloc_base = allocator_;
+                }
+                if (alloc_ex) {
+                    alloc_ex->AllocateSample(&sample);
+                } else if (alloc_base) {
+                    alloc_base->AllocateSample(&sample);
+                }
+            }
 
-                    ComPtr<IMFMediaEventQueue> eq;
-                    {
-                        std::lock_guard<std::mutex> lk(state_mutex_);
-                        if (!stop_worker_ && !is_shutdown_ && is_active_ && event_queue_) {
-                            eq = event_queue_;
+            bool filled = false;
+            if (sample && SUCCEEDED(sample->GetBufferByIndex(0, &buffer)) && buffer) {
+                ComPtr<IMF2DBuffer2> buf2d2;
+                ComPtr<IMF2DBuffer> buf2d;
+                if (SUCCEEDED(buffer.As(&buf2d2)) && buf2d2) {
+                    BYTE* scan0 = nullptr;
+                    LONG pitch = 0;
+                    BYTE* buf_start = nullptr;
+                    DWORD buf_len = 0;
+                    if (SUCCEEDED(buf2d2->Lock2DSize(MF2DBuffer_LockFlags_Write, &scan0, &pitch, &buf_start, &buf_len)) && scan0 && pitch > 0) {
+                        if (subtype == MFVideoFormat_NV12) {
+                            BgraToNv12Scaled(src_ptr, src_w, src_h, src_stride, scan0, w, h, pitch);
+                        } else {
+                            BgraToRgb32Scaled(src_ptr, src_w, src_h, src_stride, scan0, w, h, pitch);
                         }
+                        buf2d2->Unlock2D();
+                        filled = true;
                     }
-                    if (eq) {
-                        eq->QueueEventParamUnk(MEMediaSample, GUID_NULL, S_OK, sample.Get());
+                } else if (SUCCEEDED(buffer.As(&buf2d)) && buf2d) {
+                    BYTE* scan0 = nullptr;
+                    LONG pitch = 0;
+                    if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0 && pitch > 0) {
+                        if (subtype == MFVideoFormat_NV12) {
+                            BgraToNv12Scaled(src_ptr, src_w, src_h, src_stride, scan0, w, h, pitch);
+                        } else {
+                            BgraToRgb32Scaled(src_ptr, src_w, src_h, src_stride, scan0, w, h, pitch);
+                        }
+                        buf2d->Unlock2D();
+                        filled = true;
+                    }
+                }
+                if (!filled) {
+                    BYTE* dst_ptr = nullptr;
+                    DWORD max_len = 0;
+                    if (SUCCEEDED(buffer->Lock(&dst_ptr, &max_len, nullptr)) && dst_ptr && max_len >= dst_len) {
+                        if (subtype == MFVideoFormat_NV12) {
+                            BgraToNv12Scaled(src_ptr, src_w, src_h, src_stride, dst_ptr, w, h);
+                        } else {
+                            BgraToRgb32Scaled(src_ptr, src_w, src_h, src_stride, dst_ptr, w, h);
+                        }
+                        buffer->Unlock();
+                        buffer->SetCurrentLength(dst_len);
+                        filled = true;
+                    }
+                }
+            }
+
+            if (!filled) {
+                sample.Reset();
+                buffer.Reset();
+                if (SUCCEEDED(MFCreateSample(&sample)) && SUCCEEDED(MFCreateMemoryBuffer(dst_len, &buffer))) {
+                    BYTE* dst_ptr = nullptr;
+                    DWORD max_len = 0;
+                    if (SUCCEEDED(buffer->Lock(&dst_ptr, &max_len, nullptr)) && dst_ptr && max_len >= dst_len) {
+                        if (subtype == MFVideoFormat_NV12) {
+                            BgraToNv12Scaled(src_ptr, src_w, src_h, src_stride, dst_ptr, w, h);
+                        } else {
+                            BgraToRgb32Scaled(src_ptr, src_w, src_h, src_stride, dst_ptr, w, h);
+                        }
+                        buffer->Unlock();
+                        buffer->SetCurrentLength(dst_len);
+                        sample->AddBuffer(buffer.Get());
+                        filled = true;
+                    }
+                }
+            }
+
+            if (filled && sample) {
+                sample->SetSampleTime(MFGetSystemTime());
+                sample->SetSampleDuration(333333);
+                sample->SetUINT32(MFSampleExtension_CleanPoint, TRUE);
+                if (token) {
+                    sample->SetUnknown(MFSampleExtension_Token, token.Get());
+                }
+
+                ComPtr<IMFMediaEventQueue> eq;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    if (!stop_worker_ && !is_shutdown_ && is_active_ && event_queue_) {
+                        eq = event_queue_;
+                    }
+                }
+                if (eq) {
+                    HRESULT hq = eq->QueueEventParamUnk(MEMediaSample, GUID_NULL, S_OK, sample.Get());
+                    if (standby_tick == 1 || (have_live && !logged_first_sample_)) {
+                        logged_first_sample_ = true;
+                        VCamLog("WorkerLoop delivered sample (have_live=%d, %ux%u, hq=0x%08lX)",
+                                have_live ? 1 : 0, w, h, static_cast<unsigned long>(hq));
                     }
                 }
             }
@@ -641,12 +773,15 @@ private:
     HANDLE shm_map_ = nullptr;
     const sonic::common::SharedWebcamFrameBuffer* shm_view_ = nullptr;
     sonic::common::SharedWebcamFrameBuffer* shm_view_rw_ = nullptr;
+    ComPtr<IMFVideoSampleAllocatorEx> allocator_ex_;
+    ComPtr<IMFVideoSampleAllocator> allocator_;
     bool counted_as_consumer_ = false;
+    bool logged_first_sample_ = false;
     std::chrono::steady_clock::time_point last_shm_probe_{};
     uint64_t last_delivered_fid_ = 0;
 };
 
-class SonicVCamMediaSource final : public IMFMediaSourceEx, public IMFGetService, public IKsControl {
+class SonicVCamMediaSource final : public IMFMediaSourceEx, public IMFGetService, public IKsControl, public IMFSampleAllocatorControl {
 public:
     static HRESULT CreateInstance(REFIID riid, void** ppv, IMFAttributes* shared_source_attrs = nullptr) {
         if (!ppv) return E_POINTER;
@@ -669,6 +804,8 @@ public:
             *ppv = static_cast<IMFGetService*>(this);
         } else if (riid == __uuidof(IKsControl)) {
             *ppv = static_cast<IKsControl*>(this);
+        } else if (riid == __uuidof(IMFSampleAllocatorControl)) {
+            *ppv = static_cast<IMFSampleAllocatorControl*>(this);
         } else {
             *ppv = nullptr;
             return E_NOINTERFACE;
@@ -876,6 +1013,7 @@ public:
         std::lock_guard<std::mutex> lk(mutex_);
         if (is_shutdown_) return MF_E_SHUTDOWN;
         d3d_mgr_ = pManager;
+        VCamLog("MediaSource::SetD3DManager(%p)", pManager);
         return S_OK;
     }
 
@@ -884,6 +1022,27 @@ public:
         if (!ppvObject) return E_POINTER;
         *ppvObject = nullptr;
         return QueryInterface(riid, ppvObject);
+    }
+
+    // IMFSampleAllocatorControl
+    STDMETHODIMP SetDefaultAllocator(DWORD dwOutputStreamID, IUnknown* pAllocator) override {
+        ComPtr<SonicVCamMediaStream> st;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (is_shutdown_ || !stream_) return MF_E_SHUTDOWN;
+            st = stream_;
+        }
+        return st->SetDefaultAllocator(dwOutputStreamID, pAllocator);
+    }
+
+    STDMETHODIMP GetAllocatorUsage(DWORD dwOutputStreamID, DWORD* pdwInputStreamID, MFSampleAllocatorUsage* peUsage) override {
+        ComPtr<SonicVCamMediaStream> st;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (is_shutdown_ || !stream_) return MF_E_SHUTDOWN;
+            st = stream_;
+        }
+        return st->GetAllocatorUsage(dwOutputStreamID, pdwInputStreamID, peUsage);
     }
 
     // IKsControl

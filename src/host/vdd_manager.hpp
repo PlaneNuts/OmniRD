@@ -906,7 +906,8 @@ public:
     // preserving the Host's native Primary Monitor as Monitor 0 and extending Parsec displays as Monitor 1/2
     // (or using Parsec Monitor 0 as Primary when the Host is headless or virtual_only == true).
     static void EnsureExtendedDesktopLayout(int width = 1920, int height = 1080, int hz = 60,
-                                            int target_parsec_count = 3, bool virtual_only = false) {
+                                            int target_parsec_count = 3, bool virtual_only = false,
+                                            uint32_t target_virtual_dpi = 0) {
         auto native_rects = FindNativeAttachedDisplayRects();
         std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false, true);
         if (parsec_devs.empty()) {
@@ -1039,6 +1040,9 @@ public:
             } else {
                 SONIC_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied cleanly with %zu attached Parsec Virtual Display(s)",
                               post_attached.size());
+            }
+            if (target_virtual_dpi >= 96) {
+                SyncVirtualDisplaysDpiScaleLocked(target_virtual_dpi);
             }
             return;
         }
@@ -1800,13 +1804,19 @@ private:
             return false;
         }
 
-        // Capture open windows on active Host monitor(s) before detaching/repositioning physical displays
+        // Capture open windows & actual physical primary desktop DPI before detaching physical displays
         auto pre_native_monitors = GetAttachedMonitorAreas(false, true);
+        if (!pre_native_monitors.empty()) {
+            uint32_t nat_dpi = QueryMonitorEffectiveDpi(pre_native_monitors[0].hmon);
+            if (nat_dpi >= 96) {
+                saved_primary_dpi_ = nat_dpi;
+            }
+        }
         auto pre_snaps = CaptureOpenWindowsOnMonitors(pre_native_monitors);
 
         auto native_rects = FindNativeAttachedDisplayRects();
         if (native_rects.empty()) {
-            EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true);
+            EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_);
             if (!pre_snaps.empty()) {
                 auto dst_virtual = GetAttachedMonitorAreas(true, false);
                 if (!dst_virtual.empty()) MigrateSnapshotsToMonitors(pre_snaps, dst_virtual);
@@ -1972,7 +1982,7 @@ private:
             }
             if (layout_broken) {
                 SONIC_LOG_VDD(LOG_LEVEL_WARN, "Detected missing/overlapping Parsec display coordinates after detach attempt; repairing extended non-overlapping layout...");
-                EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true);
+                EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_);
                 std::this_thread::sleep_for(200ms);
                 remaining_native = FindNativeAttachedDisplayRects();
             }
@@ -2006,6 +2016,97 @@ private:
         return true;
     }
 
+    static uint32_t QueryMonitorEffectiveDpi(HMONITOR hmon) {
+        if (!hmon) return 96;
+        using PfnGetDpiForMonitor = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        static PfnGetDpiForMonitor pfn_dpi = []() -> PfnGetDpiForMonitor {
+            HMODULE mod = LoadLibraryA("shcore.dll");
+            return mod ? reinterpret_cast<PfnGetDpiForMonitor>(GetProcAddress(mod, "GetDpiForMonitor")) : nullptr;
+        }();
+        if (pfn_dpi) {
+            UINT dx = 96, dy = 96;
+            if (SUCCEEDED(pfn_dpi(hmon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx >= 96) {
+                return static_cast<uint32_t>(dx);
+            }
+        }
+        HDC hdc = GetDC(nullptr);
+        uint32_t sys_dpi = hdc ? static_cast<uint32_t>(GetDeviceCaps(hdc, LOGPIXELSX)) : 96;
+        if (hdc) ReleaseDC(nullptr, hdc);
+        return (sys_dpi >= 96) ? sys_dpi : 96;
+    }
+
+    static void SyncVirtualDisplaysDpiScaleLocked(uint32_t target_dpi) {
+        if (target_dpi < 96) return;
+        auto virtual_areas = GetAttachedMonitorAreas(true, false);
+        if (virtual_areas.empty()) return;
+
+        struct DpiGetPkt {
+            DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+            int32_t minScaleRel;
+            int32_t curScaleRel;
+            int32_t maxScaleRel;
+        };
+        struct DpiSetPkt {
+            DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+            int32_t scaleRel;
+        };
+
+        UINT32 num_paths = 0, num_modes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &num_paths, &num_modes) != ERROR_SUCCESS || num_paths == 0) {
+            return;
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(num_paths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(num_modes);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &num_paths, paths.data(), &num_modes, modes.data(), nullptr) != ERROR_SUCCESS) {
+            return;
+        }
+        paths.resize(num_paths);
+
+        for (const auto& p : paths) {
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name = {};
+            src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            src_name.header.size = sizeof(src_name);
+            src_name.header.adapterId = p.sourceInfo.adapterId;
+            src_name.header.id = p.sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS) continue;
+
+            char narrow[64] = {};
+            WideCharToMultiByte(CP_ACP, 0, src_name.viewGdiDeviceName, -1, narrow, sizeof(narrow), nullptr, nullptr);
+
+            HMONITOR match_hmon = nullptr;
+            for (const auto& va : virtual_areas) {
+                if (_stricmp(narrow, va.device_name.c_str()) == 0) {
+                    match_hmon = va.hmon;
+                    break;
+                }
+            }
+            if (!match_hmon) continue;
+
+            DpiGetPkt get_dpi = {};
+            get_dpi.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3); // GET_DPI_SCALE
+            get_dpi.header.size = sizeof(get_dpi);
+            get_dpi.header.adapterId = p.sourceInfo.adapterId;
+            get_dpi.header.id = p.sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&get_dpi.header) != ERROR_SUCCESS) continue;
+
+            uint32_t cur_dpi = QueryMonitorEffectiveDpi(match_hmon);
+            int32_t desired_rel = sonic::common::ComputeTargetDpiScaleRel(
+                target_dpi, cur_dpi, get_dpi.curScaleRel, get_dpi.minScaleRel, get_dpi.maxScaleRel);
+            if (desired_rel != get_dpi.curScaleRel) {
+                DpiSetPkt set_dpi = {};
+                set_dpi.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4); // SET_DPI_SCALE
+                set_dpi.header.size = sizeof(set_dpi);
+                set_dpi.header.adapterId = p.sourceInfo.adapterId;
+                set_dpi.header.id = p.sourceInfo.id;
+                set_dpi.scaleRel = desired_rel;
+                LONG rc = DisplayConfigSetDeviceInfo(&set_dpi.header);
+                SONIC_LOG_VDD(LOG_LEVEL_INFO,
+                              "Synced Parsec display '%s' DPI=%u (target=%u, rel %ld->%ld) rc=%ld",
+                              narrow, cur_dpi, target_dpi, get_dpi.curScaleRel, desired_rel, rc);
+            }
+        }
+    }
+
     static bool RunSilentCommand(const std::string& cmd_line, const char* work_dir = nullptr, DWORD* out_exit_code = nullptr) {
         STARTUPINFOA si = { sizeof(si) };
         si.dwFlags = STARTF_USESHOWWINDOW;
@@ -2035,6 +2136,7 @@ private:
     std::thread heartbeat_thread_;
     std::vector<int> added_displays_;
     std::vector<NativeDisplayRect> saved_physical_displays_;
+    uint32_t saved_primary_dpi_ = 96;
     LocalPrivacyCurtain local_curtain_;
 };
 

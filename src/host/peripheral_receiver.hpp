@@ -363,6 +363,31 @@ public:
     uint64_t GetMicPackets() const { return mic_packets_.load(); }
     uint64_t GetWebcamFrames() const { return webcam_frames_.load(); }
 
+    void SetVirtualCameraEnabled(bool enabled) {
+        bool prev = webcam_enabled_.exchange(enabled, std::memory_order_acq_rel);
+        if (!enabled) {
+            {
+                std::lock_guard<std::mutex> lock(webcam_mutex_);
+                if (shared_webcam_view_) {
+                    shared_webcam_view_->active = 0;
+                    shared_webcam_view_->frame_id = 0;
+                    shared_webcam_view_->consumer_count = 0;
+                }
+            }
+            std::lock_guard<std::mutex> vlk(vcam_lifecycle_mutex_);
+            ShutdownVirtualCamera(/*remove_device=*/true);
+            SONIC_LOG_INFO("[Webcam] Client toggled webcam OFF -> Virtual Camera stopped & removed from Host");
+        } else {
+            std::lock_guard<std::mutex> vlk(vcam_lifecycle_mutex_);
+            if (!virtual_camera_) {
+                InitVirtualCamera();
+            }
+            if (!prev) {
+                SONIC_LOG_INFO("[Webcam] Client toggled webcam ON -> Virtual Camera active on Host");
+            }
+        }
+    }
+
     bool HasActiveVirtualCamera() const { return virtual_camera_ != nullptr; }
 
     bool IsWebcamConsumerActive() const {
@@ -719,49 +744,65 @@ private:
         };
 
         ComPtr<IMFVirtualCamera> vcam;
-        HRESULT hr_sys = E_FAIL;
         HRESULT hr_sess_all = E_FAIL;
         HRESULT hr_sess_cu = E_FAIL;
-        bool is_sys = false;
-        bool started = try_create_and_start(MFVirtualCameraLifetime_System, MFVirtualCameraAccess_AllUsers, vcam, hr_sys);
-        if (started) {
-            is_sys = true;
-        } else {
-            started = try_create_and_start(MFVirtualCameraLifetime_Session, MFVirtualCameraAccess_AllUsers, vcam, hr_sess_all);
-            if (!started && (hr_sess_all == E_ACCESSDENIED || hr_sess_all == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED))) {
-                started = try_create_and_start(MFVirtualCameraLifetime_Session, MFVirtualCameraAccess_CurrentUser, vcam, hr_sess_cu);
-            }
+        // Prefer Session + AllUsers so sonic_host.exe owns the clean handle lifecycle, prevents duplicate
+        // FrameServer locks (0xA00F4243), and lets CAM: ON/OFF show or remove the device immediately.
+        bool started = try_create_and_start(MFVirtualCameraLifetime_Session, MFVirtualCameraAccess_AllUsers, vcam, hr_sess_all);
+        if (!started && (hr_sess_all == E_ACCESSDENIED || hr_sess_all == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED))) {
+            started = try_create_and_start(MFVirtualCameraLifetime_Session, MFVirtualCameraAccess_CurrentUser, vcam, hr_sess_cu);
         }
         if (!started) {
-            std::printf("[Peripherals] MFVirtualCamera Start failed (System_All=0x%08lX, Session_All=0x%08lX, CurrentUser=0x%08lX)\n",
-                        static_cast<unsigned long>(hr_sys),
+            std::printf("[Peripherals] MFVirtualCamera Start failed (Session_All=0x%08lX, CurrentUser=0x%08lX)\n",
                         static_cast<unsigned long>(hr_sess_all),
                         static_cast<unsigned long>(hr_sess_cu));
-            SONIC_LOG_WARN("[Webcam] MFVirtualCamera failed (System_All=0x%08lX, Session_All=0x%08lX, CurrentUser=0x%08lX)",
-                           static_cast<unsigned long>(hr_sys),
+            SONIC_LOG_WARN("[Webcam] MFVirtualCamera failed (Session_All=0x%08lX, CurrentUser=0x%08lX)",
                            static_cast<unsigned long>(hr_sess_all),
                            static_cast<unsigned long>(hr_sess_cu));
             return;
         }
 
         virtual_camera_ = std::move(vcam);
-        virtual_camera_is_system_ = is_sys;
-        std::printf("[Peripherals] Windows Virtual Webcam ('Sonic_VD Virtual Webcam', lifetime=%s) started in Device Manager & apps.\n",
-                    is_sys ? "System" : "Session");
-        SONIC_LOG_INFO("[Webcam] Started Windows Virtual Camera 'Sonic_VD Virtual Webcam' (lifetime=%s, CLSID=%s)",
-                       is_sys ? "System" : "Session", sonic::common::kSonicVCamClsidStrA);
+        virtual_camera_is_system_ = false;
+        std::printf("[Peripherals] Windows Virtual Webcam ('Sonic_VD Virtual Webcam') started in Device Manager & apps.\n");
+        SONIC_LOG_INFO("[Webcam] Started Windows Virtual Camera 'Sonic_VD Virtual Webcam' (CLSID=%s)",
+                       sonic::common::kSonicVCamClsidStrA);
     }
 
-    void ShutdownVirtualCamera() {
+    void ShutdownVirtualCamera(bool remove_device = true) {
         if (virtual_camera_) {
-            if (!virtual_camera_is_system_) {
-                virtual_camera_->Stop();
+            virtual_camera_->Stop();
+            if (remove_device) {
                 virtual_camera_->Remove();
             }
             virtual_camera_->Shutdown();
             virtual_camera_.Reset();
             virtual_camera_is_system_ = false;
-            SONIC_LOG_INFO("[Webcam] Released Windows Virtual Camera 'Sonic_VD Virtual Webcam'");
+            SONIC_LOG_INFO("[Webcam] Stopped%s Windows Virtual Camera 'Sonic_VD Virtual Webcam'",
+                           remove_device ? " & removed" : "");
+        }
+        if (remove_device) {
+            // Ensure any prior System-lifetime entry left behind by older installers is also cleared
+            HMODULE hSg = GetModuleHandleA("mfsensorgroup.dll");
+            if (hSg) {
+                using PfnMFCreateVCam = HRESULT(STDAPICALLTYPE*)(
+                    MFVirtualCameraType, MFVirtualCameraLifetime, MFVirtualCameraAccess,
+                    LPCWSTR, LPCWSTR, const GUID*, ULONG, IMFVirtualCamera**);
+                auto pCreateVCam = reinterpret_cast<PfnMFCreateVCam>(GetProcAddress(hSg, "MFCreateVirtualCamera"));
+                if (pCreateVCam) {
+                    ComPtr<IMFVirtualCamera> sys_vcam;
+                    if (SUCCEEDED(pCreateVCam(MFVirtualCameraType_SoftwareCameraSource,
+                                              MFVirtualCameraLifetime_System,
+                                              MFVirtualCameraAccess_AllUsers,
+                                              sonic::common::kSonicVCamFriendlyNameW,
+                                              sonic::common::kSonicVCamClsidStrW,
+                                              nullptr, 0, &sys_vcam)) && sys_vcam) {
+                        sys_vcam->Stop();
+                        sys_vcam->Remove();
+                        sys_vcam->Shutdown();
+                    }
+                }
+            }
         }
         if (mf_started_) {
             MFShutdown();
@@ -865,6 +906,8 @@ private:
 
     // Shared Memory Webcam Sink + Windows 11 Virtual Camera State
     std::mutex webcam_mutex_;
+    std::mutex vcam_lifecycle_mutex_;
+    std::atomic<bool> webcam_enabled_{true};
     HANDLE shared_webcam_file_ = INVALID_HANDLE_VALUE;
     HANDLE shared_webcam_map_ = nullptr;
     SharedWebcamFrameBuffer* shared_webcam_view_ = nullptr;

@@ -813,6 +813,14 @@ void TestVirtualWebcamAndProtocol() {
                         DWORD dwChars = 0;
                         src->GetCharacteristics(&dwChars);
                         SONIC_CHECK((dwChars & MFMEDIASOURCE_IS_LIVE) != 0, "Virtual camera source must report MFMEDIASOURCE_IS_LIVE");
+                        Microsoft::WRL::ComPtr<IMFSampleAllocatorControl> alloc_ctrl;
+                        HRESULT ha = src->QueryInterface(__uuidof(IMFSampleAllocatorControl), &alloc_ctrl);
+                        DWORD in_sid = 99;
+                        MFSampleAllocatorUsage usage = MFSampleAllocatorUsage_DoesNotAllocate;
+                        SONIC_CHECK(SUCCEEDED(ha) && alloc_ctrl &&
+                                    SUCCEEDED(alloc_ctrl->GetAllocatorUsage(0, &in_sid, &usage)) &&
+                                    usage == MFSampleAllocatorUsage_UsesProvidedAllocator,
+                                    "Virtual camera source must expose IMFSampleAllocatorControl for FrameServer preview");
                         if (SUCCEEDED(hpd) && pd) {
                             PROPVARIANT var;
                             PropVariantInit(&var);
@@ -941,6 +949,16 @@ void TestDisplayMigrationMapping() {
     auto m3 = ComputeMigratedWindowPlacement(src_mon1, dst_mon1, max_outer, normal_mon1, true, true);
     SONIC_CHECK(m3.x == 2050 && m3.y == 80 && m3.w == 1200 && m3.h == 800,
                 "Maximized window restores normal rect cleanly inside physical Monitor #1 before maximizing");
+
+    // 4) Virtual display DPI step calculation preserves desktop taskbar size
+    SONIC_CHECK(ComputeTargetDpiScaleRel(120, 96, 0, -2, 4) == 1,
+                "125% physical desktop (120 DPI) promotes 100% virtual display (96 DPI) by +1 step");
+    SONIC_CHECK(ComputeTargetDpiScaleRel(144, 96, 0, -2, 4) == 2,
+                "150% physical desktop (144 DPI) promotes 100% virtual display (96 DPI) by +2 steps");
+    SONIC_CHECK(ComputeTargetDpiScaleRel(96, 96, 0, -2, 4) == 0,
+                "100% physical desktop keeps 0 step offset");
+    SONIC_CHECK(sizeof(sonic::WebcamEnablePacket) == 4,
+                "WebcamEnablePacket must be exact 4-byte wire size");
 }
 
 void TestDpapiAndWebcamDefaults() {

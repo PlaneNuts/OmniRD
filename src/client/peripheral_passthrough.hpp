@@ -57,9 +57,12 @@ public:
         webcam_redirect_enabled_.store(enable_webcam, std::memory_order_release);
         host_wants_webcam_.store(false, std::memory_order_release);
         last_host_webcam_demand_ms_.store(0, std::memory_order_release);
+        SendWebcamEnableSignal(enable_webcam);
         if (enable_webcam) {
             std::printf("[Peripherals] Webcam redirection armed on-demand (camera stays off until Host app requests it).\n");
             SONIC_LOG_INFO("[Webcam] Client webcam redirection armed on-demand (standby until Host consumer opens camera)");
+        } else {
+            SONIC_LOG_INFO("[Webcam] Client webcam redirection disabled at connect; notified Host to hide virtual camera");
         }
         if (!usbip_bus_id.empty()) {
             SendUsbIpAttach(usbip_bus_id, true);
@@ -154,13 +157,14 @@ public:
     void ToggleWebcam() {
         bool next_enabled = !webcam_redirect_enabled_.load(std::memory_order_acquire);
         webcam_redirect_enabled_.store(next_enabled, std::memory_order_release);
+        SendWebcamEnableSignal(next_enabled);
         if (!next_enabled) {
             CloseWebcam();
             std::printf("[Peripherals] Webcam redirection disabled.\n");
-            SONIC_LOG_INFO("[Webcam] Client webcam redirection disabled");
+            SONIC_LOG_INFO("[Webcam] Client webcam redirection disabled; requested Host virtual camera removal");
         } else {
             std::printf("[Peripherals] Webcam redirection armed (will stream when Host app requests camera).\n");
-            SONIC_LOG_INFO("[Webcam] Client webcam redirection armed (demand_active=%d)",
+            SONIC_LOG_INFO("[Webcam] Client webcam redirection armed; requested Host virtual camera attach (demand_active=%d)",
                            host_wants_webcam_.load(std::memory_order_acquire) ? 1 : 0);
         }
     }
@@ -541,6 +545,13 @@ private:
                            cam_name ? cam_name : "Unknown", SDL_GetError());
         }
         SDL_free(devs);
+    }
+
+    void SendWebcamEnableSignal(bool enabled) {
+        WebcamEnablePacket pkt = {};
+        pkt.msg_type = INPUT_MSG_WEBCAM_ENABLE;
+        pkt.enabled = enabled ? 1 : 0;
+        net_.SendRawPeripheralPacket(&pkt, sizeof(pkt));
     }
 
     void CloseWebcam() {
