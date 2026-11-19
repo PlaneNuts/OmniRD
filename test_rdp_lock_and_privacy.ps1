@@ -12,7 +12,7 @@ if (-not (Test-Path $cmake)) { $cmake = "cmake.exe" }
 
 Write-Host "[RdpLockTest 1/2] Building & running C++ unit test suite (sonic_vd_tests)..." -ForegroundColor Cyan
 & $cmake -B (Join-Path $root "build") -S $root | Out-Null
-& $cmake --build (Join-Path $root "build") --config Release --target sonic_vd_tests
+& $cmake --build (Join-Path $root "build") --config Release --target sonic_vd_tests sonic_vcam
 if ($LASTEXITCODE -ne 0) {
     throw "[RdpLockTest] FAIL: sonic_vd_tests failed to build (exit=$LASTEXITCODE)"
 }

@@ -8,9 +8,14 @@
 #endif
 
 #include <windows.h>
+#include <objbase.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <functiondiscoverykeys_devpkey.h>
+#include <wincodec.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfvirtualcamera.h>
 #include <wrl/client.h>
 
 #include <atomic>
@@ -22,9 +27,15 @@
 #include <vector>
 
 #include <ViGEm/Client.h>
+#include "logger.hpp"
 #include "protocol.h"
+#include "vcam_shared.h"
 
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mf.lib")
+#pragma comment(lib, "mfuuid.lib")
 
 namespace sonic::host {
 
@@ -53,22 +64,13 @@ public:
     virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
 };
 
-// Shared Memory Layout for OBS Virtual Camera / DirectShow / Media Foundation Virtual Webcam Sink
-struct SharedWebcamFrameBuffer {
-    uint32_t magic;       // 0x5343414D ("SCAM")
-    uint32_t width;
-    uint32_t height;
-    uint32_t stride;
-    uint64_t frame_id;
-    uint64_t timestamp_us;
-    uint8_t  pixels[1280 * 720 * 4]; // Up to 720p BGRA32 shared frame
-};
+using sonic::common::SharedWebcamFrameBuffer;
 
 // ============================================================================
 // Phase 6 (Host): Peripheral Receiver & Virtual Device Injector
 // 1. Gamepads  -> ViGEmBus Kernel Bus (Virtual Xbox 360 Controller + Rumble feedback)
 // 2. Microphone -> WASAPI Low-Latency Audio Render Endpoint (VB-Cable / Virtual Mic)
-// 3. Webcam    -> Named Shared Memory ("Local\\SonicVD_VirtualWebcam") for Virtual Camera
+// 3. Webcam    -> Named Shared Memory + Windows 11 MF Virtual Camera (sonic_vcam.dll)
 // 4. Other USB -> USB/IP (`usbip.exe`) dynamic BusID attach/detach over TCP 3240
 // ============================================================================
 class HostPeripheralManager {
@@ -178,37 +180,96 @@ public:
 
     // 3. Reassemble Incoming Client Webcam Fragments & Write to Shared Memory Virtual Camera Sink
     void OnWebcamFragment(const WebcamFragmentHeader& hdr, const uint8_t* payload, size_t payload_len) {
-        if (hdr.total_fragments == 0 || hdr.total_fragments > 512) return;
-
         std::lock_guard<std::mutex> lock(webcam_mutex_);
-        if (hdr.frame_id != webcam_frame_id_) {
+        if (hdr.pixel_format == 255) {
+            if (shared_webcam_view_) {
+                shared_webcam_view_->active = 0;
+            }
+            webcam_received_frags_ = 0;
+            webcam_total_frags_ = 0;
+            webcam_last_frag_len_ = 0;
+            webcam_frag_seen_.clear();
+            return;
+        }
+        if (hdr.total_fragments == 0 || hdr.total_fragments > 2048 || hdr.fragment_idx >= hdr.total_fragments) {
+            return;
+        }
+
+        if (hdr.frame_id != webcam_frame_id_ || hdr.total_fragments != webcam_total_frags_) {
             webcam_frame_id_ = hdr.frame_id;
             webcam_received_frags_ = 0;
             webcam_total_frags_ = hdr.total_fragments;
+            webcam_last_frag_len_ = 0;
+            webcam_frag_seen_.assign(hdr.total_fragments, 0);
             webcam_accum_.resize(static_cast<size_t>(hdr.total_fragments) * MAX_UDP_PAYLOAD_SIZE);
         }
 
-        if (hdr.fragment_idx < webcam_total_frags_) {
-            size_t offset = static_cast<size_t>(hdr.fragment_idx) * MAX_UDP_PAYLOAD_SIZE;
-            if (offset + payload_len <= webcam_accum_.size()) {
-                std::memcpy(webcam_accum_.data() + offset, payload, payload_len);
+        size_t offset = static_cast<size_t>(hdr.fragment_idx) * MAX_UDP_PAYLOAD_SIZE;
+        if (offset + payload_len <= webcam_accum_.size() && payload_len <= MAX_UDP_PAYLOAD_SIZE) {
+            std::memcpy(webcam_accum_.data() + offset, payload, payload_len);
+            if (!webcam_frag_seen_[hdr.fragment_idx]) {
+                webcam_frag_seen_[hdr.fragment_idx] = 1;
                 webcam_received_frags_++;
+            }
+            if (hdr.fragment_idx == webcam_total_frags_ - 1) {
+                webcam_last_frag_len_ = payload_len;
             }
         }
 
         if (webcam_received_frags_ == webcam_total_frags_ && shared_webcam_view_) {
-            size_t frame_bytes = std::min<size_t>(
-                static_cast<size_t>(hdr.width) * hdr.height * 4,
-                sizeof(shared_webcam_view_->pixels));
+            size_t total_payload_bytes =
+                static_cast<size_t>(webcam_total_frags_ - 1) * MAX_UDP_PAYLOAD_SIZE + webcam_last_frag_len_;
 
-            shared_webcam_view_->width = hdr.width;
-            shared_webcam_view_->height = hdr.height;
-            shared_webcam_view_->stride = hdr.width * 4;
-            shared_webcam_view_->timestamp_us = hdr.client_time_us;
-            std::memcpy(shared_webcam_view_->pixels, webcam_accum_.data(), frame_bytes);
-            InterlockedIncrement64(reinterpret_cast< volatile LONG64* >(&shared_webcam_view_->frame_id));
-            webcam_frames_++;
+            uint32_t out_w = 0, out_h = 0;
+            const uint8_t* src_bgra = nullptr;
+            size_t src_bytes = 0;
+
+            if (hdr.pixel_format == 2) {
+                if (DecodeJpegToBgra(webcam_accum_.data(), total_payload_bytes, webcam_decoded_bgra_, out_w, out_h) &&
+                    out_w >= 64 && out_h >= 64 &&
+                    out_w <= sonic::common::kSonicVCamMaxWidth && out_h <= sonic::common::kSonicVCamMaxHeight) {
+                    src_bgra = webcam_decoded_bgra_.data();
+                    src_bytes = static_cast<size_t>(out_w) * out_h * 4;
+                }
+            } else if (hdr.pixel_format == 0 &&
+                       hdr.width >= 64 && hdr.height >= 64 &&
+                       hdr.width <= sonic::common::kSonicVCamMaxWidth && hdr.height <= sonic::common::kSonicVCamMaxHeight) {
+                size_t expected = static_cast<size_t>(hdr.width) * hdr.height * 4;
+                if (total_payload_bytes >= expected && expected <= sizeof(shared_webcam_view_->pixels)) {
+                    out_w = hdr.width;
+                    out_h = hdr.height;
+                    src_bgra = webcam_accum_.data();
+                    src_bytes = expected;
+                }
+            }
+
+            if (src_bgra && src_bytes > 0 && src_bytes <= sizeof(shared_webcam_view_->pixels)) {
+                shared_webcam_view_->width = out_w;
+                shared_webcam_view_->height = out_h;
+                shared_webcam_view_->stride = out_w * 4;
+                shared_webcam_view_->timestamp_us = hdr.client_time_us;
+                shared_webcam_view_->host_tick_ms = GetTickCount64();
+                shared_webcam_view_->active = 1;
+                std::memcpy(shared_webcam_view_->pixels, src_bgra, src_bytes);
+                InterlockedIncrement64(reinterpret_cast<volatile LONG64*>(&shared_webcam_view_->frame_id));
+                uint64_t cnt = ++webcam_frames_;
+                if (cnt == 1) {
+                    SONIC_LOG_INFO("[Webcam] Receiving remote client webcam stream (%ux%u, fmt=%u) -> Virtual Webcam active",
+                                   out_w, out_h, static_cast<unsigned>(hdr.pixel_format));
+                }
+            }
         }
+    }
+
+    void ClearWebcamStream() {
+        std::lock_guard<std::mutex> lock(webcam_mutex_);
+        if (shared_webcam_view_) {
+            shared_webcam_view_->active = 0;
+        }
+        webcam_received_frags_ = 0;
+        webcam_total_frags_ = 0;
+        webcam_last_frag_len_ = 0;
+        webcam_frag_seen_.clear();
     }
 
     // 4. Generic USB/IP Device Passthrough (Attaches remote USB device exported by Client usbipd)
@@ -277,16 +338,23 @@ public:
             render_client_.Reset();
         }
 
-        // Clean up Shared Memory Webcam Sink
+        // Clean up Windows Virtual Camera & Shared Memory Webcam Sink
+        ShutdownVirtualCamera();
+        wic_factory_.Reset();
         {
             std::lock_guard<std::mutex> lock(webcam_mutex_);
             if (shared_webcam_view_) {
+                shared_webcam_view_->active = 0;
                 UnmapViewOfFile(shared_webcam_view_);
                 shared_webcam_view_ = nullptr;
             }
             if (shared_webcam_map_) {
                 CloseHandle(shared_webcam_map_);
                 shared_webcam_map_ = nullptr;
+            }
+            if (shared_webcam_file_ != INVALID_HANDLE_VALUE) {
+                CloseHandle(shared_webcam_file_);
+                shared_webcam_file_ = INVALID_HANDLE_VALUE;
             }
         }
     }
@@ -475,27 +543,256 @@ private:
         }
     }
 
+    bool DecodeJpegToBgra(
+        const uint8_t* jpeg_data,
+        size_t jpeg_size,
+        std::vector<uint8_t>& out_bgra,
+        uint32_t& out_w,
+        uint32_t& out_h) {
+        out_w = 0;
+        out_h = 0;
+        if (!jpeg_data || jpeg_size < 4) return false;
+        if (!wic_factory_) {
+            HRESULT hr = CoCreateInstance(
+                CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_factory_));
+            if (hr == CO_E_NOTINITIALIZED) {
+                CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                hr = CoCreateInstance(
+                    CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_factory_));
+            }
+            if (FAILED(hr) || !wic_factory_) return false;
+        }
+
+        ComPtr<IWICStream> wic_stream;
+        if (FAILED(wic_factory_->CreateStream(&wic_stream)) || !wic_stream) return false;
+        if (FAILED(wic_stream->InitializeFromMemory(const_cast<BYTE*>(jpeg_data), static_cast<DWORD>(jpeg_size)))) {
+            return false;
+        }
+
+        ComPtr<IWICBitmapDecoder> decoder;
+        if (FAILED(wic_factory_->CreateDecoderFromStream(
+                wic_stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) || !decoder) {
+            return false;
+        }
+        ComPtr<IWICBitmapFrameDecode> frame;
+        if (FAILED(decoder->GetFrame(0, &frame)) || !frame) return false;
+
+        UINT w = 0, h = 0;
+        if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0 ||
+            w > sonic::common::kSonicVCamMaxWidth || h > sonic::common::kSonicVCamMaxHeight) {
+            return false;
+        }
+
+        ComPtr<IWICFormatConverter> conv;
+        if (FAILED(wic_factory_->CreateFormatConverter(&conv)) || !conv) return false;
+        if (FAILED(conv->Initialize(
+                frame.Get(), GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+            return false;
+        }
+
+        UINT stride = w * 4;
+        out_bgra.resize(static_cast<size_t>(stride) * h);
+        if (FAILED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(out_bgra.size()), out_bgra.data()))) {
+            return false;
+        }
+        out_w = w;
+        out_h = h;
+        return true;
+    }
+
+    static bool EnsureVirtualCameraComRegistered() {
+        char exe_path[MAX_PATH] = {};
+        if (!GetModuleFileNameA(nullptr, exe_path, MAX_PATH)) return false;
+        char* slash = std::strrchr(exe_path, '\\');
+        if (!slash) return false;
+        *(slash + 1) = '\0';
+        std::string dll_path = std::string(exe_path) + "sonic_vcam.dll";
+        if (GetFileAttributesA(dll_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            SONIC_LOG_WARN("[Webcam] sonic_vcam.dll not found alongside sonic_host.exe (%s)", dll_path.c_str());
+            return false;
+        }
+
+        std::string reg_key = std::string("SOFTWARE\\Classes\\CLSID\\") + sonic::common::kSonicVCamClsidStrA + "\\InprocServer32";
+        char cur_val[MAX_PATH] = {};
+        DWORD cur_sz = sizeof(cur_val);
+        if (RegGetValueA(HKEY_LOCAL_MACHINE, reg_key.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, cur_val, &cur_sz) == ERROR_SUCCESS &&
+            _stricmp(cur_val, dll_path.c_str()) == 0) {
+            return true;
+        }
+
+        HMODULE hMod = LoadLibraryExA(dll_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (hMod) {
+            using PfnDllRegisterServer = HRESULT(STDAPICALLTYPE*)();
+            auto pReg = reinterpret_cast<PfnDllRegisterServer>(GetProcAddress(hMod, "DllRegisterServer"));
+            HRESULT hr = pReg ? pReg() : E_FAIL;
+            FreeLibrary(hMod);
+            if (SUCCEEDED(hr)) {
+                SONIC_LOG_INFO("[Webcam] Registered COM virtual camera source '%s'", dll_path.c_str());
+                return true;
+            }
+            SONIC_LOG_WARN("[Webcam] DllRegisterServer('%s') returned hr=0x%08lX", dll_path.c_str(), static_cast<unsigned long>(hr));
+        } else {
+            SONIC_LOG_WARN("[Webcam] LoadLibrary('%s') failed err=%lu", dll_path.c_str(), GetLastError());
+        }
+        return false;
+    }
+
+    void InitVirtualCamera() {
+        EnsureVirtualCameraComRegistered();
+
+        HRESULT hr_mf = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+        if (SUCCEEDED(hr_mf)) {
+            mf_started_ = true;
+        }
+
+        HMODULE hMfPlat = GetModuleHandleA("mfplat.dll");
+        if (!hMfPlat) hMfPlat = LoadLibraryA("mfplat.dll");
+        if (!hMfPlat) {
+            SONIC_LOG_WARN("[Webcam] mfplat.dll unavailable; Windows Virtual Camera skipped");
+            return;
+        }
+
+        using PfnMFIsVCamSupported = HRESULT(STDAPICALLTYPE*)(MFVirtualCameraType, BOOL*);
+        using PfnMFCreateVCam = HRESULT(STDAPICALLTYPE*)(
+            MFVirtualCameraType, MFVirtualCameraLifetime, MFVirtualCameraAccess,
+            LPCWSTR, LPCWSTR, const GUID*, ULONG, IMFVirtualCamera**);
+
+        auto pIsSupported = reinterpret_cast<PfnMFIsVCamSupported>(GetProcAddress(hMfPlat, "MFIsVirtualCameraTypeSupported"));
+        auto pCreateVCam  = reinterpret_cast<PfnMFCreateVCam>(GetProcAddress(hMfPlat, "MFCreateVirtualCamera"));
+        if (!pCreateVCam) {
+            SONIC_LOG_WARN("[Webcam] MFCreateVirtualCamera unavailable on this Windows version (requires Windows 11+)");
+            return;
+        }
+
+        if (pIsSupported) {
+            BOOL supported = FALSE;
+            if (SUCCEEDED(pIsSupported(MFVirtualCameraType_SoftwareCameraSource, &supported)) && !supported) {
+                SONIC_LOG_WARN("[Webcam] MFVirtualCameraType_SoftwareCameraSource not supported on this OS");
+                return;
+            }
+        }
+
+        ComPtr<IMFVirtualCamera> vcam;
+        HRESULT hr = pCreateVCam(
+            MFVirtualCameraType_SoftwareCameraSource,
+            MFVirtualCameraLifetime_Session,
+            MFVirtualCameraAccess_AllUsers,
+            sonic::common::kSonicVCamFriendlyNameW,
+            sonic::common::kSonicVCamClsidStrW,
+            nullptr,
+            0,
+            &vcam);
+        if (hr == E_ACCESSDENIED || hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)) {
+            hr = pCreateVCam(
+                MFVirtualCameraType_SoftwareCameraSource,
+                MFVirtualCameraLifetime_Session,
+                MFVirtualCameraAccess_CurrentUser,
+                sonic::common::kSonicVCamFriendlyNameW,
+                sonic::common::kSonicVCamClsidStrW,
+                nullptr,
+                0,
+                &vcam);
+        }
+        if (FAILED(hr) || !vcam) {
+            SONIC_LOG_WARN("[Webcam] MFCreateVirtualCamera failed hr=0x%08lX", static_cast<unsigned long>(hr));
+            return;
+        }
+
+        hr = vcam->Start(nullptr);
+        if (FAILED(hr)) {
+            SONIC_LOG_WARN("[Webcam] IMFVirtualCamera::Start failed hr=0x%08lX", static_cast<unsigned long>(hr));
+            vcam->Shutdown();
+            return;
+        }
+
+        virtual_camera_ = std::move(vcam);
+        std::printf("[Peripherals] Windows Virtual Webcam ('Sonic_VD Virtual Webcam') started in Device Manager & apps.\n");
+        SONIC_LOG_INFO("[Webcam] Started Windows Virtual Camera 'Sonic_VD Virtual Webcam' (CLSID=%s)",
+                       sonic::common::kSonicVCamClsidStrA);
+    }
+
+    void ShutdownVirtualCamera() {
+        if (virtual_camera_) {
+            virtual_camera_->Stop();
+            virtual_camera_->Remove();
+            virtual_camera_->Shutdown();
+            virtual_camera_.Reset();
+            SONIC_LOG_INFO("[Webcam] Stopped & removed Windows Virtual Camera 'Sonic_VD Virtual Webcam'");
+        }
+        if (mf_started_) {
+            MFShutdown();
+            mf_started_ = false;
+        }
+    }
+
     void InitSharedWebcamSink() {
+        PSECURITY_DESCRIPTOR pSd = nullptr;
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, FALSE };
+        if (sonic::common::CreatePermissiveVCamSecurityDescriptor(&pSd)) {
+            sa.lpSecurityDescriptor = pSd;
+        }
+        LPSECURITY_ATTRIBUTES psa = sa.lpSecurityDescriptor ? &sa : nullptr;
+
         shared_webcam_map_ = CreateFileMappingA(
             INVALID_HANDLE_VALUE,
-            nullptr,
+            psa,
             PAGE_READWRITE,
             0,
             sizeof(SharedWebcamFrameBuffer),
-            "Local\\SonicVD_VirtualWebcam");
+            sonic::common::kSonicVCamShmGlobalName);
+
+        const char* active_target = sonic::common::kSonicVCamShmGlobalName;
+        if (!shared_webcam_map_) {
+            std::string fallback_path = sonic::common::GetSharedWebcamFileFallbackPath();
+            shared_webcam_file_ = CreateFileA(
+                fallback_path.c_str(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                psa,
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr);
+            if (shared_webcam_file_ != INVALID_HANDLE_VALUE) {
+                shared_webcam_map_ = CreateFileMappingA(
+                    shared_webcam_file_,
+                    psa,
+                    PAGE_READWRITE,
+                    0,
+                    sizeof(SharedWebcamFrameBuffer),
+                    nullptr);
+                active_target = fallback_path.c_str();
+            } else {
+                SONIC_LOG_WARN("[Webcam] CreateFileA('%s') failed err=%lu", fallback_path.c_str(), GetLastError());
+            }
+        }
+
+        if (pSd) {
+            LocalFree(pSd);
+            pSd = nullptr;
+        }
 
         if (shared_webcam_map_) {
             shared_webcam_view_ = static_cast<SharedWebcamFrameBuffer*>(
                 MapViewOfFile(shared_webcam_map_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedWebcamFrameBuffer)));
             if (shared_webcam_view_) {
-                shared_webcam_view_->magic = 0x5343414D; // "SCAM"
+                shared_webcam_view_->magic = sonic::common::kSonicVCamShmMagic;
                 shared_webcam_view_->width = 640;
                 shared_webcam_view_->height = 480;
                 shared_webcam_view_->stride = 640 * 4;
+                shared_webcam_view_->active = 0;
+                shared_webcam_view_->reserved = 0;
                 shared_webcam_view_->frame_id = 0;
-                std::printf("[Peripherals] Initialized Virtual Webcam Shared Sink ('Local\\SonicVD_VirtualWebcam').\n");
+                shared_webcam_view_->timestamp_us = 0;
+                shared_webcam_view_->host_tick_ms = 0;
+                std::printf("[Peripherals] Initialized Virtual Webcam Shared Sink ('%s').\n", active_target);
+                SONIC_LOG_INFO("[Webcam] Initialized Virtual Webcam Shared Sink ('%s')", active_target);
             }
+        } else {
+            SONIC_LOG_WARN("[Webcam] CreateFileMappingA for Virtual Webcam failed err=%lu", GetLastError());
         }
+
+        InitVirtualCamera();
     }
 
     // ViGEmBus Statically Linked State
@@ -516,14 +813,21 @@ private:
     std::wstring original_mic_capture_id_;
     std::wstring virtual_mic_capture_id_;
 
-    // Shared Memory Webcam Sink State
+    // Shared Memory Webcam Sink + Windows 11 Virtual Camera State
     std::mutex webcam_mutex_;
+    HANDLE shared_webcam_file_ = INVALID_HANDLE_VALUE;
     HANDLE shared_webcam_map_ = nullptr;
     SharedWebcamFrameBuffer* shared_webcam_view_ = nullptr;
+    ComPtr<IMFVirtualCamera> virtual_camera_;
+    bool mf_started_ = false;
+    ComPtr<IWICImagingFactory> wic_factory_;
     uint16_t webcam_frame_id_ = 0;
     uint16_t webcam_received_frags_ = 0;
     uint16_t webcam_total_frags_ = 0;
+    size_t webcam_last_frag_len_ = 0;
+    std::vector<uint8_t> webcam_frag_seen_;
     std::vector<uint8_t> webcam_accum_;
+    std::vector<uint8_t> webcam_decoded_bgra_;
 
     // Telemetry counters
     std::atomic<uint64_t> gamepad_packets_{0};

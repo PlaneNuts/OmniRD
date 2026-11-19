@@ -168,6 +168,9 @@ public:
         ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
         HostStartupManager::ClearActiveClientSession();
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
+        if (peripheral_mgr_) {
+            peripheral_mgr_->ClearWebcamStream();
+        }
         if (was_rdp && session_ended_cb_) {
             session_ended_cb_(true, lock_on_rdp);
         }
@@ -760,6 +763,9 @@ private:
                 }
                 HostStartupManager::ClearActiveClientSession();
                 ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
+                if (peripheral_mgr_) {
+                    peripheral_mgr_->ClearWebcamStream();
+                }
                 if (is_rdp_session_active_.exchange(false)) {
                     rdp_session_started_us_.store(0, std::memory_order_release);
                     HostSessionManager::SetLocalLockScreenCurtain(false, "");
@@ -965,6 +971,9 @@ private:
                 }
                 HostStartupManager::ClearActiveClientSession();
                 ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
+                if (peripheral_mgr_) {
+                    peripheral_mgr_->ClearWebcamStream();
+                }
                 if (is_rdp_session_active_.exchange(false)) {
                     rdp_session_started_us_.store(0, std::memory_order_release);
                     if (session_ended_cb_) {

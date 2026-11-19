@@ -1,0 +1,1032 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <windows.h>
+#include <objbase.h>
+#include <initguid.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfobjects.h>
+#include <mferror.h>
+#include <ks.h>
+#include <ksmedia.h>
+#include <ksproxy.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../common/vcam_shared.h"
+
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mf.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "strmiids.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "user32.lib")
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+// Explicit KS PINNAME_VIDEO_CAPTURE GUID ({FB6C4281-0353-11d1-905F-0000C0CC16BA})
+const GUID kPinNameVideoCapture = {
+    0xfb6c4281, 0x0353, 0x11d1, { 0x90, 0x5f, 0x00, 0x00, 0xc0, 0xcc, 0x16, 0xba }
+};
+
+std::atomic<LONG> g_module_ref_count{0};
+HMODULE g_module_handle = nullptr;
+
+inline void ModuleAddRef() { g_module_ref_count.fetch_add(1, std::memory_order_relaxed); }
+inline void ModuleRelease() { g_module_ref_count.fetch_sub(1, std::memory_order_release); }
+
+class SonicVCamMediaSource;
+
+HRESULT CreateVideoMediaType(const GUID& subtype, UINT32 width, UINT32 height, UINT32 fps, IMFMediaType** out_type) {
+    if (!out_type) return E_POINTER;
+    ComPtr<IMFMediaType> mt;
+    HRESULT hr = MFCreateMediaType(&mt);
+    if (FAILED(hr)) return hr;
+
+    mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    mt->SetGUID(MF_MT_SUBTYPE, subtype);
+    mt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
+    mt->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE);
+    MFSetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, width, height);
+    MFSetAttributeRatio(mt.Get(), MF_MT_FRAME_RATE, fps, 1);
+    MFSetAttributeRatio(mt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+
+    if (subtype == MFVideoFormat_NV12) {
+        UINT32 stride = width;
+        UINT32 sample_size = (width * height * 3) / 2;
+        mt->SetUINT32(MF_MT_DEFAULT_STRIDE, stride);
+        mt->SetUINT32(MF_MT_SAMPLE_SIZE, sample_size);
+        mt->SetUINT32(MF_MT_AVG_BITRATE, width * height * 12 * fps);
+    } else {
+        UINT32 stride = width * 4;
+        UINT32 sample_size = stride * height;
+        mt->SetUINT32(MF_MT_DEFAULT_STRIDE, stride);
+        mt->SetUINT32(MF_MT_SAMPLE_SIZE, sample_size);
+        mt->SetUINT32(MF_MT_AVG_BITRATE, width * height * 32 * fps);
+    }
+
+    *out_type = mt.Detach();
+    return S_OK;
+}
+
+inline uint8_t ClampByte(int v) {
+    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+void BgraToNv12Scaled(
+    const uint8_t* src_bgra,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t src_stride,
+    uint8_t* dst_nv12,
+    uint32_t dst_w,
+    uint32_t dst_h) {
+    uint8_t* dst_y  = dst_nv12;
+    uint8_t* dst_uv = dst_nv12 + static_cast<size_t>(dst_w) * dst_h;
+
+    for (uint32_t y = 0; y < dst_h; ++y) {
+        uint32_t sy = (y * src_h) / dst_h;
+        if (sy >= src_h) sy = src_h - 1;
+        const uint8_t* srow = src_bgra + static_cast<size_t>(sy) * src_stride;
+        uint8_t* yrow = dst_y + static_cast<size_t>(y) * dst_w;
+
+        for (uint32_t x = 0; x < dst_w; ++x) {
+            uint32_t sx = (x * src_w) / dst_w;
+            if (sx >= src_w) sx = src_w - 1;
+            const uint8_t* px = srow + static_cast<size_t>(sx) * 4;
+            int b = px[0];
+            int g = px[1];
+            int r = px[2];
+            int yv = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            yrow[x] = ClampByte(yv);
+        }
+    }
+
+    for (uint32_t y = 0; y < dst_h; y += 2) {
+        uint32_t sy0 = (y * src_h) / dst_h;
+        uint32_t sy1 = ((y + 1) * src_h) / dst_h;
+        if (sy0 >= src_h) sy0 = src_h - 1;
+        if (sy1 >= src_h) sy1 = src_h - 1;
+        const uint8_t* srow0 = src_bgra + static_cast<size_t>(sy0) * src_stride;
+        const uint8_t* srow1 = src_bgra + static_cast<size_t>(sy1) * src_stride;
+        uint8_t* uvrow = dst_uv + static_cast<size_t>(y / 2) * dst_w;
+
+        for (uint32_t x = 0; x < dst_w; x += 2) {
+            uint32_t sx0 = (x * src_w) / dst_w;
+            uint32_t sx1 = ((x + 1) * src_w) / dst_w;
+            if (sx0 >= src_w) sx0 = src_w - 1;
+            if (sx1 >= src_w) sx1 = src_w - 1;
+
+            const uint8_t* p00 = srow0 + static_cast<size_t>(sx0) * 4;
+            const uint8_t* p01 = srow0 + static_cast<size_t>(sx1) * 4;
+            const uint8_t* p10 = srow1 + static_cast<size_t>(sx0) * 4;
+            const uint8_t* p11 = srow1 + static_cast<size_t>(sx1) * 4;
+
+            int b = (static_cast<int>(p00[0]) + p01[0] + p10[0] + p11[0]) >> 2;
+            int g = (static_cast<int>(p00[1]) + p01[1] + p10[1] + p11[1]) >> 2;
+            int r = (static_cast<int>(p00[2]) + p01[2] + p10[2] + p11[2]) >> 2;
+
+            int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            uvrow[x]     = ClampByte(u);
+            uvrow[x + 1] = ClampByte(v);
+        }
+    }
+}
+
+void BgraToRgb32Scaled(
+    const uint8_t* src_bgra,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t src_stride,
+    uint8_t* dst_rgb32,
+    uint32_t dst_w,
+    uint32_t dst_h) {
+    if (src_w == dst_w && src_h == dst_h && src_stride == dst_w * 4) {
+        std::memcpy(dst_rgb32, src_bgra, static_cast<size_t>(dst_w) * dst_h * 4);
+        return;
+    }
+    for (uint32_t y = 0; y < dst_h; ++y) {
+        uint32_t sy = (y * src_h) / dst_h;
+        if (sy >= src_h) sy = src_h - 1;
+        const uint8_t* srow = src_bgra + static_cast<size_t>(sy) * src_stride;
+        uint8_t* drow = dst_rgb32 + static_cast<size_t>(y) * dst_w * 4;
+        for (uint32_t x = 0; x < dst_w; ++x) {
+            uint32_t sx = (x * src_w) / dst_w;
+            if (sx >= src_w) sx = src_w - 1;
+            const uint8_t* sp = srow + static_cast<size_t>(sx) * 4;
+            uint8_t* dp = drow + static_cast<size_t>(x) * 4;
+            dp[0] = sp[0];
+            dp[1] = sp[1];
+            dp[2] = sp[2];
+            dp[3] = 255;
+        }
+    }
+}
+
+void RenderStandbyBgraFrame(std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, uint64_t tick_idx) {
+    bgra.resize(static_cast<size_t>(w) * h * 4);
+    for (uint32_t y = 0; y < h; ++y) {
+        uint8_t* row = bgra.data() + static_cast<size_t>(y) * w * 4;
+        bool grid_y = ((y % 40) == 0);
+        for (uint32_t x = 0; x < w; ++x) {
+            bool grid_x = ((x % 40) == 0);
+            uint8_t* p = row + static_cast<size_t>(x) * 4;
+            if (grid_x || grid_y) {
+                p[0] = 0x16; p[1] = 0x26; p[2] = 0x1A; p[3] = 0xFF;
+            } else {
+                p[0] = 0x0C; p[1] = 0x12; p[2] = 0x0E; p[3] = 0xFF;
+            }
+        }
+    }
+
+    // Subtle animated emerald status bar across middle band while waiting for Client webcam stream
+    uint32_t cy = h / 2;
+    uint32_t bar_w = std::min<uint32_t>(w / 3, 200);
+    uint32_t travel = (w > bar_w + 40) ? (w - bar_w - 40) : 1;
+    uint32_t bx = 20 + static_cast<uint32_t>((tick_idx * 4) % travel);
+    for (uint32_t y = (cy > 2 ? cy - 2 : 0); y <= std::min(h - 1, cy + 2); ++y) {
+        uint8_t* row = bgra.data() + static_cast<size_t>(y) * w * 4;
+        for (uint32_t x = bx; x < std::min(w, bx + bar_w); ++x) {
+            uint8_t* p = row + static_cast<size_t>(x) * 4;
+            p[0] = 0x5E; p[1] = 0xE6; p[2] = 0x22; p[3] = 0xFF;
+        }
+    }
+}
+
+class SonicVCamMediaStream final : public IMFMediaStream, public IKsControl {
+public:
+    SonicVCamMediaStream(IMFMediaSource* parent_source, IMFStreamDescriptor* sd)
+        : parent_source_(parent_source), sd_(sd) {
+        ModuleAddRef();
+        MFCreateEventQueue(&event_queue_);
+    }
+
+    ~SonicVCamMediaStream() {
+        Shutdown();
+        ModuleRelease();
+    }
+
+    // IUnknown
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IMFMediaEventGenerator || riid == IID_IMFMediaStream) {
+            *ppv = static_cast<IMFMediaStream*>(this);
+        } else if (riid == __uuidof(IKsControl)) {
+            *ppv = static_cast<IKsControl*>(this);
+        } else {
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override {
+        return static_cast<ULONG>(ref_count_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+
+    STDMETHODIMP_(ULONG) Release() override {
+        LONG c = ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) {
+            delete this;
+            return 0;
+        }
+        return static_cast<ULONG>(c);
+    }
+
+    // IMFMediaEventGenerator
+    STDMETHODIMP GetEvent(DWORD dwFlags, IMFMediaEvent** ppEvent) override {
+        ComPtr<IMFMediaEventQueue> eq;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            if (is_shutdown_ || !event_queue_) return MF_E_SHUTDOWN;
+            eq = event_queue_;
+        }
+        return eq->GetEvent(dwFlags, ppEvent);
+    }
+
+    STDMETHODIMP BeginGetEvent(IMFAsyncCallback* pCallback, IUnknown* punkState) override {
+        ComPtr<IMFMediaEventQueue> eq;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            if (is_shutdown_ || !event_queue_) return MF_E_SHUTDOWN;
+            eq = event_queue_;
+        }
+        return eq->BeginGetEvent(pCallback, punkState);
+    }
+
+    STDMETHODIMP EndGetEvent(IMFAsyncResult* pResult, IMFMediaEvent** ppEvent) override {
+        ComPtr<IMFMediaEventQueue> eq;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            if (is_shutdown_ || !event_queue_) return MF_E_SHUTDOWN;
+            eq = event_queue_;
+        }
+        return eq->EndGetEvent(pResult, ppEvent);
+    }
+
+    STDMETHODIMP QueueEvent(MediaEventType met, REFGUID guidExtendedType, HRESULT hrStatus, const PROPVARIANT* pvValue) override {
+        ComPtr<IMFMediaEventQueue> eq;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            if (is_shutdown_ || !event_queue_) return MF_E_SHUTDOWN;
+            eq = event_queue_;
+        }
+        return eq->QueueEventParamVar(met, guidExtendedType, hrStatus, pvValue);
+    }
+
+    // IMFMediaStream
+    STDMETHODIMP GetMediaSource(IMFMediaSource** ppMediaSource) override {
+        if (!ppMediaSource) return E_POINTER;
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (is_shutdown_ || !parent_source_) return MF_E_SHUTDOWN;
+        *ppMediaSource = parent_source_;
+        (*ppMediaSource)->AddRef();
+        return S_OK;
+    }
+
+    STDMETHODIMP GetStreamDescriptor(IMFStreamDescriptor** ppStreamDescriptor) override {
+        if (!ppStreamDescriptor) return E_POINTER;
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (is_shutdown_ || !sd_) return MF_E_SHUTDOWN;
+        *ppStreamDescriptor = sd_.Get();
+        (*ppStreamDescriptor)->AddRef();
+        return S_OK;
+    }
+
+    STDMETHODIMP RequestSample(IUnknown* pToken) override {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (is_shutdown_) return MF_E_SHUTDOWN;
+        if (!is_active_) return MF_E_MEDIA_SOURCE_WRONGSTATE;
+
+        ComPtr<IUnknown> tok(pToken);
+        token_queue_.push_back(std::move(tok));
+        cv_.notify_one();
+        return S_OK;
+    }
+
+    // IKsControl
+    STDMETHODIMP KsProperty(PKSPROPERTY /*Property*/, ULONG /*PropertyLength*/, LPVOID /*PropertyData*/,
+                            ULONG /*DataLength*/, ULONG* BytesReturned) override {
+        if (BytesReturned) *BytesReturned = 0;
+        return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
+    }
+
+    STDMETHODIMP KsMethod(PKSMETHOD /*Method*/, ULONG /*MethodLength*/, LPVOID /*MethodData*/,
+                          ULONG /*DataLength*/, ULONG* BytesReturned) override {
+        if (BytesReturned) *BytesReturned = 0;
+        return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
+    }
+
+    STDMETHODIMP KsEvent(PKSEVENT /*Event*/, ULONG /*EventLength*/, LPVOID /*EventData*/,
+                         ULONG /*DataLength*/, ULONG* BytesReturned) override {
+        if (BytesReturned) *BytesReturned = 0;
+        return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
+    }
+
+    HRESULT Start(const PROPVARIANT* pvarStartPosition, UINT32 out_w, UINT32 out_h, const GUID& out_subtype) {
+        StopWorker();
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            if (is_shutdown_) return MF_E_SHUTDOWN;
+            out_w_ = (out_w >= 160 && out_w <= 1280) ? out_w : 640;
+            out_h_ = (out_h >= 120 && out_h <= 720) ? out_h : 480;
+            out_subtype_ = (out_subtype == MFVideoFormat_RGB32) ? MFVideoFormat_RGB32 : MFVideoFormat_NV12;
+            is_active_ = true;
+            stop_worker_ = false;
+            last_delivered_fid_ = 0;
+            token_queue_.clear();
+        }
+        PROPVARIANT var;
+        PropVariantInit(&var);
+        if (pvarStartPosition && pvarStartPosition->vt != VT_EMPTY) {
+            PropVariantCopy(&var, pvarStartPosition);
+        } else {
+            var.vt = VT_I8;
+            var.hVal.QuadPart = MFGetSystemTime();
+        }
+        event_queue_->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK, &var);
+        PropVariantClear(&var);
+
+        worker_thread_ = std::thread([this]() { WorkerLoop(); });
+        return S_OK;
+    }
+
+    HRESULT Stop() {
+        StopWorker();
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (is_shutdown_) return MF_E_SHUTDOWN;
+        is_active_ = false;
+        token_queue_.clear();
+        return event_queue_->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, nullptr);
+    }
+
+    void Shutdown() {
+        StopWorker();
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (is_shutdown_) return;
+        is_shutdown_ = true;
+        is_active_ = false;
+        token_queue_.clear();
+        UnmapSharedMem();
+        if (event_queue_) {
+            event_queue_->Shutdown();
+        }
+        sd_.Reset();
+        parent_source_ = nullptr;
+    }
+
+private:
+    void StopWorker() {
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            stop_worker_ = true;
+        }
+        cv_.notify_all();
+        if (worker_thread_.joinable()) {
+            worker_thread_.join();
+        }
+    }
+
+    void EnsureSharedMemMapped() {
+        auto now = std::chrono::steady_clock::now();
+        if (shm_view_) {
+            // If mapped from standby earlier without active writes, periodically re-check in case Host restarted
+            if (shm_view_->magic == sonic::common::kSonicVCamShmMagic) {
+                return;
+            }
+            UnmapSharedMem();
+        }
+        if (last_shm_probe_.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - last_shm_probe_).count() < 400) {
+            return;
+        }
+        last_shm_probe_ = now;
+
+        HANDLE hFile = INVALID_HANDLE_VALUE;
+        HANDLE hMap = sonic::common::OpenSharedWebcamMappingForRead(&hFile);
+        if (hMap) {
+            const auto* view = static_cast<const sonic::common::SharedWebcamFrameBuffer*>(
+                MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(sonic::common::SharedWebcamFrameBuffer)));
+            if (view) {
+                shm_backing_file_ = hFile;
+                shm_map_ = hMap;
+                shm_view_ = view;
+                return;
+            }
+            CloseHandle(hMap);
+        }
+        if (hFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(hFile);
+        }
+    }
+
+    void UnmapSharedMem() {
+        if (shm_view_) {
+            UnmapViewOfFile(shm_view_);
+            shm_view_ = nullptr;
+        }
+        if (shm_map_) {
+            CloseHandle(shm_map_);
+            shm_map_ = nullptr;
+        }
+        if (shm_backing_file_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(shm_backing_file_);
+            shm_backing_file_ = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    void WorkerLoop() {
+        HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        auto next_due = std::chrono::steady_clock::now();
+        std::vector<uint8_t> scratch_src;
+        std::vector<uint8_t> standby_bgra;
+        uint64_t standby_tick = 0;
+
+        while (true) {
+            ComPtr<IUnknown> token;
+            UINT32 w = 640, h = 480;
+            GUID subtype = MFVideoFormat_NV12;
+            {
+                std::unique_lock<std::mutex> lk(state_mutex_);
+                cv_.wait(lk, [&]() {
+                    return stop_worker_ || is_shutdown_ || !token_queue_.empty();
+                });
+                if (stop_worker_ || is_shutdown_) break;
+                token = std::move(token_queue_.front());
+                token_queue_.pop_front();
+                w = out_w_;
+                h = out_h_;
+                subtype = out_subtype_;
+            }
+
+            // Pace at ~30 FPS (or slightly faster when a brand-new live remote frame arrives)
+            auto now = std::chrono::steady_clock::now();
+            if (now < next_due) {
+                std::unique_lock<std::mutex> lk(state_mutex_);
+                cv_.wait_until(lk, next_due, [&]() { return stop_worker_ || is_shutdown_; });
+                if (stop_worker_ || is_shutdown_) break;
+            }
+            next_due = std::chrono::steady_clock::now() + std::chrono::milliseconds(33);
+
+            EnsureSharedMemMapped();
+
+            bool have_live = false;
+            uint32_t src_w = 0, src_h = 0, src_stride = 0;
+            if (shm_view_ && shm_view_->magic == sonic::common::kSonicVCamShmMagic) {
+                uint64_t fid1 = shm_view_->frame_id;
+                uint32_t active = shm_view_->active;
+                uint64_t tick_ms = shm_view_->host_tick_ms;
+                uint64_t now_tick_ms = GetTickCount64();
+                bool recent = (active != 0) && (tick_ms > 0) && (now_tick_ms >= tick_ms) && ((now_tick_ms - tick_ms) <= 3000);
+                uint32_t sw = shm_view_->width;
+                uint32_t sh = shm_view_->height;
+                uint32_t ss = shm_view_->stride;
+                if (recent && fid1 > 0 && sw >= 64 && sh >= 64 &&
+                    sw <= sonic::common::kSonicVCamMaxWidth && sh <= sonic::common::kSonicVCamMaxHeight &&
+                    ss >= sw * 4 && static_cast<size_t>(ss) * sh <= sizeof(shm_view_->pixels)) {
+                    size_t copy_bytes = static_cast<size_t>(ss) * sh;
+                    scratch_src.resize(copy_bytes);
+                    std::memcpy(scratch_src.data(), shm_view_->pixels, copy_bytes);
+                    uint64_t fid2 = shm_view_->frame_id;
+                    if (fid1 == fid2 || fid2 > 0) {
+                        src_w = sw;
+                        src_h = sh;
+                        src_stride = ss;
+                        have_live = true;
+                        last_delivered_fid_ = fid2;
+                    }
+                }
+            }
+
+            if (!have_live) {
+                standby_tick++;
+                RenderStandbyBgraFrame(standby_bgra, w, h, standby_tick);
+                src_w = w;
+                src_h = h;
+                src_stride = w * 4;
+            }
+
+            const uint8_t* src_ptr = have_live ? scratch_src.data() : standby_bgra.data();
+            DWORD dst_len = (subtype == MFVideoFormat_NV12) ? ((w * h * 3) / 2) : (w * h * 4);
+
+            ComPtr<IMFSample> sample;
+            ComPtr<IMFMediaBuffer> buffer;
+            if (SUCCEEDED(MFCreateSample(&sample)) && SUCCEEDED(MFCreateMemoryBuffer(dst_len, &buffer))) {
+                BYTE* dst_ptr = nullptr;
+                DWORD max_len = 0;
+                if (SUCCEEDED(buffer->Lock(&dst_ptr, &max_len, nullptr)) && dst_ptr && max_len >= dst_len) {
+                    if (subtype == MFVideoFormat_NV12) {
+                        BgraToNv12Scaled(src_ptr, src_w, src_h, src_stride, dst_ptr, w, h);
+                    } else {
+                        BgraToRgb32Scaled(src_ptr, src_w, src_h, src_stride, dst_ptr, w, h);
+                    }
+                    buffer->Unlock();
+                    buffer->SetCurrentLength(dst_len);
+                    sample->AddBuffer(buffer.Get());
+                    sample->SetSampleTime(MFGetSystemTime());
+                    sample->SetSampleDuration(333333);
+                    sample->SetUINT32(MFSampleExtension_CleanPoint, TRUE);
+                    if (token) {
+                        sample->SetUnknown(MFSampleExtension_Token, token.Get());
+                    }
+
+                    ComPtr<IMFMediaEventQueue> eq;
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        if (!stop_worker_ && !is_shutdown_ && is_active_ && event_queue_) {
+                            eq = event_queue_;
+                        }
+                    }
+                    if (eq) {
+                        eq->QueueEventParamUnk(MEMediaSample, GUID_NULL, S_OK, sample.Get());
+                    }
+                }
+            }
+        }
+
+        if (SUCCEEDED(hr_co)) {
+            CoUninitialize();
+        }
+    }
+
+    std::atomic<LONG> ref_count_{1};
+    std::mutex state_mutex_;
+    std::condition_variable cv_;
+    IMFMediaSource* parent_source_ = nullptr;
+    ComPtr<IMFStreamDescriptor> sd_;
+    ComPtr<IMFMediaEventQueue> event_queue_;
+    std::deque<ComPtr<IUnknown>> token_queue_;
+    std::thread worker_thread_;
+    bool is_shutdown_ = false;
+    bool is_active_ = false;
+    bool stop_worker_ = false;
+    UINT32 out_w_ = 640;
+    UINT32 out_h_ = 480;
+    GUID out_subtype_ = MFVideoFormat_NV12;
+
+    HANDLE shm_backing_file_ = INVALID_HANDLE_VALUE;
+    HANDLE shm_map_ = nullptr;
+    const sonic::common::SharedWebcamFrameBuffer* shm_view_ = nullptr;
+    std::chrono::steady_clock::time_point last_shm_probe_{};
+    uint64_t last_delivered_fid_ = 0;
+};
+
+class SonicVCamMediaSource final : public IMFMediaSourceEx, public IMFGetService, public IKsControl {
+public:
+    static HRESULT CreateInstance(REFIID riid, void** ppv) {
+        if (!ppv) return E_POINTER;
+        auto* src = new SonicVCamMediaSource();
+        HRESULT hr = src->Initialize();
+        if (SUCCEEDED(hr)) {
+            hr = src->QueryInterface(riid, ppv);
+        }
+        src->Release();
+        return hr;
+    }
+
+    // IUnknown
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IMFMediaEventGenerator ||
+            riid == IID_IMFMediaSource || riid == IID_IMFMediaSourceEx) {
+            *ppv = static_cast<IMFMediaSourceEx*>(this);
+        } else if (riid == IID_IMFGetService) {
+            *ppv = static_cast<IMFGetService*>(this);
+        } else if (riid == __uuidof(IKsControl)) {
+            *ppv = static_cast<IKsControl*>(this);
+        } else {
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override {
+        return static_cast<ULONG>(ref_count_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+
+    STDMETHODIMP_(ULONG) Release() override {
+        LONG c = ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) {
+            delete this;
+            return 0;
+        }
+        return static_cast<ULONG>(c);
+    }
+
+    // IMFMediaEventGenerator
+    STDMETHODIMP GetEvent(DWORD dwFlags, IMFMediaEvent** ppEvent) override {
+        ComPtr<IMFMediaEventQueue> eq;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (is_shutdown_ || !event_queue_) return MF_E_SHUTDOWN;
+            eq = event_queue_;
+        }
+        return eq->GetEvent(dwFlags, ppEvent);
+    }
+
+    STDMETHODIMP BeginGetEvent(IMFAsyncCallback* pCallback, IUnknown* punkState) override {
+        ComPtr<IMFMediaEventQueue> eq;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (is_shutdown_ || !event_queue_) return MF_E_SHUTDOWN;
+            eq = event_queue_;
+        }
+        return eq->BeginGetEvent(pCallback, punkState);
+    }
+
+    STDMETHODIMP EndGetEvent(IMFAsyncResult* pResult, IMFMediaEvent** ppEvent) override {
+        ComPtr<IMFMediaEventQueue> eq;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (is_shutdown_ || !event_queue_) return MF_E_SHUTDOWN;
+            eq = event_queue_;
+        }
+        return eq->EndGetEvent(pResult, ppEvent);
+    }
+
+    STDMETHODIMP QueueEvent(MediaEventType met, REFGUID guidExtendedType, HRESULT hrStatus, const PROPVARIANT* pvValue) override {
+        ComPtr<IMFMediaEventQueue> eq;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (is_shutdown_ || !event_queue_) return MF_E_SHUTDOWN;
+            eq = event_queue_;
+        }
+        return eq->QueueEventParamVar(met, guidExtendedType, hrStatus, pvValue);
+    }
+
+    // IMFMediaSource
+    STDMETHODIMP GetCharacteristics(DWORD* pdwCharacteristics) override {
+        if (!pdwCharacteristics) return E_POINTER;
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (is_shutdown_) return MF_E_SHUTDOWN;
+        *pdwCharacteristics = MFMEDIASOURCE_IS_LIVE;
+        return S_OK;
+    }
+
+    STDMETHODIMP CreatePresentationDescriptor(IMFPresentationDescriptor** ppPresentationDescriptor) override {
+        if (!ppPresentationDescriptor) return E_POINTER;
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (is_shutdown_ || !pd_) return MF_E_SHUTDOWN;
+        return pd_->Clone(ppPresentationDescriptor);
+    }
+
+    STDMETHODIMP Start(
+        IMFPresentationDescriptor* pPresentationDescriptor,
+        const GUID* pguidTimeFormat,
+        const PROPVARIANT* pvarStartPosition) override {
+        if (!pPresentationDescriptor) return E_INVALIDARG;
+        if (pguidTimeFormat && *pguidTimeFormat != GUID_NULL) {
+            return MF_E_UNSUPPORTED_TIME_FORMAT;
+        }
+
+        ComPtr<SonicVCamMediaStream> stream_copy;
+        ComPtr<IMFMediaEventQueue> eq_copy;
+        bool emit_new_stream = false;
+        UINT32 sel_w = 640, sel_h = 480;
+        GUID sel_subtype = MFVideoFormat_NV12;
+
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (is_shutdown_ || !stream_) return MF_E_SHUTDOWN;
+
+            DWORD count = 0;
+            pPresentationDescriptor->GetStreamDescriptorCount(&count);
+            BOOL selected = FALSE;
+            ComPtr<IMFStreamDescriptor> sd;
+            if (count > 0 && SUCCEEDED(pPresentationDescriptor->GetStreamDescriptorByIndex(0, &selected, &sd)) && sd) {
+                ComPtr<IMFMediaTypeHandler> handler;
+                ComPtr<IMFMediaType> cur_mt;
+                if (SUCCEEDED(sd->GetMediaTypeHandler(&handler)) && SUCCEEDED(handler->GetCurrentMediaType(&cur_mt)) && cur_mt) {
+                    MFGetAttributeSize(cur_mt.Get(), MF_MT_FRAME_SIZE, &sel_w, &sel_h);
+                    cur_mt->GetGUID(MF_MT_SUBTYPE, &sel_subtype);
+                }
+            }
+
+            stream_copy = stream_;
+            eq_copy = event_queue_;
+            emit_new_stream = !started_once_;
+            started_once_ = true;
+        }
+
+        if (eq_copy && stream_copy) {
+            MediaEventType met = emit_new_stream ? MENewStream : MEUpdatedStream;
+            eq_copy->QueueEventParamUnk(met, GUID_NULL, S_OK, static_cast<IMFMediaStream*>(stream_copy.Get()));
+        }
+
+        HRESULT hr = stream_copy->Start(pvarStartPosition, sel_w, sel_h, sel_subtype);
+        if (FAILED(hr)) return hr;
+
+        PROPVARIANT var;
+        PropVariantInit(&var);
+        if (pvarStartPosition && pvarStartPosition->vt != VT_EMPTY) {
+            PropVariantCopy(&var, pvarStartPosition);
+        } else {
+            var.vt = VT_I8;
+            var.hVal.QuadPart = MFGetSystemTime();
+        }
+        eq_copy->QueueEventParamVar(MESourceStarted, GUID_NULL, S_OK, &var);
+        PropVariantClear(&var);
+        return S_OK;
+    }
+
+    STDMETHODIMP Stop() override {
+        ComPtr<SonicVCamMediaStream> stream_copy;
+        ComPtr<IMFMediaEventQueue> eq_copy;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (is_shutdown_) return MF_E_SHUTDOWN;
+            stream_copy = stream_;
+            eq_copy = event_queue_;
+        }
+        if (stream_copy) {
+            stream_copy->Stop();
+        }
+        if (eq_copy) {
+            eq_copy->QueueEventParamVar(MESourceStopped, GUID_NULL, S_OK, nullptr);
+        }
+        return S_OK;
+    }
+
+    STDMETHODIMP Pause() override {
+        return MF_E_INVALID_STATE_TRANSITION;
+    }
+
+    STDMETHODIMP Shutdown() override {
+        ComPtr<SonicVCamMediaStream> stream_copy;
+        ComPtr<IMFMediaEventQueue> eq_copy;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            if (is_shutdown_) return S_OK;
+            is_shutdown_ = true;
+            stream_copy = stream_;
+            eq_copy = event_queue_;
+            stream_.Reset();
+            pd_.Reset();
+            source_attrs_.Reset();
+            stream_attrs_.Reset();
+            d3d_mgr_.Reset();
+        }
+        if (stream_copy) {
+            stream_copy->Shutdown();
+        }
+        if (eq_copy) {
+            eq_copy->Shutdown();
+        }
+        return S_OK;
+    }
+
+    // IMFMediaSourceEx
+    STDMETHODIMP GetSourceAttributes(IMFAttributes** ppAttributes) override {
+        if (!ppAttributes) return E_POINTER;
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (is_shutdown_ || !source_attrs_) return MF_E_SHUTDOWN;
+        *ppAttributes = source_attrs_.Get();
+        (*ppAttributes)->AddRef();
+        return S_OK;
+    }
+
+    STDMETHODIMP GetStreamAttributes(DWORD dwStreamIdentifier, IMFAttributes** ppAttributes) override {
+        if (!ppAttributes) return E_POINTER;
+        if (dwStreamIdentifier != 0) return MF_E_INVALIDSTREAMNUMBER;
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (is_shutdown_ || !stream_attrs_) return MF_E_SHUTDOWN;
+        *ppAttributes = stream_attrs_.Get();
+        (*ppAttributes)->AddRef();
+        return S_OK;
+    }
+
+    STDMETHODIMP SetD3DManager(IUnknown* pManager) override {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (is_shutdown_) return MF_E_SHUTDOWN;
+        d3d_mgr_ = pManager;
+        return S_OK;
+    }
+
+    // IMFGetService
+    STDMETHODIMP GetService(REFGUID /*guidService*/, REFIID riid, LPVOID* ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        *ppvObject = nullptr;
+        return QueryInterface(riid, ppvObject);
+    }
+
+    // IKsControl
+    STDMETHODIMP KsProperty(PKSPROPERTY /*Property*/, ULONG /*PropertyLength*/, LPVOID /*PropertyData*/,
+                            ULONG /*DataLength*/, ULONG* BytesReturned) override {
+        if (BytesReturned) *BytesReturned = 0;
+        return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
+    }
+
+    STDMETHODIMP KsMethod(PKSMETHOD /*Method*/, ULONG /*MethodLength*/, LPVOID /*MethodData*/,
+                          ULONG /*DataLength*/, ULONG* BytesReturned) override {
+        if (BytesReturned) *BytesReturned = 0;
+        return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
+    }
+
+    STDMETHODIMP KsEvent(PKSEVENT /*Event*/, ULONG /*EventLength*/, LPVOID /*EventData*/,
+                         ULONG /*DataLength*/, ULONG* BytesReturned) override {
+        if (BytesReturned) *BytesReturned = 0;
+        return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
+    }
+
+private:
+    SonicVCamMediaSource() { ModuleAddRef(); }
+    ~SonicVCamMediaSource() {
+        Shutdown();
+        ModuleRelease();
+    }
+
+    HRESULT Initialize() {
+        HRESULT hr = MFCreateEventQueue(&event_queue_);
+        if (FAILED(hr)) return hr;
+
+        hr = MFCreateAttributes(&source_attrs_, 4);
+        if (FAILED(hr)) return hr;
+
+        hr = MFCreateAttributes(&stream_attrs_, 6);
+        if (FAILED(hr)) return hr;
+        stream_attrs_->SetGUID(MF_DEVICESTREAM_STREAM_CATEGORY, kPinNameVideoCapture);
+        stream_attrs_->SetUINT32(MF_DEVICESTREAM_STREAM_ID, 0);
+        stream_attrs_->SetUINT32(MF_DEVICESTREAM_FRAMESERVER_SHARED, 1);
+        stream_attrs_->SetUINT32(MF_DEVICESTREAM_ATTRIBUTE_FRAMESOURCE_TYPES, 1);
+
+        ComPtr<IMFMediaType> types[4];
+        CreateVideoMediaType(MFVideoFormat_NV12,  640, 480, 30, &types[0]);
+        CreateVideoMediaType(MFVideoFormat_RGB32, 640, 480, 30, &types[1]);
+        CreateVideoMediaType(MFVideoFormat_NV12,  640, 360, 30, &types[2]);
+        CreateVideoMediaType(MFVideoFormat_RGB32, 640, 360, 30, &types[3]);
+
+        IMFMediaType* raw_types[4] = { types[0].Get(), types[1].Get(), types[2].Get(), types[3].Get() };
+        ComPtr<IMFStreamDescriptor> sd;
+        hr = MFCreateStreamDescriptor(0, 4, raw_types, &sd);
+        if (FAILED(hr)) return hr;
+
+        sd->SetGUID(MF_DEVICESTREAM_STREAM_CATEGORY, kPinNameVideoCapture);
+        sd->SetUINT32(MF_DEVICESTREAM_STREAM_ID, 0);
+        sd->SetUINT32(MF_DEVICESTREAM_FRAMESERVER_SHARED, 1);
+        sd->SetUINT32(MF_DEVICESTREAM_ATTRIBUTE_FRAMESOURCE_TYPES, 1);
+
+        ComPtr<IMFMediaTypeHandler> handler;
+        if (SUCCEEDED(sd->GetMediaTypeHandler(&handler)) && handler) {
+            handler->SetCurrentMediaType(types[0].Get());
+        }
+
+        IMFStreamDescriptor* raw_sd[1] = { sd.Get() };
+        hr = MFCreatePresentationDescriptor(1, raw_sd, &pd_);
+        if (FAILED(hr)) return hr;
+        pd_->SelectStream(0);
+
+        stream_.Attach(new SonicVCamMediaStream(this, sd.Get()));
+        return S_OK;
+    }
+
+    std::atomic<LONG> ref_count_{1};
+    std::mutex mutex_;
+    bool is_shutdown_ = false;
+    bool started_once_ = false;
+    ComPtr<IMFMediaEventQueue> event_queue_;
+    ComPtr<IMFAttributes> source_attrs_;
+    ComPtr<IMFAttributes> stream_attrs_;
+    ComPtr<IMFPresentationDescriptor> pd_;
+    ComPtr<SonicVCamMediaStream> stream_;
+    ComPtr<IUnknown> d3d_mgr_;
+};
+
+class SonicVCamClassFactory final : public IClassFactory {
+public:
+    SonicVCamClassFactory() { ModuleAddRef(); }
+    ~SonicVCamClassFactory() { ModuleRelease(); }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IClassFactory) {
+            *ppv = static_cast<IClassFactory*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override {
+        return static_cast<ULONG>(ref_count_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+
+    STDMETHODIMP_(ULONG) Release() override {
+        LONG c = ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) {
+            delete this;
+            return 0;
+        }
+        return static_cast<ULONG>(c);
+    }
+
+    STDMETHODIMP CreateInstance(IUnknown* pUnkOuter, REFIID riid, void** ppv) override {
+        if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+        return SonicVCamMediaSource::CreateInstance(riid, ppv);
+    }
+
+    STDMETHODIMP LockServer(BOOL fLock) override {
+        if (fLock) ModuleAddRef();
+        else ModuleRelease();
+        return S_OK;
+    }
+
+private:
+    std::atomic<LONG> ref_count_{1};
+};
+
+HRESULT RegisterInHive(HKEY root, const char* dll_path) {
+    std::string clsid_key = std::string("SOFTWARE\\Classes\\CLSID\\") + sonic::common::kSonicVCamClsidStrA;
+    HKEY hClsid = nullptr;
+    LONG rc = RegCreateKeyExA(root, clsid_key.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hClsid, nullptr);
+    if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
+
+    const char* name = "Sonic_VD Virtual Webcam Source";
+    RegSetValueExA(hClsid, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(name), static_cast<DWORD>(std::strlen(name) + 1));
+
+    HKEY hInproc = nullptr;
+    rc = RegCreateKeyExA(hClsid, "InprocServer32", 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hInproc, nullptr);
+    if (rc == ERROR_SUCCESS) {
+        RegSetValueExA(hInproc, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(dll_path), static_cast<DWORD>(std::strlen(dll_path) + 1));
+        const char* tm = "Both";
+        RegSetValueExA(hInproc, "ThreadingModel", 0, REG_SZ, reinterpret_cast<const BYTE*>(tm), static_cast<DWORD>(std::strlen(tm) + 1));
+        RegCloseKey(hInproc);
+    }
+    RegCloseKey(hClsid);
+    return HRESULT_FROM_WIN32(rc);
+}
+
+void UnregisterFromHive(HKEY root) {
+    std::string clsid_key = std::string("SOFTWARE\\Classes\\CLSID\\") + sonic::common::kSonicVCamClsidStrA;
+    RegDeleteTreeA(root, clsid_key.c_str());
+}
+
+} // namespace
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID /*reserved*/) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_module_handle = hModule;
+        DisableThreadLibraryCalls(hModule);
+    }
+    return TRUE;
+}
+
+STDAPI DllCanUnloadNow() {
+    return (g_module_ref_count.load(std::memory_order_acquire) == 0) ? S_OK : S_FALSE;
+}
+
+STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    if (rclsid != sonic::common::CLSID_SonicVDVirtualCamSource) {
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    auto* cf = new SonicVCamClassFactory();
+    HRESULT hr = cf->QueryInterface(riid, ppv);
+    cf->Release();
+    return hr;
+}
+
+STDAPI DllRegisterServer() {
+    char dll_path[MAX_PATH] = {};
+    if (!GetModuleFileNameA(g_module_handle, dll_path, MAX_PATH)) {
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+    HRESULT hr = RegisterInHive(HKEY_LOCAL_MACHINE, dll_path);
+    if (hr == E_ACCESSDENIED || hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)) {
+        hr = RegisterInHive(HKEY_CURRENT_USER, dll_path);
+    }
+    return hr;
+}
+
+STDAPI DllUnregisterServer() {
+    UnregisterFromHive(HKEY_LOCAL_MACHINE);
+    UnregisterFromHive(HKEY_CURRENT_USER);
+    return S_OK;
+}

@@ -8,4 +8,5 @@
 #define IDR_PAYLOAD_ICON    205
 #define IDR_PAYLOAD_PARSEC_VDD 206
 #define IDR_PAYLOAD_VDD_ZIP    207
+#define IDR_PAYLOAD_VCAM       208
 

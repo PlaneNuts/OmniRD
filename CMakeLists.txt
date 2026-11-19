@@ -41,9 +41,36 @@ target_link_libraries(sonic_host PRIVATE
     cfgmgr32
     ws2_32
     ole32
+    mfplat
+    mf
+    mfuuid
+    windowscodecs
     wtsapi32
     shell32
     advapi32
+)
+
+# ============================================================================
+# 1B. Windows Media Foundation Virtual Webcam COM Source DLL (sonic_vcam)
+# ============================================================================
+add_library(sonic_vcam SHARED
+    src/vcam/sonic_vcam.cpp
+    src/vcam/sonic_vcam.def
+)
+
+target_include_directories(sonic_vcam PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/common
+)
+
+target_link_libraries(sonic_vcam PRIVATE
+    mfplat
+    mf
+    mfuuid
+    strmiids
+    ole32
+    oleaut32
+    advapi32
+    user32
 )
 
 # ============================================================================
@@ -76,21 +103,22 @@ target_link_libraries(sonic_client PRIVATE
     uxtheme
     comctl32
     ole32
+    windowscodecs
     shell32
     advapi32
 )
 
 # ============================================================================
 # 3. All-In-One GUI Installer Executable (Sonic_VD_Setup.exe)
-# Embeds sonic_host.exe, sonic_client.exe, SDL3.dll, and README.md directly
-# inside a single standalone executable!
+# Embeds sonic_host.exe, sonic_client.exe, sonic_vcam.dll, SDL3.dll, and README.md
+# directly inside a single standalone executable!
 # ============================================================================
 add_executable(Sonic_VD_Setup WIN32
     src/installer/main_installer.cpp
     src/installer/installer_resources.rc
 )
 
-add_dependencies(Sonic_VD_Setup sonic_host sonic_client)
+add_dependencies(Sonic_VD_Setup sonic_host sonic_client sonic_vcam)
 
 set_source_files_properties(src/installer/installer_resources.rc PROPERTIES
     COMPILE_FLAGS "/I\"${CMAKE_CURRENT_BINARY_DIR}/Release\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/src/installer\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/assets\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/third_party\""
@@ -117,6 +145,7 @@ target_link_libraries(Sonic_VD_Setup PRIVATE
 # ============================================================================
 add_executable(sonic_vd_tests
     tests/test_rdp_lock_policy.cpp
+    third_party/vigem/ViGEmClient.cpp
 )
 
 target_include_directories(sonic_vd_tests PRIVATE
@@ -124,6 +153,7 @@ target_include_directories(sonic_vd_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/host
     ${CMAKE_CURRENT_SOURCE_DIR}/src/client
     ${CMAKE_CURRENT_SOURCE_DIR}/parsec-vdd-main/parsec-vdd/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vigem
 )
 
 target_link_libraries(sonic_vd_tests PRIVATE
@@ -138,6 +168,10 @@ target_link_libraries(sonic_vd_tests PRIVATE
     cfgmgr32
     ws2_32
     ole32
+    mfplat
+    mf
+    mfuuid
+    windowscodecs
     wtsapi32
     shell32
     advapi32
@@ -145,6 +179,7 @@ target_link_libraries(sonic_vd_tests PRIVATE
 
 if(MSVC)
     target_compile_options(sonic_host PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
+    target_compile_options(sonic_vcam PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
     target_compile_options(sonic_client PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
     target_compile_options(Sonic_VD_Setup PRIVATE /W4 /MP /EHsc /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
     target_compile_options(sonic_vd_tests PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)

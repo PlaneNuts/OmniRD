@@ -241,7 +241,7 @@ struct MicrophoneAudioPacket {
 // 3. Webcam Frame Header (Client SDL_Camera -> Host Virtual Camera / Shared Memory Sink)
 struct WebcamFragmentHeader {
     uint8_t  msg_type;        // INPUT_MSG_WEBCAM_FRAGMENT
-    uint8_t  pixel_format;    // 0 = RGB24/RGBA32, 1 = NV12/YUY2
+    uint8_t  pixel_format;    // 0 = BGRA32, 2 = JPEG, 255 = stream stopped
     uint16_t width;           // e.g. 640
     uint16_t height;          // e.g. 360 or 480
     uint16_t frame_id;        // Rolling webcam frame counter

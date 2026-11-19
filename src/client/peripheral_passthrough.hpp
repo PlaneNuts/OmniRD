@@ -1,5 +1,16 @@
 #pragma once
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <windows.h>
+#include <objbase.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -14,6 +25,9 @@
 #include "protocol.h"
 #include "time_utils.h"
 #include "udp_receiver.hpp"
+
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "windowscodecs.lib")
 
 namespace sonic::client {
 
@@ -124,7 +138,9 @@ public:
         if (camera_) {
             SDL_CloseCamera(camera_);
             camera_ = nullptr;
+            SendWebcamStopSignal();
             std::printf("[Peripherals] Webcam Passthrough stopped.\n");
+            SONIC_LOG_INFO("[Webcam] Client webcam passthrough stopped");
         } else {
             InitWebcam();
         }
@@ -138,7 +154,9 @@ public:
         if (camera_) {
             SDL_CloseCamera(camera_);
             camera_ = nullptr;
+            SendWebcamStopSignal();
         }
+        wic_factory_.Reset();
         if (mic_stream_) {
             SDL_DestroyAudioStream(mic_stream_);
             mic_stream_ = nullptr;
@@ -324,9 +342,94 @@ private:
         }
     }
 
+    void SendWebcamStopSignal() {
+        WebcamFragmentHeader hdr = {};
+        hdr.msg_type = INPUT_MSG_WEBCAM_FRAGMENT;
+        hdr.pixel_format = 255;
+        hdr.width = 0;
+        hdr.height = 0;
+        hdr.frame_id = ++webcam_frame_id_;
+        hdr.fragment_idx = 0;
+        hdr.total_fragments = 1;
+        hdr.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+        net_.SendRawPeripheralPacket(&hdr, sizeof(hdr));
+    }
+
+    bool EnsureWicFactory() {
+        if (wic_factory_) return true;
+        HRESULT hr = CoCreateInstance(
+            CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_factory_));
+        if (hr == CO_E_NOTINITIALIZED) {
+            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            hr = CoCreateInstance(
+                CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_factory_));
+        }
+        return SUCCEEDED(hr) && wic_factory_;
+    }
+
+    bool EncodeBgraToJpeg(const uint8_t* bgra, uint32_t w, uint32_t h, std::vector<uint8_t>& out_jpeg) {
+        out_jpeg.clear();
+        if (!bgra || w == 0 || h == 0 || !EnsureWicFactory()) return false;
+
+        Microsoft::WRL::ComPtr<IStream> mem_stream;
+        if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &mem_stream)) || !mem_stream) return false;
+
+        Microsoft::WRL::ComPtr<IWICBitmapEncoder> encoder;
+        if (FAILED(wic_factory_->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder))) return false;
+        if (FAILED(encoder->Initialize(mem_stream.Get(), WICBitmapEncoderNoCache))) return false;
+
+        Microsoft::WRL::ComPtr<IWICBitmapFrameEncode> frame_enc;
+        Microsoft::WRL::ComPtr<IPropertyBag2> props;
+        if (FAILED(encoder->CreateNewFrame(&frame_enc, &props))) return false;
+        if (props) {
+            PROPBAG2 opt = {};
+            opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
+            VARIANT var;
+            VariantInit(&var);
+            var.vt = VT_R4;
+            var.fltVal = 0.82f;
+            props->Write(1, &opt, &var);
+        }
+        if (FAILED(frame_enc->Initialize(props.Get()))) return false;
+        if (FAILED(frame_enc->SetSize(w, h))) return false;
+
+        WICPixelFormatGUID pix_fmt = GUID_WICPixelFormat24bppBGR;
+        if (FAILED(frame_enc->SetPixelFormat(&pix_fmt)) || pix_fmt != GUID_WICPixelFormat24bppBGR) return false;
+
+        UINT stride = w * 3;
+        static thread_local std::vector<uint8_t> bgr24;
+        bgr24.resize(static_cast<size_t>(stride) * h);
+        const size_t px_count = static_cast<size_t>(w) * h;
+        for (size_t i = 0; i < px_count; ++i) {
+            bgr24[i * 3 + 0] = bgra[i * 4 + 0];
+            bgr24[i * 3 + 1] = bgra[i * 4 + 1];
+            bgr24[i * 3 + 2] = bgra[i * 4 + 2];
+        }
+        if (FAILED(frame_enc->WritePixels(h, stride, stride * h, bgr24.data()))) return false;
+        if (FAILED(frame_enc->Commit())) return false;
+        if (FAILED(encoder->Commit())) return false;
+
+        STATSTG stat = {};
+        if (FAILED(mem_stream->Stat(&stat, STATFLAG_NONAME)) || stat.cbSize.QuadPart == 0 ||
+            stat.cbSize.QuadPart > 2 * 1024 * 1024) {
+            return false;
+        }
+        LARGE_INTEGER zero = {};
+        mem_stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+        out_jpeg.resize(static_cast<size_t>(stat.cbSize.QuadPart));
+        ULONG read_bytes = 0;
+        if (FAILED(mem_stream->Read(out_jpeg.data(), static_cast<ULONG>(out_jpeg.size()), &read_bytes)) ||
+            read_bytes != out_jpeg.size()) {
+            out_jpeg.clear();
+            return false;
+        }
+        return true;
+    }
+
     void InitWebcam() {
         if (!SDL_InitSubSystem(SDL_INIT_CAMERA)) {
             std::printf("[Peripherals] SDL_INIT_CAMERA warning: %s\n", SDL_GetError());
+            SONIC_LOG_WARN("[Webcam] SDL_INIT_CAMERA failed: %s", SDL_GetError());
             return;
         }
 
@@ -334,6 +437,7 @@ private:
         SDL_CameraID* devs = SDL_GetCameras(&dev_count);
         if (!devs || dev_count == 0) {
             std::printf("[Peripherals] No local webcam detected for passthrough.\n");
+            SONIC_LOG_WARN("[Webcam] No local client camera detected via SDL_GetCameras");
             if (devs) SDL_free(devs);
             return;
         }
@@ -341,13 +445,42 @@ private:
         SDL_CameraSpec desired = {};
         desired.format = SDL_PIXELFORMAT_BGRA32;
         desired.width = 640;
-        desired.height = 360;
+        desired.height = 480;
         desired.framerate_numerator = 30;
         desired.framerate_denominator = 1;
 
+        int spec_count = 0;
+        SDL_CameraSpec** specs = SDL_GetCameraSupportedFormats(devs[0], &spec_count);
+        if (specs && spec_count > 0) {
+            int best_score = INT_MAX;
+            for (int i = 0; i < spec_count; ++i) {
+                const SDL_CameraSpec* sp = specs[i];
+                if (!sp || sp->width < 320 || sp->height < 240) continue;
+                int fps = (sp->framerate_denominator > 0) ? (sp->framerate_numerator / sp->framerate_denominator) : 30;
+                int penalty = std::abs(sp->width - 640) + std::abs(sp->height - 480) + (fps < 15 ? 500 : 0) + (sp->width > 1280 ? 2000 : 0);
+                if (penalty < best_score) {
+                    best_score = penalty;
+                    desired = *sp;
+                }
+            }
+            SDL_free(specs);
+        }
+
+        const char* cam_name = SDL_GetCameraName(devs[0]);
         camera_ = SDL_OpenCamera(devs[0], &desired);
         if (camera_) {
-            std::printf("[Peripherals] Webcam Passthrough active on '%s'\n", SDL_GetCameraName(devs[0]));
+            webcam_perm_warned_ = false;
+            webcam_logged_first_frame_ = false;
+            last_webcam_sent_us_ = 0;
+            std::printf("[Peripherals] Webcam Passthrough active on '%s' (%dx%d)\n",
+                        cam_name ? cam_name : "Unknown", desired.width, desired.height);
+            SONIC_LOG_INFO("[Webcam] Opened client camera '%s' (spec=%dx%d)",
+                           cam_name ? cam_name : "Unknown", desired.width, desired.height);
+        } else {
+            std::printf("[Peripherals] Failed to open webcam '%s': %s\n",
+                        cam_name ? cam_name : "Unknown", SDL_GetError());
+            SONIC_LOG_WARN("[Webcam] SDL_OpenCamera('%s') failed: %s",
+                           cam_name ? cam_name : "Unknown", SDL_GetError());
         }
         SDL_free(devs);
     }
@@ -355,45 +488,116 @@ private:
     void PollWebcam() {
         if (!camera_) return;
 
+        SDL_CameraPermissionState perm = SDL_GetCameraPermissionState(camera_);
+        if (perm == SDL_CAMERA_PERMISSION_STATE_DENIED) {
+            if (!webcam_perm_warned_) {
+                webcam_perm_warned_ = true;
+                std::printf("[Peripherals] Webcam permission denied by OS/user.\n");
+                SONIC_LOG_WARN("[Webcam] Client camera permission DENIED");
+            }
+            return;
+        }
+
         Uint64 timestamp_ns = 0;
         SDL_Surface* frame = SDL_AcquireCameraFrame(camera_, &timestamp_ns);
         if (!frame) return;
 
-        // Convert surface to 320x240 BGRA32 for ultra-low-latency UDP transmission if needed
-        SDL_Surface* converted = SDL_ConvertSurface(frame, SDL_PIXELFORMAT_BGRA32);
-        if (converted && converted->pixels) {
-            size_t total_bytes = static_cast<size_t>(converted->w) * converted->h * 4;
-            // Cap to 640x480 max payload
-            total_bytes = std::min<size_t>(total_bytes, 640 * 480 * 4);
-
-            uint16_t total_frags = static_cast<uint16_t>((total_bytes + MAX_UDP_PAYLOAD_SIZE - 1) / MAX_UDP_PAYLOAD_SIZE);
-            uint16_t fid = ++webcam_frame_id_;
-            uint64_t now_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
-
-            uint8_t datagram[sizeof(WebcamFragmentHeader) + MAX_UDP_PAYLOAD_SIZE];
-            const uint8_t* src_bytes = static_cast<const uint8_t*>(converted->pixels);
-
-            for (uint16_t f = 0; f < total_frags; ++f) {
-                size_t offset = static_cast<size_t>(f) * MAX_UDP_PAYLOAD_SIZE;
-                size_t chunk_len = std::min<size_t>(MAX_UDP_PAYLOAD_SIZE, total_bytes - offset);
-
-                auto* hdr = reinterpret_cast<WebcamFragmentHeader*>(datagram);
-                hdr->msg_type = INPUT_MSG_WEBCAM_FRAGMENT;
-                hdr->pixel_format = 0;
-                hdr->width = static_cast<uint16_t>(converted->w);
-                hdr->height = static_cast<uint16_t>(converted->h);
-                hdr->frame_id = fid;
-                hdr->fragment_idx = f;
-                hdr->total_fragments = total_frags;
-                hdr->client_time_us = now_us;
-
-                std::memcpy(datagram + sizeof(WebcamFragmentHeader), src_bytes + offset, chunk_len);
-                net_.SendRawPeripheralPacket(datagram, sizeof(WebcamFragmentHeader) + chunk_len);
-            }
-            webcam_frames_sent_++;
-            SDL_DestroySurface(converted);
+        int64_t now_us = QpcClock::NowMicroseconds();
+        if (last_webcam_sent_us_ > 0 && (now_us - last_webcam_sent_us_) < 30'000) {
+            SDL_ReleaseCameraFrame(camera_, frame);
+            return;
         }
 
+        int target_w = frame->w;
+        int target_h = frame->h;
+        if (target_w > 640 || target_h > 480) {
+            double sx = 640.0 / static_cast<double>(target_w);
+            double sy = 480.0 / static_cast<double>(target_h);
+            double sc = std::min(sx, sy);
+            target_w = std::max(160, static_cast<int>(target_w * sc)) & ~1;
+            target_h = std::max(120, static_cast<int>(target_h * sc)) & ~1;
+        } else {
+            target_w = std::max(64, target_w) & ~1;
+            target_h = std::max(64, target_h) & ~1;
+        }
+
+        SDL_Surface* converted = (frame->format == SDL_PIXELFORMAT_BGRA32)
+            ? frame
+            : SDL_ConvertSurface(frame, SDL_PIXELFORMAT_BGRA32);
+
+        SDL_Surface* scaled = nullptr;
+        if (converted && converted->pixels && (converted->w != target_w || converted->h != target_h)) {
+            scaled = SDL_CreateSurface(target_w, target_h, SDL_PIXELFORMAT_BGRA32);
+            if (scaled) {
+                SDL_Rect dst_r = { 0, 0, target_w, target_h };
+                if (!SDL_BlitSurfaceScaled(converted, nullptr, scaled, &dst_r, SDL_SCALEMODE_LINEAR)) {
+                    SDL_DestroySurface(scaled);
+                    scaled = nullptr;
+                }
+            }
+        }
+
+        SDL_Surface* final_surf = scaled ? scaled : converted;
+        if (final_surf && final_surf->pixels && final_surf->w >= 64 && final_surf->h >= 64) {
+            uint32_t fw = static_cast<uint32_t>(final_surf->w);
+            uint32_t fh = static_cast<uint32_t>(final_surf->h);
+            size_t tight_bytes = static_cast<size_t>(fw) * fh * 4;
+            webcam_tight_bgra_.resize(tight_bytes);
+            const uint8_t* src_rows = static_cast<const uint8_t*>(final_surf->pixels);
+            for (uint32_t y = 0; y < fh; ++y) {
+                std::memcpy(webcam_tight_bgra_.data() + static_cast<size_t>(y) * fw * 4,
+                            src_rows + static_cast<size_t>(y) * final_surf->pitch,
+                            static_cast<size_t>(fw) * 4);
+            }
+
+            uint8_t wire_fmt = 2; // JPEG compressed
+            const uint8_t* send_ptr = nullptr;
+            size_t total_bytes = 0;
+            if (EncodeBgraToJpeg(webcam_tight_bgra_.data(), fw, fh, webcam_jpeg_buf_) &&
+                !webcam_jpeg_buf_.empty() &&
+                webcam_jpeg_buf_.size() <= 2048u * MAX_UDP_PAYLOAD_SIZE) {
+                send_ptr = webcam_jpeg_buf_.data();
+                total_bytes = webcam_jpeg_buf_.size();
+            } else if (tight_bytes <= 2048u * MAX_UDP_PAYLOAD_SIZE) {
+                wire_fmt = 0; // Raw BGRA32 fallback
+                send_ptr = webcam_tight_bgra_.data();
+                total_bytes = tight_bytes;
+            }
+
+            if (send_ptr && total_bytes > 0) {
+                uint16_t total_frags = static_cast<uint16_t>((total_bytes + MAX_UDP_PAYLOAD_SIZE - 1) / MAX_UDP_PAYLOAD_SIZE);
+                uint16_t fid = ++webcam_frame_id_;
+                uint8_t datagram[sizeof(WebcamFragmentHeader) + MAX_UDP_PAYLOAD_SIZE];
+
+                for (uint16_t f = 0; f < total_frags; ++f) {
+                    size_t offset = static_cast<size_t>(f) * MAX_UDP_PAYLOAD_SIZE;
+                    size_t chunk_len = std::min<size_t>(MAX_UDP_PAYLOAD_SIZE, total_bytes - offset);
+
+                    auto* hdr = reinterpret_cast<WebcamFragmentHeader*>(datagram);
+                    hdr->msg_type = INPUT_MSG_WEBCAM_FRAGMENT;
+                    hdr->pixel_format = wire_fmt;
+                    hdr->width = static_cast<uint16_t>(fw);
+                    hdr->height = static_cast<uint16_t>(fh);
+                    hdr->frame_id = fid;
+                    hdr->fragment_idx = f;
+                    hdr->total_fragments = total_frags;
+                    hdr->client_time_us = static_cast<uint64_t>(now_us);
+
+                    std::memcpy(datagram + sizeof(WebcamFragmentHeader), send_ptr + offset, chunk_len);
+                    net_.SendRawPeripheralPacket(datagram, sizeof(WebcamFragmentHeader) + chunk_len);
+                }
+                last_webcam_sent_us_ = now_us;
+                webcam_frames_sent_++;
+                if (!webcam_logged_first_frame_) {
+                    webcam_logged_first_frame_ = true;
+                    SONIC_LOG_INFO("[Webcam] Sending live camera frames (%ux%u fmt=%u bytes=%zu frags=%u)",
+                                   fw, fh, static_cast<unsigned>(wire_fmt), total_bytes, static_cast<unsigned>(total_frags));
+                }
+            }
+        }
+
+        if (scaled) SDL_DestroySurface(scaled);
+        if (converted && converted != frame) SDL_DestroySurface(converted);
         SDL_ReleaseCameraFrame(camera_, frame);
     }
 
@@ -412,6 +616,12 @@ private:
 
     SDL_Camera* camera_ = nullptr;
     uint16_t webcam_frame_id_ = 0;
+    int64_t last_webcam_sent_us_ = 0;
+    bool webcam_perm_warned_ = false;
+    bool webcam_logged_first_frame_ = false;
+    Microsoft::WRL::ComPtr<IWICImagingFactory> wic_factory_;
+    std::vector<uint8_t> webcam_tight_bgra_;
+    std::vector<uint8_t> webcam_jpeg_buf_;
     std::string active_usbip_bus_;
 
     uint64_t mic_packets_sent_ = 0;

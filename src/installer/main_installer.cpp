@@ -367,6 +367,12 @@ static void PerformUninstallThread(std::string install_dir) {
     TerminateNamedProcesses({"sonic_host.exe", "sonic_client.exe"});
     Sleep(500);
 
+    std::string vcam_dll = install_dir + "\\sonic_vcam.dll";
+    if (GetFileAttributesA(vcam_dll.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        PostStatus(45, "Unregistering Sonic_VD Windows Virtual Webcam Source...");
+        RunCommandHidden("regsvr32.exe /u /s \"" + vcam_dll + "\"");
+    }
+
     PostStatus(55, "Removing Parsec Virtual Display Driver node...");
     std::string nefcon = install_dir + "\\vdd\\nefconw.exe";
     if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -454,8 +460,12 @@ static void PerformInstallationThread(InstallOptions opts) {
 
     // 1. Extract / Copy Core Binaries
     if (opts.install_host) {
-        PostStatus(20, "Installing Sonic_VD Host Engine (sonic_host.exe)...");
+        PostStatus(20, "Installing Sonic_VD Host Engine & Windows Virtual Webcam (sonic_host.exe, sonic_vcam.dll)...");
         ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_HOST, src_dir + "\\sonic_host.exe", install_dir + "\\sonic_host.exe");
+        std::string vcam_dest = install_dir + "\\sonic_vcam.dll";
+        if (ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_VCAM, src_dir + "\\sonic_vcam.dll", vcam_dest)) {
+            RunCommandHidden("regsvr32.exe /s \"" + vcam_dest + "\"");
+        }
     }
 
     if (opts.install_client) {

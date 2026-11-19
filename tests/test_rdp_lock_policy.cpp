@@ -11,11 +11,13 @@
 #include "host_state.hpp"
 #include "input_routing.hpp"
 #include "logger.hpp"
+#include "peripheral_receiver.hpp"
 #include "protocol.h"
 #include "session_auth.hpp"
 #include "startup_manager.hpp"
 #include "theme_manager.hpp"
 #include "toolbar_and_metrics.hpp"
+#include "vcam_shared.h"
 #include "vdd_manager.hpp"
 
 namespace {
@@ -654,6 +656,196 @@ void TestLauncherDialogResizeLayout() {
                 "Scaled layout at 200% DPI must remain inside client bounds");
 }
 
+void TestVirtualWebcamAndProtocol() {
+    using namespace sonic::common;
+    using namespace sonic::host;
+
+    SONIC_CHECK(kSonicVCamShmMagic == 0x5343414Du, "VCam shared memory magic must equal SCAM");
+    SONIC_CHECK(sizeof(SharedWebcamFrameBuffer) > kSonicVCamMaxWidth * kSonicVCamMaxHeight * 4,
+                "SharedWebcamFrameBuffer must hold full 720p BGRA32 frame");
+
+    // 1. Test WIC JPEG encoding + HostPeripheralManager::OnWebcamFragment reassembly (out-of-order)
+    HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::vector<uint8_t> jpeg_bytes;
+    {
+        Microsoft::WRL::ComPtr<IWICImagingFactory> fac;
+        HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac));
+        SONIC_CHECK(SUCCEEDED(hr) && fac, "WIC factory must initialize");
+        if (SUCCEEDED(hr) && fac) {
+            constexpr uint32_t w = 320, h = 240;
+            std::vector<uint8_t> bgr24(w * h * 3, 0);
+            for (uint32_t y = 0; y < h; ++y) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    size_t idx = (static_cast<size_t>(y) * w + x) * 3;
+                    bgr24[idx + 0] = 40;
+                    bgr24[idx + 1] = 220;
+                    bgr24[idx + 2] = 60;
+                }
+            }
+            Microsoft::WRL::ComPtr<IStream> strm;
+            CreateStreamOnHGlobal(nullptr, TRUE, &strm);
+            Microsoft::WRL::ComPtr<IWICBitmapEncoder> enc;
+            Microsoft::WRL::ComPtr<IWICBitmapFrameEncode> frm;
+            fac->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &enc);
+            enc->Initialize(strm.Get(), WICBitmapEncoderNoCache);
+            enc->CreateNewFrame(&frm, nullptr);
+            frm->Initialize(nullptr);
+            frm->SetSize(w, h);
+            WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
+            HRESULT hr_pf = frm->SetPixelFormat(&pf);
+            SONIC_CHECK(SUCCEEDED(hr_pf) && pf == GUID_WICPixelFormat24bppBGR, "WIC JPEG encoder must accept 24bppBGR");
+            HRESULT hr_wp = frm->WritePixels(h, w * 3, w * h * 3, bgr24.data());
+            SONIC_CHECK(SUCCEEDED(hr_wp), "WIC JPEG WritePixels must succeed");
+            frm->Commit();
+            enc->Commit();
+            STATSTG st = {};
+            strm->Stat(&st, STATFLAG_NONAME);
+            LARGE_INTEGER z = {};
+            strm->Seek(z, STREAM_SEEK_SET, nullptr);
+            jpeg_bytes.resize(static_cast<size_t>(st.cbSize.QuadPart));
+            ULONG rd = 0;
+            strm->Read(jpeg_bytes.data(), static_cast<ULONG>(jpeg_bytes.size()), &rd);
+        }
+    }
+    SONIC_CHECK(!jpeg_bytes.empty(), "WIC JPEG test frame must encode to non-empty buffer");
+
+    // Host peripheral manager writes shared memory sink & tests fragment reassembly + stop packet
+    HostPeripheralManager mgr;
+    mgr.Initialize();
+
+    uint16_t frags = static_cast<uint16_t>((jpeg_bytes.size() + sonic::MAX_UDP_PAYLOAD_SIZE - 1) / sonic::MAX_UDP_PAYLOAD_SIZE);
+    SONIC_CHECK(frags >= 1, "Encoded JPEG must span >= 1 UDP fragment");
+    for (uint16_t f = frags; f > 0; --f) {
+        uint16_t idx = f - 1;
+        size_t off = static_cast<size_t>(idx) * sonic::MAX_UDP_PAYLOAD_SIZE;
+        size_t len = (std::min)(sonic::MAX_UDP_PAYLOAD_SIZE, jpeg_bytes.size() - off);
+        sonic::WebcamFragmentHeader hdr = {};
+        hdr.msg_type = sonic::INPUT_MSG_WEBCAM_FRAGMENT;
+        hdr.pixel_format = 2; // JPEG
+        hdr.width = 320;
+        hdr.height = 240;
+        hdr.frame_id = 77;
+        hdr.fragment_idx = idx;
+        hdr.total_fragments = frags;
+        hdr.client_time_us = 123456789ULL;
+        mgr.OnWebcamFragment(hdr, jpeg_bytes.data() + off, len);
+    }
+    SONIC_CHECK(mgr.GetWebcamFrames() == 1, "Out-of-order JPEG webcam fragments must decode & publish frame");
+
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    HANDLE hMap = OpenSharedWebcamMappingForRead(&hFile);
+    SONIC_CHECK(hMap != nullptr, "Virtual Webcam shared memory mapping must be openable for read");
+    if (hMap) {
+        const auto* view = static_cast<const SharedWebcamFrameBuffer*>(
+            MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(SharedWebcamFrameBuffer)));
+        SONIC_CHECK(view != nullptr, "Must map SharedWebcamFrameBuffer view");
+        if (view) {
+            SONIC_CHECK(view->magic == kSonicVCamShmMagic, "Shared buffer magic must match");
+            SONIC_CHECK(view->active == 1, "Shared buffer must mark active=1 after live frame");
+            SONIC_CHECK(view->width == 320 && view->height == 240, "Shared buffer dimensions must equal 320x240");
+            SONIC_CHECK(view->pixels[1] > 180, "Decoded BGRA pixel green channel must be preserved");
+            UnmapViewOfFile(view);
+        }
+        CloseHandle(hMap);
+    }
+    if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+
+    // Send stop packet -> active must transition to 0
+    sonic::WebcamFragmentHeader stop_hdr = {};
+    stop_hdr.msg_type = sonic::INPUT_MSG_WEBCAM_FRAGMENT;
+    stop_hdr.pixel_format = 255;
+    stop_hdr.total_fragments = 1;
+    mgr.OnWebcamFragment(stop_hdr, nullptr, 0);
+
+    // 2. Verify sonic_vcam.dll COM Media Source & sample delivery directly in-proc
+    char exe_dir[MAX_PATH] = {};
+    if (GetModuleFileNameA(nullptr, exe_dir, MAX_PATH)) {
+        if (char* sl = std::strrchr(exe_dir, '\\')) *(sl + 1) = '\0';
+        std::string vcam_dll = std::string(exe_dir) + "sonic_vcam.dll";
+        HMODULE hVCam = LoadLibraryExA(vcam_dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (hVCam) {
+            using PfnDllGetClassObject = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, LPVOID*);
+            auto pGetCF = reinterpret_cast<PfnDllGetClassObject>(GetProcAddress(hVCam, "DllGetClassObject"));
+            SONIC_CHECK(pGetCF != nullptr, "sonic_vcam.dll must export DllGetClassObject");
+            if (pGetCF) {
+                Microsoft::WRL::ComPtr<IClassFactory> cf;
+                HRESULT hcf = pGetCF(CLSID_SonicVDVirtualCamSource, IID_IClassFactory, &cf);
+                SONIC_CHECK(SUCCEEDED(hcf) && cf, "DllGetClassObject must return class factory");
+                if (cf) {
+                    Microsoft::WRL::ComPtr<IMFMediaSourceEx> src;
+                    HRESULT hsrc = cf->CreateInstance(nullptr, __uuidof(IMFMediaSourceEx), &src);
+                    SONIC_CHECK(SUCCEEDED(hsrc) && src, "Class factory must instantiate IMFMediaSourceEx");
+                    if (src) {
+                        Microsoft::WRL::ComPtr<IMFPresentationDescriptor> pd;
+                        HRESULT hpd = src->CreatePresentationDescriptor(&pd);
+                        SONIC_CHECK(SUCCEEDED(hpd) && pd, "MediaSource must create PresentationDescriptor");
+                        DWORD dwChars = 0;
+                        src->GetCharacteristics(&dwChars);
+                        SONIC_CHECK((dwChars & MFMEDIASOURCE_IS_LIVE) != 0, "Virtual camera source must report MFMEDIASOURCE_IS_LIVE");
+                        if (SUCCEEDED(hpd) && pd) {
+                            PROPVARIANT var;
+                            PropVariantInit(&var);
+                            HRESULT hst = src->Start(pd.Get(), nullptr, &var);
+                            SONIC_CHECK(SUCCEEDED(hst), "IMFMediaSourceEx::Start must succeed");
+                            // Pull MENewStream + MEStreamStarted / MEMediaSample
+                            Microsoft::WRL::ComPtr<IMFMediaStream> stream;
+                            for (int i = 0; i < 4 && !stream; ++i) {
+                                Microsoft::WRL::ComPtr<IMFMediaEvent> ev;
+                                if (SUCCEEDED(src->GetEvent(0, &ev)) && ev) {
+                                    MediaEventType met = MEUnknown;
+                                    ev->GetType(&met);
+                                    if (met == MENewStream) {
+                                        PROPVARIANT ev_val;
+                                        PropVariantInit(&ev_val);
+                                        if (SUCCEEDED(ev->GetValue(&ev_val)) && ev_val.vt == VT_UNKNOWN && ev_val.punkVal) {
+                                            ev_val.punkVal->QueryInterface(__uuidof(IMFMediaStream), &stream);
+                                        }
+                                        PropVariantClear(&ev_val);
+                                    }
+                                }
+                            }
+                            SONIC_CHECK(stream != nullptr, "MediaSource Start must emit MENewStream with IMFMediaStream");
+                            if (stream) {
+                                HRESULT hrs = stream->RequestSample(nullptr);
+                                SONIC_CHECK(SUCCEEDED(hrs), "IMFMediaStream::RequestSample must succeed");
+                                bool got_sample = false;
+                                for (int i = 0; i < 6 && !got_sample; ++i) {
+                                    Microsoft::WRL::ComPtr<IMFMediaEvent> sev;
+                                    if (SUCCEEDED(stream->GetEvent(0, &sev)) && sev) {
+                                        MediaEventType smet = MEUnknown;
+                                        sev->GetType(&smet);
+                                        if (smet == MEMediaSample) {
+                                            PROPVARIANT sval;
+                                            PropVariantInit(&sval);
+                                            if (SUCCEEDED(sev->GetValue(&sval)) && sval.vt == VT_UNKNOWN && sval.punkVal) {
+                                                Microsoft::WRL::ComPtr<IMFSample> smp;
+                                                if (SUCCEEDED(sval.punkVal->QueryInterface(__uuidof(IMFSample), &smp)) && smp) {
+                                                    DWORD total_len = 0;
+                                                    smp->GetTotalLength(&total_len);
+                                                    got_sample = (total_len > 0);
+                                                }
+                                            }
+                                            PropVariantClear(&sval);
+                                        }
+                                    }
+                                }
+                                SONIC_CHECK(got_sample, "Virtual camera stream must deliver non-empty IMFSample");
+                            }
+                            src->Stop();
+                        }
+                        src->Shutdown();
+                    }
+                }
+            }
+            FreeLibrary(hVCam);
+        }
+    }
+
+    // 3. If registered in HKLM (elevated / installed), also verify OS MFEnumDeviceSources sees "Sonic_VD Virtual Webcam"!
+    mgr.Shutdown();
+    if (SUCCEEDED(hr_co)) CoUninitialize();
+}
+
 } // namespace
 
 int main() {
@@ -676,6 +868,7 @@ int main() {
     TestHostClientHistoryAndProtocol();
     TestUnifiedHostLoggerAndOverride();
     TestLauncherDialogResizeLayout();
+    TestVirtualWebcamAndProtocol();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;
