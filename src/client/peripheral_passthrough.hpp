@@ -47,6 +47,7 @@ public:
     void Initialize(bool enable_gamepad = true, bool enable_mic = true, bool enable_webcam = false,
                     const std::string& usbip_bus_id = "") {
         InitHostAudioPlayback();
+        gamepad_redirect_enabled_.store(enable_gamepad, std::memory_order_release);
         if (enable_gamepad) {
             InitGamepads();
         }
@@ -79,7 +80,9 @@ public:
     // Called on SDL_EVENT_GAMEPAD_ADDED / REMOVED
     void HandleSdlEvent(const SDL_Event& ev) {
         if (ev.type == SDL_EVENT_GAMEPAD_ADDED) {
-            OpenGamepad(ev.gdevice.which);
+            if (gamepad_redirect_enabled_.load(std::memory_order_acquire)) {
+                OpenGamepad(ev.gdevice.which);
+            }
         } else if (ev.type == SDL_EVENT_GAMEPAD_REMOVED) {
             CloseGamepad(ev.gdevice.which);
         }
@@ -154,13 +157,41 @@ public:
         if (!next_enabled) {
             CloseWebcam();
             std::printf("[Peripherals] Webcam redirection disabled.\n");
-            SONIC_LOG_INFO("[Webcam] Client webcam redirection disabled via F10");
+            SONIC_LOG_INFO("[Webcam] Client webcam redirection disabled");
         } else {
             std::printf("[Peripherals] Webcam redirection armed (will stream when Host app requests camera).\n");
-            SONIC_LOG_INFO("[Webcam] Client webcam redirection armed via F10 (demand_active=%d)",
+            SONIC_LOG_INFO("[Webcam] Client webcam redirection armed (demand_active=%d)",
                            host_wants_webcam_.load(std::memory_order_acquire) ? 1 : 0);
         }
     }
+
+    void ToggleGamepads() {
+        bool next_enabled = !gamepad_redirect_enabled_.load(std::memory_order_acquire);
+        gamepad_redirect_enabled_.store(next_enabled, std::memory_order_release);
+        if (!next_enabled) {
+            std::lock_guard<std::mutex> lock(gamepad_mutex_);
+            for (size_t i = 0; i < gamepads_.size() && i < 4; ++i) {
+                if (gamepads_[i]) {
+                    GamepadStatePacket zero_pkt = {};
+                    zero_pkt.msg_type = INPUT_MSG_GAMEPAD_XUSB;
+                    zero_pkt.controller_idx = static_cast<uint8_t>(i);
+                    zero_pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+                    net_.SendRawPeripheralPacket(&zero_pkt, sizeof(zero_pkt));
+                    last_gamepad_state_[i] = zero_pkt;
+                    SDL_CloseGamepad(gamepads_[i]);
+                }
+            }
+            gamepads_.clear();
+            std::printf("[Peripherals] Gamepad passthrough disabled.\n");
+            SONIC_LOG_INFO("[Peripherals] Client gamepad redirection disabled");
+        } else {
+            InitGamepads();
+            SONIC_LOG_INFO("[Peripherals] Client gamepad redirection enabled");
+        }
+    }
+
+    bool IsWebcamEnabled() const { return webcam_redirect_enabled_.load(std::memory_order_acquire); }
+    bool IsGamepadEnabled() const { return gamepad_redirect_enabled_.load(std::memory_order_acquire); }
 
     void Shutdown() {
         if (!active_usbip_bus_.empty()) {
@@ -268,6 +299,7 @@ private:
     }
 
     void PollGamepads() {
+        if (!gamepad_redirect_enabled_.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lock(gamepad_mutex_);
         for (size_t i = 0; i < gamepads_.size() && i < 4; ++i) {
             SDL_Gamepad* gp = gamepads_[i];
@@ -654,6 +686,7 @@ private:
 
     ClientNetworkEngine& net_;
     std::mutex gamepad_mutex_;
+    std::atomic<bool> gamepad_redirect_enabled_{true};
     std::vector<SDL_Gamepad*> gamepads_;
     GamepadStatePacket last_gamepad_state_[4] = {};
 

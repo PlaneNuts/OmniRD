@@ -8,6 +8,7 @@
 #include "client_profiles.hpp"
 #include "clipboard_sync.hpp"
 #include "connection_dialog.hpp"
+#include "display_migration.hpp"
 #include "host_state.hpp"
 #include "input_routing.hpp"
 #include "logger.hpp"
@@ -316,8 +317,8 @@ void TestToolbarLayoutStrictPillAndMetrics() {
     using namespace sonic::common;
 
     const int kWinW = 1920;
-    auto lay = ComputeSessionToolbarLayout(kWinW, false, false, false);
-    SONIC_CHECK(lay.button_count == 5, "Top session toolbar must contain 5 buttons (CMD & LOGS removed)");
+    auto lay = ComputeSessionToolbarLayout(kWinW, false, false, false, false, true);
+    SONIC_CHECK(lay.button_count == 7, "Top session toolbar must contain 7 buttons (with Webcam & Gamepad toggles)");
 
     // Verify CMD / LOGS removed and all labels have >= 10px left/right padding (no text bleed)
     float grip_w_text = static_cast<float>(std::strlen(lay.grip_label)) * SessionToolbarLayout::kFontCharW;
@@ -356,6 +357,20 @@ void TestToolbarLayoutStrictPillAndMetrics() {
                 "Collapsed toolbar must never intercept top-edge clicks");
     SONIC_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[1].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Border,
                 "Expanded toolbar accurately hits BORDER (F11) button");
+    SONIC_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[3].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Webcam,
+                "Expanded toolbar accurately hits CAM button");
+    SONIC_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[4].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Gamepad,
+                "Expanded toolbar accurately hits PAD button");
+    SONIC_CHECK(std::string(lay.buttons[3].label) == "CAM: OFF" && !lay.buttons[3].active,
+                "Webcam button displays CAM: OFF when disabled");
+    SONIC_CHECK(std::string(lay.buttons[4].label) == "PAD: ON" && lay.buttons[4].active,
+                "Gamepad button displays PAD: ON when enabled");
+
+    auto lay_cam_on = ComputeSessionToolbarLayout(kWinW, false, false, false, true, false);
+    SONIC_CHECK(std::string(lay_cam_on.buttons[3].label) == "CAM: ON" && lay_cam_on.buttons[3].active,
+                "Webcam button displays CAM: ON when enabled");
+    SONIC_CHECK(std::string(lay_cam_on.buttons[4].label) == "PAD: OFF" && !lay_cam_on.buttons[4].active,
+                "Gamepad button displays PAD: OFF when disabled");
 
     // Connection uptime formatting & FramePacingTracker percentiles
     SONIC_CHECK(FormatDurationHhMmSs(0) == "00:00:00", "0s formats cleanly");
@@ -788,6 +803,9 @@ void TestVirtualWebcamAndProtocol() {
                     HRESULT hsrc = act ? act->ActivateObject(__uuidof(IMFMediaSourceEx), &src)
                                        : cf->CreateInstance(nullptr, __uuidof(IMFMediaSourceEx), &src);
                     SONIC_CHECK(SUCCEEDED(hsrc) && src, "IMFActivate::ActivateObject must instantiate IMFMediaSourceEx");
+                    // Regression check for 0xC00D3E85 (MF_E_SHUTDOWN): FrameServer releases IMFActivate right after
+                    // ActivateObject() while keeping IMFMediaSourceEx alive; destroying IMFActivate MUST NOT shutdown src!
+                    act.Reset();
                     if (src) {
                         Microsoft::WRL::ComPtr<IMFPresentationDescriptor> pd;
                         HRESULT hpd = src->CreatePresentationDescriptor(&pd);
@@ -893,6 +911,38 @@ void TestVirtualWebcamAndProtocol() {
     if (SUCCEEDED(hr_co)) CoUninitialize();
 }
 
+void TestDisplayMigrationMapping() {
+    using namespace sonic::common;
+
+    SONIC_CHECK(SelectTargetMonitorOrdinal(0, 2) == 0, "Monitor 0 stays on Monitor 0");
+    SONIC_CHECK(SelectTargetMonitorOrdinal(1, 2) == 1, "Monitor 1 restores onto physical Monitor 1");
+    SONIC_CHECK(SelectTargetMonitorOrdinal(2, 2) == 1, "Monitor 2 clamps cleanly to last physical monitor");
+    SONIC_CHECK(SelectTargetMonitorOrdinal(1, 1) == 0, "Single physical monitor fallback maps to 0");
+
+    // 1) Matching resolution on Monitor #1 (1920,0..3840,1032): exact 1:1 restoration
+    DisplayWorkRect src_mon1{ 1920, 0, 3840, 1032 };
+    DisplayWorkRect dst_mon1{ 1920, 0, 3840, 1032 };
+    DisplayWorkRect win1{ 2120, 120, 3020, 820 };
+    auto m1 = ComputeMigratedWindowPlacement(src_mon1, dst_mon1, win1, win1, false, true);
+    SONIC_CHECK(m1.x == 2120 && m1.y == 120 && m1.w == 900 && m1.h == 700,
+                "Matching resolution Monitor #1 window must restore at exact (2120,120) 900x700");
+
+    // 2) Cross-resolution restoration from 1280x680 virtual monitor #1 to negative-left physical monitor (-1920,0..0,1032)
+    DisplayWorkRect src_720p{ 1280, 0, 2560, 680 };
+    DisplayWorkRect dst_left{ -1920, 0, 0, 1032 };
+    DisplayWorkRect right_half{ 1920, 0, 2540, 660 };
+    auto m2 = ComputeMigratedWindowPlacement(src_720p, dst_left, right_half, right_half, false, false);
+    SONIC_CHECK(m2.x >= -970 && m2.x < 0 && m2.w == 620 && (m2.x + m2.w) <= 0,
+                "Scaled window from 720p virtual Monitor #1 stays proportionally on negative-left physical Monitor #1");
+
+    // 3) Maximized window uses normal_rect dimensions & remains within target physical monitor bounds
+    DisplayWorkRect max_outer{ 1912, -8, 3848, 1040 };
+    DisplayWorkRect normal_mon1{ 2050, 80, 3250, 880 };
+    auto m3 = ComputeMigratedWindowPlacement(src_mon1, dst_mon1, max_outer, normal_mon1, true, true);
+    SONIC_CHECK(m3.x == 2050 && m3.y == 80 && m3.w == 1200 && m3.h == 800,
+                "Maximized window restores normal rect cleanly inside physical Monitor #1 before maximizing");
+}
+
 } // namespace
 
 int main() {
@@ -916,6 +966,7 @@ int main() {
     TestUnifiedHostLoggerAndOverride();
     TestLauncherDialogResizeLayout();
     TestVirtualWebcamAndProtocol();
+    TestDisplayMigrationMapping();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

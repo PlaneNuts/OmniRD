@@ -1072,7 +1072,11 @@ public:
 private:
     SonicVCamActivate() { ModuleAddRef(); }
     ~SonicVCamActivate() {
-        ShutdownObject();
+        // NOTE: Do NOT call ShutdownObject() here! Callers (including Windows FrameServer)
+        // invoke ActivateObject() and then release IMFActivate while keeping the returned
+        // IMFMediaSource alive; shutting down in ~SonicVCamActivate() caused MF_E_SHUTDOWN (0xC00D3E85).
+        source_.Reset();
+        attrs_.Reset();
         ModuleRelease();
     }
 

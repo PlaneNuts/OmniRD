@@ -652,9 +652,17 @@ private:
     void InitVirtualCamera() {
         EnsureVirtualCameraComRegistered();
 
-        HRESULT hr_mf = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+        if (!vcam_co_init_) {
+            HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            if (SUCCEEDED(hr_co)) {
+                vcam_co_init_ = true;
+            }
+        }
+        HRESULT hr_mf = MFStartup(MF_VERSION, MFSTARTUP_FULL);
         if (SUCCEEDED(hr_mf)) {
             mf_started_ = true;
+        } else {
+            SONIC_LOG_WARN("[Webcam] MFStartup(MFSTARTUP_FULL) returned hr=0x%08lX", static_cast<unsigned long>(hr_mf));
         }
 
         HMODULE hSensorGroup = GetModuleHandleA("mfsensorgroup.dll");
@@ -745,6 +753,10 @@ private:
         if (mf_started_) {
             MFShutdown();
             mf_started_ = false;
+        }
+        if (vcam_co_init_) {
+            CoUninitialize();
+            vcam_co_init_ = false;
         }
     }
 
@@ -845,6 +857,7 @@ private:
     SharedWebcamFrameBuffer* shared_webcam_view_ = nullptr;
     ComPtr<IMFVirtualCamera> virtual_camera_;
     bool mf_started_ = false;
+    bool vcam_co_init_ = false;
     ComPtr<IWICImagingFactory> wic_factory_;
     uint16_t webcam_frame_id_ = 0;
     uint16_t webcam_received_frags_ = 0;

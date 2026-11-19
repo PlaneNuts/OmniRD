@@ -23,6 +23,7 @@
 // Include Parsec Virtual Display Driver core API from workspace
 #include "parsec-vdd.h"
 #include "startup_manager.hpp"
+#include "../common/display_migration.hpp"
 #include "../common/logger.hpp"
 #include "../common/protocol.h"
 
@@ -381,8 +382,9 @@ public:
                                   spd.device_name.c_str(), w, h, spd.hz, spd.rect.left, spd.rect.top,
                                   spd.is_primary ? 1 : 0, rc);
                 }
-                // Park any still-attached Parsec displays off to the right in the same batch so (0,0) vacates cleanly
-                if (!remove_virtual_after) {
+                // Always park any still-attached Parsec displays off to the right in the same batch so (0,0) vacates cleanly
+                // for the restored physical Primary monitor (even when remove_virtual_after == true).
+                {
                     LONG park_x = 0;
                     for (const auto& spd : saved_physical_displays_) park_x = std::max(park_x, spd.rect.right);
                     for (const auto& pd : FindAllParsecDisplayNames(true)) {
@@ -398,23 +400,31 @@ public:
             }
 
             if (FindNativeAttachedDisplayRects().empty()) {
-                LONG sdc_int = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_INTERNAL | SDC_APPLY);
-                SONIC_LOG_VDD(LOG_LEVEL_INFO, "Fallback SetDisplayConfig(SDC_TOPOLOGY_INTERNAL | SDC_APPLY) rc=%ld", sdc_int);
-                std::this_thread::sleep_for(250ms);
-                if (FindNativeAttachedDisplayRects().empty()) {
+                if (saved_physical_displays_.size() != 1) {
                     LONG sdc_ext = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
                     SONIC_LOG_VDD(LOG_LEVEL_INFO, "Fallback SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY) rc=%ld", sdc_ext);
+                    std::this_thread::sleep_for(250ms);
+                }
+                if (FindNativeAttachedDisplayRects().empty()) {
+                    LONG sdc_int = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_INTERNAL | SDC_APPLY);
+                    SONIC_LOG_VDD(LOG_LEVEL_INFO, "Fallback SetDisplayConfig(SDC_TOPOLOGY_INTERNAL | SDC_APPLY) rc=%ld", sdc_int);
                     std::this_thread::sleep_for(250ms);
                 }
             }
         }
 
-        // Move open windows back onto the restored physical monitor(s) before unplugging virtual displays
-        if (!virtual_win_snaps.empty()) {
-            auto restored_native_monitors = GetAttachedMonitorAreas(false, true);
-            if (!restored_native_monitors.empty()) {
-                MigrateSnapshotsToMonitors(virtual_win_snaps, restored_native_monitors);
-            }
+        // Wait briefly until all expected physical monitors report as attached before migrating open windows
+        const size_t expected_native = std::max<size_t>(1, saved_physical_displays_.size());
+        auto restored_native_monitors = GetAttachedMonitorAreas(false, true);
+        for (int wait_attempt = 0; wait_attempt < 6 && restored_native_monitors.size() < expected_native; ++wait_attempt) {
+            std::this_thread::sleep_for(150ms);
+            restored_native_monitors = GetAttachedMonitorAreas(false, true);
+        }
+
+        // Synchronously move open windows back onto the restored physical monitor(s) BEFORE unplugging virtual displays
+        if (!virtual_win_snaps.empty() && !restored_native_monitors.empty()) {
+            MigrateSnapshotsToMonitors(virtual_win_snaps, restored_native_monitors, false);
+            std::this_thread::sleep_for(120ms);
         }
 
         // Only remove virtual displays once Windows confirms at least one physical display is attached again!
@@ -424,6 +434,13 @@ public:
                 added_displays_.pop_back();
                 parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
                 SONIC_LOG_VDD(LOG_LEVEL_INFO, "Removed temporary RDP virtual display index %d after physical restore", idx);
+            }
+            if (!virtual_win_snaps.empty()) {
+                std::this_thread::sleep_for(150ms);
+                auto final_native_monitors = GetAttachedMonitorAreas(false, true);
+                if (!final_native_monitors.empty()) {
+                    MigrateSnapshotsToMonitors(virtual_win_snaps, final_native_monitors, true);
+                }
             }
         }
 
@@ -1694,7 +1711,8 @@ private:
     }
 
     static void MigrateSnapshotsToMonitors(const std::vector<OpenWindowSnapshot>& snaps,
-                                           const std::vector<AttachedMonitorArea>& dst_monitors) {
+                                           const std::vector<AttachedMonitorArea>& dst_monitors,
+                                           bool only_drifted = false) {
         if (snaps.empty() || dst_monitors.empty()) return;
 
         std::thread worker([&]() {
@@ -1707,59 +1725,64 @@ private:
 
             size_t moved_count = 0;
             for (const auto& s : snaps) {
-                if (!IsWindow(s.hwnd)) continue;
-                size_t dst_idx = (dst_monitors.size() <= 1)
-                    ? 0
-                    : std::min<size_t>(s.src_ordinal, dst_monitors.size() - 1);
-                const RECT& dw = dst_monitors[dst_idx].rc_work;
-                const RECT& sw = s.src_work;
-                LONG dw_w = std::max<LONG>(320, dw.right - dw.left);
-                LONG dw_h = std::max<LONG>(240, dw.bottom - dw.top);
+                if (!IsWindow(s.hwnd) || IsHungAppWindow(s.hwnd)) continue;
+                DWORD_PTR ping_res = 0;
+                if (!SendMessageTimeoutA(s.hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 120, &ping_res)) {
+                    continue;
+                }
 
-                if (s.is_minimized && s.wp.length == sizeof(WINDOWPLACEMENT)) {
+                size_t dst_idx = sonic::common::SelectTargetMonitorOrdinal(s.src_ordinal, dst_monitors.size());
+                const AttachedMonitorArea& dst_mon = dst_monitors[dst_idx];
+                if (only_drifted) {
+                    HMONITOR cur_hm = MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONEAREST);
+                    if (cur_hm == dst_mon.hmon) {
+                        continue;
+                    }
+                }
+
+                sonic::common::DisplayWorkRect sw{ s.src_work.left, s.src_work.top, s.src_work.right, s.src_work.bottom };
+                sonic::common::DisplayWorkRect dw{ dst_mon.rc_work.left, dst_mon.rc_work.top, dst_mon.rc_work.right, dst_mon.rc_work.bottom };
+                sonic::common::DisplayWorkRect wr{ s.win_rect.left, s.win_rect.top, s.win_rect.right, s.win_rect.bottom };
+                sonic::common::DisplayWorkRect nr{};
+                bool has_nr = (s.wp.length == sizeof(WINDOWPLACEMENT));
+                if (has_nr) {
+                    nr = { s.wp.rcNormalPosition.left, s.wp.rcNormalPosition.top,
+                           s.wp.rcNormalPosition.right, s.wp.rcNormalPosition.bottom };
+                }
+
+                auto m = sonic::common::ComputeMigratedWindowPlacement(
+                    sw, dw, wr, nr, s.is_maximized, has_nr);
+
+                if (s.is_minimized && has_nr) {
                     WINDOWPLACEMENT wp = s.wp;
-                    LONG nr_w = std::clamp<LONG>(wp.rcNormalPosition.right - wp.rcNormalPosition.left, 200, dw_w);
-                    LONG nr_h = std::clamp<LONG>(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top, 150, dw_h);
-                    LONG off_x = wp.rcNormalPosition.left - sw.left;
-                    LONG off_y = wp.rcNormalPosition.top - sw.top;
-                    LONG nx = std::clamp<LONG>(dw.left + off_x, dw.left, std::max(dw.left, dw.right - nr_w));
-                    LONG ny = std::clamp<LONG>(dw.top + off_y, dw.top, std::max(dw.top, dw.bottom - nr_h));
-                    wp.rcNormalPosition = { nx, ny, nx + nr_w, ny + nr_h };
+                    wp.rcNormalPosition = { m.x, m.y, m.x + m.w, m.y + m.h };
                     SetWindowPlacement(s.hwnd, &wp);
                     ++moved_count;
                     continue;
                 }
 
-                LONG w = std::max<LONG>(200, s.win_rect.right - s.win_rect.left);
-                LONG h = std::max<LONG>(150, s.win_rect.bottom - s.win_rect.top);
-                if (s.wp.length == sizeof(WINDOWPLACEMENT) && s.is_maximized) {
-                    w = std::clamp<LONG>(s.wp.rcNormalPosition.right - s.wp.rcNormalPosition.left, 400, dw_w);
-                    h = std::clamp<LONG>(s.wp.rcNormalPosition.bottom - s.wp.rcNormalPosition.top, 300, dw_h);
-                } else {
-                    w = std::min(w, dw_w);
-                    h = std::min(h, dw_h);
-                }
-
-                LONG off_x = s.win_rect.left - sw.left;
-                LONG off_y = s.win_rect.top - sw.top;
-                LONG nx = std::clamp<LONG>(dw.left + off_x, dw.left, std::max(dw.left, dw.right - w));
-                LONG ny = std::clamp<LONG>(dw.top + off_y, dw.top, std::max(dw.top, dw.bottom - h));
-
                 if (s.is_maximized) {
-                    ShowWindowAsync(s.hwnd, SW_RESTORE);
-                    SetWindowPos(s.hwnd, nullptr, static_cast<int>(nx), static_cast<int>(ny),
-                                 static_cast<int>(w), static_cast<int>(h),
-                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-                    ShowWindowAsync(s.hwnd, SW_SHOWMAXIMIZED);
+                    // Synchronously restore -> position on target monitor -> verify monitor -> re-maximize.
+                    ShowWindow(s.hwnd, SW_SHOWNORMAL);
+                    SetWindowPos(s.hwnd, nullptr, static_cast<int>(m.x), static_cast<int>(m.y),
+                                 static_cast<int>(m.w), static_cast<int>(m.h),
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                    if (dst_mon.hmon && MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONEAREST) != dst_mon.hmon) {
+                        Sleep(20);
+                        SetWindowPos(s.hwnd, nullptr, static_cast<int>(m.x), static_cast<int>(m.y),
+                                     static_cast<int>(m.w), static_cast<int>(m.h),
+                                     SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                    ShowWindow(s.hwnd, SW_SHOWMAXIMIZED);
                 } else {
-                    SetWindowPos(s.hwnd, nullptr, static_cast<int>(nx), static_cast<int>(ny),
-                                 static_cast<int>(w), static_cast<int>(h),
-                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                    SetWindowPos(s.hwnd, nullptr, static_cast<int>(m.x), static_cast<int>(m.y),
+                                 static_cast<int>(m.w), static_cast<int>(m.h),
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
                 }
                 ++moved_count;
             }
-            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Migrated %zu/%zu open window(s) onto %zu target monitor(s).",
-                          moved_count, snaps.size(), dst_monitors.size());
+            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Migrated(%s) %zu/%zu open window(s) onto %zu target monitor(s).",
+                          only_drifted ? "reconcile" : "primary", moved_count, snaps.size(), dst_monitors.size());
             if (hDesk) CloseDesktop(hDesk);
         });
         if (worker.joinable()) worker.join();

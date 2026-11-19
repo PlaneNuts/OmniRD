@@ -29,6 +29,8 @@ enum class SessionToolbarAction {
     Fullscreen,
     Border,
     Stats,
+    Webcam,
+    Gamepad,
     InputLock,
     Disconnect
 };
@@ -59,8 +61,8 @@ struct SessionToolbarLayout {
     float grip_text_x = 0.0f;
     float grip_text_y = 0.0f;
     const char* grip_label = ":: DRAG WINDOW ::";
-    SessionToolbarButtonSpec buttons[5]{};
-    int button_count = 5;
+    SessionToolbarButtonSpec buttons[7]{};
+    int button_count = 7;
 };
 
 inline float CenteredTextX(const ToolbarRect& r, const char* label) {
@@ -78,7 +80,9 @@ inline SessionToolbarLayout ComputeSessionToolbarLayout(
     int win_w,
     bool is_fullscreen,
     bool show_fps_hud,
-    bool input_locked) {
+    bool input_locked,
+    bool webcam_enabled = false,
+    bool gamepad_enabled = true) {
     SessionToolbarLayout lay;
 
     constexpr float kOuterPad = 6.0f;
@@ -87,6 +91,8 @@ inline SessionToolbarLayout ComputeSessionToolbarLayout(
     constexpr float kFullscreenW = 104.0f; // "FULLSCREEN" / "EXIT FULL" (80px + 24px)
     constexpr float kBorderW = 120.0f;     // "BORDER (F11)" (12*8 = 96px + 24px)
     constexpr float kStatsW = 104.0f;      // "STATS (F7)" (10*8 = 80px + 24px)
+    constexpr float kWebcamW = 84.0f;      // "CAM: ON" / "CAM: OFF" (8*8 = 64px + 20px)
+    constexpr float kGamepadW = 84.0f;     // "PAD: ON" / "PAD: OFF" (8*8 = 64px + 20px)
     constexpr float kInputW = 128.0f;      // "INPUT: ACTIVE"/"INPUT: LOCKED" (13*8 = 104px + 24px)
     constexpr float kDisconnectW = 108.0f; // "DISCONNECT" (10*8 = 80px + 28px)
 
@@ -95,6 +101,8 @@ inline SessionToolbarLayout ComputeSessionToolbarLayout(
         kFullscreenW + kGap +
         kBorderW + kGap +
         kStatsW + kGap +
+        kWebcamW + kGap +
+        kGamepadW + kGap +
         kInputW + kGap +
         kDisconnectW + kOuterPad;
 
@@ -132,8 +140,10 @@ inline SessionToolbarLayout ComputeSessionToolbarLayout(
     make_btn(0, SessionToolbarAction::Fullscreen, kFullscreenW, is_fullscreen ? "EXIT FULL" : "FULLSCREEN", is_fullscreen, false);
     make_btn(1, SessionToolbarAction::Border,     kBorderW,     "BORDER (F11)", false, false);
     make_btn(2, SessionToolbarAction::Stats,      kStatsW,      "STATS (F7)",   show_fps_hud, false);
-    make_btn(3, SessionToolbarAction::InputLock,  kInputW,      input_locked ? "INPUT: LOCKED" : "INPUT: ACTIVE", !input_locked, input_locked);
-    make_btn(4, SessionToolbarAction::Disconnect, kDisconnectW, "DISCONNECT",   false, true);
+    make_btn(3, SessionToolbarAction::Webcam,     kWebcamW,     webcam_enabled ? "CAM: ON" : "CAM: OFF", webcam_enabled, false);
+    make_btn(4, SessionToolbarAction::Gamepad,    kGamepadW,    gamepad_enabled ? "PAD: ON" : "PAD: OFF", gamepad_enabled, false);
+    make_btn(5, SessionToolbarAction::InputLock,  kInputW,      input_locked ? "INPUT: LOCKED" : "INPUT: ACTIVE", !input_locked, input_locked);
+    make_btn(6, SessionToolbarAction::Disconnect, kDisconnectW, "DISCONNECT",   false, true);
 
     return lay;
 }

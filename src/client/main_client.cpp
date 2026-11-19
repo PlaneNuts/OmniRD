@@ -68,6 +68,8 @@ struct StreamRenderState {
     bool toolbar_open = false;
     bool relative_mouse_mode = false;
     bool input_locked = false;
+    bool webcam_enabled = false;
+    bool gamepad_enabled = true;
 
     // Movable & Resizable Developer FPS / Latency HUD metrics
     float hud_x = 16.0f;
@@ -688,7 +690,7 @@ static void RenderStreamWindow(StreamRenderState* s,
 
     // Draw Top-Center Floating Session Control Bar using shared layout geometry & strict pill hover
     auto tb_lay = sonic::common::ComputeSessionToolbarLayout(
-        win_w, s->is_fullscreen, show_fps_hud, s->input_locked);
+        win_w, s->is_fullscreen, show_fps_hud, s->input_locked, s->webcam_enabled, s->gamepad_enabled);
     bool show_expanded_bar = (!s->relative_mouse_mode && s->toolbar_open);
 
     if (show_expanded_bar) {
@@ -1289,6 +1291,10 @@ int main(int argc, char* argv[]) {
         // 4. Initialize Phase 6 Peripheral Passthrough (Gamepad, Microphone, Webcam, USB/IP)
         ClientPeripheralPassThrough peripherals(net_engine);
         peripherals.Initialize(true, enable_mic, enable_webcam, usbip_bus_id);
+        for (auto& s : streams) {
+            s->webcam_enabled = peripherals.IsWebcamEnabled();
+            s->gamepad_enabled = peripherals.IsGamepadEnabled();
+        }
         net_engine.SetRumbleCallback([&peripherals](const GamepadRumblePacket& rumble) {
             peripherals.OnHostRumblePacket(rumble);
         });
@@ -1520,7 +1526,12 @@ int main(int argc, char* argv[]) {
                         }
                         if (is_down && ev.key.key == SDLK_F10) {
                             peripherals.ToggleWebcam();
-                            SONIC_LOG_ACT("WebcamToggle: hotkey=F10");
+                            bool cam_on = peripherals.IsWebcamEnabled();
+                            for (auto& s : streams) {
+                                s->webcam_enabled = cam_on;
+                                s->ui_dirty = true;
+                            }
+                            SONIC_LOG_ACT("WebcamToggle: %s (hotkey=F10)", cam_on ? "ON" : "OFF");
                             break;
                         }
                         if (is_down && ev.key.key == SDLK_F11) {
@@ -1737,7 +1748,7 @@ int main(int argc, char* argv[]) {
                         int cur_w = 1280, cur_h = 720;
                         SDL_GetWindowSize(st->window, &cur_w, &cur_h);
                         auto tb_lay = sonic::common::ComputeSessionToolbarLayout(
-                            cur_w, st->is_fullscreen, show_fps_hud, st->input_locked);
+                            cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, st->webcam_enabled, st->gamepad_enabled);
                         if (!relative_mouse_mode && st->toolbar_open &&
                             tb_lay.bar_rect.Contains(ev.button.x, ev.button.y)) {
                             if (down && ev.button.button == SDL_BUTTON_LEFT) {
@@ -1754,6 +1765,22 @@ int main(int argc, char* argv[]) {
                                     show_fps_hud = !show_fps_hud;
                                     SONIC_LOG_ACT("StatsHud: %s (trigger=toolbar stream=%d)", show_fps_hud ? "ON" : "OFF", stream_idx);
                                     for (auto& s : streams) s->ui_dirty = true;
+                                } else if (hit == Act::Webcam) {
+                                    peripherals.ToggleWebcam();
+                                    bool cam_on = peripherals.IsWebcamEnabled();
+                                    for (auto& s : streams) {
+                                        s->webcam_enabled = cam_on;
+                                        s->ui_dirty = true;
+                                    }
+                                    SONIC_LOG_ACT("WebcamToggle: %s (trigger=toolbar stream=%d)", cam_on ? "ON" : "OFF", stream_idx);
+                                } else if (hit == Act::Gamepad) {
+                                    peripherals.ToggleGamepads();
+                                    bool pad_on = peripherals.IsGamepadEnabled();
+                                    for (auto& s : streams) {
+                                        s->gamepad_enabled = pad_on;
+                                        s->ui_dirty = true;
+                                    }
+                                    SONIC_LOG_ACT("GamepadToggle: %s (trigger=toolbar stream=%d)", pad_on ? "ON" : "OFF", stream_idx);
                                 } else if (hit == Act::InputLock) {
                                     st->input_locked = !st->input_locked;
                                     std::printf("[Client] Stream %d Input Locked: %s\n",
