@@ -20,6 +20,8 @@
 #include "toolbar_and_metrics.hpp"
 #include "vcam_shared.h"
 #include "vdd_manager.hpp"
+#include <mfreadwrite.h>
+#pragma comment(lib, "mfreadwrite.lib")
 
 namespace {
 
@@ -882,8 +884,8 @@ void TestVirtualWebcamAndProtocol() {
         }
     }
 
-    // 3. If registered in HKLM (elevated / installed), also verify OS MFEnumDeviceSources sees "Sonic_VD Virtual Webcam"!
-    if (mgr.HasActiveVirtualCamera()) {
+    // 3. Verify OS MFEnumDeviceSources + FrameServer SourceReader streaming against "Sonic_VD Virtual Webcam"
+    {
         Microsoft::WRL::ComPtr<IMFAttributes> enum_attrs;
         if (SUCCEEDED(MFCreateAttributes(&enum_attrs, 1)) && enum_attrs) {
             enum_attrs->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
@@ -891,6 +893,7 @@ void TestVirtualWebcamAndProtocol() {
             UINT32 count = 0;
             HRESULT he = MFEnumDeviceSources(enum_attrs.Get(), &devices, &count);
             bool found_sonic_vcam = false;
+            IMFActivate* sonic_act = nullptr;
             if (SUCCEEDED(he) && devices) {
                 for (UINT32 i = 0; i < count; ++i) {
                     WCHAR* fname = nullptr;
@@ -898,6 +901,10 @@ void TestVirtualWebcamAndProtocol() {
                     if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &fname, &flen)) && fname) {
                         if (wcsstr(fname, kSonicVCamFriendlyNameW) != nullptr) {
                             found_sonic_vcam = true;
+                            if (!sonic_act) {
+                                sonic_act = devices[i];
+                                sonic_act->AddRef();
+                            }
                         }
                         CoTaskMemFree(fname);
                     }
@@ -905,8 +912,42 @@ void TestVirtualWebcamAndProtocol() {
                 }
                 CoTaskMemFree(devices);
             }
-            std::printf("[TestVCam] MFEnumDeviceSources count=%u found_sonic_vcam=%d\n", count, found_sonic_vcam ? 1 : 0);
-            SONIC_CHECK(found_sonic_vcam, "Windows MFEnumDeviceSources must expose 'Sonic_VD Virtual Webcam' when Virtual Camera is started");
+            std::printf("[TestVCam] MFEnumDeviceSources count=%u found_sonic_vcam=%d has_local_vcam=%d\n",
+                        count, found_sonic_vcam ? 1 : 0, mgr.HasActiveVirtualCamera() ? 1 : 0);
+            if (mgr.HasActiveVirtualCamera()) {
+                SONIC_CHECK(found_sonic_vcam, "Windows MFEnumDeviceSources must expose 'Sonic_VD Virtual Webcam' when Virtual Camera is started");
+            }
+            if (sonic_act) {
+                Microsoft::WRL::ComPtr<IMFMediaSource> os_src;
+                HRESULT hact_os = sonic_act->ActivateObject(__uuidof(IMFMediaSource), &os_src);
+                std::printf("[TestVCam] OS ActivateObject hr=0x%08lX\n", static_cast<unsigned long>(hact_os));
+                if (SUCCEEDED(hact_os) && os_src) {
+                    Microsoft::WRL::ComPtr<IMFSourceReader> reader;
+                    HRESULT hr_sr = MFCreateSourceReaderFromMediaSource(os_src.Get(), nullptr, &reader);
+                    std::printf("[TestVCam] MFCreateSourceReader hr=0x%08lX\n", static_cast<unsigned long>(hr_sr));
+                    if (SUCCEEDED(hr_sr) && reader) {
+                        bool got_os_frame = false;
+                        for (int r = 0; r < 5; ++r) {
+                            DWORD sidx = 0, sflags = 0;
+                            LONGLONG ts = 0;
+                            Microsoft::WRL::ComPtr<IMFSample> smp;
+                            HRESULT hr_rd = reader->ReadSample(
+                                static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, &sidx, &sflags, &ts, &smp);
+                            DWORD len = 0;
+                            if (smp) smp->GetTotalLength(&len);
+                            std::printf("[TestVCam] FrameServer ReadSample[%d] hr=0x%08lX flags=0x%lX len=%lu\n",
+                                        r, static_cast<unsigned long>(hr_rd), static_cast<unsigned long>(sflags), len);
+                            if (SUCCEEDED(hr_rd) && len > 0) {
+                                got_os_frame = true;
+                                break;
+                            }
+                        }
+                        SONIC_CHECK(got_os_frame, "Windows FrameServer must deliver at least one non-empty frame from Sonic_VD Virtual Webcam");
+                    }
+                    os_src->Shutdown();
+                }
+                sonic_act->Release();
+            }
         }
     }
     mgr.Shutdown();

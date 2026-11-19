@@ -95,6 +95,8 @@ HRESULT CreateVideoMediaType(const GUID& subtype, UINT32 width, UINT32 height, U
     mt->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE);
     MFSetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, width, height);
     MFSetAttributeRatio(mt.Get(), MF_MT_FRAME_RATE, fps, 1);
+    MFSetAttributeRatio(mt.Get(), MF_MT_FRAME_RATE_RANGE_MIN, 15, 1);
+    MFSetAttributeRatio(mt.Get(), MF_MT_FRAME_RATE_RANGE_MAX, fps, 1);
     MFSetAttributeRatio(mt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
     if (subtype == MFVideoFormat_NV12) {

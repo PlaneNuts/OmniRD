@@ -144,12 +144,28 @@ static std::string GetPayloadDir() {
 }
 
 static bool ExtractEmbeddedOrCopyFile(int resource_id, const std::string& fallback_src, const std::string& dest_path) {
+    auto prepare_overwrite = [&](const std::string& path) {
+        std::string old_path = path + ".old";
+        DeleteFileA(old_path.c_str());
+        HANDLE hProbe = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hProbe != INVALID_HANDLE_VALUE) {
+            CloseHandle(hProbe);
+            return;
+        }
+        if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (MoveFileExA(path.c_str(), old_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                MoveFileExA(old_path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
+        }
+    };
+
     HRSRC hRes = FindResourceA(nullptr, MAKEINTRESOURCEA(resource_id), RT_RCDATA);
     if (hRes) {
         HGLOBAL hData = LoadResource(nullptr, hRes);
         DWORD size = SizeofResource(nullptr, hRes);
         const void* ptr = LockResource(hData);
         if (ptr && size > 0) {
+            prepare_overwrite(dest_path);
             HANDLE hFile = CreateFileA(dest_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (hFile != INVALID_HANDLE_VALUE) {
                 DWORD written = 0;
@@ -159,6 +175,7 @@ static bool ExtractEmbeddedOrCopyFile(int resource_id, const std::string& fallba
             }
         }
     }
+    prepare_overwrite(dest_path);
     return CopyFileA(fallback_src.c_str(), dest_path.c_str(), FALSE) != 0;
 }
 
@@ -529,6 +546,14 @@ static void PerformInstallationThread(InstallOptions opts) {
             }
             if (hSg) FreeLibrary(hSg);
             if (hMfPlat) FreeLibrary(hMfPlat);
+            // If FrameServer still held the old sonic_vcam.dll open (.old backup was created),
+            // stop FrameServer so the old DLL unloads immediately without needing a reboot.
+            std::string vcam_old = vcam_dest + ".old";
+            if (GetFileAttributesA(vcam_old.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                RunCommandHidden("net.exe stop FrameServer");
+                Sleep(300);
+                DeleteFileA(vcam_old.c_str());
+            }
             RunCommandHidden("regsvr32.exe /s \"" + vcam_dest + "\"");
         }
     }

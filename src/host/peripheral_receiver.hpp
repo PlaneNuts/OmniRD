@@ -340,6 +340,10 @@ public:
 
         // Clean up Windows Virtual Camera & Shared Memory Webcam Sink
         ShutdownVirtualCamera();
+        if (mf_started_) {
+            MFShutdown();
+            mf_started_ = false;
+        }
         wic_factory_.Reset();
         {
             std::lock_guard<std::mutex> lock(webcam_mutex_);
@@ -380,7 +384,7 @@ public:
         } else {
             std::lock_guard<std::mutex> vlk(vcam_lifecycle_mutex_);
             if (!virtual_camera_) {
-                InitVirtualCamera();
+                InitVirtualCamera(/*allow_retry=*/true);
             }
             if (!prev) {
                 SONIC_LOG_INFO("[Webcam] Client toggled webcam ON -> Virtual Camera active on Host");
@@ -674,20 +678,18 @@ private:
         return false;
     }
 
-    void InitVirtualCamera() {
+    void InitVirtualCamera(bool allow_retry = false) {
         EnsureVirtualCameraComRegistered();
 
-        if (!vcam_co_init_) {
-            HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            if (SUCCEEDED(hr_co)) {
-                vcam_co_init_ = true;
+        HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        (void)hr_co;
+        if (!mf_started_) {
+            HRESULT hr_mf = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+            if (SUCCEEDED(hr_mf)) {
+                mf_started_ = true;
+            } else {
+                SONIC_LOG_WARN("[Webcam] MFStartup(MFSTARTUP_FULL) returned hr=0x%08lX", static_cast<unsigned long>(hr_mf));
             }
-        }
-        HRESULT hr_mf = MFStartup(MF_VERSION, MFSTARTUP_FULL);
-        if (SUCCEEDED(hr_mf)) {
-            mf_started_ = true;
-        } else {
-            SONIC_LOG_WARN("[Webcam] MFStartup(MFSTARTUP_FULL) returned hr=0x%08lX", static_cast<unsigned long>(hr_mf));
         }
 
         HMODULE hSensorGroup = GetModuleHandleA("mfsensorgroup.dll");
@@ -746,11 +748,20 @@ private:
         ComPtr<IMFVirtualCamera> vcam;
         HRESULT hr_sess_all = E_FAIL;
         HRESULT hr_sess_cu = E_FAIL;
-        // Prefer Session + AllUsers so sonic_host.exe owns the clean handle lifecycle, prevents duplicate
-        // FrameServer locks (0xA00F4243), and lets CAM: ON/OFF show or remove the device immediately.
-        bool started = try_create_and_start(MFVirtualCameraLifetime_Session, MFVirtualCameraAccess_AllUsers, vcam, hr_sess_all);
-        if (!started && (hr_sess_all == E_ACCESSDENIED || hr_sess_all == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED))) {
-            started = try_create_and_start(MFVirtualCameraLifetime_Session, MFVirtualCameraAccess_CurrentUser, vcam, hr_sess_cu);
+        // Prefer Session + AllUsers so sonic_host.exe owns the clean handle lifecycle and lets
+        // CAM: ON/OFF show or remove the device immediately (retry only on explicit toggle settle).
+        bool started = false;
+        const int max_attempts = allow_retry ? 4 : 1;
+        for (int attempt = 0; attempt < max_attempts && !started; ++attempt) {
+            if (attempt > 0) Sleep(150);
+            started = try_create_and_start(MFVirtualCameraLifetime_Session, MFVirtualCameraAccess_AllUsers, vcam, hr_sess_all);
+            if (!started && (hr_sess_all == E_ACCESSDENIED || hr_sess_all == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED))) {
+                started = try_create_and_start(MFVirtualCameraLifetime_Session, MFVirtualCameraAccess_CurrentUser, vcam, hr_sess_cu);
+                break;
+            }
+            if (hr_sess_all != static_cast<HRESULT>(0xC00D36B2L)) {
+                break;
+            }
         }
         if (!started) {
             std::printf("[Peripherals] MFVirtualCamera Start failed (Session_All=0x%08lX, CurrentUser=0x%08lX)\n",
@@ -770,6 +781,7 @@ private:
     }
 
     void ShutdownVirtualCamera(bool remove_device = true) {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (virtual_camera_) {
             virtual_camera_->Stop();
             if (remove_device) {
@@ -782,7 +794,6 @@ private:
                            remove_device ? " & removed" : "");
         }
         if (remove_device) {
-            // Ensure any prior System-lifetime entry left behind by older installers is also cleared
             HMODULE hSg = GetModuleHandleA("mfsensorgroup.dll");
             if (hSg) {
                 using PfnMFCreateVCam = HRESULT(STDAPICALLTYPE*)(
@@ -803,14 +814,6 @@ private:
                     }
                 }
             }
-        }
-        if (mf_started_) {
-            MFShutdown();
-            mf_started_ = false;
-        }
-        if (vcam_co_init_) {
-            CoUninitialize();
-            vcam_co_init_ = false;
         }
     }
 
@@ -914,7 +917,6 @@ private:
     ComPtr<IMFVirtualCamera> virtual_camera_;
     bool virtual_camera_is_system_ = false;
     bool mf_started_ = false;
-    bool vcam_co_init_ = false;
     ComPtr<IWICImagingFactory> wic_factory_;
     uint16_t webcam_frame_id_ = 0;
     uint16_t webcam_received_frags_ = 0;
