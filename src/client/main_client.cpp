@@ -238,12 +238,6 @@ static SDL_HitTestResult SDLCALL BorderlessWindowHitTest(SDL_Window* win, const 
         }
     }
 
-    // Only allow drag-to-move when the expanded toolbar is open and cursor is on its grip box
-    if (toolbar_open &&
-        lay.grip_rect.Contains(static_cast<float>(pt->x), static_cast<float>(pt->y), 0.0f, 4.0f)) {
-        return SDL_HITTEST_DRAGGABLE;
-    }
-
     return SDL_HITTEST_NORMAL;
 }
 
@@ -839,7 +833,7 @@ int main(int argc, char* argv[]) {
     bool match_host_native = true;
     bool start_fullscreen = false;
     bool borderless = false;
-    bool enable_webcam = false;
+    bool enable_webcam = true;
     bool enable_mic = true;
     bool show_debug_console = false;
     bool show_fps_hud = false;
@@ -870,6 +864,8 @@ int main(int argc, char* argv[]) {
             start_fullscreen = true;
         } else if (arg == "--webcam") {
             enable_webcam = true;
+        } else if (arg == "--no-webcam") {
+            enable_webcam = false;
         } else if (arg == "--no-mic") {
             enable_mic = false;
         } else if (arg == "--show-console") {
@@ -1479,10 +1475,29 @@ int main(int argc, char* argv[]) {
                         int idx = find_stream_by_window_id(ev.window.windowID);
                         auto* st = streams[idx].get();
                         if (st->toolbar_open) {
-                            st->toolbar_open = false;
-                            st->ui_dirty = true;
+                            // Do not collapse if the OS pointer is still inside the expanded top toolbar zone
+                            // (e.g., touching the very top edge near WM_NCMOUSELEAVE).
+                            bool still_in_bar = false;
+                            HWND win_hwnd = static_cast<HWND>(SDL_GetPointerProperty(
+                                SDL_GetWindowProperties(st->window),
+                                SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+                            POINT pt_scr{};
+                            int cur_w = 1280, cur_h = 720;
+                            SDL_GetWindowSize(st->window, &cur_w, &cur_h);
+                            if (win_hwnd && GetCursorPos(&pt_scr) && ScreenToClient(win_hwnd, &pt_scr)) {
+                                auto lay = sonic::common::ComputeSessionToolbarLayout(
+                                    cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, st->webcam_enabled, st->gamepad_enabled);
+                                still_in_bar = lay.bar_rect.Contains(
+                                    static_cast<float>(pt_scr.x), static_cast<float>(pt_scr.y), 6.0f, 6.0f);
+                            }
+                            if (!still_in_bar) {
+                                st->toolbar_open = false;
+                                st->ui_dirty = true;
+                            }
                         }
-                        st->mouse_y = 500.0f;
+                        if (!st->toolbar_open) {
+                            st->mouse_y = 500.0f;
+                        }
                         break;
                     }
 
@@ -1755,7 +1770,16 @@ int main(int argc, char* argv[]) {
                                 auto hit = sonic::common::HitTestSessionToolbarButton(
                                     tb_lay, st->toolbar_open, ev.button.x, ev.button.y);
                                 using Act = sonic::common::SessionToolbarAction;
-                                if (hit == Act::Fullscreen) {
+                                if (hit == Act::DragGrip) {
+                                    HWND win_hwnd = static_cast<HWND>(SDL_GetPointerProperty(
+                                        SDL_GetWindowProperties(st->window),
+                                        SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+                                    if (win_hwnd && !st->is_fullscreen) {
+                                        ReleaseCapture();
+                                        SendMessageA(win_hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                                        st->ui_dirty = true;
+                                    }
+                                } else if (hit == Act::Fullscreen) {
                                     ToggleStreamFullscreen(streams[stream_idx].get(), borderless, net_engine);
                                     st->ui_dirty = true;
                                 } else if (hit == Act::Border) {

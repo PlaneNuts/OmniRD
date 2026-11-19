@@ -185,6 +185,10 @@ public:
     const DisplayTargetInfo& GetInfo() const { return info_; }
     const char* GetBackendName() const { return use_gdi_ ? "GDI_D3D11" : (use_wgc_ ? "WGC_D3D11" : "DXGI_DD"); }
 
+    void WakeForIdr() {
+        force_idr_wake_.store(true, std::memory_order_release);
+    }
+
     void ConsumePerfWindow(uint64_t& out_frames, double& out_avg_cap_ms, uint64_t& out_dirty, uint64_t& out_idle) {
         out_frames = perf_cap_frames_.exchange(0, std::memory_order_relaxed);
         uint64_t total_us = perf_cap_us_.exchange(0, std::memory_order_relaxed);
@@ -822,7 +826,9 @@ private:
                 start_us, last_dirty_us_, GetLatestInputUs());
             int64_t idle_floor_us = sonic::common::ComputeIdleFloorIntervalUs(activity_age_us);
             bool in_active_window = content_changed || is_first || (idle_floor_us <= 20'000);
-            bool due_for_idle_heartbeat = ((start_us - last_capture_us_) >= idle_floor_us);
+            bool due_for_idle_heartbeat =
+                ((start_us - last_capture_us_) >= idle_floor_us) ||
+                force_idr_wake_.exchange(false, std::memory_order_acq_rel);
 
             if (in_active_window || due_for_idle_heartbeat) {
                 UINT w = tex_desc_.Width;
@@ -928,10 +934,11 @@ private:
 
     void EmitIdleKeepaliveIfDue(int64_t now_us) {
         if (frame_counter_.load(std::memory_order_relaxed) == 0 || !frame_callback_) return;
+        bool forced_wake = force_idr_wake_.exchange(false, std::memory_order_acq_rel);
         int64_t activity_age_us = sonic::common::ComputeEffectiveActivityAgeUs(
             now_us, last_dirty_us_, GetLatestInputUs());
         int64_t floor_us = sonic::common::ComputeIdleFloorIntervalUs(activity_age_us);
-        if (now_us - last_capture_us_ < floor_us) return;
+        if (!forced_wake && (now_us - last_capture_us_ < floor_us)) return;
         std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
         last_capture_us_ = now_us;
         uint64_t count = ++frame_counter_;
@@ -1217,6 +1224,7 @@ private:
     uint64_t last_cursor_sig_ = 0;
     int64_t last_present_qpc_ = 0;
     std::atomic<int64_t> last_wgc_event_us_{0};
+    std::atomic<bool> force_idr_wake_{false};
     std::atomic<uint64_t> frame_counter_{0};
     std::atomic<uint64_t> perf_cap_frames_{0};
     std::atomic<uint64_t> perf_cap_us_{0};

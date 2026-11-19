@@ -8,6 +8,9 @@
 #endif
 
 #include <windows.h>
+#include <wincrypt.h>
+
+#pragma comment(lib, "crypt32.lib")
 
 #include <algorithm>
 #include <cctype>
@@ -41,6 +44,7 @@ struct SavedHostProfile {
     std::string access_code;
     bool        rdp_user_logon = false;
     std::string win_username;
+    std::string encrypted_password_hex;
     int         num_monitors = 1;
     int         res_preset = kResPresetMatchNative;
     int         win_width = 1366;
@@ -49,7 +53,7 @@ struct SavedHostProfile {
     bool        start_fullscreen = false;
     bool        borderless = false;
     bool        enable_mic = true;
-    bool        enable_webcam = false;
+    bool        enable_webcam = true;
     bool        is_default = false;
 };
 
@@ -62,8 +66,63 @@ struct ClientAppSettings {
     int  default_res_preset = kResPresetMatchNative;
     bool default_borderless = false;
     bool default_enable_mic = true;
-    bool default_enable_webcam = false;
+    bool default_enable_webcam = true;
+    int  ini_version = 2;
 };
+
+inline std::string DpapiEncryptSecretToHex(const std::string& plaintext) {
+    if (plaintext.empty()) return "";
+    DATA_BLOB in_blob{};
+    in_blob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(plaintext.data()));
+    in_blob.cbData = static_cast<DWORD>(plaintext.size());
+    DATA_BLOB out_blob{};
+    if (!CryptProtectData(&in_blob, L"SonicVD_AD", nullptr, nullptr, nullptr,
+                          CRYPTPROTECT_UI_FORBIDDEN, &out_blob) ||
+        !out_blob.pbData || out_blob.cbData == 0) {
+        return "";
+    }
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string hex;
+    hex.reserve(static_cast<size_t>(out_blob.cbData) * 2);
+    for (DWORD i = 0; i < out_blob.cbData; ++i) {
+        BYTE b = out_blob.pbData[i];
+        hex.push_back(kHex[(b >> 4) & 0xF]);
+        hex.push_back(kHex[b & 0xF]);
+    }
+    SecureZeroMemory(out_blob.pbData, out_blob.cbData);
+    LocalFree(out_blob.pbData);
+    return hex;
+}
+
+inline bool DpapiDecryptSecretFromHex(const std::string& hex, std::string& out_plaintext) {
+    out_plaintext.clear();
+    if (hex.empty() || (hex.size() & 1) != 0) return false;
+    std::vector<BYTE> cipher(hex.size() / 2);
+    auto hex_nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        return -1;
+    };
+    for (size_t i = 0; i < cipher.size(); ++i) {
+        int hi = hex_nibble(hex[i * 2]);
+        int lo = hex_nibble(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        cipher[i] = static_cast<BYTE>((hi << 4) | lo);
+    }
+    DATA_BLOB in_blob{};
+    in_blob.pbData = cipher.data();
+    in_blob.cbData = static_cast<DWORD>(cipher.size());
+    DATA_BLOB out_blob{};
+    BOOL ok = CryptUnprotectData(&in_blob, nullptr, nullptr, nullptr, nullptr,
+                                 CRYPTPROTECT_UI_FORBIDDEN, &out_blob);
+    SecureZeroMemory(cipher.data(), cipher.size());
+    if (!ok || !out_blob.pbData) return false;
+    out_plaintext.assign(reinterpret_cast<const char*>(out_blob.pbData), out_blob.cbData);
+    SecureZeroMemory(out_blob.pbData, out_blob.cbData);
+    LocalFree(out_blob.pbData);
+    return true;
+}
 
 struct ClientProfileStore {
     ClientAppSettings app_settings;
@@ -205,6 +264,7 @@ inline ClientProfileStore LoadClientProfilesFromPath(const std::string& ini_path
     Sec cur_sec = Sec::None;
     SavedHostProfile cur_host;
     bool has_host = false;
+    int loaded_ini_ver = 1;
 
     auto flush_host = [&]() {
         if (has_host && (!cur_host.host_ip.empty() || !cur_host.custom_name.empty())) {
@@ -248,6 +308,7 @@ inline ClientProfileStore LoadClientProfilesFromPath(const std::string& ini_path
 
         if (cur_sec == Sec::App) {
             if (k == "theme")              store.app_settings.theme = ParseThemePreference(v);
+            else if (k == "ini_ver")       loaded_ini_ver = std::atoi(v.c_str());
             else if (k == "show_fps_hud")  store.app_settings.show_fps_hud = to_bool(v);
             else if (k == "show_console")  store.app_settings.show_debug_console = to_bool(v);
             else if (k == "enhanced_log")  store.app_settings.enhanced_logging = to_bool(v);
@@ -264,6 +325,7 @@ inline ClientProfileStore LoadClientProfilesFromPath(const std::string& ini_path
             else if (k == "access_code")   cur_host.access_code = v;
             else if (k == "rdp_user_logon") cur_host.rdp_user_logon = to_bool(v);
             else if (k == "win_username")  cur_host.win_username = v;
+            else if (k == "ad_pass_dpapi") cur_host.encrypted_password_hex = v;
             else if (k == "num_monitors")  cur_host.num_monitors = std::clamp(std::atoi(v.c_str()), 1, 4);
             else if (k == "res_preset")    ApplyResPresetToProfile(cur_host, std::atoi(v.c_str()));
             else if (k == "win_width")     cur_host.win_width = std::max(640, std::atoi(v.c_str()));
@@ -277,6 +339,16 @@ inline ClientProfileStore LoadClientProfilesFromPath(const std::string& ini_path
         }
     }
     flush_host();
+    if (loaded_ini_ver < 2) {
+        // Migrate pre-v2.0.16 configs so local client webcam redirection defaults ON alongside mic & gamepads
+        store.app_settings.default_enable_webcam = true;
+        for (auto& h : store.hosts) {
+            h.enable_webcam = true;
+        }
+        store.app_settings.ini_version = 2;
+    } else {
+        store.app_settings.ini_version = loaded_ini_ver;
+    }
     return store;
 }
 
@@ -286,6 +358,7 @@ inline bool SaveClientProfilesToPath(const ClientProfileStore& store, const std:
 
     const auto& s = store.app_settings;
     out << "[app]\n";
+    out << "ini_ver=2\n";
     out << "theme=" << ThemePrefToString(s.theme) << "\n";
     out << "show_fps_hud=" << (s.show_fps_hud ? 1 : 0) << "\n";
     out << "show_console=" << (s.show_debug_console ? 1 : 0) << "\n";
@@ -306,6 +379,9 @@ inline bool SaveClientProfilesToPath(const ClientProfileStore& store, const std:
         out << "access_code=" << SanitizeIniValue(h.access_code) << "\n";
         out << "rdp_user_logon=" << (h.rdp_user_logon ? 1 : 0) << "\n";
         out << "win_username=" << SanitizeIniValue(h.win_username) << "\n";
+        if (!h.encrypted_password_hex.empty()) {
+            out << "ad_pass_dpapi=" << SanitizeIniValue(h.encrypted_password_hex) << "\n";
+        }
         out << "num_monitors=" << std::clamp(h.num_monitors, 1, 4) << "\n";
         out << "res_preset=" << std::clamp(h.res_preset, 0, 5) << "\n";
         out << "win_width=" << h.win_width << "\n";

@@ -163,8 +163,8 @@ inline bool UpdateToolbarOpenState(
         return lay.pill_rect.Contains(mouse_x, mouse_y, 0.0f,
                                       SessionToolbarLayout::kPillTriggerHeight - SessionToolbarLayout::kPillHeight);
     }
-    // Keep open while cursor remains over the expanded bar (+4px vertical grace)
-    return lay.bar_rect.Contains(mouse_x, mouse_y, 0.0f, 4.0f);
+    // Keep open while cursor remains over the expanded bar (+6px vertical grace)
+    return lay.bar_rect.Contains(mouse_x, mouse_y, 4.0f, 6.0f);
 }
 
 inline SessionToolbarAction HitTestSessionToolbarButton(

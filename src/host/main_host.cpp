@@ -616,6 +616,9 @@ struct HostStreamPipeline {
         for (auto& enc : encoders) {
             if (enc) enc->ForceIdr();
         }
+        for (auto& cap : capturers) {
+            if (cap) cap->WakeForIdr();
+        }
     }
 
     void LogPerfSummary(double secs) {
@@ -1322,6 +1325,8 @@ int main(int argc, char* argv[]) {
     std::printf("====================================================================\n\n");
 
     auto last_vonly_retry_tp = std::chrono::steady_clock::time_point{};
+    auto last_ad_idr_pulse_tp = std::chrono::steady_clock::time_point{};
+    int ad_idr_settle_pulses = 0;
     bool prev_desktop_was_winlogon = IsInputDesktopWinlogon();
     bool prev_rdp_active = false;
     auto check_rdp_session_guard = [&]() {
@@ -1331,13 +1336,24 @@ int main(int argc, char* argv[]) {
         bool rdp_active = net_engine.IsRdpSessionActive();
         if (!rdp_active) {
             prev_rdp_active = false;
+            ad_idr_settle_pulses = 0;
             prev_desktop_was_winlogon = desktop_winlogon;
             return;
         }
         if (!prev_rdp_active) {
             prev_rdp_active = true;
+            ad_idr_settle_pulses = 6;
+            last_ad_idr_pulse_tp = std::chrono::steady_clock::now();
             prev_desktop_was_winlogon = desktop_winlogon;
             wts_unlocked = false;
+        }
+        if (ad_idr_settle_pulses > 0 && desktop_default && pipeline.IsVirtualOnlyActive()) {
+            auto now_tp = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_ad_idr_pulse_tp).count() >= 800) {
+                last_ad_idr_pulse_tp = now_tp;
+                --ad_idr_settle_pulses;
+                pipeline.ForceIdrAll();
+            }
         }
         std::string actual_user = HostStartupManager::GetActiveConsoleUsername(
             HostStartupManager::GetCurrentSessionId());

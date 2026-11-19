@@ -48,7 +48,7 @@ struct ClientConnectionConfig {
     bool        start_fullscreen = false;
     bool        borderless = false;
     bool        enable_mic = true;
-    bool        enable_webcam = false;
+    bool        enable_webcam = true;
     bool        show_debug_console = false;
     bool        show_fps_hud = false;
     bool        enhanced_logging = false;
@@ -471,6 +471,49 @@ private:
         }
     }
 
+    static inline constexpr const char* kSavedPassMask = "__SAVED_PW__";
+
+    static LRESULT CALLBACK PasswordEditSubclassProc(
+        HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR /*uid*/, DWORD_PTR /*ref*/) {
+        switch (msg) {
+            case WM_COPY:
+            case WM_CUT:
+            case WM_CONTEXTMENU:
+                return 0; // Block copying, cutting, or context-menu inspection of password text
+            case EM_SETPASSWORDCHAR:
+                if (wparam == 0) return 0; // Never allow unmasking password characters
+                break;
+            case WM_KEYDOWN: {
+                bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (ctrl && (wparam == 'C' || wparam == 'X' || wparam == VK_INSERT)) {
+                    return 0;
+                }
+                if (s_pass_is_saved_mask_ && (wparam == VK_BACK || wparam == VK_DELETE)) {
+                    s_pass_is_saved_mask_ = false;
+                    s_saved_pass_dpapi_hex_.clear();
+                    SetWindowTextA(hwnd, "");
+                    return 0;
+                }
+                break;
+            }
+            case WM_CHAR: {
+                if (wparam == '\r' || wparam == '\n' || wparam == '\t' || wparam == 0x1B) {
+                    break;
+                }
+                if (s_pass_is_saved_mask_ && wparam >= 0x20) {
+                    s_pass_is_saved_mask_ = false;
+                    s_saved_pass_dpapi_hex_.clear();
+                    SetWindowTextA(hwnd, "");
+                }
+                break;
+            }
+            case WM_NCDESTROY:
+                RemoveWindowSubclass(hwnd, PasswordEditSubclassProc, 1);
+                break;
+        }
+        return DefSubclassProc(hwnd, msg, wparam, lparam);
+    }
+
     static void LoadHostIntoForm(const sonic::common::SavedHostProfile& p) {
         SetWindowTextA(s_edit_name_, p.custom_name.c_str());
         SetWindowTextA(s_edit_ip_, p.host_ip.c_str());
@@ -478,7 +521,14 @@ private:
         SendMessageA(s_rad_mirror_, BM_SETCHECK, p.rdp_user_logon ? BST_UNCHECKED : BST_CHECKED, 0);
         SendMessageA(s_rad_rdp_, BM_SETCHECK, p.rdp_user_logon ? BST_CHECKED : BST_UNCHECKED, 0);
         SetWindowTextA(s_edit_user_, p.win_username.c_str());
-        SetWindowTextA(s_edit_pass_, "");
+        s_saved_pass_dpapi_hex_ = p.encrypted_password_hex;
+        if (!s_saved_pass_dpapi_hex_.empty()) {
+            s_pass_is_saved_mask_ = true;
+            SetWindowTextA(s_edit_pass_, kSavedPassMask);
+        } else {
+            s_pass_is_saved_mask_ = false;
+            SetWindowTextA(s_edit_pass_, "");
+        }
         EnableWindow(s_edit_user_, p.rdp_user_logon ? TRUE : FALSE);
         EnableWindow(s_edit_pass_, p.rdp_user_logon ? TRUE : FALSE);
         SendMessageA(s_cmb_mons_, CB_SETCURSEL, std::clamp(p.num_monitors - 1, 0, 3), 0);
@@ -509,6 +559,17 @@ private:
         p.access_code = pin_buf;
         p.rdp_user_logon = (SendMessageA(s_rad_rdp_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         p.win_username = user_buf;
+
+        if (s_pass_is_saved_mask_ && !s_saved_pass_dpapi_hex_.empty()) {
+            p.encrypted_password_hex = s_saved_pass_dpapi_hex_;
+        } else {
+            char pass_buf[256] = {};
+            GetWindowTextA(s_edit_pass_, pass_buf, sizeof(pass_buf));
+            if (pass_buf[0] != '\0' && std::strcmp(pass_buf, kSavedPassMask) != 0) {
+                p.encrypted_password_hex = sonic::common::DpapiEncryptSecretToHex(pass_buf);
+            }
+            SecureZeroMemory(pass_buf, sizeof(pass_buf));
+        }
 
         int mon_sel = static_cast<int>(SendMessageA(s_cmb_mons_, CB_GETCURSEL, 0, 0));
         p.num_monitors = std::clamp(mon_sel + 1, 1, 4);
@@ -787,10 +848,11 @@ private:
         s_edit_pass_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
                                            WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP,
                                            592, 318, 236, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_PASS), nullptr, nullptr));
+        SetWindowSubclass(s_edit_pass_, PasswordEditSubclassProc, 1, 0);
         sonic::common::SetCtrlFont(s_edit_user_, s_fonts_, sonic::common::UiFontRole::Body);
         sonic::common::SetCtrlFont(s_edit_pass_, s_fonts_, sonic::common::UiFontRole::Body);
 
-        s_lbl_auth_tip_ = reg(AddLabel(hwnd, "Saves custom name, IP, PIN, mode & username per host (passwords are prompted securely at connect).",
+        s_lbl_auth_tip_ = reg(AddLabel(hwnd, "Saves profile per host; AD passwords are DPAPI-encrypted on disk (cannot be viewed or copied).",
                                        206, 352, 624, 20, 1, sonic::common::UiFontRole::Small));
 
         // Card 3: Per-Host Display & Peripheral Defaults
@@ -1856,10 +1918,20 @@ private:
                     DestroyWindow(hwnd);
                 } else if (id == IDC_BTN_CONNECT) {
                     auto p = ReadHostFromForm();
-                    char pass_buf[128] = "";
-                    GetWindowTextA(s_edit_pass_, pass_buf, sizeof(pass_buf));
+                    std::string resolved_password;
+                    if (s_pass_is_saved_mask_ && !s_saved_pass_dpapi_hex_.empty()) {
+                        sonic::common::DpapiDecryptSecretFromHex(s_saved_pass_dpapi_hex_, resolved_password);
+                    } else {
+                        char pass_buf[256] = {};
+                        GetWindowTextA(s_edit_pass_, pass_buf, sizeof(pass_buf));
+                        if (std::strcmp(pass_buf, kSavedPassMask) != 0) {
+                            resolved_password = pass_buf;
+                        }
+                        SecureZeroMemory(pass_buf, sizeof(pass_buf));
+                    }
 
                     if (p.rdp_user_logon && p.win_username.empty()) {
+                        SecureZeroMemory(resolved_password.data(), resolved_password.size());
                         MessageBoxA(hwnd,
                                     "Please enter a Windows or Active Directory username for Windows Logon.",
                                     "Sonic_VD - Windows Logon Required",
@@ -1870,8 +1942,16 @@ private:
 
                     // Apply app-level developer settings + selected host settings
                     SaveAppSettingsFromUi();
+                    if (!s_selected_host_id_.empty() &&
+                        sonic::common::FindHostIndexById(s_store_.hosts, s_selected_host_id_) >= 0) {
+                        sonic::common::UpsertHostProfile(s_store_.hosts, p);
+                        sonic::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
+                    }
                     ApplyProfileToConfig(p, s_config_);
-                    s_config_.win_password = pass_buf;
+                    s_config_.win_password = resolved_password;
+                    if (!resolved_password.empty()) {
+                        SecureZeroMemory(resolved_password.data(), resolved_password.size());
+                    }
                     SONIC_LOG_ACT("LauncherConnect: name=%s host=%s monitors=%d res=%dx%d match_native=%s fullscreen=%s borderless=%s mic=%s webcam=%s hud=%s console=%s enhanced_log=%s mode=%s",
                                   s_config_.host_custom_name.c_str(),
                                   s_config_.host_ip.c_str(), s_config_.num_monitors,
@@ -1955,6 +2035,8 @@ private:
     static inline HWND s_edit_user_ = nullptr;
     static inline HWND s_lbl_pass_ = nullptr;
     static inline HWND s_edit_pass_ = nullptr;
+    static inline std::string s_saved_pass_dpapi_hex_;
+    static inline bool s_pass_is_saved_mask_ = false;
     static inline HWND s_lbl_auth_tip_ = nullptr;
     static inline HWND s_lbl_mons_ = nullptr;
     static inline HWND s_cmb_mons_ = nullptr;

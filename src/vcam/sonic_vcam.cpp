@@ -648,10 +648,10 @@ private:
 
 class SonicVCamMediaSource final : public IMFMediaSourceEx, public IMFGetService, public IKsControl {
 public:
-    static HRESULT CreateInstance(REFIID riid, void** ppv) {
+    static HRESULT CreateInstance(REFIID riid, void** ppv, IMFAttributes* shared_source_attrs = nullptr) {
         if (!ppv) return E_POINTER;
         auto* src = new SonicVCamMediaSource();
-        HRESULT hr = src->Initialize();
+        HRESULT hr = src->Initialize(shared_source_attrs);
         if (SUCCEEDED(hr)) {
             hr = src->QueryInterface(riid, ppv);
         }
@@ -912,12 +912,16 @@ private:
         ModuleRelease();
     }
 
-    HRESULT Initialize() {
+    HRESULT Initialize(IMFAttributes* shared_source_attrs = nullptr) {
         HRESULT hr = MFCreateEventQueue(&event_queue_);
         if (FAILED(hr)) return hr;
 
-        hr = MFCreateAttributes(&source_attrs_, 4);
-        if (FAILED(hr)) return hr;
+        if (shared_source_attrs) {
+            source_attrs_ = shared_source_attrs;
+        } else {
+            hr = MFCreateAttributes(&source_attrs_, 4);
+            if (FAILED(hr)) return hr;
+        }
 
         hr = MFCreateAttributes(&stream_attrs_, 6);
         if (FAILED(hr)) return hr;
@@ -1045,28 +1049,19 @@ public:
         if (!source_) {
             HRESULT hr = SonicVCamMediaSource::CreateInstance(
                 __uuidof(IMFMediaSourceEx),
-                reinterpret_cast<void**>(source_.ReleaseAndGetAddressOf()));
+                reinterpret_cast<void**>(source_.ReleaseAndGetAddressOf()),
+                attrs_.Get());
             if (FAILED(hr) || !source_) return hr;
         }
         return source_->QueryInterface(riid, ppv);
     }
 
     STDMETHODIMP ShutdownObject() override {
-        ComPtr<IMFMediaSourceEx> src;
-        {
-            std::lock_guard<std::mutex> lk(mutex_);
-            src = std::move(source_);
-        }
-        if (src) {
-            src->Shutdown();
-        }
-        return S_OK;
+        return E_NOTIMPL;
     }
 
     STDMETHODIMP DetachObject() override {
-        std::lock_guard<std::mutex> lk(mutex_);
-        source_.Reset();
-        return S_OK;
+        return E_NOTIMPL;
     }
 
 private:

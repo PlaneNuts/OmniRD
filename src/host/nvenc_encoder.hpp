@@ -277,8 +277,9 @@ public:
         pic_params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         pic_params.inputTimeStamp = capture_qpc_us;
 
-        // Force IDR on first frame or on-demand/periodic sync (~every 300 frames; missed packets trigger instant IDR)
-        if (frame_id == 1 || force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 300 == 0)) {
+        // Force IDR during initial settle (frames 1,2,15,45), on-demand, or periodic ~180 frames
+        if (frame_id <= 2 || frame_id == 15 || frame_id == 45 ||
+            force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 180 == 0)) {
             pic_params.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         }
 
@@ -575,12 +576,12 @@ private:
 
             VARIANT v_gop = {};
             v_gop.vt = VT_UI4;
-            v_gop.ulVal = 1200; // Long GOP (20s @ 60fps); packet loss triggers instant on-demand ForceIdr
+            v_gop.ulVal = 150; // Crisp keyframe cadence (~2.5-5s) so AD desktop/logon clears quickly without stalling
             mf_codec_api_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
 
             VARIANT v_qvs = {};
             v_qvs.vt = VT_UI4;
-            v_qvs.ulVal = 33; // Balanced low-latency speed without saturating VM vCPUs
+            v_qvs.ulVal = 50; // Crisp desktop text clarity while keeping vCPU encode smooth
             mf_codec_api_->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);
 
             VARIANT v_threads = {};
@@ -629,7 +630,7 @@ private:
         MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, mf_fps, 1);
         out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 100); // eAVEncH264VProfile_High
-        out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, 1200);
+        out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, 150);
         if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) {
             out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 66); // Fallback to Baseline if High not supported
             if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) return false;
@@ -816,7 +817,8 @@ private:
         d3d_context_->Unmap(staging_texture_.Get(), 0);
         if (!wrote_direct) return false;
 
-        if (frame_id == 1 || force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 1200 == 0)) {
+        if (frame_id <= 2 || frame_id == 15 || frame_id == 45 || frame_id == 90 ||
+            force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 150 == 0)) {
             if (mf_codec_api_) {
                 VARIANT v_idr = {};
                 v_idr.vt = VT_UI4;

@@ -490,6 +490,16 @@ private:
             return;
         }
 
+        // Prefer physical client camera (e.g., Logitech C615) and skip Sonic_VD's own virtual camera if present
+        SDL_CameraID chosen_dev = devs[0];
+        for (int i = 0; i < dev_count; ++i) {
+            const char* cname = SDL_GetCameraName(devs[i]);
+            if (cname && std::strstr(cname, "Sonic_VD") == nullptr) {
+                chosen_dev = devs[i];
+                break;
+            }
+        }
+
         SDL_CameraSpec desired = {};
         desired.format = SDL_PIXELFORMAT_BGRA32;
         desired.width = 640;
@@ -498,7 +508,7 @@ private:
         desired.framerate_denominator = 1;
 
         int spec_count = 0;
-        SDL_CameraSpec** specs = SDL_GetCameraSupportedFormats(devs[0], &spec_count);
+        SDL_CameraSpec** specs = SDL_GetCameraSupportedFormats(chosen_dev, &spec_count);
         if (specs && spec_count > 0) {
             int best_score = INT_MAX;
             for (int i = 0; i < spec_count; ++i) {
@@ -514,8 +524,8 @@ private:
             SDL_free(specs);
         }
 
-        const char* cam_name = SDL_GetCameraName(devs[0]);
-        camera_ = SDL_OpenCamera(devs[0], &desired);
+        const char* cam_name = SDL_GetCameraName(chosen_dev);
+        camera_ = SDL_OpenCamera(chosen_dev, &desired);
         if (camera_) {
             webcam_perm_warned_ = false;
             webcam_logged_first_frame_ = false;

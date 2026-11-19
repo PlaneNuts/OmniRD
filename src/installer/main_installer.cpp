@@ -5,6 +5,10 @@
 #include <urlmon.h>
 #include <tlhelp32.h>
 #include <netfw.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfvirtualcamera.h>
+#include <wrl/client.h>
 
 #include <cstdio>
 #include <cstring>
@@ -16,6 +20,7 @@
 #include "../common/logger.hpp"
 #include "../common/theme_manager.hpp"
 #include "../common/themed_ui.hpp"
+#include "../common/vcam_shared.h"
 #include "../common/version.h"
 #include "../host/startup_manager.hpp"
 
@@ -369,7 +374,36 @@ static void PerformUninstallThread(std::string install_dir) {
 
     std::string vcam_dll = install_dir + "\\sonic_vcam.dll";
     if (GetFileAttributesA(vcam_dll.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        PostStatus(45, "Unregistering Sonic_VD Windows Virtual Webcam Source...");
+        PostStatus(45, "Removing & unregistering Sonic_VD Windows Virtual Webcam...");
+        // Clean up persistent system virtual camera device node before unregistering COM DLL
+        HMODULE hMfPlat = LoadLibraryA("mfplat.dll");
+        HMODULE hSg = LoadLibraryA("mfsensorgroup.dll");
+        if (hMfPlat && hSg) {
+            using PfnMFStartup = HRESULT(STDAPICALLTYPE*)(ULONG, DWORD);
+            using PfnMFShutdown = HRESULT(STDAPICALLTYPE*)();
+            using PfnMFCreateVCam = HRESULT(STDAPICALLTYPE*)(
+                MFVirtualCameraType, MFVirtualCameraLifetime, MFVirtualCameraAccess,
+                LPCWSTR, LPCWSTR, const GUID*, ULONG, IMFVirtualCamera**);
+            auto pStart = reinterpret_cast<PfnMFStartup>(GetProcAddress(hMfPlat, "MFStartup"));
+            auto pStop  = reinterpret_cast<PfnMFShutdown>(GetProcAddress(hMfPlat, "MFShutdown"));
+            auto pCreateVCam = reinterpret_cast<PfnMFCreateVCam>(GetProcAddress(hSg, "MFCreateVirtualCamera"));
+            if (pStart && pCreateVCam && SUCCEEDED(pStart(MF_VERSION, MFSTARTUP_FULL))) {
+                Microsoft::WRL::ComPtr<IMFVirtualCamera> vcam;
+                if (SUCCEEDED(pCreateVCam(MFVirtualCameraType_SoftwareCameraSource,
+                                          MFVirtualCameraLifetime_System,
+                                          MFVirtualCameraAccess_AllUsers,
+                                          sonic::common::kSonicVCamFriendlyNameW,
+                                          sonic::common::kSonicVCamClsidStrW,
+                                          nullptr, 0, &vcam)) && vcam) {
+                    vcam->Stop();
+                    vcam->Remove();
+                    vcam->Shutdown();
+                }
+                if (pStop) pStop();
+            }
+        }
+        if (hSg) FreeLibrary(hSg);
+        if (hMfPlat) FreeLibrary(hMfPlat);
         RunCommandHidden("regsvr32.exe /u /s \"" + vcam_dll + "\"");
     }
 
@@ -465,6 +499,36 @@ static void PerformInstallationThread(InstallOptions opts) {
         std::string vcam_dest = install_dir + "\\sonic_vcam.dll";
         if (ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_VCAM, src_dir + "\\sonic_vcam.dll", vcam_dest)) {
             RunCommandHidden("regsvr32.exe /s \"" + vcam_dest + "\"");
+            // Provision persistent Windows Virtual Camera from elevated interactive installer session
+            // so FrameServer registers 'Sonic_VD Virtual Webcam' in Device Manager & all camera apps.
+            HMODULE hMfPlat = LoadLibraryA("mfplat.dll");
+            HMODULE hSg = LoadLibraryA("mfsensorgroup.dll");
+            if (hMfPlat && hSg) {
+                using PfnMFStartup = HRESULT(STDAPICALLTYPE*)(ULONG, DWORD);
+                using PfnMFShutdown = HRESULT(STDAPICALLTYPE*)();
+                using PfnMFCreateVCam = HRESULT(STDAPICALLTYPE*)(
+                    MFVirtualCameraType, MFVirtualCameraLifetime, MFVirtualCameraAccess,
+                    LPCWSTR, LPCWSTR, const GUID*, ULONG, IMFVirtualCamera**);
+                auto pStart = reinterpret_cast<PfnMFStartup>(GetProcAddress(hMfPlat, "MFStartup"));
+                auto pStop  = reinterpret_cast<PfnMFShutdown>(GetProcAddress(hMfPlat, "MFShutdown"));
+                auto pCreateVCam = reinterpret_cast<PfnMFCreateVCam>(GetProcAddress(hSg, "MFCreateVirtualCamera"));
+                if (pStart && pCreateVCam && SUCCEEDED(pStart(MF_VERSION, MFSTARTUP_FULL))) {
+                    Microsoft::WRL::ComPtr<IMFVirtualCamera> vcam;
+                    HRESULT hrc = pCreateVCam(MFVirtualCameraType_SoftwareCameraSource,
+                                              MFVirtualCameraLifetime_System,
+                                              MFVirtualCameraAccess_AllUsers,
+                                              sonic::common::kSonicVCamFriendlyNameW,
+                                              sonic::common::kSonicVCamClsidStrW,
+                                              nullptr, 0, &vcam);
+                    if (SUCCEEDED(hrc) && vcam) {
+                        vcam->Start(nullptr);
+                        vcam->Shutdown();
+                    }
+                    if (pStop) pStop();
+                }
+            }
+            if (hSg) FreeLibrary(hSg);
+            if (hMfPlat) FreeLibrary(hMfPlat);
         }
     }
 

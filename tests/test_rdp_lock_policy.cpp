@@ -943,6 +943,54 @@ void TestDisplayMigrationMapping() {
                 "Maximized window restores normal rect cleanly inside physical Monitor #1 before maximizing");
 }
 
+void TestDpapiAndWebcamDefaults() {
+    using namespace sonic::common;
+
+    // 1. Webcam defaults ON across AppSettings & new Host profiles
+    ClientAppSettings def_set;
+    SONIC_CHECK(def_set.default_enable_webcam, "ClientAppSettings must default enable_webcam=true");
+    SavedHostProfile def_host = MakeDefaultProfileFromSettings(def_set);
+    SONIC_CHECK(def_host.enable_webcam, "New SavedHostProfile must default enable_webcam=true");
+
+    // 2. DPAPI AD password encryption/decryption roundtrip (never stores plaintext in INI)
+    const std::string secret = "AdP@ssword!2026#Sonic";
+    std::string hex_enc = DpapiEncryptSecretToHex(secret);
+    SONIC_CHECK(!hex_enc.empty() && hex_enc.find(secret) == std::string::npos,
+                "DPAPI encrypted hex must be non-empty and never contain plaintext");
+    std::string decrypted;
+    SONIC_CHECK(DpapiDecryptSecretFromHex(hex_enc, decrypted) && decrypted == secret,
+                "DPAPI decryption must recover exact original AD password");
+
+    ClientProfileStore store;
+    SavedHostProfile h;
+    h.custom_name = "AD Host";
+    h.host_ip = "10.54.12.202";
+    h.rdp_user_logon = true;
+    h.win_username = "CORP\\terrell";
+    h.encrypted_password_hex = hex_enc;
+    UpsertHostProfile(store.hosts, h);
+
+    char tmp_dir[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, tmp_dir);
+    std::string ini_path = std::string(tmp_dir) + "sonic_vd_dpapi_test.ini";
+    SONIC_CHECK(SaveClientProfilesToPath(store, ini_path), "DPAPI profile save must succeed");
+
+    std::ifstream raw_in(ini_path);
+    std::string raw_text((std::istreambuf_iterator<char>(raw_in)), std::istreambuf_iterator<char>());
+    raw_in.close();
+    SONIC_CHECK(raw_text.find(secret) == std::string::npos && raw_text.find("ad_pass_dpapi=") != std::string::npos,
+                "INI file must contain ad_pass_dpapi= ciphertext and never plaintext password");
+
+    ClientProfileStore reloaded = LoadClientProfilesFromPath(ini_path);
+    DeleteFileA(ini_path.c_str());
+    SONIC_CHECK(reloaded.hosts.size() == 1 && reloaded.hosts[0].encrypted_password_hex == hex_enc,
+                "Reloaded profile must preserve DPAPI encrypted password blob");
+    std::string reloaded_plain;
+    SONIC_CHECK(DpapiDecryptSecretFromHex(reloaded.hosts[0].encrypted_password_hex, reloaded_plain) &&
+                reloaded_plain == secret,
+                "Reloaded DPAPI blob must decrypt back to original password");
+}
+
 } // namespace
 
 int main() {
@@ -967,6 +1015,7 @@ int main() {
     TestLauncherDialogResizeLayout();
     TestVirtualWebcamAndProtocol();
     TestDisplayMigrationMapping();
+    TestDpapiAndWebcamDefaults();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;
