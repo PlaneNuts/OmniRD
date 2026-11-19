@@ -950,6 +950,23 @@ void TestVirtualWebcamAndProtocol() {
             }
         }
     }
+
+    // Universal webcam format scoring checks (supports any webcam: raw YUV/RGB preferred over MJPG, MJPG-only still supported)
+    {
+        using namespace sonic::common;
+        int s_mjpg = ScoreWebcamCandidateSpec(WebcamRawKind::Mjpg, 640, 480, 30, 1);
+        int s_nv12 = ScoreWebcamCandidateSpec(WebcamRawKind::PlanarYuv, 640, 480, 30, 1);
+        int s_yuy2 = ScoreWebcamCandidateSpec(WebcamRawKind::PackedYuv, 640, 480, 30, 1);
+        int s_rgb  = ScoreWebcamCandidateSpec(WebcamRawKind::PackedRgb, 640, 480, 30, 1);
+        int s_1080_nv12 = ScoreWebcamCandidateSpec(WebcamRawKind::PlanarYuv, 1920, 1080, 30, 1);
+        int s_small_rgb = ScoreWebcamCandidateSpec(WebcamRawKind::PackedRgb, 160, 120, 30, 1);
+        SONIC_CHECK(s_rgb < s_nv12 && s_nv12 < s_yuy2 && s_yuy2 < s_mjpg,
+                    "Webcam format selector must prefer raw RGB/NV12/YUY2 over MJPG so any webcam avoids broken MJPG blit");
+        SONIC_CHECK(s_1080_nv12 < s_mjpg,
+                    "Raw 1080p NV12 must still beat MJPG 640x480 before MJPG fallback");
+        SONIC_CHECK(s_small_rgb < s_mjpg,
+                    "Small raw webcam modes (<320x240) remain selectable when no larger raw mode exists");
+    }
     mgr.Shutdown();
     if (prev_vcam_len > 0) {
         SetEnvironmentVariableA("SONIC_VD_VCAM_TEST_FILE", prev_vcam_env);

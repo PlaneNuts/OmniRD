@@ -25,6 +25,7 @@
 #include "protocol.h"
 #include "time_utils.h"
 #include "udp_receiver.hpp"
+#include "vcam_shared.h"
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "windowscodecs.lib")
@@ -478,6 +479,83 @@ private:
         return true;
     }
 
+    static sonic::common::WebcamRawKind ClassifyCameraPixelFormat(SDL_PixelFormat fmt) {
+        using K = sonic::common::WebcamRawKind;
+        switch (fmt) {
+            case SDL_PIXELFORMAT_BGRA32:
+            case SDL_PIXELFORMAT_RGBA32:
+            case SDL_PIXELFORMAT_ARGB32:
+            case SDL_PIXELFORMAT_ABGR32:
+            case SDL_PIXELFORMAT_BGRX32:
+            case SDL_PIXELFORMAT_RGBX32:
+            case SDL_PIXELFORMAT_BGR24:
+            case SDL_PIXELFORMAT_RGB24:
+                return K::PackedRgb;
+            case SDL_PIXELFORMAT_NV12:
+            case SDL_PIXELFORMAT_NV21:
+            case SDL_PIXELFORMAT_IYUV:
+            case SDL_PIXELFORMAT_YV12:
+                return K::PlanarYuv;
+            case SDL_PIXELFORMAT_YUY2:
+            case SDL_PIXELFORMAT_UYVY:
+            case SDL_PIXELFORMAT_YVYU:
+                return K::PackedYuv;
+            case SDL_PIXELFORMAT_MJPG:
+                return K::Mjpg;
+            default:
+                return K::Other;
+        }
+    }
+
+    static int CameraFormatPenalty(SDL_PixelFormat fmt) {
+        return sonic::common::ScoreWebcamCandidateSpec(ClassifyCameraPixelFormat(fmt), 640, 480, 30, 1);
+    }
+
+    SDL_Surface* DecodeMjpgToBgraSurface(const uint8_t* mjpg_bytes, size_t mjpg_len) {
+        if (!mjpg_bytes || mjpg_len < 4 || !EnsureWicFactory()) return nullptr;
+
+        Microsoft::WRL::ComPtr<IWICStream> wic_stream;
+        if (FAILED(wic_factory_->CreateStream(&wic_stream)) || !wic_stream) return nullptr;
+        if (FAILED(wic_stream->InitializeFromMemory(const_cast<BYTE*>(mjpg_bytes), static_cast<DWORD>(mjpg_len)))) {
+            return nullptr;
+        }
+
+        Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+        if (FAILED(wic_factory_->CreateDecoderFromStream(
+                wic_stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) || !decoder) {
+            return nullptr;
+        }
+
+        Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame_dec;
+        if (FAILED(decoder->GetFrame(0, &frame_dec)) || !frame_dec) return nullptr;
+
+        UINT w = 0, h = 0;
+        if (FAILED(frame_dec->GetSize(&w, &h)) || w < 64 || h < 64 || w > 4096 || h > 4096) {
+            return nullptr;
+        }
+
+        Microsoft::WRL::ComPtr<IWICFormatConverter> conv;
+        if (FAILED(wic_factory_->CreateFormatConverter(&conv)) || !conv) return nullptr;
+        if (FAILED(conv->Initialize(
+                frame_dec.Get(), GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+            return nullptr;
+        }
+
+        SDL_Surface* surf = SDL_CreateSurface(static_cast<int>(w), static_cast<int>(h), SDL_PIXELFORMAT_BGRA32);
+        if (!surf || !surf->pixels) {
+            if (surf) SDL_DestroySurface(surf);
+            return nullptr;
+        }
+        if (FAILED(conv->CopyPixels(
+                nullptr, static_cast<UINT>(surf->pitch),
+                static_cast<UINT>(surf->pitch * h), static_cast<BYTE*>(surf->pixels)))) {
+            SDL_DestroySurface(surf);
+            return nullptr;
+        }
+        return surf;
+    }
+
     void InitWebcam() {
         if (!SDL_InitSubSystem(SDL_INIT_CAMERA)) {
             std::printf("[Peripherals] SDL_INIT_CAMERA warning: %s\n", SDL_GetError());
@@ -494,51 +572,71 @@ private:
             return;
         }
 
-        // Prefer physical client camera (e.g., Logitech C615) and skip Sonic_VD's own virtual camera if present
-        SDL_CameraID chosen_dev = devs[0];
+        // Collect all physical cameras first (skip Sonic_VD's own virtual camera)
+        std::vector<SDL_CameraID> candidates;
         for (int i = 0; i < dev_count; ++i) {
             const char* cname = SDL_GetCameraName(devs[i]);
             if (cname && std::strstr(cname, "Sonic_VD") == nullptr) {
-                chosen_dev = devs[i];
+                candidates.push_back(devs[i]);
+            }
+        }
+        if (candidates.empty()) {
+            std::printf("[Peripherals] No physical local webcam detected (only virtual camera present).\n");
+            SONIC_LOG_WARN("[Webcam] No physical client camera detected via SDL_GetCameras");
+            SDL_free(devs);
+            return;
+        }
+
+        for (SDL_CameraID chosen_dev : candidates) {
+            SDL_CameraSpec desired = {};
+            desired.format = SDL_PIXELFORMAT_BGRA32;
+            desired.width = 640;
+            desired.height = 480;
+            desired.framerate_numerator = 30;
+            desired.framerate_denominator = 1;
+            bool has_spec = false;
+
+            int spec_count = 0;
+            SDL_CameraSpec** specs = SDL_GetCameraSupportedFormats(chosen_dev, &spec_count);
+            if (specs && spec_count > 0) {
+                int best_score = INT_MAX;
+                for (int i = 0; i < spec_count; ++i) {
+                    const SDL_CameraSpec* sp = specs[i];
+                    if (!sp || sp->width <= 0 || sp->height <= 0) continue;
+                    int penalty = sonic::common::ScoreWebcamCandidateSpec(
+                        ClassifyCameraPixelFormat(sp->format),
+                        sp->width, sp->height,
+                        sp->framerate_numerator, sp->framerate_denominator);
+                    if (penalty < best_score) {
+                        best_score = penalty;
+                        desired = *sp;
+                        has_spec = true;
+                    }
+                }
+                SDL_free(specs);
+            }
+
+            const char* cam_name = SDL_GetCameraName(chosen_dev);
+            camera_ = SDL_OpenCamera(chosen_dev, has_spec ? &desired : nullptr);
+            if (!camera_ && has_spec) {
+                // Retry with driver default format if the camera rejected explicit desired spec
+                camera_ = SDL_OpenCamera(chosen_dev, nullptr);
+            }
+            if (camera_) {
+                SDL_CameraSpec actual = desired;
+                SDL_GetCameraFormat(camera_, &actual);
+                const char* fmt_name = SDL_GetPixelFormatName(actual.format);
+                webcam_perm_warned_ = false;
+                webcam_logged_first_frame_ = false;
+                last_webcam_sent_us_ = 0;
+                std::printf("[Peripherals] Webcam Passthrough active on '%s' (%dx%d fmt=%s)\n",
+                            cam_name ? cam_name : "Unknown", actual.width, actual.height,
+                            fmt_name ? fmt_name : "Unknown");
+                SONIC_LOG_INFO("[Webcam] Opened client camera '%s' (spec=%dx%d fmt=%s)",
+                               cam_name ? cam_name : "Unknown", actual.width, actual.height,
+                               fmt_name ? fmt_name : "Unknown");
                 break;
             }
-        }
-
-        SDL_CameraSpec desired = {};
-        desired.format = SDL_PIXELFORMAT_BGRA32;
-        desired.width = 640;
-        desired.height = 480;
-        desired.framerate_numerator = 30;
-        desired.framerate_denominator = 1;
-
-        int spec_count = 0;
-        SDL_CameraSpec** specs = SDL_GetCameraSupportedFormats(chosen_dev, &spec_count);
-        if (specs && spec_count > 0) {
-            int best_score = INT_MAX;
-            for (int i = 0; i < spec_count; ++i) {
-                const SDL_CameraSpec* sp = specs[i];
-                if (!sp || sp->width < 320 || sp->height < 240) continue;
-                int fps = (sp->framerate_denominator > 0) ? (sp->framerate_numerator / sp->framerate_denominator) : 30;
-                int penalty = std::abs(sp->width - 640) + std::abs(sp->height - 480) + (fps < 15 ? 500 : 0) + (sp->width > 1280 ? 2000 : 0);
-                if (penalty < best_score) {
-                    best_score = penalty;
-                    desired = *sp;
-                }
-            }
-            SDL_free(specs);
-        }
-
-        const char* cam_name = SDL_GetCameraName(chosen_dev);
-        camera_ = SDL_OpenCamera(chosen_dev, &desired);
-        if (camera_) {
-            webcam_perm_warned_ = false;
-            webcam_logged_first_frame_ = false;
-            last_webcam_sent_us_ = 0;
-            std::printf("[Peripherals] Webcam Passthrough active on '%s' (%dx%d)\n",
-                        cam_name ? cam_name : "Unknown", desired.width, desired.height);
-            SONIC_LOG_INFO("[Webcam] Opened client camera '%s' (spec=%dx%d)",
-                           cam_name ? cam_name : "Unknown", desired.width, desired.height);
-        } else {
             std::printf("[Peripherals] Failed to open webcam '%s': %s\n",
                         cam_name ? cam_name : "Unknown", SDL_GetError());
             SONIC_LOG_WARN("[Webcam] SDL_OpenCamera('%s') failed: %s",
@@ -612,22 +710,34 @@ private:
             return;
         }
 
-        int target_w = frame->w;
-        int target_h = frame->h;
-        if (target_w > 640 || target_h > 480) {
-            double sx = 640.0 / static_cast<double>(target_w);
-            double sy = 480.0 / static_cast<double>(target_h);
-            double sc = std::min(sx, sy);
-            target_w = std::max(160, static_cast<int>(target_w * sc)) & ~1;
-            target_h = std::max(120, static_cast<int>(target_h * sc)) & ~1;
+        SDL_Surface* converted = nullptr;
+        if (frame->format == SDL_PIXELFORMAT_BGRA32) {
+            converted = frame;
+        } else if (frame->format == SDL_PIXELFORMAT_MJPG) {
+            if (frame->pixels && frame->pitch > 4) {
+                converted = DecodeMjpgToBgraSurface(
+                    static_cast<const uint8_t*>(frame->pixels), static_cast<size_t>(frame->pitch));
+            }
         } else {
-            target_w = std::max(64, target_w) & ~1;
-            target_h = std::max(64, target_h) & ~1;
+            converted = SDL_ConvertSurface(frame, SDL_PIXELFORMAT_BGRA32);
         }
 
-        SDL_Surface* converted = (frame->format == SDL_PIXELFORMAT_BGRA32)
-            ? frame
-            : SDL_ConvertSurface(frame, SDL_PIXELFORMAT_BGRA32);
+        int target_w = 0;
+        int target_h = 0;
+        if (converted && converted->pixels) {
+            target_w = converted->w;
+            target_h = converted->h;
+            if (target_w > 640 || target_h > 480) {
+                double sx = 640.0 / static_cast<double>(target_w);
+                double sy = 480.0 / static_cast<double>(target_h);
+                double sc = std::min(sx, sy);
+                target_w = std::max(160, static_cast<int>(target_w * sc)) & ~1;
+                target_h = std::max(120, static_cast<int>(target_h * sc)) & ~1;
+            } else {
+                target_w = std::max(64, target_w) & ~1;
+                target_h = std::max(64, target_h) & ~1;
+            }
+        }
 
         SDL_Surface* scaled = nullptr;
         if (converted && converted->pixels && (converted->w != target_w || converted->h != target_h)) {

@@ -150,4 +150,36 @@ inline HANDLE OpenSharedWebcamMappingForReadWrite(HANDLE* out_backing_file = nul
     return OpenSharedWebcamMappingForRead(out_backing_file);
 }
 
+enum class WebcamRawKind : uint8_t {
+    PackedRgb = 0,
+    PlanarYuv = 1,
+    PackedYuv = 2,
+    Mjpg = 3,
+    Other = 4
+};
+
+inline int ScoreWebcamCandidateSpec(
+    WebcamRawKind kind,
+    int width,
+    int height,
+    int fps_num,
+    int fps_den) {
+    int fmt_penalty = 60000;
+    switch (kind) {
+        case WebcamRawKind::PackedRgb: fmt_penalty = 0; break;
+        case WebcamRawKind::PlanarYuv: fmt_penalty = 10; break;
+        case WebcamRawKind::PackedYuv: fmt_penalty = 20; break;
+        case WebcamRawKind::Mjpg:      fmt_penalty = 50000; break;
+        case WebcamRawKind::Other:     fmt_penalty = 60000; break;
+    }
+    int fps = (fps_den > 0) ? (fps_num / fps_den) : 30;
+    int dx = (width > 640) ? (width - 640) : (640 - width);
+    int dy = (height > 480) ? (height - 480) : (480 - height);
+    return fmt_penalty
+         + dx + dy
+         + (fps < 15 ? 500 : 0)
+         + (width < 320 || height < 240 ? 1000 : 0)
+         + (width > 1280 ? 2000 : 0);
+}
+
 } // namespace sonic::common
