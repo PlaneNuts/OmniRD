@@ -363,6 +363,17 @@ public:
     uint64_t GetMicPackets() const { return mic_packets_.load(); }
     uint64_t GetWebcamFrames() const { return webcam_frames_.load(); }
 
+    bool HasActiveVirtualCamera() const { return virtual_camera_ != nullptr; }
+
+    bool IsWebcamConsumerActive() const {
+        const SharedWebcamFrameBuffer* view = shared_webcam_view_;
+        if (!view || view->magic != sonic::common::kSonicVCamShmMagic) return false;
+        if (view->consumer_count == 0) return false;
+        uint64_t ctick = view->consumer_tick_ms;
+        uint64_t now_ms = GetTickCount64();
+        return (ctick > 0) && (now_ms >= ctick) && ((now_ms - ctick) <= 3000);
+    }
+
 private:
     static VOID CALLBACK OnVigemX360Notification(
         PVIGEM_CLIENT /*Client*/,
@@ -646,10 +657,10 @@ private:
             mf_started_ = true;
         }
 
-        HMODULE hMfPlat = GetModuleHandleA("mfplat.dll");
-        if (!hMfPlat) hMfPlat = LoadLibraryA("mfplat.dll");
-        if (!hMfPlat) {
-            SONIC_LOG_WARN("[Webcam] mfplat.dll unavailable; Windows Virtual Camera skipped");
+        HMODULE hSensorGroup = GetModuleHandleA("mfsensorgroup.dll");
+        if (!hSensorGroup) hSensorGroup = LoadLibraryA("mfsensorgroup.dll");
+        if (!hSensorGroup) {
+            SONIC_LOG_WARN("[Webcam] mfsensorgroup.dll unavailable on this Windows version (requires Windows 11+)");
             return;
         }
 
@@ -658,52 +669,63 @@ private:
             MFVirtualCameraType, MFVirtualCameraLifetime, MFVirtualCameraAccess,
             LPCWSTR, LPCWSTR, const GUID*, ULONG, IMFVirtualCamera**);
 
-        auto pIsSupported = reinterpret_cast<PfnMFIsVCamSupported>(GetProcAddress(hMfPlat, "MFIsVirtualCameraTypeSupported"));
-        auto pCreateVCam  = reinterpret_cast<PfnMFCreateVCam>(GetProcAddress(hMfPlat, "MFCreateVirtualCamera"));
+        auto pIsSupported = reinterpret_cast<PfnMFIsVCamSupported>(GetProcAddress(hSensorGroup, "MFIsVirtualCameraTypeSupported"));
+        auto pCreateVCam  = reinterpret_cast<PfnMFCreateVCam>(GetProcAddress(hSensorGroup, "MFCreateVirtualCamera"));
         if (!pCreateVCam) {
-            SONIC_LOG_WARN("[Webcam] MFCreateVirtualCamera unavailable on this Windows version (requires Windows 11+)");
+            std::printf("[Peripherals] MFCreateVirtualCamera export not found in mfsensorgroup.dll.\n");
+            SONIC_LOG_WARN("[Webcam] MFCreateVirtualCamera export not found in mfsensorgroup.dll");
             return;
         }
 
         if (pIsSupported) {
             BOOL supported = FALSE;
             if (SUCCEEDED(pIsSupported(MFVirtualCameraType_SoftwareCameraSource, &supported)) && !supported) {
+                std::printf("[Peripherals] MFVirtualCameraType_SoftwareCameraSource not supported on this OS.\n");
                 SONIC_LOG_WARN("[Webcam] MFVirtualCameraType_SoftwareCameraSource not supported on this OS");
                 return;
             }
         }
 
-        ComPtr<IMFVirtualCamera> vcam;
-        HRESULT hr = pCreateVCam(
-            MFVirtualCameraType_SoftwareCameraSource,
-            MFVirtualCameraLifetime_Session,
-            MFVirtualCameraAccess_AllUsers,
-            sonic::common::kSonicVCamFriendlyNameW,
-            sonic::common::kSonicVCamClsidStrW,
-            nullptr,
-            0,
-            &vcam);
-        if (hr == E_ACCESSDENIED || hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)) {
-            hr = pCreateVCam(
+        auto try_create_and_start = [&](MFVirtualCameraAccess acc, ComPtr<IMFVirtualCamera>& out_vcam, HRESULT& out_hr) -> bool {
+            out_vcam.Reset();
+            out_hr = pCreateVCam(
                 MFVirtualCameraType_SoftwareCameraSource,
                 MFVirtualCameraLifetime_Session,
-                MFVirtualCameraAccess_CurrentUser,
+                acc,
                 sonic::common::kSonicVCamFriendlyNameW,
                 sonic::common::kSonicVCamClsidStrW,
                 nullptr,
                 0,
-                &vcam);
-        }
-        if (FAILED(hr) || !vcam) {
-            SONIC_LOG_WARN("[Webcam] MFCreateVirtualCamera failed hr=0x%08lX", static_cast<unsigned long>(hr));
-            return;
-        }
+                &out_vcam);
+            if (FAILED(out_hr) || !out_vcam) {
+                return false;
+            }
+            out_hr = out_vcam->Start(nullptr);
+            if (FAILED(out_hr)) {
+                out_vcam->Shutdown();
+                out_vcam.Reset();
+                return false;
+            }
+            return true;
+        };
 
-        hr = vcam->Start(nullptr);
-        if (FAILED(hr)) {
-            SONIC_LOG_WARN("[Webcam] IMFVirtualCamera::Start failed hr=0x%08lX", static_cast<unsigned long>(hr));
-            vcam->Shutdown();
-            return;
+        ComPtr<IMFVirtualCamera> vcam;
+        HRESULT hr = E_FAIL;
+        if (!try_create_and_start(MFVirtualCameraAccess_AllUsers, vcam, hr)) {
+            if (hr == E_ACCESSDENIED || hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED)) {
+                HRESULT hr_cu = E_FAIL;
+                if (!try_create_and_start(MFVirtualCameraAccess_CurrentUser, vcam, hr_cu)) {
+                    std::printf("[Peripherals] MFVirtualCamera Start failed (AllUsers=0x%08lX, CurrentUser=0x%08lX)\n",
+                                static_cast<unsigned long>(hr), static_cast<unsigned long>(hr_cu));
+                    SONIC_LOG_WARN("[Webcam] MFVirtualCamera failed (AllUsers=0x%08lX, CurrentUser=0x%08lX)",
+                                   static_cast<unsigned long>(hr), static_cast<unsigned long>(hr_cu));
+                    return;
+                }
+            } else {
+                std::printf("[Peripherals] MFVirtualCamera failed hr=0x%08lX\n", static_cast<unsigned long>(hr));
+                SONIC_LOG_WARN("[Webcam] MFVirtualCamera failed hr=0x%08lX", static_cast<unsigned long>(hr));
+                return;
+            }
         }
 
         virtual_camera_ = std::move(vcam);
@@ -734,13 +756,15 @@ private:
         }
         LPSECURITY_ATTRIBUTES psa = sa.lpSecurityDescriptor ? &sa : nullptr;
 
-        shared_webcam_map_ = CreateFileMappingA(
-            INVALID_HANDLE_VALUE,
-            psa,
-            PAGE_READWRITE,
-            0,
-            sizeof(SharedWebcamFrameBuffer),
-            sonic::common::kSonicVCamShmGlobalName);
+        if (!sonic::common::IsSharedWebcamTestOverrideActive()) {
+            shared_webcam_map_ = CreateFileMappingA(
+                INVALID_HANDLE_VALUE,
+                psa,
+                PAGE_READWRITE,
+                0,
+                sizeof(SharedWebcamFrameBuffer),
+                sonic::common::kSonicVCamShmGlobalName);
+        }
 
         const char* active_target = sonic::common::kSonicVCamShmGlobalName;
         if (!shared_webcam_map_) {
@@ -781,10 +805,11 @@ private:
                 shared_webcam_view_->height = 480;
                 shared_webcam_view_->stride = 640 * 4;
                 shared_webcam_view_->active = 0;
-                shared_webcam_view_->reserved = 0;
+                shared_webcam_view_->consumer_count = 0;
                 shared_webcam_view_->frame_id = 0;
                 shared_webcam_view_->timestamp_us = 0;
                 shared_webcam_view_->host_tick_ms = 0;
+                shared_webcam_view_->consumer_tick_ms = 0;
                 std::printf("[Peripherals] Initialized Virtual Webcam Shared Sink ('%s').\n", active_target);
                 SONIC_LOG_INFO("[Webcam] Initialized Virtual Webcam Shared Sink ('%s')", active_target);
             }

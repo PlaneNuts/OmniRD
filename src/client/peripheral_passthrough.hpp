@@ -53,12 +53,26 @@ public:
         if (enable_mic) {
             InitMicrophone();
         }
+        webcam_redirect_enabled_.store(enable_webcam, std::memory_order_release);
+        host_wants_webcam_.store(false, std::memory_order_release);
+        last_host_webcam_demand_ms_.store(0, std::memory_order_release);
         if (enable_webcam) {
-            InitWebcam();
+            std::printf("[Peripherals] Webcam redirection armed on-demand (camera stays off until Host app requests it).\n");
+            SONIC_LOG_INFO("[Webcam] Client webcam redirection armed on-demand (standby until Host consumer opens camera)");
         }
         if (!usbip_bus_id.empty()) {
             SendUsbIpAttach(usbip_bus_id, true);
             active_usbip_bus_ = usbip_bus_id;
+        }
+    }
+
+    // Called from ClientNetworkEngine receive thread when Host notifies whether an app is reading Virtual Webcam
+    void OnWebcamControl(bool want_stream) {
+        if (want_stream) {
+            last_host_webcam_demand_ms_.store(GetTickCount64(), std::memory_order_release);
+            host_wants_webcam_.store(true, std::memory_order_release);
+        } else {
+            host_wants_webcam_.store(false, std::memory_order_release);
         }
     }
 
@@ -135,14 +149,16 @@ public:
     }
 
     void ToggleWebcam() {
-        if (camera_) {
-            SDL_CloseCamera(camera_);
-            camera_ = nullptr;
-            SendWebcamStopSignal();
-            std::printf("[Peripherals] Webcam Passthrough stopped.\n");
-            SONIC_LOG_INFO("[Webcam] Client webcam passthrough stopped");
+        bool next_enabled = !webcam_redirect_enabled_.load(std::memory_order_acquire);
+        webcam_redirect_enabled_.store(next_enabled, std::memory_order_release);
+        if (!next_enabled) {
+            CloseWebcam();
+            std::printf("[Peripherals] Webcam redirection disabled.\n");
+            SONIC_LOG_INFO("[Webcam] Client webcam redirection disabled via F10");
         } else {
-            InitWebcam();
+            std::printf("[Peripherals] Webcam redirection armed (will stream when Host app requests camera).\n");
+            SONIC_LOG_INFO("[Webcam] Client webcam redirection armed via F10 (demand_active=%d)",
+                           host_wants_webcam_.load(std::memory_order_acquire) ? 1 : 0);
         }
     }
 
@@ -485,8 +501,43 @@ private:
         SDL_free(devs);
     }
 
+    void CloseWebcam() {
+        if (camera_) {
+            SDL_CloseCamera(camera_);
+            camera_ = nullptr;
+            SendWebcamStopSignal();
+            SONIC_LOG_INFO("[Webcam] Closed local client camera (host demand ended or disabled)");
+        }
+    }
+
     void PollWebcam() {
-        if (!camera_) return;
+        bool armed = webcam_redirect_enabled_.load(std::memory_order_acquire);
+        bool want  = host_wants_webcam_.load(std::memory_order_acquire);
+        if (want) {
+            uint64_t last_ms = last_host_webcam_demand_ms_.load(std::memory_order_acquire);
+            uint64_t now_ms = GetTickCount64();
+            if (last_ms == 0 || now_ms < last_ms || (now_ms - last_ms) > 2500) {
+                want = false;
+                host_wants_webcam_.store(false, std::memory_order_release);
+            }
+        }
+
+        if (!armed || !want) {
+            if (camera_) {
+                CloseWebcam();
+            }
+            return;
+        }
+
+        if (!camera_) {
+            uint64_t now_ms = GetTickCount64();
+            if (now_ms >= last_open_attempt_ms_ && (now_ms - last_open_attempt_ms_) < 1500) {
+                return;
+            }
+            last_open_attempt_ms_ = now_ms;
+            InitWebcam();
+            if (!camera_) return;
+        }
 
         SDL_CameraPermissionState perm = SDL_GetCameraPermissionState(camera_);
         if (perm == SDL_CAMERA_PERMISSION_STATE_DENIED) {
@@ -615,6 +666,10 @@ private:
     std::atomic<int> audio_latency_ms_x10_{-1};
 
     SDL_Camera* camera_ = nullptr;
+    std::atomic<bool> webcam_redirect_enabled_{false};
+    std::atomic<bool> host_wants_webcam_{false};
+    std::atomic<uint64_t> last_host_webcam_demand_ms_{0};
+    uint64_t last_open_attempt_ms_ = 0;
     uint16_t webcam_frame_id_ = 0;
     int64_t last_webcam_sent_us_ = 0;
     bool webcam_perm_warned_ = false;

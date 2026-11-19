@@ -42,6 +42,7 @@ using AuthResultCallback = std::function<void(const SessionAuthResponsePacket&)>
 using SessionNoticeCallback = std::function<void(const SessionNoticePacket&)>;
 using HostAudioCallback = std::function<void(const HostAudioPacket&)>;
 using ClipboardTextCallback = std::function<void(const std::string&, uint8_t)>;
+using WebcamControlCallback = std::function<void(bool)>;
 
 // Per-Stream Reassembly Slot + Striped XOR FEC (1 parity packet per <=16 data fragments)
 struct FrameReassemblySlot {
@@ -124,6 +125,10 @@ public:
 
     void SetHostAudioCallback(HostAudioCallback cb) {
         host_audio_cb_ = std::move(cb);
+    }
+
+    void SetWebcamControlCallback(WebcamControlCallback cb) {
+        webcam_ctrl_cb_ = std::move(cb);
     }
 
     void SetAuthResultCallback(AuthResultCallback cb) {
@@ -368,6 +373,16 @@ private:
                     HostAudioPacket audio = {};
                     std::memcpy(&audio, payload, sizeof(HostAudioPacket));
                     host_audio_cb_(audio);
+                }
+                continue;
+            }
+
+            // Handle Host -> Client On-Demand Webcam Demand Control Packet
+            if (hdr->stream_id == STREAM_ID_WEBCAM_CTRL) {
+                if (payload_len >= sizeof(WebcamControlPacket) && webcam_ctrl_cb_) {
+                    WebcamControlPacket wctrl = {};
+                    std::memcpy(&wctrl, payload, sizeof(WebcamControlPacket));
+                    webcam_ctrl_cb_(wctrl.want_stream != 0);
                 }
                 continue;
             }
@@ -623,6 +638,7 @@ private:
     SessionNoticeCallback session_notice_cb_;
     CursorShapeCallback cursor_cb_;
     HostAudioCallback host_audio_cb_;
+    WebcamControlCallback webcam_ctrl_cb_;
     ClipboardTextCallback clipboard_cb_;
     std::atomic<uint32_t> clipboard_tx_id_{1};
     sonic::common::ClipboardReassembler clipboard_reassembler_;

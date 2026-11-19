@@ -34,20 +34,25 @@ inline constexpr uint32_t kSonicVCamMaxHeight      = 720;
 
 #pragma pack(push, 4)
 struct SharedWebcamFrameBuffer {
-    uint32_t magic;       // kSonicVCamShmMagic ("SCAM")
+    uint32_t magic;            // kSonicVCamShmMagic ("SCAM")
     uint32_t width;
     uint32_t height;
     uint32_t stride;
-    uint32_t active;      // 1 = live remote client webcam streaming, 0 = standby
-    uint32_t reserved;
+    uint32_t active;           // 1 = live remote client webcam streaming, 0 = standby
+    uint32_t consumer_count;   // Number of active Host apps reading the Virtual Webcam
     uint64_t frame_id;
     uint64_t timestamp_us;
     uint64_t host_tick_ms;
+    uint64_t consumer_tick_ms; // Latest GetTickCount64() heartbeat from active consumer(s)
     uint8_t  pixels[kSonicVCamMaxWidth * kSonicVCamMaxHeight * 4]; // Up to 720p BGRA32
 };
 #pragma pack(pop)
 
 inline std::string GetSharedWebcamFileFallbackPath() {
+    char env_path[MAX_PATH] = {};
+    if (GetEnvironmentVariableA("SONIC_VD_VCAM_TEST_FILE", env_path, sizeof(env_path)) > 0 && env_path[0] != '\0') {
+        return std::string(env_path);
+    }
     char prog_data[MAX_PATH] = {};
     if (GetEnvironmentVariableA("ProgramData", prog_data, sizeof(prog_data)) > 0 && prog_data[0] != '\0') {
         std::string dir = std::string(prog_data) + "\\Sonic_VD";
@@ -55,6 +60,11 @@ inline std::string GetSharedWebcamFileFallbackPath() {
         return dir + "\\vcam_shm.bin";
     }
     return "C:\\ProgramData\\Sonic_VD\\vcam_shm.bin";
+}
+
+inline bool IsSharedWebcamTestOverrideActive() {
+    char env_path[MAX_PATH] = {};
+    return GetEnvironmentVariableA("SONIC_VD_VCAM_TEST_FILE", env_path, sizeof(env_path)) > 0 && env_path[0] != '\0';
 }
 
 // Grants full access to SYSTEM/Admins/LocalService/NetworkService, read+write to Authenticated Users
@@ -73,8 +83,10 @@ inline bool CreatePermissiveVCamSecurityDescriptor(PSECURITY_DESCRIPTOR* out_sd)
 inline HANDLE OpenSharedWebcamMappingForRead(HANDLE* out_backing_file = nullptr) {
     if (out_backing_file) *out_backing_file = INVALID_HANDLE_VALUE;
 
-    HANDLE hMap = OpenFileMappingA(FILE_MAP_READ, FALSE, kSonicVCamShmGlobalName);
-    if (hMap) return hMap;
+    if (!IsSharedWebcamTestOverrideActive()) {
+        HANDLE hMap = OpenFileMappingA(FILE_MAP_READ, FALSE, kSonicVCamShmGlobalName);
+        if (hMap) return hMap;
+    }
 
     std::string fallback_path = GetSharedWebcamFileFallbackPath();
     HANDLE hFile = CreateFileA(
@@ -86,7 +98,7 @@ inline HANDLE OpenSharedWebcamMappingForRead(HANDLE* out_backing_file = nullptr)
         FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (hFile != INVALID_HANDLE_VALUE) {
-        hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, sizeof(SharedWebcamFrameBuffer), nullptr);
+        HANDLE hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, sizeof(SharedWebcamFrameBuffer), nullptr);
         if (hMap) {
             if (out_backing_file) {
                 *out_backing_file = hFile;
@@ -98,6 +110,44 @@ inline HANDLE OpenSharedWebcamMappingForRead(HANDLE* out_backing_file = nullptr)
         CloseHandle(hFile);
     }
     return nullptr;
+}
+
+inline HANDLE OpenSharedWebcamMappingForReadWrite(HANDLE* out_backing_file = nullptr, bool* out_writable = nullptr) {
+    if (out_backing_file) *out_backing_file = INVALID_HANDLE_VALUE;
+    if (out_writable) *out_writable = false;
+
+    if (!IsSharedWebcamTestOverrideActive()) {
+        HANDLE hMap = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, kSonicVCamShmGlobalName);
+        if (hMap) {
+            if (out_writable) *out_writable = true;
+            return hMap;
+        }
+    }
+
+    std::string fallback_path = GetSharedWebcamFileFallbackPath();
+    HANDLE hFile = CreateFileA(
+        fallback_path.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        HANDLE hMap = CreateFileMappingA(hFile, nullptr, PAGE_READWRITE, 0, sizeof(SharedWebcamFrameBuffer), nullptr);
+        if (hMap) {
+            if (out_backing_file) {
+                *out_backing_file = hFile;
+            } else {
+                CloseHandle(hFile);
+            }
+            if (out_writable) *out_writable = true;
+            return hMap;
+        }
+        CloseHandle(hFile);
+    }
+
+    return OpenSharedWebcamMappingForRead(out_backing_file);
 }
 
 } // namespace sonic::common

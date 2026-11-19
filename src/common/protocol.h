@@ -17,6 +17,7 @@ constexpr uint8_t STREAM_ID_WEBCAM      = 200; // Client -> Host Webcam Video Fe
 constexpr uint8_t STREAM_ID_MIC_AUDIO      = 201; // Client -> Host Microphone PCM Audio
 constexpr uint8_t STREAM_ID_HOST_AUDIO     = 202; // Host -> Client System Audio (Loopback)
 constexpr uint8_t STREAM_ID_CLIPBOARD      = 203; // Host -> Client Clipboard Text Sync
+constexpr uint8_t STREAM_ID_WEBCAM_CTRL  = 204; // Host -> Client On-Demand Webcam Stream Control
 constexpr uint8_t STREAM_ID_SESSION_NOTICE = 249; // Host -> Client Session Disconnect / Security Notice
 constexpr uint8_t STREAM_ID_CURSOR         = 250; // Host -> Client Mouse Cursor Shape Update
 constexpr uint8_t STREAM_ID_PONG        = 251; // Host -> Client High-Precision Clock Calibration Pong
@@ -248,6 +249,12 @@ struct WebcamFragmentHeader {
     uint16_t fragment_idx;    // 0 .. total_fragments - 1
     uint16_t total_fragments; // Total fragments in this webcam frame
     uint64_t client_time_us;
+};
+
+// Host -> Client On-Demand Webcam Stream Demand Control (sent with VideoPacketHeader stream_id = STREAM_ID_WEBCAM_CTRL)
+struct WebcamControlPacket {
+    uint8_t want_stream; // 1 = Host app actively requesting camera frames, 0 = Idle (keep local camera closed)
+    uint8_t reserved[7];
 };
 
 // 4. Generic USB/IP Device Passthrough Control Packet (Smartcards, YubiKey, 3DConnexion, HOTAS)

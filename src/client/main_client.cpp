@@ -1295,6 +1295,9 @@ int main(int argc, char* argv[]) {
         net_engine.SetHostAudioCallback([&peripherals](const HostAudioPacket& audio) {
             peripherals.OnHostAudioPacket(audio);
         });
+        net_engine.SetWebcamControlCallback([&peripherals](bool want_stream) {
+            peripherals.OnWebcamControl(want_stream);
+        });
 
         std::printf("[Client] Listening on UDP :%u | Connected to Host %s:%u\n", video_port, host_ip.c_str(), input_port);
         std::printf("[Client] Hotkeys: F6=FullScreen | F7=FPS/Latency HUD | F8=Mouse Lock | F9=Force Keyframe | F11=Borderless | F12=Debug Console\n\n");

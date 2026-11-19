@@ -660,6 +660,14 @@ void TestVirtualWebcamAndProtocol() {
     using namespace sonic::common;
     using namespace sonic::host;
 
+    char prev_vcam_env[MAX_PATH] = {};
+    DWORD prev_vcam_len = GetEnvironmentVariableA("SONIC_VD_VCAM_TEST_FILE", prev_vcam_env, MAX_PATH);
+    std::filesystem::path test_vcam_file =
+        std::filesystem::temp_directory_path() / ("SonicVD_TestVCam_" + std::to_string(GetCurrentProcessId()) + ".bin");
+    std::error_code vcam_ec;
+    std::filesystem::remove(test_vcam_file, vcam_ec);
+    SetEnvironmentVariableA("SONIC_VD_VCAM_TEST_FILE", test_vcam_file.string().c_str());
+
     SONIC_CHECK(kSonicVCamShmMagic == 0x5343414Du, "VCam shared memory magic must equal SCAM");
     SONIC_CHECK(sizeof(SharedWebcamFrameBuffer) > kSonicVCamMaxWidth * kSonicVCamMaxHeight * 4,
                 "SharedWebcamFrameBuffer must hold full 720p BGRA32 frame");
@@ -756,8 +764,9 @@ void TestVirtualWebcamAndProtocol() {
     stop_hdr.pixel_format = 255;
     stop_hdr.total_fragments = 1;
     mgr.OnWebcamFragment(stop_hdr, nullptr, 0);
+    SONIC_CHECK(!mgr.IsWebcamConsumerActive(), "Webcam consumer must be inactive when no app is streaming");
 
-    // 2. Verify sonic_vcam.dll COM Media Source & sample delivery directly in-proc
+    // 2. Verify sonic_vcam.dll COM Media Source & on-demand consumer signaling directly in-proc
     char exe_dir[MAX_PATH] = {};
     if (GetModuleFileNameA(nullptr, exe_dir, MAX_PATH)) {
         if (char* sl = std::strrchr(exe_dir, '\\')) *(sl + 1) = '\0';
@@ -772,9 +781,13 @@ void TestVirtualWebcamAndProtocol() {
                 HRESULT hcf = pGetCF(CLSID_SonicVDVirtualCamSource, IID_IClassFactory, &cf);
                 SONIC_CHECK(SUCCEEDED(hcf) && cf, "DllGetClassObject must return class factory");
                 if (cf) {
+                    Microsoft::WRL::ComPtr<IMFActivate> act;
+                    HRESULT hact = cf->CreateInstance(nullptr, __uuidof(IMFActivate), &act);
+                    SONIC_CHECK(SUCCEEDED(hact) && act, "Class factory must instantiate IMFActivate for FrameServer");
                     Microsoft::WRL::ComPtr<IMFMediaSourceEx> src;
-                    HRESULT hsrc = cf->CreateInstance(nullptr, __uuidof(IMFMediaSourceEx), &src);
-                    SONIC_CHECK(SUCCEEDED(hsrc) && src, "Class factory must instantiate IMFMediaSourceEx");
+                    HRESULT hsrc = act ? act->ActivateObject(__uuidof(IMFMediaSourceEx), &src)
+                                       : cf->CreateInstance(nullptr, __uuidof(IMFMediaSourceEx), &src);
+                    SONIC_CHECK(SUCCEEDED(hsrc) && src, "IMFActivate::ActivateObject must instantiate IMFMediaSourceEx");
                     if (src) {
                         Microsoft::WRL::ComPtr<IMFPresentationDescriptor> pd;
                         HRESULT hpd = src->CreatePresentationDescriptor(&pd);
@@ -787,6 +800,7 @@ void TestVirtualWebcamAndProtocol() {
                             PropVariantInit(&var);
                             HRESULT hst = src->Start(pd.Get(), nullptr, &var);
                             SONIC_CHECK(SUCCEEDED(hst), "IMFMediaSourceEx::Start must succeed");
+                            SONIC_CHECK(mgr.IsWebcamConsumerActive(), "Virtual camera Start must signal active consumer demand");
                             // Pull MENewStream + MEStreamStarted / MEMediaSample
                             Microsoft::WRL::ComPtr<IMFMediaStream> stream;
                             for (int i = 0; i < 4 && !stream; ++i) {
@@ -832,6 +846,7 @@ void TestVirtualWebcamAndProtocol() {
                                 SONIC_CHECK(got_sample, "Virtual camera stream must deliver non-empty IMFSample");
                             }
                             src->Stop();
+                            SONIC_CHECK(!mgr.IsWebcamConsumerActive(), "Virtual camera Stop must clear active consumer demand");
                         }
                         src->Shutdown();
                     }
@@ -842,7 +857,39 @@ void TestVirtualWebcamAndProtocol() {
     }
 
     // 3. If registered in HKLM (elevated / installed), also verify OS MFEnumDeviceSources sees "Sonic_VD Virtual Webcam"!
+    if (mgr.HasActiveVirtualCamera()) {
+        Microsoft::WRL::ComPtr<IMFAttributes> enum_attrs;
+        if (SUCCEEDED(MFCreateAttributes(&enum_attrs, 1)) && enum_attrs) {
+            enum_attrs->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+            IMFActivate** devices = nullptr;
+            UINT32 count = 0;
+            HRESULT he = MFEnumDeviceSources(enum_attrs.Get(), &devices, &count);
+            bool found_sonic_vcam = false;
+            if (SUCCEEDED(he) && devices) {
+                for (UINT32 i = 0; i < count; ++i) {
+                    WCHAR* fname = nullptr;
+                    UINT32 flen = 0;
+                    if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &fname, &flen)) && fname) {
+                        if (wcsstr(fname, kSonicVCamFriendlyNameW) != nullptr) {
+                            found_sonic_vcam = true;
+                        }
+                        CoTaskMemFree(fname);
+                    }
+                    devices[i]->Release();
+                }
+                CoTaskMemFree(devices);
+            }
+            std::printf("[TestVCam] MFEnumDeviceSources count=%u found_sonic_vcam=%d\n", count, found_sonic_vcam ? 1 : 0);
+            SONIC_CHECK(found_sonic_vcam, "Windows MFEnumDeviceSources must expose 'Sonic_VD Virtual Webcam' when Virtual Camera is started");
+        }
+    }
     mgr.Shutdown();
+    if (prev_vcam_len > 0) {
+        SetEnvironmentVariableA("SONIC_VD_VCAM_TEST_FILE", prev_vcam_env);
+    } else {
+        SetEnvironmentVariableA("SONIC_VD_VCAM_TEST_FILE", nullptr);
+    }
+    std::filesystem::remove(test_vcam_file, vcam_ec);
     if (SUCCEEDED(hr_co)) CoUninitialize();
 }
 

@@ -387,6 +387,27 @@ public:
                reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
     }
 
+    void SendWebcamControl(bool want_stream) {
+        if (!has_active_client_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        if (video_sock_ == INVALID_SOCKET || connected_client_ip_.empty()) return;
+
+        uint8_t packet[sizeof(VideoPacketHeader) + sizeof(WebcamControlPacket)];
+        VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
+        hdr->stream_id = STREAM_ID_WEBCAM_CTRL;
+        hdr->flags = FLAG_END_OF_FRAME;
+        hdr->frame_id = 0;
+        hdr->fragment_idx = 0;
+        hdr->total_fragments = 1;
+        hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+
+        WebcamControlPacket wctrl = {};
+        wctrl.want_stream = want_stream ? 1 : 0;
+        std::memcpy(packet + sizeof(VideoPacketHeader), &wctrl, sizeof(WebcamControlPacket));
+        sendto(video_sock_, reinterpret_cast<const char*>(packet), sizeof(packet), 0,
+               reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
+    }
+
     void SendHostAudioPacket(const HostAudioPacket& audio) {
         if (!has_active_client_.load(std::memory_order_acquire)) return;
         sockaddr_in dst = {};
@@ -699,8 +720,11 @@ private:
         int sender_len = sizeof(sender_addr);
         auto last_cursor_poll = std::chrono::steady_clock::now();
         auto last_clipboard_poll = std::chrono::steady_clock::now();
+        auto last_webcam_ctrl_poll = std::chrono::steady_clock::now();
         auto last_client_activity = std::chrono::steady_clock::now();
         bool was_client_active_for_clip = false;
+        bool last_webcam_want_ = false;
+        auto last_webcam_ctrl_sent = std::chrono::steady_clock::time_point{};
 
         bool has_pending_abs_move = false;
         ClientInputPacket pending_abs_pkt = {};
@@ -734,19 +758,34 @@ private:
             bool clip_active_now = has_active_client_.load(std::memory_order_relaxed);
             if (!clip_active_now) {
                 was_client_active_for_clip = false;
-            } else if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_clipboard_poll).count() >= 120) {
-                last_clipboard_poll = now;
-                if (IsInputDesktopDefault()) {
-                    SwitchThreadToInputDesktop();
-                    if (!was_client_active_for_clip) {
-                        was_client_active_for_clip = true;
-                        clipboard_sync_.SeedSequence(GetClipboardSequenceNumber());
-                    } else {
-                        std::string local_clip;
-                        uint8_t local_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
-                        int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-                        if (clipboard_sync_.PollLocalPayload(local_clip, local_fmt, now_ms)) {
-                            SendClipboardPayload(local_clip, local_fmt);
+                last_webcam_want_ = false;
+                last_webcam_ctrl_sent = std::chrono::steady_clock::time_point{};
+            } else {
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_webcam_ctrl_poll).count() >= 100) {
+                    last_webcam_ctrl_poll = now;
+                    bool want_cam = (peripheral_mgr_ != nullptr) && peripheral_mgr_->IsWebcamConsumerActive();
+                    bool keepalive_due = (last_webcam_ctrl_sent.time_since_epoch().count() == 0) ||
+                        (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_webcam_ctrl_sent).count() >= 500);
+                    if (want_cam != last_webcam_want_ || (want_cam && keepalive_due)) {
+                        last_webcam_want_ = want_cam;
+                        last_webcam_ctrl_sent = now;
+                        SendWebcamControl(want_cam);
+                    }
+                }
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_clipboard_poll).count() >= 120) {
+                    last_clipboard_poll = now;
+                    if (IsInputDesktopDefault()) {
+                        SwitchThreadToInputDesktop();
+                        if (!was_client_active_for_clip) {
+                            was_client_active_for_clip = true;
+                            clipboard_sync_.SeedSequence(GetClipboardSequenceNumber());
+                        } else {
+                            std::string local_clip;
+                            uint8_t local_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
+                            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+                            if (clipboard_sync_.PollLocalPayload(local_clip, local_fmt, now_ms)) {
+                                SendClipboardPayload(local_clip, local_fmt);
+                            }
                         }
                     }
                 }

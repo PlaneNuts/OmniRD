@@ -359,6 +359,7 @@ public:
             stop_worker_ = false;
             last_delivered_fid_ = 0;
             token_queue_.clear();
+            SetConsumerActiveLocked(true);
         }
         PROPVARIANT var;
         PropVariantInit(&var);
@@ -368,7 +369,14 @@ public:
             var.vt = VT_I8;
             var.hVal.QuadPart = MFGetSystemTime();
         }
-        event_queue_->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK, &var);
+        ComPtr<IMFMediaEventQueue> eq;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            eq = event_queue_;
+        }
+        if (eq) {
+            eq->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK, &var);
+        }
         PropVariantClear(&var);
 
         worker_thread_ = std::thread([this]() { WorkerLoop(); });
@@ -377,26 +385,37 @@ public:
 
     HRESULT Stop() {
         StopWorker();
-        std::lock_guard<std::mutex> lk(state_mutex_);
-        if (is_shutdown_) return MF_E_SHUTDOWN;
-        is_active_ = false;
-        token_queue_.clear();
-        return event_queue_->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, nullptr);
+        ComPtr<IMFMediaEventQueue> eq;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            if (is_shutdown_) return MF_E_SHUTDOWN;
+            is_active_ = false;
+            token_queue_.clear();
+            SetConsumerActiveLocked(false);
+            eq = event_queue_;
+        }
+        return eq ? eq->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, nullptr) : S_OK;
     }
 
     void Shutdown() {
         StopWorker();
-        std::lock_guard<std::mutex> lk(state_mutex_);
-        if (is_shutdown_) return;
-        is_shutdown_ = true;
-        is_active_ = false;
-        token_queue_.clear();
-        UnmapSharedMem();
-        if (event_queue_) {
-            event_queue_->Shutdown();
+        ComPtr<IMFMediaEventQueue> eq;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            if (is_shutdown_) return;
+            is_shutdown_ = true;
+            is_active_ = false;
+            token_queue_.clear();
+            SetConsumerActiveLocked(false);
+            UnmapSharedMem();
+            eq = event_queue_;
+            event_queue_.Reset();
+            sd_.Reset();
+            parent_source_ = nullptr;
         }
-        sd_.Reset();
-        parent_source_ = nullptr;
+        if (eq) {
+            eq->Shutdown();
+        }
     }
 
 private:
@@ -411,10 +430,30 @@ private:
         }
     }
 
+    void SetConsumerActiveLocked(bool active) {
+        if (active) {
+            EnsureSharedMemMapped();
+            if (shm_view_rw_ && !counted_as_consumer_) {
+                InterlockedIncrement(reinterpret_cast<volatile LONG*>(&shm_view_rw_->consumer_count));
+                shm_view_rw_->consumer_tick_ms = GetTickCount64();
+                counted_as_consumer_ = true;
+            } else if (shm_view_rw_) {
+                shm_view_rw_->consumer_tick_ms = GetTickCount64();
+            }
+        } else {
+            if (shm_view_rw_ && counted_as_consumer_) {
+                LONG prev = static_cast<LONG>(shm_view_rw_->consumer_count);
+                if (prev > 0) {
+                    InterlockedDecrement(reinterpret_cast<volatile LONG*>(&shm_view_rw_->consumer_count));
+                }
+            }
+            counted_as_consumer_ = false;
+        }
+    }
+
     void EnsureSharedMemMapped() {
         auto now = std::chrono::steady_clock::now();
         if (shm_view_) {
-            // If mapped from standby earlier without active writes, periodically re-check in case Host restarted
             if (shm_view_->magic == sonic::common::kSonicVCamShmMagic) {
                 return;
             }
@@ -427,14 +466,20 @@ private:
         last_shm_probe_ = now;
 
         HANDLE hFile = INVALID_HANDLE_VALUE;
-        HANDLE hMap = sonic::common::OpenSharedWebcamMappingForRead(&hFile);
+        bool writable = false;
+        HANDLE hMap = sonic::common::OpenSharedWebcamMappingForReadWrite(&hFile, &writable);
         if (hMap) {
-            const auto* view = static_cast<const sonic::common::SharedWebcamFrameBuffer*>(
-                MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(sonic::common::SharedWebcamFrameBuffer)));
-            if (view) {
+            DWORD access = writable ? FILE_MAP_ALL_ACCESS : FILE_MAP_READ;
+            void* ptr = MapViewOfFile(hMap, access, 0, 0, sizeof(sonic::common::SharedWebcamFrameBuffer));
+            if (!ptr && writable) {
+                writable = false;
+                ptr = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(sonic::common::SharedWebcamFrameBuffer));
+            }
+            if (ptr) {
                 shm_backing_file_ = hFile;
                 shm_map_ = hMap;
-                shm_view_ = view;
+                shm_view_ = static_cast<const sonic::common::SharedWebcamFrameBuffer*>(ptr);
+                shm_view_rw_ = writable ? static_cast<sonic::common::SharedWebcamFrameBuffer*>(ptr) : nullptr;
                 return;
             }
             CloseHandle(hMap);
@@ -448,6 +493,7 @@ private:
         if (shm_view_) {
             UnmapViewOfFile(shm_view_);
             shm_view_ = nullptr;
+            shm_view_rw_ = nullptr;
         }
         if (shm_map_) {
             CloseHandle(shm_map_);
@@ -493,6 +539,9 @@ private:
             next_due = std::chrono::steady_clock::now() + std::chrono::milliseconds(33);
 
             EnsureSharedMemMapped();
+            if (shm_view_rw_ && counted_as_consumer_) {
+                shm_view_rw_->consumer_tick_ms = GetTickCount64();
+            }
 
             bool have_live = false;
             uint32_t src_w = 0, src_h = 0, src_stride = 0;
@@ -591,6 +640,8 @@ private:
     HANDLE shm_backing_file_ = INVALID_HANDLE_VALUE;
     HANDLE shm_map_ = nullptr;
     const sonic::common::SharedWebcamFrameBuffer* shm_view_ = nullptr;
+    sonic::common::SharedWebcamFrameBuffer* shm_view_rw_ = nullptr;
+    bool counted_as_consumer_ = false;
     std::chrono::steady_clock::time_point last_shm_probe_{};
     uint64_t last_delivered_fid_ = 0;
 };
@@ -917,6 +968,124 @@ private:
     ComPtr<IUnknown> d3d_mgr_;
 };
 
+class SonicVCamActivate final : public IMFActivate {
+public:
+    static HRESULT CreateInstance(REFIID riid, void** ppv) {
+        if (!ppv) return E_POINTER;
+        auto* act = new SonicVCamActivate();
+        HRESULT hr = act->Initialize();
+        if (SUCCEEDED(hr)) {
+            hr = act->QueryInterface(riid, ppv);
+        }
+        act->Release();
+        return hr;
+    }
+
+    // IUnknown
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == __uuidof(IMFAttributes) || riid == __uuidof(IMFActivate)) {
+            *ppv = static_cast<IMFActivate*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override {
+        return static_cast<ULONG>(ref_count_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+
+    STDMETHODIMP_(ULONG) Release() override {
+        LONG c = ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) {
+            delete this;
+            return 0;
+        }
+        return static_cast<ULONG>(c);
+    }
+
+    // IMFAttributes (delegated to attrs_)
+    STDMETHODIMP GetItem(REFGUID k, PROPVARIANT* v) override { return attrs_->GetItem(k, v); }
+    STDMETHODIMP GetItemType(REFGUID k, MF_ATTRIBUTE_TYPE* t) override { return attrs_->GetItemType(k, t); }
+    STDMETHODIMP CompareItem(REFGUID k, REFPROPVARIANT v, BOOL* r) override { return attrs_->CompareItem(k, v, r); }
+    STDMETHODIMP Compare(IMFAttributes* t, MF_ATTRIBUTES_MATCH_TYPE m, BOOL* r) override { return attrs_->Compare(t, m, r); }
+    STDMETHODIMP GetUINT32(REFGUID k, UINT32* v) override { return attrs_->GetUINT32(k, v); }
+    STDMETHODIMP GetUINT64(REFGUID k, UINT64* v) override { return attrs_->GetUINT64(k, v); }
+    STDMETHODIMP GetDouble(REFGUID k, double* v) override { return attrs_->GetDouble(k, v); }
+    STDMETHODIMP GetGUID(REFGUID k, GUID* v) override { return attrs_->GetGUID(k, v); }
+    STDMETHODIMP GetStringLength(REFGUID k, UINT32* l) override { return attrs_->GetStringLength(k, l); }
+    STDMETHODIMP GetString(REFGUID k, LPWSTR v, UINT32 sz, UINT32* l) override { return attrs_->GetString(k, v, sz, l); }
+    STDMETHODIMP GetAllocatedString(REFGUID k, LPWSTR* v, UINT32* l) override { return attrs_->GetAllocatedString(k, v, l); }
+    STDMETHODIMP GetBlobSize(REFGUID k, UINT32* sz) override { return attrs_->GetBlobSize(k, sz); }
+    STDMETHODIMP GetBlob(REFGUID k, UINT8* b, UINT32 sz, UINT32* out) override { return attrs_->GetBlob(k, b, sz, out); }
+    STDMETHODIMP GetAllocatedBlob(REFGUID k, UINT8** b, UINT32* sz) override { return attrs_->GetAllocatedBlob(k, b, sz); }
+    STDMETHODIMP GetUnknown(REFGUID k, REFIID riid, LPVOID* ppv) override { return attrs_->GetUnknown(k, riid, ppv); }
+    STDMETHODIMP SetItem(REFGUID k, REFPROPVARIANT v) override { return attrs_->SetItem(k, v); }
+    STDMETHODIMP DeleteItem(REFGUID k) override { return attrs_->DeleteItem(k); }
+    STDMETHODIMP DeleteAllItems() override { return attrs_->DeleteAllItems(); }
+    STDMETHODIMP SetUINT32(REFGUID k, UINT32 v) override { return attrs_->SetUINT32(k, v); }
+    STDMETHODIMP SetUINT64(REFGUID k, UINT64 v) override { return attrs_->SetUINT64(k, v); }
+    STDMETHODIMP SetDouble(REFGUID k, double v) override { return attrs_->SetDouble(k, v); }
+    STDMETHODIMP SetGUID(REFGUID k, REFGUID v) override { return attrs_->SetGUID(k, v); }
+    STDMETHODIMP SetString(REFGUID k, LPCWSTR v) override { return attrs_->SetString(k, v); }
+    STDMETHODIMP SetBlob(REFGUID k, const UINT8* b, UINT32 sz) override { return attrs_->SetBlob(k, b, sz); }
+    STDMETHODIMP SetUnknown(REFGUID k, IUnknown* u) override { return attrs_->SetUnknown(k, u); }
+    STDMETHODIMP LockStore() override { return attrs_->LockStore(); }
+    STDMETHODIMP UnlockStore() override { return attrs_->UnlockStore(); }
+    STDMETHODIMP GetCount(UINT32* c) override { return attrs_->GetCount(c); }
+    STDMETHODIMP GetItemByIndex(UINT32 i, GUID* k, PROPVARIANT* v) override { return attrs_->GetItemByIndex(i, k, v); }
+    STDMETHODIMP CopyAllItems(IMFAttributes* d) override { return attrs_->CopyAllItems(d); }
+
+    // IMFActivate
+    STDMETHODIMP ActivateObject(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (!source_) {
+            HRESULT hr = SonicVCamMediaSource::CreateInstance(
+                __uuidof(IMFMediaSourceEx),
+                reinterpret_cast<void**>(source_.ReleaseAndGetAddressOf()));
+            if (FAILED(hr) || !source_) return hr;
+        }
+        return source_->QueryInterface(riid, ppv);
+    }
+
+    STDMETHODIMP ShutdownObject() override {
+        ComPtr<IMFMediaSourceEx> src;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            src = std::move(source_);
+        }
+        if (src) {
+            src->Shutdown();
+        }
+        return S_OK;
+    }
+
+    STDMETHODIMP DetachObject() override {
+        std::lock_guard<std::mutex> lk(mutex_);
+        source_.Reset();
+        return S_OK;
+    }
+
+private:
+    SonicVCamActivate() { ModuleAddRef(); }
+    ~SonicVCamActivate() {
+        ShutdownObject();
+        ModuleRelease();
+    }
+
+    HRESULT Initialize() {
+        return MFCreateAttributes(&attrs_, 8);
+    }
+
+    std::atomic<LONG> ref_count_{1};
+    std::mutex mutex_;
+    ComPtr<IMFAttributes> attrs_;
+    ComPtr<IMFMediaSourceEx> source_;
+};
+
 class SonicVCamClassFactory final : public IClassFactory {
 public:
     SonicVCamClassFactory() { ModuleAddRef(); }
@@ -948,7 +1117,10 @@ public:
 
     STDMETHODIMP CreateInstance(IUnknown* pUnkOuter, REFIID riid, void** ppv) override {
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
-        return SonicVCamMediaSource::CreateInstance(riid, ppv);
+        if (riid == __uuidof(IMFMediaSource) || riid == __uuidof(IMFMediaSourceEx)) {
+            return SonicVCamMediaSource::CreateInstance(riid, ppv);
+        }
+        return SonicVCamActivate::CreateInstance(riid, ppv);
     }
 
     STDMETHODIMP LockServer(BOOL fLock) override {
