@@ -134,6 +134,30 @@ void BgraToNv12Scaled(
     uint8_t* dst_y  = dst_nv12;
     uint8_t* dst_uv = dst_nv12 + static_cast<size_t>(pitch) * dst_h;
 
+    if (src_w == dst_w && src_h == dst_h) {
+        for (uint32_t y = 0; y < dst_h; ++y) {
+            const uint8_t* px = src_bgra + static_cast<size_t>(y) * src_stride;
+            uint8_t* yrow = dst_y + static_cast<size_t>(y) * pitch;
+            for (uint32_t x = 0; x < dst_w; ++x, px += 4) {
+                int yv = ((66 * px[2] + 129 * px[1] + 25 * px[0] + 128) >> 8) + 16;
+                yrow[x] = ClampByte(yv);
+            }
+        }
+        for (uint32_t y = 0; y < dst_h; y += 2) {
+            const uint8_t* p0 = src_bgra + static_cast<size_t>(y) * src_stride;
+            const uint8_t* p1 = src_bgra + static_cast<size_t>(y + 1 < src_h ? y + 1 : y) * src_stride;
+            uint8_t* uvrow = dst_uv + static_cast<size_t>(y / 2) * pitch;
+            for (uint32_t x = 0; x < dst_w; x += 2, p0 += 8, p1 += 8) {
+                int b = (static_cast<int>(p0[0]) + p0[4] + p1[0] + p1[4]) >> 2;
+                int g = (static_cast<int>(p0[1]) + p0[5] + p1[1] + p1[5]) >> 2;
+                int r = (static_cast<int>(p0[2]) + p0[6] + p1[2] + p1[6]) >> 2;
+                uvrow[x]     = ClampByte(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                uvrow[x + 1] = ClampByte(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+            }
+        }
+        return;
+    }
+
     for (uint32_t y = 0; y < dst_h; ++y) {
         uint32_t sy = (y * src_h) / dst_h;
         if (sy >= src_h) sy = src_h - 1;
@@ -198,6 +222,7 @@ void BgraToRgb32Scaled(
         std::memcpy(dst_rgb32, src_bgra, static_cast<size_t>(dst_w) * dst_h * 4);
         return;
     }
+
     for (uint32_t y = 0; y < dst_h; ++y) {
         uint32_t sy = (y * src_h) / dst_h;
         if (sy >= src_h) sy = src_h - 1;
@@ -1091,15 +1116,29 @@ private:
         stream_attrs_->SetUINT32(MF_DEVICESTREAM_FRAMESERVER_SHARED, 1);
         stream_attrs_->SetUINT32(MF_DEVICESTREAM_ATTRIBUTE_FRAMESOURCE_TYPES, 1);
 
-        ComPtr<IMFMediaType> types[4];
-        CreateVideoMediaType(MFVideoFormat_NV12,  640, 480, 30, &types[0]);
-        CreateVideoMediaType(MFVideoFormat_RGB32, 640, 480, 30, &types[1]);
-        CreateVideoMediaType(MFVideoFormat_NV12,  640, 360, 30, &types[2]);
-        CreateVideoMediaType(MFVideoFormat_RGB32, 640, 360, 30, &types[3]);
+        static constexpr struct { UINT32 w; UINT32 h; UINT32 fps; } kVCamModes[] = {
+            { 1920, 1080, 30 },
+            { 1280,  720, 30 },
+            { 1600, 1200, 30 },
+            { 1280,  960, 30 },
+            {  960,  540, 30 },
+            {  640,  480, 30 },
+            {  640,  360, 30 },
+            {  320,  240, 30 },
+        };
+        constexpr size_t kNumModes = sizeof(kVCamModes) / sizeof(kVCamModes[0]);
+        ComPtr<IMFMediaType> types[kNumModes * 2];
+        std::vector<IMFMediaType*> raw_types;
+        raw_types.reserve(kNumModes * 2);
+        for (size_t i = 0; i < kNumModes; ++i) {
+            CreateVideoMediaType(MFVideoFormat_NV12,  kVCamModes[i].w, kVCamModes[i].h, kVCamModes[i].fps, &types[i * 2]);
+            CreateVideoMediaType(MFVideoFormat_RGB32, kVCamModes[i].w, kVCamModes[i].h, kVCamModes[i].fps, &types[i * 2 + 1]);
+            if (types[i * 2])     raw_types.push_back(types[i * 2].Get());
+            if (types[i * 2 + 1]) raw_types.push_back(types[i * 2 + 1].Get());
+        }
 
-        IMFMediaType* raw_types[4] = { types[0].Get(), types[1].Get(), types[2].Get(), types[3].Get() };
         ComPtr<IMFStreamDescriptor> sd;
-        hr = MFCreateStreamDescriptor(0, 4, raw_types, &sd);
+        hr = MFCreateStreamDescriptor(0, static_cast<DWORD>(raw_types.size()), raw_types.data(), &sd);
         if (FAILED(hr)) return hr;
 
         sd->SetGUID(MF_DEVICESTREAM_STREAM_CATEGORY, kPinNameVideoCapture);
@@ -1108,8 +1147,8 @@ private:
         sd->SetUINT32(MF_DEVICESTREAM_ATTRIBUTE_FRAMESOURCE_TYPES, 1);
 
         ComPtr<IMFMediaTypeHandler> handler;
-        if (SUCCEEDED(sd->GetMediaTypeHandler(&handler)) && handler) {
-            handler->SetCurrentMediaType(types[0].Get());
+        if (SUCCEEDED(sd->GetMediaTypeHandler(&handler)) && handler && !raw_types.empty()) {
+            handler->SetCurrentMediaType(raw_types[0]);
         }
 
         IMFStreamDescriptor* raw_sd[1] = { sd.Get() };

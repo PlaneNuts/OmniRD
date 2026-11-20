@@ -1091,7 +1091,7 @@ int main(int argc, char* argv[]) {
     std::string client_ip = "127.0.0.1";
     uint16_t video_port = DEFAULT_VIDEO_UDP_PORT;
     uint16_t input_port = DEFAULT_INPUT_UDP_PORT;
-    uint32_t bitrate_mbps = 35;
+    uint32_t bitrate_mbps = 48;
     int duration_seconds = 0;
     bool show_gui = true;
     bool start_minimized_in_tray = false;

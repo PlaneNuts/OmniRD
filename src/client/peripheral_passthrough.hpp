@@ -506,7 +506,7 @@ private:
             VARIANT var;
             VariantInit(&var);
             var.vt = VT_R4;
-            var.fltVal = 0.82f;
+            var.fltVal = 0.88f;
             props->Write(1, &opt, &var);
         }
         if (FAILED(frame_enc->Initialize(props.Get()))) return false;
@@ -797,9 +797,9 @@ private:
         if (converted && converted->pixels) {
             target_w = converted->w;
             target_h = converted->h;
-            if (target_w > 640 || target_h > 480) {
-                double sx = 640.0 / static_cast<double>(target_w);
-                double sy = 480.0 / static_cast<double>(target_h);
+            if (target_w > 1920 || target_h > 1080) {
+                double sx = 1920.0 / static_cast<double>(target_w);
+                double sy = 1080.0 / static_cast<double>(target_h);
                 double sc = std::min(sx, sy);
                 target_w = std::max(160, static_cast<int>(target_w * sc)) & ~1;
                 target_h = std::max(120, static_cast<int>(target_h * sc)) & ~1;

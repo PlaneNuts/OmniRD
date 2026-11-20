@@ -148,17 +148,27 @@ public:
             return false;
         }
 
-        // 3. Query P1 Preset + Ultra-Low-Latency Tuning Config
+        // 3. Query P3 (sharper desktop edges) or fallback P1 + Ultra-Low-Latency Tuning Config
         NV_ENC_PRESET_CONFIG preset_config = {};
         preset_config.version = NV_ENC_PRESET_CONFIG_VER;
         preset_config.presetCfg.version = NV_ENC_CONFIG_VER;
 
+        GUID chosen_preset = NV_ENC_PRESET_P3_GUID;
         status = fn_.nvEncGetEncodePresetConfigEx(
             encoder_,
             NV_ENC_CODEC_H264_GUID,
-            NV_ENC_PRESET_P1_GUID,
+            chosen_preset,
             NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
             &preset_config);
+        if (status != NV_ENC_SUCCESS) {
+            chosen_preset = NV_ENC_PRESET_P1_GUID;
+            status = fn_.nvEncGetEncodePresetConfigEx(
+                encoder_,
+                NV_ENC_CODEC_H264_GUID,
+                chosen_preset,
+                NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                &preset_config);
+        }
 
         if (status != NV_ENC_SUCCESS) {
             std::printf("[NVENC %u] nvEncGetEncodePresetConfigEx failed: %d\n", stream_id_, status);
@@ -171,14 +181,20 @@ public:
         encode_config_.frameIntervalP = 1; // bf = 0 (strictly zero B-frames)
         encode_config_.gopLength = NVENC_INFINITE_GOPLENGTH;
 
-        // Rate Control: CBR Low-Delay HQ tuned for 60-240 FPS high-refresh streaming
+        // Rate Control: Spatial-AQ VBR Low-Delay HQ tuned for razor-sharp desktop text + fast motion
         uint32_t eff_fps = std::clamp<uint32_t>(fps, 60, 240);
-        encode_config_.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        encode_config_.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
+        encode_config_.rcParams.targetQuality = 15;
         encode_config_.rcParams.averageBitRate = bitrate_bps;
-        encode_config_.rcParams.maxBitRate = bitrate_bps + (bitrate_bps / 2);
-        // 3-frame VBV ceiling prevents single-frame CBR starvation banding on fast-motion video cuts
-        encode_config_.rcParams.vbvBufferSize = std::max<uint32_t>(bitrate_bps / 20, 1'200'000);
+        encode_config_.rcParams.maxBitRate = bitrate_bps * 2;
+        encode_config_.rcParams.vbvBufferSize = std::max<uint32_t>(bitrate_bps / 15, 2'000'000);
         encode_config_.rcParams.vbvInitialDelay = encode_config_.rcParams.vbvBufferSize;
+        encode_config_.rcParams.enableAQ = 1;
+        encode_config_.rcParams.aqStrength = 8;
+        encode_config_.rcParams.enableMinQP = 1;
+        encode_config_.rcParams.minQP = { 10, 12, 14 };
+        encode_config_.rcParams.enableMaxQP = 1;
+        encode_config_.rcParams.maxQP = { 26, 28, 32 };
         encode_config_.rcParams.lowDelayKeyFrameScale = 1;
         encode_config_.rcParams.zeroReorderDelay = 1;
 
@@ -195,7 +211,7 @@ public:
         ZeroMemory(&init_params_, sizeof(init_params_));
         init_params_.version = NV_ENC_INITIALIZE_PARAMS_VER;
         init_params_.encodeGUID = NV_ENC_CODEC_H264_GUID;
-        init_params_.presetGUID = NV_ENC_PRESET_P1_GUID;
+        init_params_.presetGUID = chosen_preset;
         init_params_.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         init_params_.encodeWidth = width_;
         init_params_.encodeHeight = height_;
@@ -591,11 +607,16 @@ private:
 
             // Peak-constrained VBR + 250ms VBV buffer: keeps static desktops low-bandwidth (<1 Mbps)
             // while absorbing fast YouTube/game cuts cleanly without horizontal macroblock QP spikes.
-            uint32_t mf_bitrate = std::clamp<uint32_t>(bitrate_bps, 6'000'000, 18'000'000);
+            uint32_t mf_bitrate = std::clamp<uint32_t>(bitrate_bps, 10'000'000, 32'000'000);
             VARIANT v_rc = {};
             v_rc.vt = VT_UI4;
             v_rc.ulVal = 2; // eAVEncCommonRateControlMode_PeakConstrainedVBR
             mf_codec_api_->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
+
+            VARIANT v_qual = {};
+            v_qual.vt = VT_UI4;
+            v_qual.ulVal = 88;
+            mf_codec_api_->SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
 
             VARIANT v_mean = {};
             v_mean.vt = VT_UI4;
@@ -604,7 +625,7 @@ private:
 
             VARIANT v_max = {};
             v_max.vt = VT_UI4;
-            v_max.ulVal = mf_bitrate + mf_bitrate / 4;
+            v_max.ulVal = mf_bitrate + mf_bitrate / 2;
             mf_codec_api_->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
 
             VARIANT v_buf = {};
@@ -614,11 +635,11 @@ private:
 
             VARIANT v_cabac = {};
             v_cabac.vt = VT_BOOL;
-            v_cabac.boolVal = VARIANT_FALSE; // CAVLC reduces both Host encode & Client SW decode CPU latency
+            v_cabac.boolVal = VARIANT_TRUE;
             mf_codec_api_->SetValue(&CODECAPI_AVEncH264CABACEnable, &v_cabac);
         }
 
-        uint32_t vm_bitrate = std::clamp<uint32_t>(bitrate_bps, 6'000'000, 18'000'000);
+        uint32_t vm_bitrate = std::clamp<uint32_t>(bitrate_bps, 10'000'000, 32'000'000);
 
         // Configure Output Type (H.264 High Profile with 0 B-frame delay for crisp desktop text)
         ComPtr<IMFMediaType> out_type;

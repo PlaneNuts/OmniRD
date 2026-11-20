@@ -29,8 +29,8 @@ inline constexpr wchar_t kSonicVCamFriendlyNameW[] = L"Sonic_VD Virtual Webcam";
 inline constexpr char    kSonicVCamShmGlobalName[] = "Global\\SonicVD_VirtualWebcam";
 inline constexpr char    kSonicVCamShmLocalName[]  = "Local\\SonicVD_VirtualWebcam";
 inline constexpr uint32_t kSonicVCamShmMagic       = 0x5343414Du; // "SCAM"
-inline constexpr uint32_t kSonicVCamMaxWidth       = 1280;
-inline constexpr uint32_t kSonicVCamMaxHeight      = 720;
+inline constexpr uint32_t kSonicVCamMaxWidth       = 1920;
+inline constexpr uint32_t kSonicVCamMaxHeight      = 1080;
 
 #pragma pack(push, 4)
 struct SharedWebcamFrameBuffer {
@@ -169,17 +169,19 @@ inline int ScoreWebcamCandidateSpec(
         case WebcamRawKind::PackedRgb: fmt_penalty = 0; break;
         case WebcamRawKind::PlanarYuv: fmt_penalty = 10; break;
         case WebcamRawKind::PackedYuv: fmt_penalty = 20; break;
-        case WebcamRawKind::Mjpg:      fmt_penalty = 50000; break;
+        case WebcamRawKind::Mjpg:      fmt_penalty = 400; break;
         case WebcamRawKind::Other:     fmt_penalty = 60000; break;
     }
     int fps = (fps_den > 0) ? (fps_num / fps_den) : 30;
-    int dx = (width > 640) ? (width - 640) : (640 - width);
-    int dy = (height > 480) ? (height - 480) : (480 - height);
-    return fmt_penalty
-         + dx + dy
-         + (fps < 15 ? 500 : 0)
-         + (width < 320 || height < 240 ? 1000 : 0)
-         + (width > 1280 ? 2000 : 0);
+    // Prefer Full-HD 1080p / 720p >= 24fps over 640x480, while still strictly ranking
+    // raw RGB/NV12/YUY2 before MJPG at equal resolution and framerate.
+    int capped_w = (width > 1920) ? 1920 : width;
+    int capped_h = (height > 1080) ? 1080 : height;
+    int res_gap = (1920 - capped_w) + ((1080 - capped_h) / 2);
+    int over_1080 = (width > 1920) ? ((width - 1920) / 4) : 0;
+    int fps_pen = (fps < 15) ? 6000 : ((fps < 24) ? 2000 : 0);
+    int tiny_pen = (width < 320 || height < 240) ? 10000 : 0;
+    return fmt_penalty + res_gap + over_1080 + fps_pen + tiny_pen;
 }
 
 } // namespace sonic::common

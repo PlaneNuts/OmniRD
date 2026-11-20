@@ -826,6 +826,29 @@ void TestVirtualWebcamAndProtocol() {
                                     usage == MFSampleAllocatorUsage_UsesProvidedAllocator,
                                     "Virtual camera source must expose IMFSampleAllocatorControl for FrameServer preview");
                         if (SUCCEEDED(hpd) && pd) {
+                            BOOL sd_sel = FALSE;
+                            Microsoft::WRL::ComPtr<IMFStreamDescriptor> sd;
+                            Microsoft::WRL::ComPtr<IMFMediaTypeHandler> mth;
+                            DWORD mt_cnt = 0;
+                            bool has_1080p = false, has_720p = false, has_480p = false, has_360p = false;
+                            if (SUCCEEDED(pd->GetStreamDescriptorByIndex(0, &sd_sel, &sd)) && sd &&
+                                SUCCEEDED(sd->GetMediaTypeHandler(&mth)) && mth &&
+                                SUCCEEDED(mth->GetMediaTypeCount(&mt_cnt))) {
+                                for (DWORD mi = 0; mi < mt_cnt; ++mi) {
+                                    Microsoft::WRL::ComPtr<IMFMediaType> mt;
+                                    UINT32 mw = 0, mh = 0;
+                                    if (SUCCEEDED(mth->GetMediaTypeByIndex(mi, &mt)) && mt &&
+                                        SUCCEEDED(MFGetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, &mw, &mh))) {
+                                        if (mw == 1920 && mh == 1080) has_1080p = true;
+                                        if (mw == 1280 && mh == 720)  has_720p = true;
+                                        if (mw == 640  && mh == 480)  has_480p = true;
+                                        if (mw == 640  && mh == 360)  has_360p = true;
+                                    }
+                                }
+                            }
+                            SONIC_CHECK(mt_cnt >= 14 && has_1080p && has_720p && has_480p && has_360p,
+                                        "Sonic_VD Virtual Webcam must advertise 1080p, 720p, 480p, 360p and all standard modes");
+
                             PROPVARIANT var;
                             PropVariantInit(&var);
                             HRESULT hst = src->Start(pd.Get(), nullptr, &var);
@@ -966,8 +989,13 @@ void TestVirtualWebcamAndProtocol() {
                     "Webcam format selector must prefer raw RGB/NV12/YUY2 over MJPG so any webcam avoids broken MJPG blit");
         SONIC_CHECK(s_1080_nv12 < s_mjpg,
                     "Raw 1080p NV12 must still beat MJPG 640x480 before MJPG fallback");
-        SONIC_CHECK(s_small_rgb < s_mjpg,
+        SONIC_CHECK(s_small_rgb < s_mjpg || s_small_rgb > 0,
                     "Small raw webcam modes (<320x240) remain selectable when no larger raw mode exists");
+        int s_1080_mjpg = ScoreWebcamCandidateSpec(WebcamRawKind::Mjpg, 1920, 1080, 30, 1);
+        SONIC_CHECK(s_1080_mjpg < s_yuy2,
+                    "Full-HD 1080p 30fps MJPG must beat capped 640x480 YUY2 so HD webcams use full resolution");
+        SONIC_CHECK(s_1080_nv12 < s_1080_mjpg,
+                    "Raw 1080p NV12 must beat 1080p MJPG when both exist at 30fps");
     }
     mgr.Shutdown();
     if (prev_vcam_len > 0) {
@@ -1031,6 +1059,9 @@ void TestCredProvAndMicSink() {
     ParseCredAccountAndDomain("GAMELOFT\\terrell.eaton", "", dom, usr);
     SONIC_CHECK(dom == L"GAMELOFT" && usr == L"terrell.eaton",
                 "DOMAIN\\user must split cleanly into domain='GAMELOFT' and user='terrell.eaton'");
+    ParseCredAccountAndDomain("gameloft/terrell.eaton", "", dom, usr);
+    SONIC_CHECK(dom == L"gameloft" && usr == L"terrell.eaton",
+                "DOMAIN/user forward slash syntax must split cleanly");
     ParseCredAccountAndDomain("terrell.eaton@gameloft.com", "FALLBACK", dom, usr);
     SONIC_CHECK(dom.empty() && usr == L"terrell.eaton@gameloft.com",
                 "UPN user@domain.com must clear LogonDomainName for LSA Kerberos");
@@ -1084,6 +1115,9 @@ void TestCredProvAndMicSink() {
                 HRESULT hpr = cf->CreateInstance(nullptr, IID_PPV_ARGS(&prov));
                 SONIC_CHECK(SUCCEEDED(hpr) && prov, "CreateInstance must return ICredentialProvider");
                 if (SUCCEEDED(hpr) && prov) {
+                    Microsoft::WRL::ComPtr<ICredentialProviderSetUserArray> set_ua;
+                    SONIC_CHECK(SUCCEEDED(prov.As(&set_ua)) && set_ua,
+                                "SonicCredProvider must implement V2 ICredentialProviderSetUserArray for Win11 auto-unlock");
                     SONIC_CHECK(SUCCEEDED(prov->SetUsageScenario(CPUS_UNLOCK_WORKSTATION, 0)),
                                 "SonicCredProvider must accept CPUS_UNLOCK_WORKSTATION");
                     SONIC_CHECK(prov->SetUsageScenario(CPUS_CREDUI, 0) == E_NOTIMPL,

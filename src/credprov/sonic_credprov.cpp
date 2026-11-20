@@ -8,12 +8,14 @@
 #include <windows.h>
 #include <objbase.h>
 #include <shlwapi.h>
+#include <sddl.h>
 #include <credentialprovider.h>
 #include <ntsecapi.h>
 #include <wrl/client.h>
 
 #include <atomic>
 #include <cstring>
+#include <cwctype>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -24,6 +26,14 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "secur32.lib")
 #pragma comment(lib, "shlwapi.lib")
+
+// Explicit PROPERTYKEY constants from propkey.h so V2 user matching requires no extra SDK headers
+const PROPERTYKEY kPropIdentityQualifiedUserName = {
+    { 0xda52b156, 0x3f22, 0x456b, { 0xa9, 0x20, 0x5c, 0x3b, 0x8d, 0xd8, 0xc3, 0x2c } }, 100
+};
+const PROPERTYKEY kPropIdentityUserName = {
+    { 0xc4322503, 0x78ca, 0x49c6, { 0x9a, 0xcc, 0xa6, 0x8e, 0x2a, 0xfd, 0x7b, 0x6b } }, 100
+};
 
 namespace {
 
@@ -79,12 +89,13 @@ HRESULT DupCoString(const wchar_t* src, PWSTR* out) {
     return S_OK;
 }
 
-class SonicCredCredential final : public ICredentialProviderCredential {
+class SonicCredCredential final : public ICredentialProviderCredential2 {
 public:
     SonicCredCredential(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
                         const std::wstring& domain,
-                        const std::wstring& username)
-        : cpus_(cpus), domain_(domain), username_(username) {
+                        const std::wstring& username,
+                        const std::wstring& user_sid)
+        : cpus_(cpus), domain_(domain), username_(username), user_sid_(user_sid) {
         ModAddRef();
     }
 
@@ -95,8 +106,10 @@ public:
     // IUnknown
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == __uuidof(ICredentialProviderCredential)) {
-            *ppv = static_cast<ICredentialProviderCredential*>(this);
+        if (riid == IID_IUnknown ||
+            riid == __uuidof(ICredentialProviderCredential) ||
+            riid == __uuidof(ICredentialProviderCredential2)) {
+            *ppv = static_cast<ICredentialProviderCredential2*>(this);
             AddRef();
             return S_OK;
         }
@@ -246,15 +259,24 @@ public:
         return S_OK;
     }
 
+    // ICredentialProviderCredential2
+    STDMETHODIMP GetUserSid(LPWSTR* sid) override {
+        if (!sid) return E_POINTER;
+        *sid = nullptr;
+        if (user_sid_.empty()) return S_FALSE;
+        return DupCoString(user_sid_.c_str(), sid);
+    }
+
 private:
     std::atomic<LONG> ref_count_{1};
     CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus_ = CPUS_INVALID;
     std::wstring domain_;
     std::wstring username_;
+    std::wstring user_sid_;
     Microsoft::WRL::ComPtr<ICredentialProviderCredentialEvents> events_;
 };
 
-class SonicCredProvider final : public ICredentialProvider {
+class SonicCredProvider final : public ICredentialProvider, public ICredentialProviderSetUserArray {
 public:
     SonicCredProvider() {
         ModAddRef();
@@ -273,6 +295,11 @@ public:
             AddRef();
             return S_OK;
         }
+        if (riid == __uuidof(ICredentialProviderSetUserArray)) {
+            *ppv = static_cast<ICredentialProviderSetUserArray*>(this);
+            AddRef();
+            return S_OK;
+        }
         *ppv = nullptr;
         return E_NOINTERFACE;
     }
@@ -288,6 +315,13 @@ public:
             return 0;
         }
         return static_cast<ULONG>(c);
+    }
+
+    // ICredentialProviderSetUserArray
+    STDMETHODIMP SetUserArray(ICredentialProviderUserArray* users) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        user_array_ = users;
+        return S_OK;
     }
 
     // ICredentialProvider
@@ -366,7 +400,8 @@ public:
             std::wstring usr = payload.username;
             SecureZeroMemory(&payload, sizeof(payload));
 
-            cred_.Attach(new SonicCredCredential(cpus_, dom, usr));
+            std::wstring sid = ResolveTargetUserSid(dom, usr);
+            cred_.Attach(new SonicCredCredential(cpus_, dom, usr, sid));
             *pdwCount = 1;
             *pdwDefault = 0;
             *pbAutoLogonWithDefault = TRUE;
@@ -386,6 +421,70 @@ public:
     }
 
 private:
+    static std::wstring BareLowerW(const std::wstring& s) {
+        size_t pos = s.find_last_of(L"\\/");
+        std::wstring b = (pos != std::wstring::npos) ? s.substr(pos + 1) : s;
+        size_t at = b.find(L'@');
+        if (at != std::wstring::npos) b = b.substr(0, at);
+        for (wchar_t& c : b) c = static_cast<wchar_t>(std::towlower(c));
+        return b;
+    }
+
+    std::wstring ResolveTargetUserSid(const std::wstring& domain, const std::wstring& username) {
+        std::wstring target_bare = BareLowerW(username);
+        Microsoft::WRL::ComPtr<ICredentialProviderUserArray> arr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            arr = user_array_;
+        }
+        if (arr) {
+            DWORD count = 0;
+            if (SUCCEEDED(arr->GetCount(&count)) && count > 0) {
+                std::wstring first_sid;
+                for (DWORD i = 0; i < count; ++i) {
+                    Microsoft::WRL::ComPtr<ICredentialProviderUser> u;
+                    if (FAILED(arr->GetAt(i, &u)) || !u) continue;
+                    LPWSTR raw_sid = nullptr;
+                    if (FAILED(u->GetSid(&raw_sid)) || !raw_sid) continue;
+                    std::wstring sid_str(raw_sid);
+                    CoTaskMemFree(raw_sid);
+                    if (first_sid.empty()) first_sid = sid_str;
+
+                    LPWSTR qname = nullptr, uname = nullptr;
+                    bool matched = false;
+                    if (SUCCEEDED(u->GetStringValue(kPropIdentityQualifiedUserName, &qname)) && qname) {
+                        if (BareLowerW(qname) == target_bare) matched = true;
+                        CoTaskMemFree(qname);
+                    }
+                    if (!matched && SUCCEEDED(u->GetStringValue(kPropIdentityUserName, &uname)) && uname) {
+                        if (BareLowerW(uname) == target_bare) matched = true;
+                        CoTaskMemFree(uname);
+                    }
+                    if (matched) return sid_str;
+                }
+                if (count == 1 && !first_sid.empty()) {
+                    return first_sid;
+                }
+            }
+        }
+
+        std::wstring full = domain.empty() ? username : (domain + L"\\" + username);
+        BYTE sid_buf[SECURITY_MAX_SID_SIZE] = {};
+        DWORD sid_sz = sizeof(sid_buf);
+        wchar_t dom_buf[256] = {};
+        DWORD dom_sz = ARRAYSIZE(dom_buf);
+        SID_NAME_USE use = SidTypeUnknown;
+        if (LookupAccountNameW(nullptr, full.c_str(), sid_buf, &sid_sz, dom_buf, &dom_sz, &use)) {
+            LPWSTR str_sid = nullptr;
+            if (ConvertSidToStringSidW(sid_buf, &str_sid) && str_sid) {
+                std::wstring out(str_sid);
+                LocalFree(str_sid);
+                return out;
+            }
+        }
+        return {};
+    }
+
     void WatchReadyEventLoop() {
         while (!stop_watch_.load(std::memory_order_acquire)) {
             HANDLE hReady = OpenEventW(SYNCHRONIZE, FALSE, sonic::common::kSonicCredProvReadyEventW);
@@ -418,6 +517,7 @@ private:
     Microsoft::WRL::ComPtr<SonicCredCredential> cred_;
     std::mutex mu_;
     Microsoft::WRL::ComPtr<ICredentialProviderEvents> events_;
+    Microsoft::WRL::ComPtr<ICredentialProviderUserArray> user_array_;
     UINT_PTR advise_ctx_ = 0;
     std::atomic<bool> stop_watch_{false};
     HANDLE watch_stop_event_ = nullptr;

@@ -1226,7 +1226,7 @@ private:
         s_chk_webcam_ = reg(CreateWindowExA(0, "BUTTON", "Pass Through Local Webcam + Gamepads",
                                             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                             206, 500, 290, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_WEBCAM), nullptr, nullptr));
-        s_btn_local_res_ = reg(AddOwnerBtn(hwnd, "Local Resources && Devices...", IDC_BTN_LOCAL_RES, 506, 496, 250, 28, sonic::common::UiFontRole::Small));
+        s_btn_local_res_ = reg(AddOwnerBtn(hwnd, "Local Resources & Devices...", IDC_BTN_LOCAL_RES, 506, 496, 250, 28, sonic::common::UiFontRole::Small));
         sonic::common::SetCtrlFont(s_chk_border_, s_fonts_, sonic::common::UiFontRole::Body);
         sonic::common::SetCtrlFont(s_chk_mic_,    s_fonts_, sonic::common::UiFontRole::Body);
         sonic::common::SetCtrlFont(s_chk_webcam_, s_fonts_, sonic::common::UiFontRole::Body);
