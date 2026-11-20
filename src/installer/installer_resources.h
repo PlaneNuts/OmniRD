@@ -1,5 +1,5 @@
-// Enable embedded payload resources (sonic_host.exe, sonic_client.exe, SDL3.dll, README.md)
-#define SONIC_EMBED_PAYLOAD 1
+// Enable embedded payload resources (omni_host.exe, omni_client.exe, SDL3.dll, README.md)
+#define OMNI_EMBED_PAYLOAD 1
 
 #define IDR_PAYLOAD_HOST    201
 #define IDR_PAYLOAD_CLIENT  202

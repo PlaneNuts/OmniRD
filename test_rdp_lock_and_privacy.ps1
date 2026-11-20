@@ -10,30 +10,30 @@ $root = $PSScriptRoot
 $cmake = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 if (-not (Test-Path $cmake)) { $cmake = "cmake.exe" }
 
-Write-Host "[RdpLockTest 1/2] Building & running C++ unit test suite (sonic_vd_tests)..." -ForegroundColor Cyan
+Write-Host "[RdpLockTest 1/2] Building & running C++ unit test suite (omni_rd_tests)..." -ForegroundColor Cyan
 & $cmake -B (Join-Path $root "build") -S $root | Out-Null
-& $cmake --build (Join-Path $root "build") --config Release --target sonic_vd_tests sonic_vcam
+& $cmake --build (Join-Path $root "build") --config Release --target omni_rd_tests omni_vcam
 if ($LASTEXITCODE -ne 0) {
-    throw "[RdpLockTest] FAIL: sonic_vd_tests failed to build (exit=$LASTEXITCODE)"
+    throw "[RdpLockTest] FAIL: omni_rd_tests failed to build (exit=$LASTEXITCODE)"
 }
 
-$unitTestExe = Join-Path $BinDir "sonic_vd_tests.exe"
+$unitTestExe = Join-Path $BinDir "omni_rd_tests.exe"
 if (-not (Test-Path $unitTestExe)) { throw "Missing $unitTestExe" }
 
 & $unitTestExe
 if ($LASTEXITCODE -ne 0) {
-    throw "[RdpLockTest] FAIL: sonic_vd_tests.exe failed (exit=$LASTEXITCODE)"
+    throw "[RdpLockTest] FAIL: omni_rd_tests.exe failed (exit=$LASTEXITCODE)"
 }
 
 Write-Host "`n[RdpLockTest 2/2] Running live Host UDP SESSION_MODE_RDP_LOGON handshake test..." -ForegroundColor Cyan
-$hostExe = Join-Path $BinDir "sonic_host.exe"
+$hostExe = Join-Path $BinDir "omni_host.exe"
 if (-not (Test-Path $hostExe)) { throw "Missing $hostExe" }
 
-$logDir = Join-Path $env:TEMP ("SonicVD_RdpTestLogs_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+$logDir = Join-Path $env:TEMP ("OmniRD_RdpTestLogs_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-$prevSonicLogDir = $env:SONIC_VD_LOG_DIR
-$env:SONIC_VD_LOG_DIR = $logDir
-$unifiedHostLog = Join-Path $logDir "sonic_host.log"
+$prevOmniLogDir = $env:OMNI_RD_LOG_DIR
+$env:OMNI_RD_LOG_DIR = $logDir
+$unifiedHostLog = Join-Path $logDir "omni_host.log"
 $hostLogOffset = if (Test-Path $unifiedHostLog) { (Get-Item $unifiedHostLog).Length } else { 0L }
 $testStart = Get-Date
 
@@ -81,7 +81,7 @@ try {
     [Array]::Copy($portBytes, 0, $req, 2, 2)
 
     $enc = [System.Text.Encoding]::ASCII
-    $userBytes = $enc.GetBytes("__sonic_vd_nonexistent_9999__")
+    $userBytes = $enc.GetBytes("__omni_rd_nonexistent_9999__")
     $domBytes  = $enc.GetBytes(".")
     $pwBytes   = $enc.GetBytes("invalid_pw_123!")
     [Array]::Copy($userBytes, 0, $req, 4, [Math]::Min($userBytes.Length, 63))
@@ -140,7 +140,7 @@ try {
         throw "[RdpLockTest] FAIL: AuthResponse contained an empty error message"
     }
 } finally {
-    $env:SONIC_VD_LOG_DIR = $prevSonicLogDir
+    $env:OMNI_RD_LOG_DIR = $prevOmniLogDir
     if ($udp) { $udp.Close() }
     if ($hostProc -and -not $hostProc.HasExited) {
         [void]$hostProc.WaitForExit(15000)

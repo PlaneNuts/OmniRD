@@ -10,7 +10,7 @@
 #include <windows.h>
 #include <cstdint>
 
-namespace sonic {
+namespace omni {
 
 // High-Resolution QPC Clock Utilities
 struct QpcClock {
@@ -37,4 +37,4 @@ struct QpcClock {
     }
 };
 
-} // namespace sonic
+} // namespace omni

@@ -30,7 +30,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "windowscodecs.lib")
 
-namespace sonic::client {
+namespace omni::client {
 
 // ============================================================================
 // Phase 6 (Client): Peripheral Capture & Passthrough Engine (SDL3)
@@ -68,9 +68,9 @@ public:
         SendWebcamEnableSignal(enable_webcam);
         if (enable_webcam) {
             std::printf("[Peripherals] Webcam redirection armed on-demand (camera stays off until Host app requests it).\n");
-            SONIC_LOG_INFO("[Webcam] Client webcam redirection armed on-demand (standby until Host consumer opens camera)");
+            OMNI_LOG_INFO("[Webcam] Client webcam redirection armed on-demand (standby until Host consumer opens camera)");
         } else {
-            SONIC_LOG_INFO("[Webcam] Client webcam redirection disabled at connect; notified Host to hide virtual camera");
+            OMNI_LOG_INFO("[Webcam] Client webcam redirection disabled at connect; notified Host to hide virtual camera");
         }
         if (!usbip_bus_id.empty()) {
             SendUsbIpAttach(usbip_bus_id, true);
@@ -136,7 +136,7 @@ public:
 
             uint64_t cnt = host_audio_packets_received_.fetch_add(1, std::memory_order_relaxed) + 1;
             if (cnt == 1) {
-                SONIC_LOG_INFO("[Audio] Receiving Host System Audio (%u Hz, %u ch, %u frames/pkt)",
+                OMNI_LOG_INFO("[Audio] Receiving Host System Audio (%u Hz, %u ch, %u frames/pkt)",
                                pkt.sample_rate, pkt.channels, pkt.sample_count);
             }
         }
@@ -170,10 +170,10 @@ public:
         if (!next_enabled) {
             CloseWebcam();
             std::printf("[Peripherals] Webcam redirection disabled.\n");
-            SONIC_LOG_INFO("[Webcam] Client webcam redirection disabled; requested Host virtual camera removal");
+            OMNI_LOG_INFO("[Webcam] Client webcam redirection disabled; requested Host virtual camera removal");
         } else {
             std::printf("[Peripherals] Webcam redirection armed (will stream when Host app requests camera).\n");
-            SONIC_LOG_INFO("[Webcam] Client webcam redirection armed; requested Host virtual camera attach (demand_active=%d)",
+            OMNI_LOG_INFO("[Webcam] Client webcam redirection armed; requested Host virtual camera attach (demand_active=%d)",
                            host_wants_webcam_.load(std::memory_order_acquire) ? 1 : 0);
         }
     }
@@ -196,10 +196,10 @@ public:
             }
             gamepads_.clear();
             std::printf("[Peripherals] Gamepad passthrough disabled.\n");
-            SONIC_LOG_INFO("[Peripherals] Client gamepad redirection disabled");
+            OMNI_LOG_INFO("[Peripherals] Client gamepad redirection disabled");
         } else {
             InitGamepads();
-            SONIC_LOG_INFO("[Peripherals] Client gamepad redirection enabled");
+            OMNI_LOG_INFO("[Peripherals] Client gamepad redirection enabled");
         }
     }
 
@@ -215,10 +215,10 @@ public:
                 SDL_DestroyAudioStream(mic_stream_);
                 mic_stream_ = nullptr;
             }
-            SONIC_LOG_INFO("[Audio] Client microphone passthrough muted/disabled");
+            OMNI_LOG_INFO("[Audio] Client microphone passthrough muted/disabled");
         } else {
             InitMicrophone();
-            SONIC_LOG_INFO("[Audio] Client microphone passthrough enabled");
+            OMNI_LOG_INFO("[Audio] Client microphone passthrough enabled");
         }
     }
 
@@ -267,7 +267,7 @@ private:
     void InitHostAudioPlayback() {
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
             std::printf("[Audio] SDL_INIT_AUDIO playback warning: %s\n", SDL_GetError());
-            SONIC_LOG_WARN("[Audio] SDL_INIT_AUDIO failed for Host audio playback: %s", SDL_GetError());
+            OMNI_LOG_WARN("[Audio] SDL_INIT_AUDIO failed for Host audio playback: %s", SDL_GetError());
             return;
         }
 
@@ -282,10 +282,10 @@ private:
         if (playback_stream_) {
             SDL_ResumeAudioStreamDevice(playback_stream_);
             std::printf("[Audio] Remote Host Audio Playback active (48kHz Stereo 16-bit PCM).\n");
-            SONIC_LOG_INFO("[Audio] Client Host Audio Playback ready (48kHz Stereo 16-bit PCM -> Default Output)");
+            OMNI_LOG_INFO("[Audio] Client Host Audio Playback ready (48kHz Stereo 16-bit PCM -> Default Output)");
         } else {
             std::printf("[Audio] Playback output unavailable (%s).\n", SDL_GetError());
-            SONIC_LOG_WARN("[Audio] Failed to open default audio playback device: %s", SDL_GetError());
+            OMNI_LOG_WARN("[Audio] Failed to open default audio playback device: %s", SDL_GetError());
         }
     }
     void InitGamepads() {
@@ -382,13 +382,15 @@ private:
                std::strstr(name, "VB-Audio") != nullptr ||
                std::strstr(name, "VoiceMeeter") != nullptr ||
                std::strstr(name, "Steam Streaming") != nullptr ||
-               std::strstr(name, "Sonic_VD") != nullptr;
+               std::strstr(name, "Omni RD") != nullptr ||
+               std::strstr(name, "Omni_RD") != nullptr ||
+               std::strstr(name, "Omni Remote Desktop") != nullptr;
     }
 
     void InitMicrophone() {
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
             std::printf("[Peripherals] SDL_INIT_AUDIO warning: %s\n", SDL_GetError());
-            SONIC_LOG_WARN("[Audio] SDL_INIT_AUDIO failed for Microphone: %s", SDL_GetError());
+            OMNI_LOG_WARN("[Audio] SDL_INIT_AUDIO failed for Microphone: %s", SDL_GetError());
             return;
         }
 
@@ -427,11 +429,11 @@ private:
             SDL_ResumeAudioStreamDevice(mic_stream_);
             std::printf("[Peripherals] Microphone Passthrough active on '%s' (48kHz 16-bit Mono, 10ms frames).\n",
                         chosen_label.c_str());
-            SONIC_LOG_INFO("[Audio] Client Microphone Passthrough active on '%s' (48kHz Mono 16-bit PCM)",
+            OMNI_LOG_INFO("[Audio] Client Microphone Passthrough active on '%s' (48kHz Mono 16-bit PCM)",
                            chosen_label.c_str());
         } else {
             std::printf("[Peripherals] No active recording microphone detected (%s).\n", SDL_GetError());
-            SONIC_LOG_WARN("[Audio] No active Client recording microphone detected: %s", SDL_GetError());
+            OMNI_LOG_WARN("[Audio] No active Client recording microphone detected: %s", SDL_GetError());
         }
     }
 
@@ -453,7 +455,7 @@ private:
                 net_.SendRawPeripheralPacket(&pkt, sizeof(pkt));
                 mic_packets_sent_++;
                 if (mic_packets_sent_ == 1) {
-                    SONIC_LOG_INFO("[Audio] Streaming Client microphone audio packets to Host (10ms 48kHz Mono PCM)");
+                    OMNI_LOG_INFO("[Audio] Streaming Client microphone audio packets to Host (10ms 48kHz Mono PCM)");
                 }
             } else {
                 break;
@@ -545,8 +547,8 @@ private:
         return true;
     }
 
-    static sonic::common::WebcamRawKind ClassifyCameraPixelFormat(SDL_PixelFormat fmt) {
-        using K = sonic::common::WebcamRawKind;
+    static omni::common::WebcamRawKind ClassifyCameraPixelFormat(SDL_PixelFormat fmt) {
+        using K = omni::common::WebcamRawKind;
         switch (fmt) {
             case SDL_PIXELFORMAT_BGRA32:
             case SDL_PIXELFORMAT_RGBA32:
@@ -574,7 +576,7 @@ private:
     }
 
     static int CameraFormatPenalty(SDL_PixelFormat fmt) {
-        return sonic::common::ScoreWebcamCandidateSpec(ClassifyCameraPixelFormat(fmt), 640, 480, 30, 1);
+        return omni::common::ScoreWebcamCandidateSpec(ClassifyCameraPixelFormat(fmt), 640, 480, 30, 1);
     }
 
     SDL_Surface* DecodeMjpgToBgraSurface(const uint8_t* mjpg_bytes, size_t mjpg_len) {
@@ -625,7 +627,7 @@ private:
     void InitWebcam() {
         if (!SDL_InitSubSystem(SDL_INIT_CAMERA)) {
             std::printf("[Peripherals] SDL_INIT_CAMERA warning: %s\n", SDL_GetError());
-            SONIC_LOG_WARN("[Webcam] SDL_INIT_CAMERA failed: %s", SDL_GetError());
+            OMNI_LOG_WARN("[Webcam] SDL_INIT_CAMERA failed: %s", SDL_GetError());
             return;
         }
 
@@ -633,16 +635,20 @@ private:
         SDL_CameraID* devs = SDL_GetCameras(&dev_count);
         if (!devs || dev_count == 0) {
             std::printf("[Peripherals] No local webcam detected for passthrough.\n");
-            SONIC_LOG_WARN("[Webcam] No local client camera detected via SDL_GetCameras");
+            OMNI_LOG_WARN("[Webcam] No local client camera detected via SDL_GetCameras");
             if (devs) SDL_free(devs);
             return;
         }
 
-        // Collect all physical cameras first (skip Sonic_VD's own virtual camera)
+        // Collect all physical cameras first (skip Omni RD's own virtual camera)
         std::vector<SDL_CameraID> candidates;
         for (int i = 0; i < dev_count; ++i) {
             const char* cname = SDL_GetCameraName(devs[i]);
-            if (cname && std::strstr(cname, "Sonic_VD") == nullptr) {
+            const bool is_own_vcam = (cname == nullptr) ||
+                std::strstr(cname, "Omni RD") != nullptr ||
+                std::strstr(cname, "Omni_RD") != nullptr ||
+                std::strstr(cname, "Omni Remote Desktop") != nullptr;
+            if (!is_own_vcam) {
                 if (!preferred_webcam_name_.empty() && std::strstr(cname, preferred_webcam_name_.c_str()) != nullptr) {
                     candidates.insert(candidates.begin(), devs[i]);
                 } else {
@@ -652,7 +658,7 @@ private:
         }
         if (candidates.empty()) {
             std::printf("[Peripherals] No physical local webcam detected (only virtual camera present).\n");
-            SONIC_LOG_WARN("[Webcam] No physical client camera detected via SDL_GetCameras");
+            OMNI_LOG_WARN("[Webcam] No physical client camera detected via SDL_GetCameras");
             SDL_free(devs);
             return;
         }
@@ -673,7 +679,7 @@ private:
                 for (int i = 0; i < spec_count; ++i) {
                     const SDL_CameraSpec* sp = specs[i];
                     if (!sp || sp->width <= 0 || sp->height <= 0) continue;
-                    int penalty = sonic::common::ScoreWebcamCandidateSpec(
+                    int penalty = omni::common::ScoreWebcamCandidateSpec(
                         ClassifyCameraPixelFormat(sp->format),
                         sp->width, sp->height,
                         sp->framerate_numerator, sp->framerate_denominator);
@@ -702,14 +708,14 @@ private:
                 std::printf("[Peripherals] Webcam Passthrough active on '%s' (%dx%d fmt=%s)\n",
                             cam_name ? cam_name : "Unknown", actual.width, actual.height,
                             fmt_name ? fmt_name : "Unknown");
-                SONIC_LOG_INFO("[Webcam] Opened client camera '%s' (spec=%dx%d fmt=%s)",
+                OMNI_LOG_INFO("[Webcam] Opened client camera '%s' (spec=%dx%d fmt=%s)",
                                cam_name ? cam_name : "Unknown", actual.width, actual.height,
                                fmt_name ? fmt_name : "Unknown");
                 break;
             }
             std::printf("[Peripherals] Failed to open webcam '%s': %s\n",
                         cam_name ? cam_name : "Unknown", SDL_GetError());
-            SONIC_LOG_WARN("[Webcam] SDL_OpenCamera('%s') failed: %s",
+            OMNI_LOG_WARN("[Webcam] SDL_OpenCamera('%s') failed: %s",
                            cam_name ? cam_name : "Unknown", SDL_GetError());
         }
         SDL_free(devs);
@@ -727,7 +733,7 @@ private:
             SDL_CloseCamera(camera_);
             camera_ = nullptr;
             SendWebcamStopSignal();
-            SONIC_LOG_INFO("[Webcam] Closed local client camera (host demand ended or disabled)");
+            OMNI_LOG_INFO("[Webcam] Closed local client camera (host demand ended or disabled)");
         }
     }
 
@@ -765,7 +771,7 @@ private:
             if (!webcam_perm_warned_) {
                 webcam_perm_warned_ = true;
                 std::printf("[Peripherals] Webcam permission denied by OS/user.\n");
-                SONIC_LOG_WARN("[Webcam] Client camera permission DENIED");
+                OMNI_LOG_WARN("[Webcam] Client camera permission DENIED");
             }
             return;
         }
@@ -874,7 +880,7 @@ private:
                 webcam_frames_sent_++;
                 if (!webcam_logged_first_frame_) {
                     webcam_logged_first_frame_ = true;
-                    SONIC_LOG_INFO("[Webcam] Sending live camera frames (%ux%u fmt=%u bytes=%zu frags=%u)",
+                    OMNI_LOG_INFO("[Webcam] Sending live camera frames (%ux%u fmt=%u bytes=%zu frags=%u)",
                                    fw, fh, static_cast<unsigned>(wire_fmt), total_bytes, static_cast<unsigned>(total_frags));
                 }
             }
@@ -921,4 +927,4 @@ private:
     uint64_t webcam_frames_sent_ = 0;
 };
 
-} // namespace sonic::client
+} // namespace omni::client

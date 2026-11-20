@@ -41,7 +41,7 @@
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "strmiids.lib")
 
-namespace sonic::client {
+namespace omni::client {
 
 using Microsoft::WRL::ComPtr;
 
@@ -252,14 +252,14 @@ public:
 
         HRESULT hr = MFStartup(MF_VERSION);
         if (FAILED(hr)) {
-            SONIC_LOG_DEC(LOG_LEVEL_ERROR, "[Decoder %u] MFStartup failed: 0x%08X", stream_id_, hr);
+            OMNI_LOG_DEC(LOG_LEVEL_ERROR, "[Decoder %u] MFStartup failed: 0x%08X", stream_id_, hr);
             return false;
         }
         mf_started_ = true;
 
         if (TryInitHardwareAsyncDecoder()) {
             initialized_ = true;
-            SONIC_LOG_DEC(LOG_LEVEL_INFO,
+            OMNI_LOG_DEC(LOG_LEVEL_INFO,
                           "[Decoder %u] Initialized HARDWARE D3D11VA Decoder '%s' on GPU '%s' (%ux%u)",
                           stream_id_, decoder_name_.c_str(), adapter_name_.c_str(), width_, height_);
             std::printf("[Decoder %u] Hardware D3D11VA H.264 Decoder '%s' (%s)\n",
@@ -269,7 +269,7 @@ public:
 
         if (InitSoftwareSyncDecoder()) {
             initialized_ = true;
-            SONIC_LOG_DEC(LOG_LEVEL_INFO,
+            OMNI_LOG_DEC(LOG_LEVEL_INFO,
                           "[Decoder %u] Initialized Software Sync H.264 Decoder '%s' (%ux%u, GPU='%s')",
                           stream_id_, decoder_name_.c_str(), width_, height_,
                           adapter_name_.empty() ? "None/WARP" : adapter_name_.c_str());
@@ -278,7 +278,7 @@ public:
             return true;
         }
 
-        SONIC_LOG_DEC(LOG_LEVEL_ERROR, "[Decoder %u] All H.264 MFT decoders failed to initialize (%ux%u)",
+        OMNI_LOG_DEC(LOG_LEVEL_ERROR, "[Decoder %u] All H.264 MFT decoders failed to initialize (%ux%u)",
                       stream_id_, width_, height_);
         Shutdown();
         return false;
@@ -306,7 +306,7 @@ public:
             if (!ok && hardware_accelerated_.load(std::memory_order_relaxed) &&
                 decoded_frames_.load(std::memory_order_relaxed) == 0) {
                 // Hardware decoder failed on initial bitstream: cleanly fall back to software sync decoder
-                SONIC_LOG_DEC(LOG_LEVEL_WARN,
+                OMNI_LOG_DEC(LOG_LEVEL_WARN,
                               "[Decoder %u] Hardware D3D11VA decode stalled/failed before first frame; falling back to Software Sync MFT",
                               stream_id_);
                 ResetMftOnly();
@@ -498,7 +498,7 @@ private:
         // Bind D3D11 Device Manager to hardware decoder BEFORE SetInputType
         hr = decoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgi_mgr_.Get()));
         if (FAILED(hr)) {
-            SONIC_LOG_DEC(LOG_LEVEL_WARN, "[Decoder %u] HW MFT '%s' rejected MFT_MESSAGE_SET_D3D_MANAGER (hr=0x%08X)",
+            OMNI_LOG_DEC(LOG_LEVEL_WARN, "[Decoder %u] HW MFT '%s' rejected MFT_MESSAGE_SET_D3D_MANAGER (hr=0x%08X)",
                           stream_id_, decoder_name_.c_str(), static_cast<unsigned int>(hr));
             decoder_.Reset();
             return false;
@@ -597,7 +597,7 @@ private:
             &activates,
             &count);
         if (FAILED(hr) || count == 0) {
-            SONIC_LOG_DEC(LOG_LEVEL_ERROR, "[Decoder %u] No Sync H.264 MFT decoder found (hr=0x%08X)", stream_id_, hr);
+            OMNI_LOG_DEC(LOG_LEVEL_ERROR, "[Decoder %u] No Sync H.264 MFT decoder found (hr=0x%08X)", stream_id_, hr);
             return false;
         }
 
@@ -793,7 +793,7 @@ private:
                 }
             }
         }
-        SONIC_LOG_DEC(LOG_LEVEL_ERROR, "[Decoder %u] Failed to select NV12 output media type.", stream_id_);
+        OMNI_LOG_DEC(LOG_LEVEL_ERROR, "[Decoder %u] Failed to select NV12 output media type.", stream_id_);
         return false;
     }
 
@@ -813,7 +813,7 @@ private:
         uint64_t now = GetTickCount64();
         if (now - last_log_tick > 1000) {
             last_log_tick = now;
-            SONIC_LOG_DEC(LOG_LEVEL_WARN, "[Decoder %u] Resetting MFT (%s, hr=0x%08X) -> requesting IDR keyframe",
+            OMNI_LOG_DEC(LOG_LEVEL_WARN, "[Decoder %u] Resetting MFT (%s, hr=0x%08X) -> requesting IDR keyframe",
                           stream_id_, reason, static_cast<unsigned int>(hr));
         }
         if (decoder_) {
@@ -1224,4 +1224,4 @@ private:
     MfH264Decoder::RequestIdrCallback request_idr_cb_;
 };
 
-} // namespace sonic::client
+} // namespace omni::client

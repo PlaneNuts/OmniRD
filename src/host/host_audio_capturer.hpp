@@ -29,7 +29,7 @@
 #include "logger.hpp"
 #include "protocol.h"
 
-namespace sonic::host {
+namespace omni::host {
 
 using Microsoft::WRL::ComPtr;
 
@@ -185,7 +185,7 @@ private:
         }
         if (!device) {
             if (!logged_no_device_.exchange(true)) {
-                SONIC_LOG_WARN("[Audio] No active Windows playback endpoint found for Host audio loopback (headless VM without audio device?). Retrying in background...");
+                OMNI_LOG_WARN("[Audio] No active Windows playback endpoint found for Host audio loopback (headless VM without audio device?). Retrying in background...");
             }
             return false;
         }
@@ -215,7 +215,7 @@ private:
             nullptr);
         CoTaskMemFree(mix_fmt);
         if (FAILED(hr)) {
-            SONIC_LOG_WARN("[Audio] WASAPI Loopback IAudioClient::Initialize failed: hr=0x%08X",
+            OMNI_LOG_WARN("[Audio] WASAPI Loopback IAudioClient::Initialize failed: hr=0x%08X",
                            static_cast<uint32_t>(hr));
             return false;
         }
@@ -229,7 +229,7 @@ private:
 
         logged_no_device_.store(false);
         std::string dev_name = GetEndpointFriendlyName(device.Get());
-        SONIC_LOG_INFO("[Audio] Host WASAPI Loopback active on '%s' (%u Hz, %u ch -> 48kHz Stereo PCM)",
+        OMNI_LOG_INFO("[Audio] Host WASAPI Loopback active on '%s' (%u Hz, %u ch -> 48kHz Stereo PCM)",
                        dev_name.c_str(), out_mix.sample_rate, out_mix.channels);
         return true;
     }
@@ -284,7 +284,7 @@ private:
             UINT32 packet_frames = 0;
             HRESULT hr = capture_client->GetNextPacketSize(&packet_frames);
             if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
-                SONIC_LOG_INFO("[Audio] Playback endpoint changed/invalidated; re-acquiring WASAPI Loopback...");
+                OMNI_LOG_INFO("[Audio] Playback endpoint changed/invalidated; re-acquiring WASAPI Loopback...");
                 audio_client->Stop();
                 audio_client.Reset();
                 capture_client.Reset();
@@ -397,7 +397,7 @@ private:
                                 packet_cb_(pkt);
                                 uint64_t cnt = packets_sent_.fetch_add(1, std::memory_order_relaxed) + 1;
                                 if (cnt == 1) {
-                                    SONIC_LOG_INFO("[Audio] First Host System Audio packet streamed (48kHz Stereo PCM)");
+                                    OMNI_LOG_INFO("[Audio] First Host System Audio packet streamed (48kHz Stereo PCM)");
                                 }
                             }
                         }
@@ -427,4 +427,4 @@ private:
     std::atomic<uint64_t> packets_sent_{0};
 };
 
-} // namespace sonic::host
+} // namespace omni::host

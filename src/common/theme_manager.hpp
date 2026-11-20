@@ -22,7 +22,7 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
 
-namespace sonic::common {
+namespace omni::common {
 
 enum class ThemePreference : int {
     System = 0,
@@ -163,10 +163,10 @@ inline bool DetectOsLightTheme() {
     return false; // Default dark if registry key is unavailable
 }
 
-inline std::string GetSonicUserConfigDir() {
+inline std::string GetOmniUserConfigDir() {
     char base[MAX_PATH] = {};
     if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, base))) {
-        std::string dir = std::string(base) + "\\Sonic_VD";
+        std::string dir = std::string(base) + "\\Omni_RD";
         CreateDirectoryA(dir.c_str(), nullptr);
         return dir;
     }
@@ -174,7 +174,7 @@ inline std::string GetSonicUserConfigDir() {
 }
 
 inline std::string GetSharedSettingsPath() {
-    return GetSonicUserConfigDir() + "\\settings.ini";
+    return GetOmniUserConfigDir() + "\\settings.ini";
 }
 
 inline ThemePreference LoadThemePreferenceFromPath(const std::string& ini_path) {
@@ -199,7 +199,7 @@ inline bool SaveThemePreferenceToPath(ThemePreference pref, const std::string& i
 
 inline ThemePreference LoadThemePreference() {
     HKEY hKey = nullptr;
-    if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Sonic_VD", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Omni_RD", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
         DWORD val = 0;
         DWORD size = sizeof(val);
         DWORD type = 0;
@@ -215,7 +215,7 @@ inline ThemePreference LoadThemePreference() {
 
 inline void SaveThemePreference(ThemePreference pref) {
     HKEY hKey = nullptr;
-    if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Sonic_VD", 0, nullptr, 0,
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Omni_RD", 0, nullptr, 0,
                         KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
         DWORD val = static_cast<DWORD>(pref);
         RegSetValueExA(hKey, "ThemePreference", 0, REG_DWORD,
@@ -279,4 +279,4 @@ inline void ApplyModernWindowChrome(HWND hwnd,
     }
 }
 
-} // namespace sonic::common
+} // namespace omni::common

@@ -64,29 +64,29 @@ static HWND g_progress = nullptr;
 static HWND g_status = nullptr;
 static HWND g_btn_install = nullptr;
 static HWND g_btn_uninstall = nullptr;
-static std::string g_installed_dir = "C:\\Program Files\\Sonic_VD";
+static std::string g_installed_dir = "C:\\Program Files\\Omni_RD";
 
 constexpr int kInstW       = 600;
 constexpr int kInstH       = 636;
 constexpr int kInstTopBarH = 42;
-static sonic::common::ThemePreference g_inst_theme_pref = sonic::common::ThemePreference::System;
-static sonic::common::ThemePalette g_inst_palette{};
-static sonic::common::ThemedBrushSet g_inst_brushes{};
-static sonic::common::UiFontSet g_inst_fonts{};
-static sonic::common::TopBarBtn g_inst_hovered_top = sonic::common::TopBarBtn::None;
+static omni::common::ThemePreference g_inst_theme_pref = omni::common::ThemePreference::System;
+static omni::common::ThemePalette g_inst_palette{};
+static omni::common::ThemedBrushSet g_inst_brushes{};
+static omni::common::UiFontSet g_inst_fonts{};
+static omni::common::TopBarBtn g_inst_hovered_top = omni::common::TopBarBtn::None;
 
-static void ApplyInstallerTheme(HWND hwnd, sonic::common::ThemePreference pref, bool persist) {
+static void ApplyInstallerTheme(HWND hwnd, omni::common::ThemePreference pref, bool persist) {
     g_inst_theme_pref = pref;
     if (persist) {
-        sonic::common::SaveThemePreference(pref);
+        omni::common::SaveThemePreference(pref);
     }
-    g_inst_palette = sonic::common::ResolveThemePalette(pref, sonic::common::DetectOsLightTheme());
+    g_inst_palette = omni::common::ResolveThemePalette(pref, omni::common::DetectOsLightTheme());
     g_inst_brushes.Rebuild(g_inst_palette);
     g_inst_fonts.Rebuild(g_inst_palette.is_dark);
     if (hwnd) {
-        sonic::common::ApplyModernWindowChrome(hwnd, g_inst_palette, 14, true);
-        sonic::common::ApplyFontsRecursive(hwnd, g_inst_fonts);
-        sonic::common::ApplyControlThemeRecursive(hwnd, g_inst_palette.is_dark);
+        omni::common::ApplyModernWindowChrome(hwnd, g_inst_palette, 14, true);
+        omni::common::ApplyFontsRecursive(hwnd, g_inst_fonts);
+        omni::common::ApplyControlThemeRecursive(hwnd, g_inst_palette.is_dark);
         if (g_progress) {
             SetWindowTheme(g_progress, L"", L"");
             SendMessageA(g_progress, PBM_SETBARCOLOR, 0, static_cast<LPARAM>(g_inst_palette.accent));
@@ -106,7 +106,7 @@ struct InstallOptions {
     bool run_at_startup = true;
     bool configure_firewall = true;
     bool create_shortcuts = true;
-    std::string install_dir = "C:\\Program Files\\Sonic_VD";
+    std::string install_dir = "C:\\Program Files\\Omni_RD";
     std::string target_host_ip = "127.0.0.1";
 };
 
@@ -187,7 +187,7 @@ static void CreateDesktopShortcut(const std::string& target_exe, const std::stri
     }
 
     std::string lnk_path = std::string(desktop_dir) + "\\" + link_name + ".lnk";
-    std::string icon_path = work_dir + "\\sonic_vd.ico";
+    std::string icon_path = work_dir + "\\omni_rd.ico";
 
     CoInitialize(nullptr);
     IShellLinkA* psl = nullptr;
@@ -214,9 +214,11 @@ static void CleanOldDesktopShortcuts() {
         char dir[MAX_PATH] = {};
         if (SUCCEEDED(SHGetFolderPathA(nullptr, csidl, nullptr, 0, dir))) {
             std::string base(dir);
-            DeleteFileA((base + "\\Sonic_VD.lnk").c_str());
-            DeleteFileA((base + "\\Sonic_VD Host Server.lnk").c_str());
-            DeleteFileA((base + "\\Sonic_VD Client.lnk").c_str());
+            DeleteFileA((base + "\\Omni_RD.lnk").c_str());
+            DeleteFileA((base + "\\Omni RD.lnk").c_str());
+            DeleteFileA((base + "\\Omni RD Host Server.lnk").c_str());
+            DeleteFileA((base + "\\Omni RD Client.lnk").c_str());
+            DeleteFileA((base + "\\Omni Remote Desktop.lnk").c_str());
         }
     }
 }
@@ -225,7 +227,7 @@ static void StopExistingHostService(bool also_delete = false) {
     SC_HANDLE hSCM = OpenSCManagerA(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!hSCM) return;
     DWORD access = SERVICE_STOP | SERVICE_QUERY_STATUS | (also_delete ? DELETE : 0);
-    SC_HANDLE hSvc = OpenServiceA(hSCM, sonic::host::HostStartupManager::kServiceName, access);
+    SC_HANDLE hSvc = OpenServiceA(hSCM, omni::host::HostStartupManager::kServiceName, access);
     if (hSvc) {
         SERVICE_STATUS ss = {};
         ControlService(hSvc, SERVICE_CONTROL_STOP, &ss);
@@ -314,13 +316,13 @@ static void ConfigureFirewallNative(bool install_host, bool install_client) {
         INetFwRules* pRules = nullptr;
         if (SUCCEEDED(pNetFwPolicy2->get_Rules(&pRules)) && pRules) {
             if (install_host) {
-                AddFirewallRuleNative(pRules, L"Sonic_VD Host UDP 48011", L"48011", L"Allow Sonic_VD Host Video Streaming and Control");
-                AddFirewallRuleNative(pRules, L"Sonic_VD Host Resources TCP 48013", L"48013", L"Allow Sonic_VD Host Drives Printers and COM Redirection", NET_FW_IP_PROTOCOL_TCP);
+                AddFirewallRuleNative(pRules, L"Omni RD Host UDP 48011", L"48011", L"Allow Omni RD Host Video Streaming and Control");
+                AddFirewallRuleNative(pRules, L"Omni RD Host Resources TCP 48013", L"48013", L"Allow Omni RD Host Drives Printers and COM Redirection", NET_FW_IP_PROTOCOL_TCP);
             }
             if (install_client) {
-                AddFirewallRuleNative(pRules, L"Sonic_VD Client UDP 48010", L"48010", L"Allow Sonic_VD Client UDP Video Receiver");
+                AddFirewallRuleNative(pRules, L"Omni RD Client UDP 48010", L"48010", L"Allow Omni RD Client UDP Video Receiver");
             }
-            AddFirewallRuleNative(pRules, L"Sonic_VD LAN Discovery UDP 48012", L"48012", L"Allow Sonic_VD Auto-Discovery LAN Beacon");
+            AddFirewallRuleNative(pRules, L"Omni RD LAN Discovery UDP 48012", L"48012", L"Allow Omni RD Auto-Discovery LAN Beacon");
             pRules->Release();
         }
         pNetFwPolicy2->Release();
@@ -336,10 +338,10 @@ static void RemoveFirewallRulesNative() {
         INetFwRules* pRules = nullptr;
         if (SUCCEEDED(pNetFwPolicy2->get_Rules(&pRules)) && pRules) {
             const wchar_t* rule_names[] = {
-                L"Sonic_VD Host UDP 48011",
-                L"Sonic_VD Host Resources TCP 48013",
-                L"Sonic_VD Client UDP 48010",
-                L"Sonic_VD LAN Discovery UDP 48012"
+                L"Omni RD Host UDP 48011",
+                L"Omni RD Host Resources TCP 48013",
+                L"Omni RD Client UDP 48010",
+                L"Omni RD LAN Discovery UDP 48012"
             };
             for (const wchar_t* rname : rule_names) {
                 BSTR bstr = SysAllocString(rname);
@@ -380,20 +382,20 @@ static void PerformUninstallThread(std::string install_dir) {
         install_dir.pop_back();
     }
     if (install_dir.empty()) {
-        install_dir = "C:\\Program Files\\Sonic_VD";
+        install_dir = "C:\\Program Files\\Omni_RD";
     }
     g_installed_dir = install_dir;
 
-    PostStatus(15, "Stopping & removing Sonic_VD Host SYSTEM Service...");
+    PostStatus(15, "Stopping & removing Omni_RD Host SYSTEM Service...");
     StopExistingHostService(true);
 
-    PostStatus(35, "Terminating any running Sonic_VD Host & Client processes...");
-    TerminateNamedProcesses({"sonic_host.exe", "sonic_client.exe"});
+    PostStatus(35, "Terminating any running Omni_RD Host & Client processes...");
+    TerminateNamedProcesses({"omni_host.exe", "omni_client.exe"});
     Sleep(500);
 
-    std::string vcam_dll = install_dir + "\\sonic_vcam.dll";
+    std::string vcam_dll = install_dir + "\\omni_vcam.dll";
     if (GetFileAttributesA(vcam_dll.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        PostStatus(45, "Removing & unregistering Sonic_VD Windows Virtual Webcam...");
+        PostStatus(45, "Removing & unregistering Omni_RD Windows Virtual Webcam...");
         // Clean up persistent system virtual camera device node before unregistering COM DLL
         HMODULE hMfPlat = LoadLibraryA("mfplat.dll");
         HMODULE hSg = LoadLibraryA("mfsensorgroup.dll");
@@ -411,8 +413,8 @@ static void PerformUninstallThread(std::string install_dir) {
                 if (SUCCEEDED(pCreateVCam(MFVirtualCameraType_SoftwareCameraSource,
                                           MFVirtualCameraLifetime_System,
                                           MFVirtualCameraAccess_AllUsers,
-                                          sonic::common::kSonicVCamFriendlyNameW,
-                                          sonic::common::kSonicVCamClsidStrW,
+                                          omni::common::kOmniVCamFriendlyNameW,
+                                          omni::common::kOmniVCamClsidStrW,
                                           nullptr, 0, &vcam)) && vcam) {
                     vcam->Stop();
                     vcam->Remove();
@@ -425,7 +427,7 @@ static void PerformUninstallThread(std::string install_dir) {
         if (hMfPlat) FreeLibrary(hMfPlat);
         RunCommandHidden("regsvr32.exe /u /s \"" + vcam_dll + "\"");
     }
-    std::string cp_dll = install_dir + "\\sonic_credprov.dll";
+    std::string cp_dll = install_dir + "\\omni_credprov.dll";
     if (GetFileAttributesA(cp_dll.c_str()) != INVALID_FILE_ATTRIBUTES) {
         RunCommandHidden("regsvr32.exe /u /s \"" + cp_dll + "\"");
     }
@@ -441,11 +443,11 @@ static void PerformUninstallThread(std::string install_dir) {
 
     HKEY hRun = nullptr;
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hRun) == ERROR_SUCCESS) {
-        RegDeleteValueA(hRun, "Sonic_VD_Host");
+        RegDeleteValueA(hRun, "Omni_RD_Host");
         RegCloseKey(hRun);
     }
-    RegDeleteKeyA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Sonic_VD");
-    RegDeleteKeyA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sonic_VD");
+    RegDeleteKeyA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Omni_RD");
+    RegDeleteKeyA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Omni_RD");
 
     PostStatus(85, "Removing Desktop shortcuts, logs & installation directory...");
     CleanOldDesktopShortcuts();
@@ -453,12 +455,12 @@ static void PerformUninstallThread(std::string install_dir) {
 
     char prog_data[MAX_PATH] = {};
     if (GetEnvironmentVariableA("ProgramData", prog_data, sizeof(prog_data)) > 0) {
-        std::string sonic_data_dir = std::string(prog_data) + "\\Sonic_VD";
-        RemoveDirectoryRecursive(sonic_data_dir + "\\logs");
-        RemoveDirectoryA(sonic_data_dir.c_str());
+        std::string omni_data_dir = std::string(prog_data) + "\\Omni_RD";
+        RemoveDirectoryRecursive(omni_data_dir + "\\logs");
+        RemoveDirectoryA(omni_data_dir.c_str());
     }
 
-    PostStatus(100, "Full Uninstall Complete! Sonic_VD has been completely removed.");
+    PostStatus(100, "Full Uninstall Complete! Omni_RD has been completely removed.");
     if (g_hwnd) {
         PostMessageA(g_hwnd, WM_UNINSTALL_DONE, 0, 0);
     }
@@ -471,16 +473,16 @@ static void RegisterWindowsUninstaller(const std::string& install_dir) {
     std::string uninst_exe = install_dir + "\\uninstall.exe";
     CopyFileA(current_installer, uninst_exe.c_str(), FALSE);
 
-    // 2. Register in Windows Add/Remove Programs (HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Sonic_VD)
+    // 2. Register in Windows Add/Remove Programs (HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Omni_RD)
     HKEY hKey = nullptr;
     if (RegCreateKeyExA(HKEY_LOCAL_MACHINE,
-                        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sonic_VD",
+                        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Omni_RD",
                         0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-        const char* name = "Sonic_VD Ultra-Low-Latency Remote Desktop";
-        const char* ver = SONIC_VD_VERSION_STR;
-        const char* pub = "Sonic_VD Project";
+        const char* name = "Omni Remote Desktop";
+        const char* ver = OMNI_RD_VERSION_STR;
+        const char* pub = "Omni Remote Desktop Project";
         std::string uninst_cmd = "\"" + uninst_exe + "\" --uninstall";
-        std::string icon_path = install_dir + "\\sonic_vd.ico";
+        std::string icon_path = install_dir + "\\omni_rd.ico";
 
         RegSetValueExA(hKey, "DisplayName", 0, REG_SZ, reinterpret_cast<const BYTE*>(name), static_cast<DWORD>(strlen(name) + 1));
         RegSetValueExA(hKey, "DisplayVersion", 0, REG_SZ, reinterpret_cast<const BYTE*>(ver), static_cast<DWORD>(strlen(ver) + 1));
@@ -499,30 +501,30 @@ static void PerformInstallationThread(InstallOptions opts) {
         install_dir.pop_back();
     }
     if (install_dir.empty()) {
-        install_dir = "C:\\Program Files\\Sonic_VD";
+        install_dir = "C:\\Program Files\\Omni_RD";
     }
     g_installed_dir = install_dir;
 
     // 0. Clean up previous versions (stop service & terminate running processes natively via Win32 API)
-    PostStatus(5, "Closing any active Sonic_VD service & processes from previous versions...");
+    PostStatus(5, "Closing any active Omni_RD service & processes from previous versions...");
     StopExistingHostService();
-    TerminateNamedProcesses({"sonic_host.exe", "sonic_client.exe"});
+    TerminateNamedProcesses({"omni_host.exe", "omni_client.exe"});
     Sleep(500);
 
     std::string create_msg = "Creating installation directory " + install_dir + "...";
     PostStatus(10, create_msg.c_str());
     SHCreateDirectoryExA(nullptr, install_dir.c_str(), nullptr);
     CreateDirectoryA(install_dir.c_str(), nullptr);
-    sonic::common::EnsureSharedLogsDirectoryAcl();
+    omni::common::EnsureSharedLogsDirectoryAcl();
 
     // 1. Extract / Copy Core Binaries
     if (opts.install_host) {
-        PostStatus(20, "Installing Sonic_VD Host Engine & Windows Virtual Webcam (sonic_host.exe, sonic_vcam.dll)...");
-        ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_HOST, src_dir + "\\sonic_host.exe", install_dir + "\\sonic_host.exe");
-        std::string vcam_dest = install_dir + "\\sonic_vcam.dll";
-        if (ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_VCAM, src_dir + "\\sonic_vcam.dll", vcam_dest)) {
+        PostStatus(20, "Installing Omni_RD Host Engine & Windows Virtual Webcam (omni_host.exe, omni_vcam.dll)...");
+        ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_HOST, src_dir + "\\omni_host.exe", install_dir + "\\omni_host.exe");
+        std::string vcam_dest = install_dir + "\\omni_vcam.dll";
+        if (ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_VCAM, src_dir + "\\omni_vcam.dll", vcam_dest)) {
             // Clear any leftover System-lifetime registration from earlier versions before re-registering COM DLL,
-            // so sonic_host.exe owns a clean Session+AllUsers handle without 0xA00F4243 conflicts.
+            // so omni_host.exe owns a clean Session+AllUsers handle without 0xA00F4243 conflicts.
             HMODULE hMfPlat = LoadLibraryA("mfplat.dll");
             HMODULE hSg = LoadLibraryA("mfsensorgroup.dll");
             if (hMfPlat && hSg) {
@@ -539,8 +541,8 @@ static void PerformInstallationThread(InstallOptions opts) {
                     HRESULT hrc = pCreateVCam(MFVirtualCameraType_SoftwareCameraSource,
                                               MFVirtualCameraLifetime_System,
                                               MFVirtualCameraAccess_AllUsers,
-                                              sonic::common::kSonicVCamFriendlyNameW,
-                                              sonic::common::kSonicVCamClsidStrW,
+                                              omni::common::kOmniVCamFriendlyNameW,
+                                              omni::common::kOmniVCamClsidStrW,
                                               nullptr, 0, &vcam);
                     if (SUCCEEDED(hrc) && vcam) {
                         vcam->Stop();
@@ -552,7 +554,7 @@ static void PerformInstallationThread(InstallOptions opts) {
             }
             if (hSg) FreeLibrary(hSg);
             if (hMfPlat) FreeLibrary(hMfPlat);
-            // If FrameServer still held the old sonic_vcam.dll open (.old backup was created),
+            // If FrameServer still held the old omni_vcam.dll open (.old backup was created),
             // stop FrameServer so the old DLL unloads immediately without needing a reboot.
             std::string vcam_old = vcam_dest + ".old";
             if (GetFileAttributesA(vcam_old.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -562,10 +564,10 @@ static void PerformInstallationThread(InstallOptions opts) {
             }
             RunCommandHidden("regsvr32.exe /s \"" + vcam_dest + "\"");
         }
-        std::string cp_dest = install_dir + "\\sonic_credprov.dll";
-        if (ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_CREDPROV, src_dir + "\\sonic_credprov.dll", cp_dest)) {
+        std::string cp_dest = install_dir + "\\omni_credprov.dll";
+        if (ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_CREDPROV, src_dir + "\\omni_credprov.dll", cp_dest)) {
             RunCommandHidden("regsvr32.exe /s \"" + cp_dest + "\"");
-            // Allow SonicVDHostService (LocalSystem) to simulate SAS / unlock lockscreen cleanly on AD auth
+            // Allow OmniRDHostService (LocalSystem) to simulate SAS / unlock lockscreen cleanly on AD auth
             HKEY hPol = nullptr;
             if (RegCreateKeyExA(HKEY_LOCAL_MACHINE,
                                 "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
@@ -579,13 +581,13 @@ static void PerformInstallationThread(InstallOptions opts) {
     }
 
     if (opts.install_client) {
-        PostStatus(30, "Installing Sonic_VD SDL3 Client (sonic_client.exe & SDL3.dll)...");
-        ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_CLIENT, src_dir + "\\sonic_client.exe", install_dir + "\\sonic_client.exe");
+        PostStatus(30, "Installing Omni_RD SDL3 Client (omni_client.exe & SDL3.dll)...");
+        ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_CLIENT, src_dir + "\\omni_client.exe", install_dir + "\\omni_client.exe");
         ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_SDL3, src_dir + "\\SDL3.dll", install_dir + "\\SDL3.dll");
     }
 
     ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_README, src_dir + "\\README.md", install_dir + "\\README.md");
-    ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_ICON, src_dir + "\\sonic_vd.ico", install_dir + "\\sonic_vd.ico");
+    ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_ICON, src_dir + "\\omni_rd.ico", install_dir + "\\omni_rd.ico");
 
     // 2. Configure Windows Firewall Rules via official Windows Firewall COM API (INetFwPolicy2)
     if (opts.configure_firewall) {
@@ -675,52 +677,52 @@ static void PerformInstallationThread(InstallOptions opts) {
 
     // 6. Register & Start High-Priority Windows SYSTEM Service (Host)
     if (opts.install_host) {
-        PostStatus(92, "Registering & starting Sonic_VD Host SYSTEM Service (Pre-logon & Logoff persistent)...");
-        sonic::host::HostStartupManager::SetStartupEnabled(opts.run_at_startup, install_dir + "\\sonic_host.exe");
+        PostStatus(92, "Registering & starting Omni_RD Host SYSTEM Service (Pre-logon & Logoff persistent)...");
+        omni::host::HostStartupManager::SetStartupEnabled(opts.run_at_startup, install_dir + "\\omni_host.exe");
     }
 
     // 7. Create unified Desktop Shortcut
     if (opts.create_shortcuts) {
         PostStatus(95, "Creating unified Desktop shortcut...");
         CleanOldDesktopShortcuts();
-        CreateDesktopShortcut(install_dir + "\\sonic_client.exe", "", "Sonic_VD", install_dir);
+        CreateDesktopShortcut(install_dir + "\\omni_client.exe", "", "Omni Remote Desktop", install_dir);
     }
 
     // 8. Register Windows Add/Remove Programs uninstaller
     RegisterWindowsUninstaller(install_dir);
 
-    std::string done_msg = "Installation Complete! Sonic_VD is ready in " + install_dir + ".";
+    std::string done_msg = "Installation Complete! Omni Remote Desktop is ready in " + install_dir + ".";
     PostStatus(100, done_msg.c_str());
     PostMessageA(g_hwnd, WM_INSTALL_DONE, 0, 0);
 }
 
 static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
-    sonic::common::TopBarLayout top_lay = sonic::common::ComputeTopBarLayout(kInstW, kInstTopBarH, true);
+    omni::common::TopBarLayout top_lay = omni::common::ComputeTopBarLayout(kInstW, kInstTopBarH, true);
 
     switch (msg) {
         case WM_CREATE: {
-            g_inst_theme_pref = sonic::common::LoadThemePreference();
-            g_inst_palette = sonic::common::ResolveThemePalette(g_inst_theme_pref, sonic::common::DetectOsLightTheme());
+            g_inst_theme_pref = omni::common::LoadThemePreference();
+            g_inst_palette = omni::common::ResolveThemePalette(g_inst_theme_pref, omni::common::DetectOsLightTheme());
             g_inst_brushes.Rebuild(g_inst_palette);
             g_inst_fonts.Rebuild(g_inst_palette.is_dark);
 
             auto add_chk = [&](const char* txt, int x, int y, int w, int id) {
                 HWND h = CreateWindowExA(0, "BUTTON", txt, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                          x, y, w, 22, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
-                sonic::common::SetCtrlFont(h, g_inst_fonts, sonic::common::UiFontRole::Body);
+                omni::common::SetCtrlFont(h, g_inst_fonts, omni::common::UiFontRole::Body);
                 SendMessageA(h, BM_SETCHECK, BST_CHECKED, 0);
-                sonic::common::TagControlSurface(h, 1);
+                omni::common::TagControlSurface(h, 1);
                 return h;
             };
 
             // Card 1: Unified Application Suite
             HWND lbl_suite = CreateWindowExA(0, "STATIC",
-                "Sonic_VD installs as a single unified application combining both the Remote Client Viewer "
-                "and the Background Host Server (managed from the Host tab inside Sonic_VD).",
+                "Omni Remote Desktop (Omni RD) installs as a single unified application combining both the "
+                "Remote Client Viewer and the Background Host Server (managed from the Host tab).",
                 WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                 36, 86, 528, 52, hwnd, nullptr, nullptr, nullptr);
-            sonic::common::SetCtrlFont(lbl_suite, g_inst_fonts, sonic::common::UiFontRole::Body);
-            sonic::common::TagControlSurface(lbl_suite, 1);
+            omni::common::SetCtrlFont(lbl_suite, g_inst_fonts, omni::common::UiFontRole::Body);
+            omni::common::TagControlSurface(lbl_suite, 1);
 
             // Card 2: Automated Driver & System Provisioning
             g_chk_vdd       = add_chk("Install Parsec Virtual Display Driver v0.45 (Virtual Monitors)",        36, 194, 528, IDC_CHK_VDD);
@@ -728,31 +730,31 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             g_chk_vbcable   = add_chk("Install VB-Audio Virtual Cable (Virtual Microphone Passthrough)",       36, 246, 528, IDC_CHK_VBCABLE);
             g_chk_startup   = add_chk("Launch Host at Windows Boot (Pre-logon startup before user logs in)",   36, 272, 528, IDC_CHK_STARTUP);
             g_chk_firewall  = add_chk("Automatically configure Windows Firewall UDP ports (48010 && 48011)",   36, 298, 528, IDC_CHK_FIREWALL);
-            g_chk_shortcuts = add_chk("Create unified Desktop Shortcut (Sonic_VD) for one-click launch",       36, 324, 528, IDC_CHK_SHORTCUTS);
+            g_chk_shortcuts = add_chk("Create unified Desktop Shortcut (Omni Remote Desktop) for launch",      36, 324, 528, IDC_CHK_SHORTCUTS);
 
             // Card 3: Installation Directory & Architecture
             HWND lbl_dir = CreateWindowExA(0, "STATIC", "Install Folder:", WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                                            36, 404, 102, 20, hwnd, nullptr, nullptr, nullptr);
-            sonic::common::SetCtrlFont(lbl_dir, g_inst_fonts, sonic::common::UiFontRole::Body);
-            sonic::common::TagControlSurface(lbl_dir, 1);
+            omni::common::SetCtrlFont(lbl_dir, g_inst_fonts, omni::common::UiFontRole::Body);
+            omni::common::TagControlSurface(lbl_dir, 1);
 
-            g_edit_dir = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "C:\\Program Files\\Sonic_VD",
+            g_edit_dir = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "C:\\Program Files\\Omni_RD",
                                          WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
                                          142, 401, 340, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_INSTALL_DIR), nullptr, nullptr);
-            sonic::common::SetCtrlFont(g_edit_dir, g_inst_fonts, sonic::common::UiFontRole::Body);
+            omni::common::SetCtrlFont(g_edit_dir, g_inst_fonts, omni::common::UiFontRole::Body);
 
             g_btn_browse = CreateWindowExA(0, "BUTTON", "Browse...",
                                            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                            490, 399, 76, 28, hwnd, reinterpret_cast<HMENU>(IDC_BTN_BROWSE_DIR), nullptr, nullptr);
-            sonic::common::SetCtrlFont(g_btn_browse, g_inst_fonts, sonic::common::UiFontRole::Small);
+            omni::common::SetCtrlFont(g_btn_browse, g_inst_fonts, omni::common::UiFontRole::Small);
 
             HWND lbl_arch = CreateWindowExA(0, "STATIC",
                 "Both the Host Engine and Client Viewer install together into one folder so any PC can "
                 "host or connect seamlessly from the same app.",
                 WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                 36, 440, 528, 36, hwnd, nullptr, nullptr, nullptr);
-            sonic::common::SetCtrlFont(lbl_arch, g_inst_fonts, sonic::common::UiFontRole::Small);
-            sonic::common::TagControlSurface(lbl_arch, 1);
+            omni::common::SetCtrlFont(lbl_arch, g_inst_fonts, omni::common::UiFontRole::Small);
+            omni::common::TagControlSurface(lbl_arch, 1);
 
             // Progress Bar & Status
             g_progress = CreateWindowExA(0, PROGRESS_CLASSA, nullptr,
@@ -760,11 +762,11 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                                          20, 514, kInstW - 40, 18, hwnd, reinterpret_cast<HMENU>(IDC_PROGRESS), nullptr, nullptr);
             SendMessageA(g_progress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
-            g_status = CreateWindowExA(0, "STATIC", "Ready to install Sonic_VD v" SONIC_VD_VERSION_STR ".",
+            g_status = CreateWindowExA(0, "STATIC", "Ready to install Omni RD v" OMNI_RD_VERSION_STR ".",
                                        WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 20, 540, kInstW - 40, 22, hwnd,
                                        reinterpret_cast<HMENU>(IDC_STATUS_TEXT), nullptr, nullptr);
-            sonic::common::SetCtrlFont(g_status, g_inst_fonts, sonic::common::UiFontRole::Body);
-            sonic::common::TagControlSurface(g_status, 0);
+            omni::common::SetCtrlFont(g_status, g_inst_fonts, omni::common::UiFontRole::Body);
+            omni::common::TagControlSurface(g_status, 0);
 
             // Footer Buttons
             g_btn_uninstall = CreateWindowExA(0, "BUTTON", "Full Uninstall",
@@ -776,9 +778,9 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             HWND btn_exit = CreateWindowExA(0, "BUTTON", "Close",
                                             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                             476, 578, 104, 36, hwnd, reinterpret_cast<HMENU>(IDC_BTN_EXIT), nullptr, nullptr);
-            sonic::common::SetCtrlFont(g_btn_uninstall, g_inst_fonts, sonic::common::UiFontRole::Body);
-            sonic::common::SetCtrlFont(g_btn_install, g_inst_fonts, sonic::common::UiFontRole::Title);
-            sonic::common::SetCtrlFont(btn_exit, g_inst_fonts, sonic::common::UiFontRole::Body);
+            omni::common::SetCtrlFont(g_btn_uninstall, g_inst_fonts, omni::common::UiFontRole::Body);
+            omni::common::SetCtrlFont(g_btn_install, g_inst_fonts, omni::common::UiFontRole::Title);
+            omni::common::SetCtrlFont(btn_exit, g_inst_fonts, omni::common::UiFontRole::Body);
             return 0;
         }
 
@@ -786,15 +788,15 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
             ScreenToClient(hwnd, &pt);
             if (pt.y >= 0 && pt.y < kInstTopBarH &&
-                sonic::common::HitTestTopBarButtons(top_lay, pt) == sonic::common::TopBarBtn::None) {
+                omni::common::HitTestTopBarButtons(top_lay, pt) == omni::common::TopBarBtn::None) {
                 return HTCAPTION;
             }
             return HTCLIENT;
         }
 
         case WM_NCMOUSEMOVE:
-            if (g_inst_hovered_top != sonic::common::TopBarBtn::None) {
-                g_inst_hovered_top = sonic::common::TopBarBtn::None;
+            if (g_inst_hovered_top != omni::common::TopBarBtn::None) {
+                g_inst_hovered_top = omni::common::TopBarBtn::None;
                 RECT bar_rc = { 0, 0, kInstW, kInstTopBarH };
                 InvalidateRect(hwnd, &bar_rc, FALSE);
             }
@@ -802,7 +804,7 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
 
         case WM_MOUSEMOVE: {
             POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
-            auto h = sonic::common::HitTestTopBarButtons(top_lay, pt);
+            auto h = omni::common::HitTestTopBarButtons(top_lay, pt);
             if (h != g_inst_hovered_top) {
                 g_inst_hovered_top = h;
                 RECT bar_rc = { 0, 0, kInstW, kInstTopBarH };
@@ -813,13 +815,13 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
 
         case WM_LBUTTONUP: {
             POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
-            auto hit = sonic::common::HitTestTopBarButtons(top_lay, pt);
-            if (hit == sonic::common::TopBarBtn::Close) {
+            auto hit = omni::common::HitTestTopBarButtons(top_lay, pt);
+            if (hit == omni::common::TopBarBtn::Close) {
                 PostQuitMessage(0);
-            } else if (hit == sonic::common::TopBarBtn::Minimize) {
+            } else if (hit == omni::common::TopBarBtn::Minimize) {
                 ShowWindow(hwnd, SW_MINIMIZE);
-            } else if (hit == sonic::common::TopBarBtn::Theme) {
-                auto next = sonic::common::CycleThemePreference(g_inst_theme_pref);
+            } else if (hit == omni::common::TopBarBtn::Theme) {
+                auto next = omni::common::CycleThemePreference(g_inst_theme_pref);
                 ApplyInstallerTheme(hwnd, next, true);
             }
             return 0;
@@ -838,15 +840,15 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             HBITMAP bmp = CreateCompatibleBitmap(hdc, rc_client.right, rc_client.bottom);
             HGDIOBJ old_bmp = SelectObject(mem, bmp);
 
-            sonic::common::DrawWindowChromeAndTopBar(
+            omni::common::DrawWindowChromeAndTopBar(
                 mem, rc_client.right, rc_client.bottom, 0,
                 top_lay, g_inst_palette, g_inst_theme_pref,
-                "SONIC_VD  //  UNIFIED SETUP  v" SONIC_VD_VERSION_STR,
+                "OMNI RD  //  UNIFIED SETUP  v" OMNI_RD_VERSION_STR,
                 g_inst_hovered_top, g_inst_fonts.title, g_inst_fonts.hint);
 
-            sonic::common::DrawTechCard(mem, { 20, 56,  kInstW - 20, 152 }, g_inst_palette, "1. UNIFIED SONIC_VD APPLICATION", g_inst_fonts.card);
-            sonic::common::DrawTechCard(mem, { 20, 162, kInstW - 20, 360 }, g_inst_palette, "2. AUTOMATED DRIVER & SYSTEM PROVISIONING", g_inst_fonts.card);
-            sonic::common::DrawTechCard(mem, { 20, 370, kInstW - 20, 488 }, g_inst_palette, "3. INSTALLATION DIRECTORY & ARCHITECTURE", g_inst_fonts.card);
+            omni::common::DrawTechCard(mem, { 20, 56,  kInstW - 20, 152 }, g_inst_palette, "1. UNIFIED OMNI RD APPLICATION", g_inst_fonts.card);
+            omni::common::DrawTechCard(mem, { 20, 162, kInstW - 20, 360 }, g_inst_palette, "2. AUTOMATED DRIVER & SYSTEM PROVISIONING", g_inst_fonts.card);
+            omni::common::DrawTechCard(mem, { 20, 370, kInstW - 20, 488 }, g_inst_palette, "3. INSTALLATION DIRECTORY & ARCHITECTURE", g_inst_fonts.card);
 
             BitBlt(hdc, 0, 0, rc_client.right, rc_client.bottom, mem, 0, 0, SRCCOPY);
             SelectObject(mem, old_bmp);
@@ -860,7 +862,7 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         case WM_CTLCOLORBTN:
         case WM_CTLCOLOREDIT: {
             LRESULT r = 0;
-            if (sonic::common::HandleThemedCtlColor(msg, wparam, lparam, g_inst_brushes, g_inst_palette, r)) {
+            if (omni::common::HandleThemedCtlColor(msg, wparam, lparam, g_inst_brushes, g_inst_palette, r)) {
                 return r;
             }
             break;
@@ -869,11 +871,11 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         case WM_DRAWITEM: {
             const DRAWITEMSTRUCT* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
             int id = static_cast<int>(wparam);
-            auto kind = sonic::common::ThemedBtnKind::Secondary;
-            if (id == IDC_BTN_INSTALL) kind = sonic::common::ThemedBtnKind::Primary;
-            else if (id == IDC_BTN_UNINSTALL) kind = sonic::common::ThemedBtnKind::Danger;
+            auto kind = omni::common::ThemedBtnKind::Secondary;
+            if (id == IDC_BTN_INSTALL) kind = omni::common::ThemedBtnKind::Primary;
+            else if (id == IDC_BTN_UNINSTALL) kind = omni::common::ThemedBtnKind::Danger;
             HFONT f = (id == IDC_BTN_INSTALL) ? g_inst_fonts.title : ((id == IDC_BTN_BROWSE_DIR) ? g_inst_fonts.hint : g_inst_fonts.body);
-            sonic::common::DrawOwnerButton(dis, g_inst_palette, kind, f);
+            omni::common::DrawOwnerButton(dis, g_inst_palette, kind, f);
             return TRUE;
         }
 
@@ -883,7 +885,7 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
                 BROWSEINFOA bi = {};
                 bi.hwndOwner = hwnd;
-                bi.lpszTitle = "Select destination folder for Sonic_VD installation:";
+                bi.lpszTitle = "Select destination folder for Omni_RD installation:";
                 bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
                 LPITEMIDLIST pidl = SHBrowseForFolderA(&bi);
                 if (pidl) {
@@ -893,11 +895,11 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                         while (!folder.empty() && (folder.back() == '\\' || folder.back() == '/')) {
                             folder.pop_back();
                         }
-                        // Append \Sonic_VD unless user already selected a folder named Sonic_VD
-                        const std::string suffix = "\\Sonic_VD";
+                        // Append \Omni_RD unless user already selected a folder named Omni_RD
+                        const std::string suffix = "\\Omni_RD";
                         if (folder.size() < suffix.size() ||
                             _stricmp(folder.c_str() + folder.size() - suffix.size(), suffix.c_str()) != 0) {
-                            folder += "\\Sonic_VD";
+                            folder += "\\Omni_RD";
                         }
                         SetWindowTextA(g_edit_dir, folder.c_str());
                     }
@@ -906,13 +908,13 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             } else if (id == IDC_BTN_EXIT) {
                 PostQuitMessage(0);
             } else if (id == IDC_BTN_UNINSTALL) {
-                char dir_buf[MAX_PATH] = "C:\\Program Files\\Sonic_VD";
+                char dir_buf[MAX_PATH] = "C:\\Program Files\\Omni_RD";
                 GetWindowTextA(g_edit_dir, dir_buf, sizeof(dir_buf));
                 std::string target_dir = dir_buf;
-                std::string prompt = "Are you sure you want to perform a Full Uninstall of Sonic_VD?\n\n"
-                                     "This will stop and delete the Sonic_VD Host SYSTEM Service, terminate active processes, "
+                std::string prompt = "Are you sure you want to perform a Full Uninstall of Omni_RD?\n\n"
+                                     "This will stop and delete the Omni_RD Host SYSTEM Service, terminate active processes, "
                                      "remove virtual display nodes, delete firewall rules & shortcuts, and remove:\n" + target_dir;
-                if (MessageBoxA(hwnd, prompt.c_str(), "Confirm Sonic_VD Full Uninstall", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                if (MessageBoxA(hwnd, prompt.c_str(), "Confirm Omni Remote Desktop Uninstall", MB_YESNO | MB_ICONWARNING) == IDYES) {
                     EnableWindow(g_btn_uninstall, FALSE);
                     EnableWindow(g_btn_install, FALSE);
                     EnableWindow(g_edit_dir, FALSE);
@@ -935,7 +937,7 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 opts.configure_firewall = (SendMessageA(g_chk_firewall, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 opts.create_shortcuts = (SendMessageA(g_chk_shortcuts, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-                char dir_buf[MAX_PATH] = "C:\\Program Files\\Sonic_VD";
+                char dir_buf[MAX_PATH] = "C:\\Program Files\\Omni_RD";
                 GetWindowTextA(g_edit_dir, dir_buf, sizeof(dir_buf));
                 opts.install_dir = dir_buf;
 
@@ -956,11 +958,11 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         }
 
         case WM_INSTALL_DONE: {
-            std::string msg_text = "Sonic_VD has been installed to " + g_installed_dir + "!\n\n"
+            std::string msg_text = "Omni Remote Desktop has been installed to " + g_installed_dir + "!\n\n"
                                    "Firewall rules and Desktop shortcuts have been configured automatically.";
             MessageBoxA(hwnd,
                         msg_text.c_str(),
-                        "Sonic_VD Setup Complete",
+                        "Omni Remote Desktop Setup Complete",
                         MB_OK | MB_ICONINFORMATION);
             SetWindowTextA(g_btn_install, "Installed");
             EnableWindow(g_btn_uninstall, TRUE);
@@ -968,11 +970,11 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         }
 
         case WM_UNINSTALL_DONE: {
-            std::string msg_text = "Sonic_VD has been completely uninstalled from " + g_installed_dir + ".\n\n"
+            std::string msg_text = "Omni Remote Desktop has been completely uninstalled from " + g_installed_dir + ".\n\n"
                                    "All services, processes, virtual display nodes, firewall rules, and shortcuts have been removed.";
             MessageBoxA(hwnd,
                         msg_text.c_str(),
-                        "Sonic_VD Full Uninstall Complete",
+                        "Omni Remote Desktop Uninstall Complete",
                         MB_OK | MB_ICONINFORMATION);
             SetWindowTextA(g_btn_uninstall, "Uninstalled");
             EnableWindow(g_btn_install, TRUE);
@@ -1011,9 +1013,9 @@ static bool EnsureElevated(const char* cmd_args) {
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // Support unattended silent CLI installation:
-    //   sonic_setup.exe --silent-all [--install-dir "D:\Sonic_VD"]
-    //   sonic_setup.exe --silent-host [--install-dir "D:\Sonic_VD"]
-    //   sonic_setup.exe --silent-client [--install-dir "D:\Sonic_VD"]
+    //   omni_setup.exe --silent-all [--install-dir "D:\Omni_RD"]
+    //   omni_setup.exe --silent-host [--install-dir "D:\Omni_RD"]
+    //   omni_setup.exe --silent-client [--install-dir "D:\Omni_RD"]
     std::string args = lpCmdLine ? lpCmdLine : "";
 
     if (!EnsureElevated(args.c_str())) {
@@ -1021,7 +1023,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     }
 
     if (args.find("--uninstall") != std::string::npos) {
-        std::string install_dir = "C:\\Program Files\\Sonic_VD";
+        std::string install_dir = "C:\\Program Files\\Omni_RD";
         size_t dir_pos = args.find("--install-dir");
         if (dir_pos != std::string::npos) {
             size_t val_start = args.find_first_not_of(' ', dir_pos + 13);
@@ -1073,7 +1075,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     wc.hIcon = LoadIconA(hInstance, MAKEINTRESOURCEA(1));
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
-    wc.lpszClassName = "SonicVDInstallerWndV2";
+    wc.lpszClassName = "OmniRDInstallerWndV2";
     RegisterClassExA(&wc);
 
     int sx = (std::max)(0, (GetSystemMetrics(SM_CXSCREEN) - kInstW) / 2);
@@ -1082,12 +1084,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     g_hwnd = CreateWindowExA(
         WS_EX_APPWINDOW,
         wc.lpszClassName,
-        "Sonic_VD Unified Installer v" SONIC_VD_VERSION_STR,
+        "Omni Remote Desktop Installer v" OMNI_RD_VERSION_STR,
         WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
         sx, sy, kInstW, kInstH,
         nullptr, nullptr, hInstance, nullptr);
 
-    ApplyInstallerTheme(g_hwnd, sonic::common::LoadThemePreference(), false);
+    ApplyInstallerTheme(g_hwnd, omni::common::LoadThemePreference(), false);
     ShowWindow(g_hwnd, nCmdShow);
     UpdateWindow(g_hwnd);
 

@@ -34,7 +34,7 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
-namespace sonic::client {
+namespace omni::client {
 
 struct ClientConnectionConfig {
     bool        accepted = false;
@@ -77,7 +77,7 @@ struct ClientConnectionConfig {
 class ClientLauncherDialog {
 public:
     static bool Show(ClientConnectionConfig& config,
-                     sonic::common::ClientSingleInstanceGuard* single_instance = nullptr) {
+                     omni::common::ClientSingleInstanceGuard* single_instance = nullptr) {
         s_config_ = config;
         s_config_.accepted = false;
         s_single_instance_ = single_instance;
@@ -88,11 +88,11 @@ public:
             case 3:  s_active_tab_ = Tab::Logs;       break;
             default: s_active_tab_ = Tab::Hosts;      break;
         }
-        s_hovered_top_ = sonic::common::TopBarBtn::None;
-        s_profiles_path_ = sonic::common::GetDefaultClientProfilesPath();
-        s_store_ = sonic::common::LoadClientProfilesFromPath(s_profiles_path_);
+        s_hovered_top_ = omni::common::TopBarBtn::None;
+        s_profiles_path_ = omni::common::GetDefaultClientProfilesPath();
+        s_store_ = omni::common::LoadClientProfilesFromPath(s_profiles_path_);
         s_theme_pref_ = s_store_.app_settings.theme;
-        s_palette_ = sonic::common::ResolveThemePalette(s_theme_pref_, sonic::common::DetectOsLightTheme());
+        s_palette_ = omni::common::ResolveThemePalette(s_theme_pref_, omni::common::DetectOsLightTheme());
         s_brushes_.Rebuild(s_palette_);
 
         // Apply saved app settings (unless overridden explicitly before Show)
@@ -101,15 +101,15 @@ public:
         s_config_.enhanced_logging = s_store_.app_settings.enhanced_logging;
         s_config_.minimize_to_tray = s_store_.app_settings.minimize_to_tray;
         DebugConsole::SetVisible(s_config_.show_debug_console);
-        sonic::common::Logger::Instance().SetEnhancedLogging(s_config_.enhanced_logging);
+        omni::common::Logger::Instance().SetEnhancedLogging(s_config_.enhanced_logging);
 
-        int def_idx = sonic::common::FindDefaultHostIndex(s_store_.hosts);
+        int def_idx = omni::common::FindDefaultHostIndex(s_store_.hosts);
         if (def_idx >= 0) {
             s_selected_host_id_ = s_store_.hosts[static_cast<size_t>(def_idx)].id;
             ApplyProfileToConfig(s_store_.hosts[static_cast<size_t>(def_idx)], s_config_);
         } else {
             s_selected_host_id_.clear();
-            auto def_p = sonic::common::MakeDefaultProfileFromSettings(s_store_.app_settings);
+            auto def_p = omni::common::MakeDefaultProfileFromSettings(s_store_.app_settings);
             def_p.host_ip = s_config_.host_ip;
             ApplyProfileToConfig(def_p, s_config_);
         }
@@ -118,7 +118,7 @@ public:
         WSAStartup(MAKEWORD(2, 2), &wsa);
 
         s_local_ips_cache_ = QueryLocalIpv4Addresses();
-        s_host_snap_ = sonic::common::ReadHostRuntimeSnapshot();
+        s_host_snap_ = omni::common::ReadHostRuntimeSnapshot();
         s_prev_side_sig_.clear();
 
         s_disc_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -147,7 +147,7 @@ public:
         wc.hIcon = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(1));
         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
         wc.hbrBackground = nullptr;
-        wc.lpszClassName = "SonicVDClientLauncherV2";
+        wc.lpszClassName = "OmniRDClientLauncherV2";
         RegisterClassExA(&wc);
 
         POINT cursor_pt = {};
@@ -160,16 +160,16 @@ public:
         } else {
             SystemParametersInfoA(SPI_GETWORKAREA, 0, &work_rc, 0);
         }
-        s_dpi_ = sonic::common::GetPointMonitorDpi(cursor_pt);
-        int min_w_px = sonic::common::ScaleDpi(kMinWinW, s_dpi_);
-        int min_h_px = sonic::common::ScaleDpi(kMinWinH, s_dpi_);
+        s_dpi_ = omni::common::GetPointMonitorDpi(cursor_pt);
+        int min_w_px = omni::common::ScaleDpi(kMinWinW, s_dpi_);
+        int min_h_px = omni::common::ScaleDpi(kMinWinH, s_dpi_);
         int work_w = std::max(min_w_px, static_cast<int>(work_rc.right - work_rc.left));
         int work_h = std::max(min_h_px, static_cast<int>(work_rc.bottom - work_rc.top));
         int saved_dip_w = kMinWinW;
         int saved_dip_h = kMinWinH;
         LoadSavedWindowSize(saved_dip_w, saved_dip_h);
-        int init_w = std::clamp(sonic::common::ScaleDpi(saved_dip_w, s_dpi_), min_w_px, work_w);
-        int init_h = std::clamp(sonic::common::ScaleDpi(saved_dip_h, s_dpi_), min_h_px, work_h);
+        int init_w = std::clamp(omni::common::ScaleDpi(saved_dip_w, s_dpi_), min_w_px, work_w);
+        int init_h = std::clamp(omni::common::ScaleDpi(saved_dip_h, s_dpi_), min_h_px, work_h);
         s_win_w_ = init_w;
         s_win_h_ = init_h;
 
@@ -179,14 +179,14 @@ public:
         HWND hwnd = CreateWindowExA(
             WS_EX_APPWINDOW,
             wc.lpszClassName,
-            "Sonic_VD v" SONIC_VD_VERSION_STR,
+            "Omni RD v" OMNI_RD_VERSION_STR,
             WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
             pos_x, pos_y, init_w, init_h,
             nullptr, nullptr, wc.hInstance, nullptr);
 
         s_hwnd_ = hwnd;
-        sonic::common::ApplyModernWindowChrome(hwnd, s_palette_, sonic::common::ScaleDpi(14, s_dpi_), true);
-        sonic::common::ApplyControlThemeRecursive(hwnd, s_palette_.is_dark);
+        omni::common::ApplyModernWindowChrome(hwnd, s_palette_, omni::common::ScaleDpi(14, s_dpi_), true);
+        omni::common::ApplyControlThemeRecursive(hwnd, s_palette_.is_dark);
 
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
@@ -243,13 +243,13 @@ public:
     };
 
     static DialogLayout ComputeDialogLayout(int cw, int ch, int dpi = 96) {
-        auto s = [&](int dip) { return sonic::common::ScaleDpi(dip, dpi); };
+        auto s = [&](int dip) { return omni::common::ScaleDpi(dip, dpi); };
         DialogLayout lay;
         lay.dpi = (dpi > 0) ? dpi : 96;
         lay.cw = std::max(s(kMinWinW), cw);
         lay.ch = std::max(s(kMinWinH), ch);
-        lay.cw_dip = std::max(kMinWinW, sonic::common::UnscaleDpi(lay.cw, lay.dpi));
-        lay.ch_dip = std::max(kMinWinH, sonic::common::UnscaleDpi(lay.ch, lay.dpi));
+        lay.cw_dip = std::max(kMinWinW, omni::common::UnscaleDpi(lay.cw, lay.dpi));
+        lay.ch_dip = std::max(kMinWinH, omni::common::UnscaleDpi(lay.ch, lay.dpi));
         lay.dw = lay.cw_dip - kMinWinW;
         lay.dh = lay.ch_dip - kMinWinH;
 
@@ -287,7 +287,7 @@ private:
 
     static void LoadSavedWindowSize(int& w, int& h) {
         HKEY hk = nullptr;
-        if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Sonic_VD", 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Omni_RD", 0, KEY_READ, &hk) == ERROR_SUCCESS) {
             DWORD vw = 0, vh = 0, sz = sizeof(DWORD), t = 0;
             if (RegQueryValueExA(hk, "LauncherWinW", nullptr, &t, reinterpret_cast<LPBYTE>(&vw), &sz) == ERROR_SUCCESS && t == REG_DWORD) {
                 w = static_cast<int>(vw);
@@ -303,7 +303,7 @@ private:
     static void SaveWindowSize(int w, int h) {
         if (w < kMinWinW || h < kMinWinH) return;
         HKEY hk = nullptr;
-        if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Sonic_VD", 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+        if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Omni_RD", 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
             DWORD vw = static_cast<DWORD>(w);
             DWORD vh = static_cast<DWORD>(h);
             RegSetValueExA(hk, "LauncherWinW", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&vw), sizeof(DWORD));
@@ -377,7 +377,7 @@ private:
     static constexpr int IDC_BTN_HOST_CLEAR_HIST = 3410;
     static constexpr int IDC_BTN_HOST_CLOSE      = 3411;
 
-    static void ApplyProfileToConfig(const sonic::common::SavedHostProfile& p, ClientConnectionConfig& cfg) {
+    static void ApplyProfileToConfig(const omni::common::SavedHostProfile& p, ClientConnectionConfig& cfg) {
         cfg.host_custom_name         = p.custom_name;
         cfg.host_ip                  = p.host_ip;
         cfg.video_port               = p.video_port > 0 ? p.video_port : DEFAULT_VIDEO_UDP_PORT;
@@ -441,19 +441,19 @@ private:
 
     static HWND AddLabel(HWND parent, const char* text, int x, int y, int w, int h,
                          int surface_kind = 1,
-                         sonic::common::UiFontRole role = sonic::common::UiFontRole::Body) {
+                         omni::common::UiFontRole role = omni::common::UiFontRole::Body) {
         HWND ctl = CreateWindowExA(0, "STATIC", text, WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                                    x, y, w, h, parent, nullptr, nullptr, nullptr);
-        sonic::common::SetCtrlFont(ctl, s_fonts_, role);
-        sonic::common::TagControlSurface(ctl, surface_kind);
+        omni::common::SetCtrlFont(ctl, s_fonts_, role);
+        omni::common::TagControlSurface(ctl, surface_kind);
         return ctl;
     }
 
     static HWND AddOwnerBtn(HWND parent, const char* text, int id, int x, int y, int w, int h,
-                            sonic::common::UiFontRole role = sonic::common::UiFontRole::Body) {
+                            omni::common::UiFontRole role = omni::common::UiFontRole::Body) {
         HWND ctl = CreateWindowExA(0, "BUTTON", text, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
                                    x, y, w, h, parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
-        sonic::common::SetCtrlFont(ctl, s_fonts_, role);
+        omni::common::SetCtrlFont(ctl, s_fonts_, role);
         return ctl;
     }
 
@@ -603,7 +603,7 @@ private:
                 HDC hdc = BeginPaint(hwnd, &ps);
                 RECT rc{};
                 GetClientRect(hwnd, &rc);
-                sonic::common::FillSolidRectColor(hdc, rc, s_palette_.bg_window);
+                omni::common::FillSolidRectColor(hdc, rc, s_palette_.bg_window);
                 EndPaint(hwnd, &ps);
                 return 0;
             }
@@ -611,7 +611,7 @@ private:
             case WM_CTLCOLORBTN:
             case WM_CTLCOLOREDIT: {
                 LRESULT r = 0;
-                if (sonic::common::HandleThemedCtlColor(msg, wparam, lparam, s_brushes_, s_palette_, r)) {
+                if (omni::common::HandleThemedCtlColor(msg, wparam, lparam, s_brushes_, s_palette_, r)) {
                     return r;
                 }
                 break;
@@ -619,10 +619,10 @@ private:
             case WM_DRAWITEM: {
                 const DRAWITEMSTRUCT* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
                 int id = static_cast<int>(wparam);
-                sonic::common::ThemedBtnKind kind = (id == IDOK)
-                    ? sonic::common::ThemedBtnKind::Primary
-                    : sonic::common::ThemedBtnKind::Secondary;
-                sonic::common::DrawOwnerButton(dis, s_palette_, kind, s_fonts_.body, s_dpi_);
+                omni::common::ThemedBtnKind kind = (id == IDOK)
+                    ? omni::common::ThemedBtnKind::Primary
+                    : omni::common::ThemedBtnKind::Secondary;
+                omni::common::DrawOwnerButton(dis, s_palette_, kind, s_fonts_.body, s_dpi_);
                 return TRUE;
             }
             case WM_COMMAND: {
@@ -690,10 +690,10 @@ private:
         wc.lpfnWndProc = LocalResModalProc;
         wc.hInstance = GetModuleHandleA(nullptr);
         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.lpszClassName = "SonicVDLocalResourcesModal";
+        wc.lpszClassName = "OmniRDLocalResourcesModal";
         RegisterClassExA(&wc);
 
-        auto sc = [](int v) { return sonic::common::ScaleDpi(v, s_dpi_ > 0 ? s_dpi_ : 96); };
+        auto sc = [](int v) { return omni::common::ScaleDpi(v, s_dpi_ > 0 ? s_dpi_ : 96); };
         int w = sc(560), h = sc(565);
         RECT prc{};
         GetWindowRect(parent, &prc);
@@ -708,27 +708,27 @@ private:
             s_res_modal_ = nullptr;
             return;
         }
-        sonic::common::ApplyModernWindowChrome(dlg, s_palette_, sc(8), true);
+        omni::common::ApplyModernWindowChrome(dlg, s_palette_, sc(8), true);
 
-        auto add_lbl = [&](const char* txt, int x, int y, int cw, int ch, sonic::common::UiFontRole role = sonic::common::UiFontRole::Body) {
+        auto add_lbl = [&](const char* txt, int x, int y, int cw, int ch, omni::common::UiFontRole role = omni::common::UiFontRole::Body) {
             HWND c = CreateWindowExA(0, "STATIC", txt, WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                                      sc(x), sc(y), sc(cw), sc(ch), dlg, nullptr, nullptr, nullptr);
-            sonic::common::SetCtrlFont(c, s_fonts_, role);
-            sonic::common::TagControlSurface(c, 0);
+            omni::common::SetCtrlFont(c, s_fonts_, role);
+            omni::common::TagControlSurface(c, 0);
             return c;
         };
         auto add_chk = [&](const char* txt, bool checked, int x, int y, int cw, int ch, int id = 0) {
             HWND c = CreateWindowExA(0, "BUTTON", txt, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
                                      sc(x), sc(y), sc(cw), sc(ch), dlg,
                                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
-            sonic::common::SetCtrlFont(c, s_fonts_, sonic::common::UiFontRole::Body);
-            sonic::common::TagControlSurface(c, 0);
+            omni::common::SetCtrlFont(c, s_fonts_, omni::common::UiFontRole::Body);
+            omni::common::TagControlSurface(c, 0);
             SendMessageA(c, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
             return c;
         };
 
         int y = 14;
-        add_lbl("Remote Audio", 18, y, 220, 20, sonic::common::UiFontRole::Card);
+        add_lbl("Remote Audio", 18, y, 220, 20, omni::common::UiFontRole::Card);
         y += 24;
         st.chk_audio = add_chk("Play Host computer audio on this computer", s_cur_enable_host_audio_, 28, y, 480, 22);
         y += 26;
@@ -736,18 +736,18 @@ private:
         st.chk_mic = add_chk("Record from this computer's microphone (Mic Passthrough)", cur_mic, 28, y, 480, 22);
 
         y += 32;
-        add_lbl("Keyboard - Apply Windows key combinations:", 18, y, 360, 20, sonic::common::UiFontRole::Card);
+        add_lbl("Keyboard - Apply Windows key combinations:", 18, y, 360, 20, omni::common::UiFontRole::Card);
         y += 24;
         st.cmb_winkeys = CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
                                          sc(28), sc(y), sc(480), sc(120), dlg, nullptr, nullptr, nullptr);
-        sonic::common::SetCtrlFont(st.cmb_winkeys, s_fonts_, sonic::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(st.cmb_winkeys, s_fonts_, omni::common::UiFontRole::Body);
         SendMessageA(st.cmb_winkeys, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Only when using the full screen"));
         SendMessageA(st.cmb_winkeys, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("On the remote computer"));
         SendMessageA(st.cmb_winkeys, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("On this computer"));
         SendMessageA(st.cmb_winkeys, CB_SETCURSEL, std::clamp(s_cur_win_key_mode_, 0, 2), 0);
 
         y += 36;
-        add_lbl("Local Devices and Resources", 18, y, 320, 20, sonic::common::UiFontRole::Card);
+        add_lbl("Local Devices and Resources", 18, y, 320, 20, omni::common::UiFontRole::Card);
         y += 24;
         st.chk_clip = add_chk("Clipboard (Text, Images && Files)", s_cur_enable_clipboard_, 28, y, 250, 22);
         st.chk_print = add_chk("Printers (Silent PDF Redirection)", s_cur_enable_printers_, 290, y, 240, 22);
@@ -758,8 +758,8 @@ private:
                                          s_cur_shared_drives_.empty() ? "*" : s_cur_shared_drives_.c_str(),
                                          WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                                          sc(220), sc(y - 1), sc(90), sc(24), dlg, nullptr, nullptr, nullptr);
-        sonic::common::SetCtrlFont(st.edit_drives, s_fonts_, sonic::common::UiFontRole::Body);
-        auto fixed_drvs = sonic::common::EnumerateLocalFixedDrives();
+        omni::common::SetCtrlFont(st.edit_drives, s_fonts_, omni::common::UiFontRole::Body);
+        auto fixed_drvs = omni::common::EnumerateLocalFixedDrives();
         std::string drv_hint = "(*=All fixed, or C,D | Detected:";
         for (const auto& d : fixed_drvs) {
             drv_hint += " ";
@@ -767,14 +767,14 @@ private:
             drv_hint.push_back(':');
         }
         drv_hint += ")";
-        add_lbl(drv_hint.c_str(), 316, y + 3, 224, 18, sonic::common::UiFontRole::Small);
+        add_lbl(drv_hint.c_str(), 316, y + 3, 224, 18, omni::common::UiFontRole::Small);
 
         y += 30;
         bool cur_cam = s_chk_webcam_ ? (SendMessageA(s_chk_webcam_, BM_GETCHECK, 0, 0) == BST_CHECKED) : true;
         st.chk_cam = add_chk("Video capture:", cur_cam, 28, y, 130, 22);
         st.cmb_cam = CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
                                      sc(164), sc(y - 1), sc(360), sc(160), dlg, nullptr, nullptr, nullptr);
-        sonic::common::SetCtrlFont(st.cmb_cam, s_fonts_, sonic::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(st.cmb_cam, s_fonts_, omni::common::UiFontRole::Body);
         SendMessageA(st.cmb_cam, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Auto (First Available Physical Camera)"));
         int cam_sel_idx = 0;
         for (size_t i = 0; i < st.cam_names.size(); ++i) {
@@ -788,22 +788,22 @@ private:
 
         y += 30;
         st.chk_pad = add_chk("Gamepads && Controllers (ViGEmBus)", s_cur_enable_gamepad_, 28, y, 265, 22);
-        auto com_ports = sonic::common::EnumerateLocalComPorts();
+        auto com_ports = omni::common::EnumerateLocalComPorts();
         std::string com_lbl = "Ports (COM" + (com_ports.empty() ? std::string(": None)") : (": " + com_ports[0] + ")"));
         st.chk_ports = add_chk(com_lbl.c_str(), s_cur_enable_ports_, 300, y, 225, 22);
 
         y += 28;
         st.chk_sc = add_chk("Smart Cards / WebAuthn Security Keys", s_cur_enable_sc_webauthn_, 28, y, 480, 22);
         y += 26;
-        auto sec_devs = sonic::common::EnumerateLocalSecurityAndPnpDevices();
+        auto sec_devs = omni::common::EnumerateLocalSecurityAndPnpDevices();
         std::string sec_hint = sec_devs.empty()
             ? "Detected security devices: None (enter optional USB/IP BusID):"
             : ("Detected: " + sec_devs[0] + " | USB/IP BusID:");
-        add_lbl(sec_hint.c_str(), 44, y + 2, 340, 20, sonic::common::UiFontRole::Small);
+        add_lbl(sec_hint.c_str(), 44, y + 2, 340, 20, omni::common::UiFontRole::Small);
         st.edit_usbip = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_cur_usbip_bus_ids_.c_str(),
                                         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                                         sc(392), sc(y), sc(132), sc(24), dlg, nullptr, nullptr, nullptr);
-        sonic::common::SetCtrlFont(st.edit_usbip, s_fonts_, sonic::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(st.edit_usbip, s_fonts_, omni::common::UiFontRole::Body);
 
         y += 30;
         st.chk_loc = add_chk("Location (Share Client Geolocation / Timezone)", s_cur_enable_location_, 28, y, 480, 22);
@@ -814,9 +814,9 @@ private:
         HWND btn_cancel = CreateWindowExA(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
                                           sc(430), sc(480), sc(100), sc(36), dlg,
                                           reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
-        sonic::common::SetCtrlFont(btn_ok, s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(btn_cancel, s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::ApplyControlThemeRecursive(dlg, s_palette_.is_dark);
+        omni::common::SetCtrlFont(btn_ok, s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(btn_cancel, s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::ApplyControlThemeRecursive(dlg, s_palette_.is_dark);
 
         EnableWindow(parent, FALSE);
         ShowWindow(dlg, SW_SHOW);
@@ -838,7 +838,7 @@ private:
         }
     }
 
-    static void LoadHostIntoForm(const sonic::common::SavedHostProfile& p) {
+    static void LoadHostIntoForm(const omni::common::SavedHostProfile& p) {
         SetWindowTextA(s_edit_name_, p.custom_name.c_str());
         SetWindowTextA(s_edit_ip_, p.host_ip.c_str());
         SetWindowTextA(s_edit_pin_, p.access_code.c_str());
@@ -875,7 +875,7 @@ private:
         UpdateLocalResourcesSummary();
     }
 
-    static sonic::common::SavedHostProfile ReadHostFromForm() {
+    static omni::common::SavedHostProfile ReadHostFromForm() {
         char name_buf[128] = {};
         char ip_buf[128] = "127.0.0.1";
         char pin_buf[32] = {};
@@ -885,9 +885,9 @@ private:
         GetWindowTextA(s_edit_pin_, pin_buf, sizeof(pin_buf));
         GetWindowTextA(s_edit_user_, user_buf, sizeof(user_buf));
 
-        sonic::common::SavedHostProfile p;
+        omni::common::SavedHostProfile p;
         p.id = s_selected_host_id_;
-        int existing = sonic::common::FindHostIndexById(s_store_.hosts, p.id);
+        int existing = omni::common::FindHostIndexById(s_store_.hosts, p.id);
         if (existing >= 0) {
             p.is_default = s_store_.hosts[static_cast<size_t>(existing)].is_default;
         }
@@ -903,7 +903,7 @@ private:
             char pass_buf[256] = {};
             GetWindowTextA(s_edit_pass_, pass_buf, sizeof(pass_buf));
             if (pass_buf[0] != '\0' && std::strcmp(pass_buf, kSavedPassMask) != 0) {
-                p.encrypted_password_hex = sonic::common::DpapiEncryptSecretToHex(pass_buf);
+                p.encrypted_password_hex = omni::common::DpapiEncryptSecretToHex(pass_buf);
             }
             SecureZeroMemory(pass_buf, sizeof(pass_buf));
         }
@@ -912,7 +912,7 @@ private:
         p.num_monitors = std::clamp(mon_sel + 1, 1, 4);
 
         int res_sel = static_cast<int>(SendMessageA(s_cmb_res_, CB_GETCURSEL, 0, 0));
-        sonic::common::ApplyResPresetToProfile(p, res_sel);
+        omni::common::ApplyResPresetToProfile(p, res_sel);
         if (!p.start_fullscreen) {
             p.borderless = (SendMessageA(s_chk_border_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         }
@@ -935,10 +935,10 @@ private:
 
     static void RefreshLogViewer() {
         if (!s_edit_log_view_ || !s_lbl_log_path_) return;
-        std::string path = sonic::common::Logger::Instance().GetCurrentLogPath();
+        std::string path = omni::common::Logger::Instance().GetCurrentLogPath();
         std::string hdr = path.empty() ? "Active Log: (not initialized)" : ("Active Log: " + path);
         SetWindowTextA(s_lbl_log_path_, hdr.c_str());
-        std::string tail = sonic::common::Logger::Instance().ReadRecentLogTail(24576);
+        std::string tail = omni::common::Logger::Instance().ReadRecentLogTail(24576);
         SetWindowTextA(s_edit_log_view_, tail.c_str());
         int len = GetWindowTextLengthA(s_edit_log_view_);
         SendMessageA(s_edit_log_view_, EM_SETSEL, len, len);
@@ -979,24 +979,24 @@ private:
         }
     }
 
-    static void ApplyThemeAndRedraw(HWND hwnd, sonic::common::ThemePreference pref) {
+    static void ApplyThemeAndRedraw(HWND hwnd, omni::common::ThemePreference pref) {
         s_theme_pref_ = pref;
         s_store_.app_settings.theme = pref;
-        sonic::common::SaveThemePreference(pref);
-        sonic::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
+        omni::common::SaveThemePreference(pref);
+        omni::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
 
-        s_palette_ = sonic::common::ResolveThemePalette(pref, sonic::common::DetectOsLightTheme());
+        s_palette_ = omni::common::ResolveThemePalette(pref, omni::common::DetectOsLightTheme());
         s_brushes_.Rebuild(s_palette_);
         s_fonts_.Rebuild(s_palette_.is_dark, s_dpi_);
-        sonic::common::ApplyModernWindowChrome(hwnd, s_palette_, sonic::common::ScaleDpi(14, s_dpi_), !IsZoomed(hwnd));
-        sonic::common::ApplyFontsRecursive(hwnd, s_fonts_);
-        sonic::common::ApplyControlThemeRecursive(hwnd, s_palette_.is_dark);
+        omni::common::ApplyModernWindowChrome(hwnd, s_palette_, omni::common::ScaleDpi(14, s_dpi_), !IsZoomed(hwnd));
+        omni::common::ApplyFontsRecursive(hwnd, s_fonts_);
+        omni::common::ApplyControlThemeRecursive(hwnd, s_palette_.is_dark);
         ApplyHostListViewTheme();
 
         if (s_rad_theme_sys_) {
-            SendMessageA(s_rad_theme_sys_, BM_SETCHECK, pref == sonic::common::ThemePreference::System ? BST_CHECKED : BST_UNCHECKED, 0);
-            SendMessageA(s_rad_theme_dark_, BM_SETCHECK, pref == sonic::common::ThemePreference::Dark ? BST_CHECKED : BST_UNCHECKED, 0);
-            SendMessageA(s_rad_theme_light_, BM_SETCHECK, pref == sonic::common::ThemePreference::Light ? BST_CHECKED : BST_UNCHECKED, 0);
+            SendMessageA(s_rad_theme_sys_, BM_SETCHECK, pref == omni::common::ThemePreference::System ? BST_CHECKED : BST_UNCHECKED, 0);
+            SendMessageA(s_rad_theme_dark_, BM_SETCHECK, pref == omni::common::ThemePreference::Dark ? BST_CHECKED : BST_UNCHECKED, 0);
+            SendMessageA(s_rad_theme_light_, BM_SETCHECK, pref == omni::common::ThemePreference::Light ? BST_CHECKED : BST_UNCHECKED, 0);
         }
         InvalidateRect(hwnd, nullptr, TRUE);
         UpdateWindow(hwnd);
@@ -1005,7 +1005,7 @@ private:
     static void SendDiscoveryProbe() {
         if (s_disc_sock_ == INVALID_SOCKET) return;
         HostDiscoveryBeacon probe = {};
-        std::memcpy(probe.magic, "SNDC", 4);
+        std::memcpy(probe.magic, "OMDC", 4);
         probe.is_probe = 1;
 
         sockaddr_in bcast = {};
@@ -1070,7 +1070,7 @@ private:
             int r = recvfrom(s_disc_sock_, reinterpret_cast<char*>(&beacon), sizeof(beacon),
                              0, reinterpret_cast<sockaddr*>(&sender), &sender_len);
             if (r < static_cast<int>(sizeof(HostDiscoveryBeacon))) break;
-            if (std::memcmp(beacon.magic, "SNDC", 4) != 0 || beacon.is_probe != 0) continue;
+            if (std::memcmp(beacon.magic, "OMDC", 4) != 0 || beacon.is_probe != 0) continue;
 
             char sender_ip[INET_ADDRSTRLEN] = {};
             if (inet_ntop(AF_INET, &sender.sin_addr, sender_ip, sizeof(sender_ip))) {
@@ -1079,7 +1079,7 @@ private:
                 }
             }
 
-            if (sonic::common::IsSelfHostBeacon(beacon.hostname, beacon.host_ip, local_comp, s_local_ips_cache_)) {
+            if (omni::common::IsSelfHostBeacon(beacon.hostname, beacon.host_ip, local_comp, s_local_ips_cache_)) {
                 continue;
             }
 
@@ -1145,21 +1145,21 @@ private:
         s_list_saved_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", nullptr,
                                             WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
                                             206, 86, 294, 72, hwnd, reinterpret_cast<HMENU>(IDC_SAVED_LIST), nullptr, nullptr));
-        sonic::common::SetCtrlFont(s_list_saved_, s_fonts_, sonic::common::UiFontRole::Small);
+        omni::common::SetCtrlFont(s_list_saved_, s_fonts_, omni::common::UiFontRole::Small);
 
-        s_btn_new_host_   = reg(AddOwnerBtn(hwnd, "+ New",       IDC_BTN_NEW_HOST,   206, 165, 66, 28, sonic::common::UiFontRole::Small));
-        s_btn_save_host_  = reg(AddOwnerBtn(hwnd, "Save Host",   IDC_BTN_SAVE_HOST,  276, 165, 84, 28, sonic::common::UiFontRole::Small));
-        s_btn_def_host_   = reg(AddOwnerBtn(hwnd, "Set Default", IDC_BTN_DEF_HOST,   364, 165, 76, 28, sonic::common::UiFontRole::Small));
-        s_btn_del_host_   = reg(AddOwnerBtn(hwnd, "Delete",      IDC_BTN_DEL_HOST,   444, 165, 56, 28, sonic::common::UiFontRole::Small));
+        s_btn_new_host_   = reg(AddOwnerBtn(hwnd, "+ New",       IDC_BTN_NEW_HOST,   206, 165, 66, 28, omni::common::UiFontRole::Small));
+        s_btn_save_host_  = reg(AddOwnerBtn(hwnd, "Save Host",   IDC_BTN_SAVE_HOST,  276, 165, 84, 28, omni::common::UiFontRole::Small));
+        s_btn_def_host_   = reg(AddOwnerBtn(hwnd, "Set Default", IDC_BTN_DEF_HOST,   364, 165, 76, 28, omni::common::UiFontRole::Small));
+        s_btn_del_host_   = reg(AddOwnerBtn(hwnd, "Delete",      IDC_BTN_DEL_HOST,   444, 165, 56, 28, omni::common::UiFontRole::Small));
 
         // Card 1R: LAN Discovery
         s_list_hosts_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", nullptr,
                                             WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
                                             536, 86, 294, 72, hwnd, reinterpret_cast<HMENU>(IDC_LAN_LIST), nullptr, nullptr));
-        sonic::common::SetCtrlFont(s_list_hosts_, s_fonts_, sonic::common::UiFontRole::Small);
+        omni::common::SetCtrlFont(s_list_hosts_, s_fonts_, omni::common::UiFontRole::Small);
 
-        s_btn_scan_       = reg(AddOwnerBtn(hwnd, "Scan LAN",          IDC_BTN_SCAN,       536, 165, 118, 28, sonic::common::UiFontRole::Small));
-        s_btn_import_lan_ = reg(AddOwnerBtn(hwnd, "+ Import to Saved", IDC_BTN_IMPORT_LAN, 660, 165, 170, 28, sonic::common::UiFontRole::Small));
+        s_btn_scan_       = reg(AddOwnerBtn(hwnd, "Scan LAN",          IDC_BTN_SCAN,       536, 165, 118, 28, omni::common::UiFontRole::Small));
+        s_btn_import_lan_ = reg(AddOwnerBtn(hwnd, "+ Import to Saved", IDC_BTN_IMPORT_LAN, 660, 165, 170, 28, omni::common::UiFontRole::Small));
 
         // Card 2: Target Connection & Authentication
         s_lbl_name_ = reg(AddLabel(hwnd, "Custom Name:", 206, 250, 96, 20));
@@ -1174,9 +1174,9 @@ private:
         s_edit_pin_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.access_code.c_str(),
                                           WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                                           722, 248, 106, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_PIN), nullptr, nullptr));
-        sonic::common::SetCtrlFont(s_edit_name_, s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_edit_ip_,   s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_edit_pin_,  s_fonts_, sonic::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_edit_name_, s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_edit_ip_,   s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_edit_pin_,  s_fonts_, omni::common::UiFontRole::Body);
 
         s_rad_mirror_ = reg(CreateWindowExA(0, "BUTTON", "Mirror Active Console Session",
                                             WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP,
@@ -1184,10 +1184,10 @@ private:
         s_rad_rdp_ = reg(CreateWindowExA(0, "BUTTON", "Windows / AD User Logon (Virtual Displays && Lock)",
                                          WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
                                          446, 286, 388, 22, hwnd, reinterpret_cast<HMENU>(IDC_RAD_RDP), nullptr, nullptr));
-        sonic::common::SetCtrlFont(s_rad_mirror_, s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_rad_rdp_,    s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::TagControlSurface(s_rad_mirror_, 1);
-        sonic::common::TagControlSurface(s_rad_rdp_, 1);
+        omni::common::SetCtrlFont(s_rad_mirror_, s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_rad_rdp_,    s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::TagControlSurface(s_rad_mirror_, 1);
+        omni::common::TagControlSurface(s_rad_rdp_, 1);
 
         s_lbl_user_ = reg(AddLabel(hwnd, "User / Domain:", 206, 320, 100, 20));
         s_edit_user_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.win_username.c_str(),
@@ -1198,23 +1198,23 @@ private:
                                            WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP,
                                            592, 318, 236, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_PASS), nullptr, nullptr));
         SetWindowSubclass(s_edit_pass_, PasswordEditSubclassProc, 1, 0);
-        sonic::common::SetCtrlFont(s_edit_user_, s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_edit_pass_, s_fonts_, sonic::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_edit_user_, s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_edit_pass_, s_fonts_, omni::common::UiFontRole::Body);
 
         s_lbl_auth_tip_ = reg(AddLabel(hwnd, "Saves profile per host; AD passwords are DPAPI-encrypted on disk (cannot be viewed or copied).",
-                                       206, 352, 624, 20, 1, sonic::common::UiFontRole::Small));
+                                       206, 352, 624, 20, 1, omni::common::UiFontRole::Small));
 
         // Card 3: Per-Host Display & Peripheral Defaults
         s_lbl_mons_ = reg(AddLabel(hwnd, "Monitors to Open:", 206, 434, 122, 20));
         s_cmb_mons_ = reg(CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
                                           332, 430, 128, 120, hwnd, reinterpret_cast<HMENU>(IDC_CMB_MONS), nullptr, nullptr));
-        sonic::common::SetCtrlFont(s_cmb_mons_, s_fonts_, sonic::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_cmb_mons_, s_fonts_, omni::common::UiFontRole::Body);
         PopulateMonitorsCombo(s_cmb_mons_, s_config_.num_monitors);
 
         s_lbl_res_ = reg(AddLabel(hwnd, "Display Mode:", 480, 434, 96, 20));
         s_cmb_res_ = reg(CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
                                          580, 430, 248, 160, hwnd, reinterpret_cast<HMENU>(IDC_CMB_RES), nullptr, nullptr));
-        sonic::common::SetCtrlFont(s_cmb_res_, s_fonts_, sonic::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_cmb_res_, s_fonts_, omni::common::UiFontRole::Body);
         PopulatePresetCombo(s_cmb_res_, 0);
 
         s_chk_border_ = reg(CreateWindowExA(0, "BUTTON", "Borderless Windows",
@@ -1226,27 +1226,27 @@ private:
         s_chk_webcam_ = reg(CreateWindowExA(0, "BUTTON", "Pass Through Local Webcam + Gamepads",
                                             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                             206, 500, 290, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_WEBCAM), nullptr, nullptr));
-        s_btn_local_res_ = reg(AddOwnerBtn(hwnd, "Local Resources & Devices...", IDC_BTN_LOCAL_RES, 506, 496, 250, 28, sonic::common::UiFontRole::Small));
-        sonic::common::SetCtrlFont(s_chk_border_, s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_chk_mic_,    s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_chk_webcam_, s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::TagControlSurface(s_chk_border_, 1);
-        sonic::common::TagControlSurface(s_chk_mic_, 1);
-        sonic::common::TagControlSurface(s_chk_webcam_, 1);
+        s_btn_local_res_ = reg(AddOwnerBtn(hwnd, "Local Resources & Devices...", IDC_BTN_LOCAL_RES, 506, 496, 250, 28, omni::common::UiFontRole::Small));
+        omni::common::SetCtrlFont(s_chk_border_, s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_chk_mic_,    s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_chk_webcam_, s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::TagControlSurface(s_chk_border_, 1);
+        omni::common::TagControlSurface(s_chk_mic_, 1);
+        omni::common::TagControlSurface(s_chk_webcam_, 1);
 
         s_lbl_host_hint_ = reg(AddLabel(hwnd, "Tip: Click 'Save Host' above to store these display & peripheral options for this host.",
-                                        206, 540, 620, 20, 1, sonic::common::UiFontRole::Small));
+                                        206, 540, 620, 20, 1, omni::common::UiFontRole::Small));
 
         // Footer
-        s_btn_connect_ = reg(AddOwnerBtn(hwnd, "CONNECT TO HOST", IDC_BTN_CONNECT, 566, 606, 170, 40, sonic::common::UiFontRole::Title));
-        s_btn_cancel_  = reg(AddOwnerBtn(hwnd, "Cancel",          IDC_BTN_CANCEL,  746, 606, 98,  40, sonic::common::UiFontRole::Body));
+        s_btn_connect_ = reg(AddOwnerBtn(hwnd, "CONNECT TO HOST", IDC_BTN_CONNECT, 566, 606, 170, 40, omni::common::UiFontRole::Title));
+        s_btn_cancel_  = reg(AddOwnerBtn(hwnd, "Cancel",          IDC_BTN_CANCEL,  746, 606, 98,  40, omni::common::UiFontRole::Body));
 
         // Populate initial form values from default/first profile
-        int def_idx = sonic::common::FindHostIndexById(s_store_.hosts, s_selected_host_id_);
+        int def_idx = omni::common::FindHostIndexById(s_store_.hosts, s_selected_host_id_);
         if (def_idx >= 0) {
             LoadHostIntoForm(s_store_.hosts[static_cast<size_t>(def_idx)]);
         } else {
-            auto temp = sonic::common::MakeDefaultProfileFromSettings(s_store_.app_settings);
+            auto temp = omni::common::MakeDefaultProfileFromSettings(s_store_.app_settings);
             temp.host_ip = s_config_.host_ip;
             LoadHostIntoForm(temp);
         }
@@ -1274,32 +1274,32 @@ private:
                                                  WS_CHILD | BS_AUTORADIOBUTTON,
                                                  208, 152, 340, 24, hwnd, reinterpret_cast<HMENU>(IDC_RAD_THEME_LIGHT), nullptr, nullptr),
                                        208, 152, 340, 24);
-        sonic::common::SetCtrlFont(s_rad_theme_sys_,   s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_rad_theme_dark_,  s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_rad_theme_light_, s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::TagControlSurface(s_rad_theme_sys_, 1);
-        sonic::common::TagControlSurface(s_rad_theme_dark_, 1);
-        sonic::common::TagControlSurface(s_rad_theme_light_, 1);
+        omni::common::SetCtrlFont(s_rad_theme_sys_,   s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_rad_theme_dark_,  s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_rad_theme_light_, s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::TagControlSurface(s_rad_theme_sys_, 1);
+        omni::common::TagControlSurface(s_rad_theme_dark_, 1);
+        omni::common::TagControlSurface(s_rad_theme_light_, 1);
 
-        SendMessageA(s_rad_theme_sys_,   BM_SETCHECK, s_theme_pref_ == sonic::common::ThemePreference::System ? BST_CHECKED : BST_UNCHECKED, 0);
-        SendMessageA(s_rad_theme_dark_,  BM_SETCHECK, s_theme_pref_ == sonic::common::ThemePreference::Dark ? BST_CHECKED : BST_UNCHECKED, 0);
-        SendMessageA(s_rad_theme_light_, BM_SETCHECK, s_theme_pref_ == sonic::common::ThemePreference::Light ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageA(s_rad_theme_sys_,   BM_SETCHECK, s_theme_pref_ == omni::common::ThemePreference::System ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageA(s_rad_theme_dark_,  BM_SETCHECK, s_theme_pref_ == omni::common::ThemePreference::Dark ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageA(s_rad_theme_light_, BM_SETCHECK, s_theme_pref_ == omni::common::ThemePreference::Light ? BST_CHECKED : BST_UNCHECKED, 0);
 
         s_lbl_theme_hint_ = reg(AddLabel(hwnd, "Applies rounded theme styling across Client, Host Dashboard, Installer, and stream HUD.",
-                                         208, 186, 615, 20, 1, sonic::common::UiFontRole::Small));
+                                         208, 186, 615, 20, 1, omni::common::UiFontRole::Small));
 
         // Card 2: Defaults for Newly Added Hosts
         reg_fixed(AddLabel(hwnd, "Default Monitors:", 208, 282, 118, 20), 208, 282, 118, 20);
         s_cmb_def_mons_ = reg_fixed(CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | CBS_DROPDOWNLIST,
                                               330, 278, 130, 120, hwnd, reinterpret_cast<HMENU>(IDC_CMB_DEF_MONS), nullptr, nullptr),
                                     330, 278, 130, 120);
-        sonic::common::SetCtrlFont(s_cmb_def_mons_, s_fonts_, sonic::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_cmb_def_mons_, s_fonts_, omni::common::UiFontRole::Body);
         PopulateMonitorsCombo(s_cmb_def_mons_, s_store_.app_settings.default_monitors);
 
         reg_fixed(AddLabel(hwnd, "Default Mode:", 482, 282, 92, 20), 482, 282, 92, 20);
         s_cmb_def_res_ = reg(CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | CBS_DROPDOWNLIST,
                                              578, 278, 248, 160, hwnd, reinterpret_cast<HMENU>(IDC_CMB_DEF_RES), nullptr, nullptr));
-        sonic::common::SetCtrlFont(s_cmb_def_res_, s_fonts_, sonic::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_cmb_def_res_, s_fonts_, omni::common::UiFontRole::Body);
         PopulatePresetCombo(s_cmb_def_res_, s_store_.app_settings.default_res_preset);
 
         s_chk_def_border_ = reg_fixed(CreateWindowExA(0, "BUTTON", "Borderless Windows by default",
@@ -1314,15 +1314,15 @@ private:
                                                 WS_CHILD | BS_AUTOCHECKBOX,
                                                 208, 350, 360, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_DEF_WEBCAM), nullptr, nullptr),
                                       208, 350, 360, 22);
-        sonic::common::SetCtrlFont(s_chk_def_border_, s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_chk_def_mic_,    s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_chk_def_webcam_, s_fonts_, sonic::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_chk_def_border_, s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_chk_def_mic_,    s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_chk_def_webcam_, s_fonts_, omni::common::UiFontRole::Body);
         SendMessageA(s_chk_def_border_, BM_SETCHECK, s_store_.app_settings.default_borderless ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageA(s_chk_def_mic_,    BM_SETCHECK, s_store_.app_settings.default_enable_mic ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageA(s_chk_def_webcam_, BM_SETCHECK, s_store_.app_settings.default_enable_webcam ? BST_CHECKED : BST_UNCHECKED, 0);
-        sonic::common::TagControlSurface(s_chk_def_border_, 1);
-        sonic::common::TagControlSurface(s_chk_def_mic_, 1);
-        sonic::common::TagControlSurface(s_chk_def_webcam_, 1);
+        omni::common::TagControlSurface(s_chk_def_border_, 1);
+        omni::common::TagControlSurface(s_chk_def_mic_, 1);
+        omni::common::TagControlSurface(s_chk_def_webcam_, 1);
 
         // Card 3: Developer & Telemetry Options
         s_chk_fps_ = reg_fixed(CreateWindowExA(0, "BUTTON", "Show Real-Time FPS & Latency Overlay (F7 / Top Bar)",
@@ -1341,31 +1341,31 @@ private:
                                               WS_CHILD | BS_AUTOCHECKBOX,
                                               208, 552, 560, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_MIN_TRAY), nullptr, nullptr),
                                     208, 552, 560, 22);
-        sonic::common::SetCtrlFont(s_chk_fps_,          s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_chk_console_,      s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_chk_enhanced_log_, s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_chk_min_tray_,     s_fonts_, sonic::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_chk_fps_,          s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_chk_console_,      s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_chk_enhanced_log_, s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_chk_min_tray_,     s_fonts_, omni::common::UiFontRole::Body);
         SendMessageA(s_chk_fps_,          BM_SETCHECK, s_config_.show_fps_hud ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageA(s_chk_console_,      BM_SETCHECK, s_config_.show_debug_console ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageA(s_chk_enhanced_log_, BM_SETCHECK, s_config_.enhanced_logging ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageA(s_chk_min_tray_,     BM_SETCHECK, s_store_.app_settings.minimize_to_tray ? BST_CHECKED : BST_UNCHECKED, 0);
-        sonic::common::TagControlSurface(s_chk_fps_, 1);
-        sonic::common::TagControlSurface(s_chk_console_, 1);
-        sonic::common::TagControlSurface(s_chk_enhanced_log_, 1);
-        sonic::common::TagControlSurface(s_chk_min_tray_, 1);
+        omni::common::TagControlSurface(s_chk_fps_, 1);
+        omni::common::TagControlSurface(s_chk_console_, 1);
+        omni::common::TagControlSurface(s_chk_enhanced_log_, 1);
+        omni::common::TagControlSurface(s_chk_min_tray_, 1);
 
-        s_lbl_set_status_ = reg(AddLabel(hwnd, "", 208, 616, 400, 22, 0, sonic::common::UiFontRole::Small));
-        s_btn_save_set_   = reg(AddOwnerBtn(hwnd, "Save Settings", IDC_BTN_SAVE_SET, 654, 606, 188, 38, sonic::common::UiFontRole::Title));
+        s_lbl_set_status_ = reg(AddLabel(hwnd, "", 208, 616, 400, 22, 0, omni::common::UiFontRole::Small));
+        s_btn_save_set_   = reg(AddOwnerBtn(hwnd, "Save Settings", IDC_BTN_SAVE_SET, 654, 606, 188, 38, omni::common::UiFontRole::Title));
     }
 
     static void CreateLogsControls(HWND hwnd) {
         auto reg = [](HWND h) { s_tab_logs_ctrls_.push_back(h); return h; };
 
-        s_lbl_log_path_ = reg(AddLabel(hwnd, "Active Log: Initializing...", 206, 86, 622, 20, 1, sonic::common::UiFontRole::Small));
+        s_lbl_log_path_ = reg(AddLabel(hwnd, "Active Log: Initializing...", 206, 86, 622, 20, 1, omni::common::UiFontRole::Small));
         s_edit_log_view_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
                                                WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | ES_AUTOHSCROLL,
                                                206, 110, 622, 460, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_LOG_VIEW), nullptr, nullptr));
-        sonic::common::SetCtrlFont(s_edit_log_view_, s_fonts_, sonic::common::UiFontRole::Mono);
+        omni::common::SetCtrlFont(s_edit_log_view_, s_fonts_, omni::common::UiFontRole::Mono);
 
         s_btn_refresh_log_ = reg(AddOwnerBtn(hwnd, "Refresh Preview",  IDC_BTN_REFRESH_LOG, 194, 606, 150, 38));
         s_btn_logs_dir_    = reg(AddOwnerBtn(hwnd, "Open Logs Folder", IDC_BTN_LOGS_DIR,    354, 606, 165, 38));
@@ -1373,11 +1373,11 @@ private:
     }
 
     static HWND AddEllipsisLabel(HWND parent, const char* text, int x, int y, int w, int h,
-                                 sonic::common::UiFontRole role = sonic::common::UiFontRole::Body) {
+                                 omni::common::UiFontRole role = omni::common::UiFontRole::Body) {
         HWND ctl = CreateWindowExA(0, "STATIC", text, WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_ENDELLIPSIS,
                                    x, y, w, h, parent, nullptr, nullptr, nullptr);
-        sonic::common::SetCtrlFont(ctl, s_fonts_, role);
-        sonic::common::TagControlSurface(ctl, 1);
+        omni::common::SetCtrlFont(ctl, s_fonts_, role);
+        omni::common::TagControlSurface(ctl, 1);
         return ctl;
     }
 
@@ -1389,13 +1389,13 @@ private:
         s_lbl_host_ip_port_  = reg(AddEllipsisLabel(hwnd, "LAN IP: --  (UDP 48010/48011)", 558, 88, 272, 20));
         s_lbl_host_displays_ = reg(AddEllipsisLabel(hwnd, "Displays: --  |  GPU: --", 206, 113, 344, 20));
         s_lbl_host_pin_lbl_  = reg(AddLabel(hwnd, "Session PIN:", 558, 113, 86, 20, 1));
-        s_lbl_host_pin_      = reg(AddEllipsisLabel(hwnd, "----", 648, 111, 182, 24, sonic::common::UiFontRole::Title));
-        s_lbl_host_telemetry_ = reg(AddEllipsisLabel(hwnd, "Telemetry: Waiting for connection...", 206, 139, 624, 20, sonic::common::UiFontRole::Small));
+        s_lbl_host_pin_      = reg(AddEllipsisLabel(hwnd, "----", 648, 111, 182, 24, omni::common::UiFontRole::Title));
+        s_lbl_host_telemetry_ = reg(AddEllipsisLabel(hwnd, "Telemetry: Waiting for connection...", 206, 139, 624, 20, omni::common::UiFontRole::Small));
 
-        s_btn_host_toggle_  = reg(AddOwnerBtn(hwnd, "Start Host Server", IDC_BTN_HOST_TOGGLE,   206, 166, 178, 34, sonic::common::UiFontRole::Body));
-        s_btn_host_disconn_ = reg(AddOwnerBtn(hwnd, "Disconnect Client", IDC_BTN_HOST_DISCONN,  396, 166, 164, 34, sonic::common::UiFontRole::Body));
-        s_btn_host_copy_pin_ = reg(AddOwnerBtn(hwnd, "Copy IP & PIN", IDC_BTN_HOST_COPY_PIN, 572, 166, 140, 34, sonic::common::UiFontRole::Body));
-        s_lbl_host_action_msg_ = reg(AddEllipsisLabel(hwnd, "", 722, 173, 108, 20, sonic::common::UiFontRole::Small));
+        s_btn_host_toggle_  = reg(AddOwnerBtn(hwnd, "Start Host Server", IDC_BTN_HOST_TOGGLE,   206, 166, 178, 34, omni::common::UiFontRole::Body));
+        s_btn_host_disconn_ = reg(AddOwnerBtn(hwnd, "Disconnect Client", IDC_BTN_HOST_DISCONN,  396, 166, 164, 34, omni::common::UiFontRole::Body));
+        s_btn_host_copy_pin_ = reg(AddOwnerBtn(hwnd, "Copy IP & PIN", IDC_BTN_HOST_COPY_PIN, 572, 166, 140, 34, omni::common::UiFontRole::Body));
+        s_lbl_host_action_msg_ = reg(AddEllipsisLabel(hwnd, "", 722, 173, 108, 20, omni::common::UiFontRole::Small));
 
         // Card 2: Host Server Options ({ 192, 224, 844, 338 })
         auto reg_host_fixed = [&](HWND h, int x, int y, int w, int ht) {
@@ -1415,21 +1415,21 @@ private:
                                                   WS_CHILD | BS_AUTOCHECKBOX | WS_TABSTOP,
                                                   206, 308, 390, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_HOST_VERBOSE), nullptr, nullptr),
                                              206, 308, 390, 22);
-        sonic::common::SetCtrlFont(s_chk_host_startup_, s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_chk_host_console_, s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::SetCtrlFont(s_chk_host_verbose_, s_fonts_, sonic::common::UiFontRole::Body);
-        sonic::common::TagControlSurface(s_chk_host_startup_, 1);
-        sonic::common::TagControlSurface(s_chk_host_console_, 1);
-        sonic::common::TagControlSurface(s_chk_host_verbose_, 1);
+        omni::common::SetCtrlFont(s_chk_host_startup_, s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_chk_host_console_, s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::SetCtrlFont(s_chk_host_verbose_, s_fonts_, omni::common::UiFontRole::Body);
+        omni::common::TagControlSurface(s_chk_host_startup_, 1);
+        omni::common::TagControlSurface(s_chk_host_console_, 1);
+        omni::common::TagControlSurface(s_chk_host_verbose_, 1);
 
-        s_btn_host_open_log_ = reg(AddOwnerBtn(hwnd, "Open Host Log", IDC_BTN_HOST_OPEN_LOG, 676, 276, 154, 34, sonic::common::UiFontRole::Small));
+        s_btn_host_open_log_ = reg(AddOwnerBtn(hwnd, "Open Host Log", IDC_BTN_HOST_OPEN_LOG, 676, 276, 154, 34, omni::common::UiFontRole::Small));
 
         // Card 3: Unique Client Connection History ({ 192, 348, 844, 592 })
         s_lv_host_history_ = reg(CreateWindowExA(
             WS_EX_CLIENTEDGE, WC_LISTVIEWA, "",
             WS_CHILD | WS_VSCROLL | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
             206, 380, 624, 198, hwnd, reinterpret_cast<HMENU>(IDC_LV_HOST_HISTORY), nullptr, nullptr));
-        sonic::common::SetCtrlFont(s_lv_host_history_, s_fonts_, sonic::common::UiFontRole::Small);
+        omni::common::SetCtrlFont(s_lv_host_history_, s_fonts_, omni::common::UiFontRole::Small);
         ListView_SetExtendedListViewStyle(s_lv_host_history_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
         ApplyHostListViewTheme();
 
@@ -1455,7 +1455,7 @@ private:
     static void LayoutDialogControls(HWND hwnd, int cw, int ch) {
         if (!hwnd || !s_btn_connect_) return;
         int dpi = (s_dpi_ > 0) ? s_dpi_ : 96;
-        auto s = [&](int dip) { return sonic::common::ScaleDpi(dip, dpi); };
+        auto s = [&](int dip) { return omni::common::ScaleDpi(dip, dpi); };
         DialogLayout lay = ComputeDialogLayout(cw, ch, dpi);
         int dw = lay.dw;
         int dh = lay.dh;
@@ -1588,7 +1588,7 @@ private:
     }
 
     static void RefreshHostTab(bool sync_checkboxes) {
-        s_host_snap_ = sonic::common::ReadHostRuntimeSnapshot();
+        s_host_snap_ = omni::common::ReadHostRuntimeSnapshot();
         bool running = s_host_snap_.agent_running || s_host_snap_.service_running;
         s_host_running_cached_ = running;
 
@@ -1664,7 +1664,7 @@ private:
         }
 
         if (s_lv_host_history_) {
-            auto entries = sonic::common::LoadHostClientHistory();
+            auto entries = omni::common::LoadHostClientHistory();
             std::string sig;
             sig.reserve(entries.size() * 64);
             for (const auto& e : entries) {
@@ -1697,9 +1697,9 @@ private:
 
     static void SaveAppSettingsFromUi() {
         auto& s = s_store_.app_settings;
-        if (SendMessageA(s_rad_theme_dark_, BM_GETCHECK, 0, 0) == BST_CHECKED)       s.theme = sonic::common::ThemePreference::Dark;
-        else if (SendMessageA(s_rad_theme_light_, BM_GETCHECK, 0, 0) == BST_CHECKED) s.theme = sonic::common::ThemePreference::Light;
-        else                                                                          s.theme = sonic::common::ThemePreference::System;
+        if (SendMessageA(s_rad_theme_dark_, BM_GETCHECK, 0, 0) == BST_CHECKED)       s.theme = omni::common::ThemePreference::Dark;
+        else if (SendMessageA(s_rad_theme_light_, BM_GETCHECK, 0, 0) == BST_CHECKED) s.theme = omni::common::ThemePreference::Light;
+        else                                                                          s.theme = omni::common::ThemePreference::System;
 
         s.default_monitors      = std::clamp(static_cast<int>(SendMessageA(s_cmb_def_mons_, CB_GETCURSEL, 0, 0)) + 1, 1, 4);
         s.default_res_preset    = std::clamp(static_cast<int>(SendMessageA(s_cmb_def_res_, CB_GETCURSEL, 0, 0)), 0, 5);
@@ -1716,24 +1716,24 @@ private:
         s_config_.enhanced_logging   = s.enhanced_logging;
         s_config_.minimize_to_tray   = s.minimize_to_tray;
         DebugConsole::SetVisible(s.show_debug_console);
-        sonic::common::Logger::Instance().SetEnhancedLogging(s.enhanced_logging);
-        sonic::common::SaveThemePreference(s.theme);
-        sonic::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
+        omni::common::Logger::Instance().SetEnhancedLogging(s.enhanced_logging);
+        omni::common::SaveThemePreference(s.theme);
+        omni::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
     }
 
     static LRESULT CALLBACK DialogWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         int dpi = (s_dpi_ > 0) ? s_dpi_ : 96;
-        int min_w_px = sonic::common::ScaleDpi(kMinWinW, dpi);
-        int min_h_px = sonic::common::ScaleDpi(kMinWinH, dpi);
-        int top_h_px = sonic::common::ScaleDpi(kTopBarH, dpi);
+        int min_w_px = omni::common::ScaleDpi(kMinWinW, dpi);
+        int min_h_px = omni::common::ScaleDpi(kMinWinH, dpi);
+        int top_h_px = omni::common::ScaleDpi(kTopBarH, dpi);
         RECT cur_rc = {};
         GetClientRect(hwnd, &cur_rc);
         int cur_w = std::max(min_w_px, static_cast<int>(cur_rc.right));
-        sonic::common::TopBarLayout top_lay = sonic::common::ComputeTopBarLayout(cur_w, top_h_px, true, dpi);
+        omni::common::TopBarLayout top_lay = omni::common::ComputeTopBarLayout(cur_w, top_h_px, true, dpi);
 
         switch (msg) {
             case WM_CREATE: {
-                s_dpi_ = sonic::common::GetWindowDpiSafe(hwnd);
+                s_dpi_ = omni::common::GetWindowDpiSafe(hwnd);
                 s_fixed_dip_ctrls_.clear();
                 s_tab_hosts_ctrls_.clear();
                 s_tab_host_srv_ctrls_.clear();
@@ -1742,7 +1742,7 @@ private:
                 s_fonts_.Rebuild(s_palette_.is_dark, s_dpi_);
 
                 auto add_nav = [&](const char* txt, int id, int x, int y, int w, int h) {
-                    HWND btn = AddOwnerBtn(hwnd, txt, id, x, y, w, h, sonic::common::UiFontRole::Body);
+                    HWND btn = AddOwnerBtn(hwnd, txt, id, x, y, w, h, omni::common::UiFontRole::Body);
                     s_fixed_dip_ctrls_.push_back({ btn, x, y, w, h });
                     return btn;
                 };
@@ -1762,11 +1762,11 @@ private:
 
             case WM_DPICHANGED: {
                 int new_dpi = LOWORD(wparam);
-                if (new_dpi <= 0) new_dpi = sonic::common::GetWindowDpiSafe(hwnd);
+                if (new_dpi <= 0) new_dpi = omni::common::GetWindowDpiSafe(hwnd);
                 if (new_dpi > 0) {
                     s_dpi_ = new_dpi;
                     s_fonts_.Rebuild(s_palette_.is_dark, s_dpi_);
-                    sonic::common::ApplyFontsRecursive(hwnd, s_fonts_);
+                    omni::common::ApplyFontsRecursive(hwnd, s_fonts_);
                     const RECT* suggested = reinterpret_cast<const RECT*>(lparam);
                     if (suggested) {
                         SetWindowPos(hwnd, nullptr,
@@ -1786,9 +1786,9 @@ private:
             case WM_GETMINMAXINFO: {
                 auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
                 if (mmi) {
-                    int mmi_dpi = s_hwnd_ ? sonic::common::GetWindowDpiSafe(hwnd) : dpi;
-                    mmi->ptMinTrackSize.x = sonic::common::ScaleDpi(kMinWinW, mmi_dpi);
-                    mmi->ptMinTrackSize.y = sonic::common::ScaleDpi(kMinWinH, mmi_dpi);
+                    int mmi_dpi = s_hwnd_ ? omni::common::GetWindowDpiSafe(hwnd) : dpi;
+                    mmi->ptMinTrackSize.x = omni::common::ScaleDpi(kMinWinW, mmi_dpi);
+                    mmi->ptMinTrackSize.y = omni::common::ScaleDpi(kMinWinH, mmi_dpi);
                     HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                     MONITORINFO mi = { sizeof(mi) };
                     if (GetMonitorInfoA(mon, &mi)) {
@@ -1820,7 +1820,7 @@ private:
                 POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
                 ScreenToClient(hwnd, &pt);
                 if (!IsZoomed(hwnd)) {
-                    int kGrip = std::max(6, sonic::common::ScaleDpi(8, dpi));
+                    int kGrip = std::max(6, omni::common::ScaleDpi(8, dpi));
                     bool l = (pt.x < kGrip);
                     bool r = (pt.x >= cur_rc.right - kGrip);
                     bool t = (pt.y < kGrip);
@@ -1835,7 +1835,7 @@ private:
                     if (b) return HTBOTTOM;
                 }
                 if (pt.y >= 0 && pt.y < top_h_px &&
-                    sonic::common::HitTestTopBarButtons(top_lay, pt) == sonic::common::TopBarBtn::None) {
+                    omni::common::HitTestTopBarButtons(top_lay, pt) == omni::common::TopBarBtn::None) {
                     return HTCAPTION;
                 }
                 return HTCLIENT;
@@ -1851,9 +1851,9 @@ private:
                         if (IsZoomed(hwnd)) {
                             SetWindowRgn(hwnd, nullptr, TRUE);
                         } else {
-                            SaveWindowSize(std::max(kMinWinW, sonic::common::UnscaleDpi(nw, dpi)),
-                                           std::max(kMinWinH, sonic::common::UnscaleDpi(nh, dpi)));
-                            int rr = sonic::common::ScaleDpi(28, dpi);
+                            SaveWindowSize(std::max(kMinWinW, omni::common::UnscaleDpi(nw, dpi)),
+                                           std::max(kMinWinH, omni::common::UnscaleDpi(nh, dpi)));
+                            int rr = omni::common::ScaleDpi(28, dpi);
                             HRGN rgn = CreateRoundRectRgn(0, 0, nw + 1, nh + 1, rr, rr);
                             if (rgn && SetWindowRgn(hwnd, rgn, TRUE) == 0) {
                                 DeleteObject(rgn);
@@ -1867,8 +1867,8 @@ private:
             }
 
             case WM_NCMOUSEMOVE:
-                if (s_hovered_top_ != sonic::common::TopBarBtn::None) {
-                    s_hovered_top_ = sonic::common::TopBarBtn::None;
+                if (s_hovered_top_ != omni::common::TopBarBtn::None) {
+                    s_hovered_top_ = omni::common::TopBarBtn::None;
                     RECT bar_rc = { 0, 0, cur_w, top_h_px };
                     InvalidateRect(hwnd, &bar_rc, FALSE);
                 }
@@ -1876,7 +1876,7 @@ private:
 
             case WM_MOUSEMOVE: {
                 POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
-                auto h = sonic::common::HitTestTopBarButtons(top_lay, pt);
+                auto h = omni::common::HitTestTopBarButtons(top_lay, pt);
                 if (h != s_hovered_top_) {
                     s_hovered_top_ = h;
                     RECT bar_rc = { 0, 0, cur_w, top_h_px };
@@ -1887,21 +1887,21 @@ private:
 
             case WM_LBUTTONUP: {
                 POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
-                auto hit = sonic::common::HitTestTopBarButtons(top_lay, pt);
-                if (hit == sonic::common::TopBarBtn::Close) {
+                auto hit = omni::common::HitTestTopBarButtons(top_lay, pt);
+                if (hit == omni::common::TopBarBtn::Close) {
                     s_config_.accepted = false;
                     DestroyWindow(hwnd);
-                } else if (hit == sonic::common::TopBarBtn::Minimize) {
+                } else if (hit == omni::common::TopBarBtn::Minimize) {
                     if (s_store_.app_settings.minimize_to_tray) {
                         ShowWindow(hwnd, SW_HIDE);
-                        s_tray_.EnsureCreated(false, "Sonic_VD Remote Desktop (In Tray)");
+                        s_tray_.EnsureCreated(false, "Omni Remote Desktop (In Tray)");
                     } else {
                         ShowWindow(hwnd, SW_MINIMIZE);
                     }
-                } else if (hit == sonic::common::TopBarBtn::Theme) {
-                    auto next = sonic::common::CycleThemePreference(s_theme_pref_);
+                } else if (hit == omni::common::TopBarBtn::Theme) {
+                    auto next = omni::common::CycleThemePreference(s_theme_pref_);
                     ApplyThemeAndRedraw(hwnd, next);
-                    SONIC_LOG_ACT("ClientThemeChanged: %s", sonic::common::ThemePrefToString(next));
+                    OMNI_LOG_ACT("ClientThemeChanged: %s", omni::common::ThemePrefToString(next));
                 }
                 return 0;
             }
@@ -1920,15 +1920,15 @@ private:
                 HBITMAP bmp = CreateCompatibleBitmap(hdc, rc_client.right, rc_client.bottom);
                 HGDIOBJ old_bmp = SelectObject(mem, bmp);
 
-                sonic::common::DrawWindowChromeAndTopBar(
-                    mem, rc_client.right, rc_client.bottom, sonic::common::ScaleDpi(kSidebarW, dpi),
+                omni::common::DrawWindowChromeAndTopBar(
+                    mem, rc_client.right, rc_client.bottom, omni::common::ScaleDpi(kSidebarW, dpi),
                     top_lay, s_palette_, s_theme_pref_,
-                    "SONIC_VD  //  REMOTE DESKTOP  v" SONIC_VD_VERSION_STR,
+                    "OMNI RD  //  REMOTE DESKTOP  v" OMNI_RD_VERSION_STR,
                     s_hovered_top_, s_fonts_.title, s_fonts_.hint, dpi);
 
                 // Sidebar bottom info block + responsive card layout
                 DialogLayout lay = ComputeDialogLayout(rc_client.right, rc_client.bottom, dpi);
-                sonic::common::DrawTechCard(mem, lay.side_card, s_palette_, "UPLINK SPEC", s_fonts_.card, dpi);
+                omni::common::DrawTechCard(mem, lay.side_card, s_palette_, "UPLINK SPEC", s_fonts_.card, dpi);
                 SetBkMode(mem, TRANSPARENT);
                 SetTextColor(mem, s_palette_.text_secondary);
                 HGDIOBJ old_sf = SelectObject(mem, s_fonts_.hint);
@@ -1943,33 +1943,33 @@ private:
                 SelectObject(mem, old_sf);
 
                 if (s_active_tab_ == Tab::Hosts) {
-                    sonic::common::DrawTechCard(mem, lay.h_card1l, s_palette_, "SAVED HOST PROFILES", s_fonts_.card, dpi);
-                    sonic::common::DrawTechCard(mem, lay.h_card1r, s_palette_, "LAN AUTO-DISCOVERY", s_fonts_.card, dpi);
-                    sonic::common::DrawTechCard(mem, lay.h_card2,  s_palette_, "TARGET IDENTITY & AUTHENTICATION", s_fonts_.card, dpi);
-                    sonic::common::DrawTechCard(mem, lay.h_card3,  s_palette_, "PER-HOST DISPLAY & PERIPHERAL DEFAULTS", s_fonts_.card, dpi);
+                    omni::common::DrawTechCard(mem, lay.h_card1l, s_palette_, "SAVED HOST PROFILES", s_fonts_.card, dpi);
+                    omni::common::DrawTechCard(mem, lay.h_card1r, s_palette_, "LAN AUTO-DISCOVERY", s_fonts_.card, dpi);
+                    omni::common::DrawTechCard(mem, lay.h_card2,  s_palette_, "TARGET IDENTITY & AUTHENTICATION", s_fonts_.card, dpi);
+                    omni::common::DrawTechCard(mem, lay.h_card3,  s_palette_, "PER-HOST DISPLAY & PERIPHERAL DEFAULTS", s_fonts_.card, dpi);
                 } else if (s_active_tab_ == Tab::HostServer) {
-                    sonic::common::DrawTechCard(mem, lay.hs_card1, s_palette_, "LOCAL HOST SERVER & TELEMETRY", s_fonts_.card, dpi);
-                    sonic::common::DrawTechCard(mem, lay.hs_card2, s_palette_, "HOST SERVER OPTIONS", s_fonts_.card, dpi);
-                    sonic::common::DrawTechCard(mem, lay.hs_card3, s_palette_, "UNIQUE CLIENT CONNECTION HISTORY", s_fonts_.card, dpi);
+                    omni::common::DrawTechCard(mem, lay.hs_card1, s_palette_, "LOCAL HOST SERVER & TELEMETRY", s_fonts_.card, dpi);
+                    omni::common::DrawTechCard(mem, lay.hs_card2, s_palette_, "HOST SERVER OPTIONS", s_fonts_.card, dpi);
+                    omni::common::DrawTechCard(mem, lay.hs_card3, s_palette_, "UNIQUE CLIENT CONNECTION HISTORY", s_fonts_.card, dpi);
                 } else if (s_active_tab_ == Tab::Settings) {
-                    sonic::common::DrawTechCard(mem, lay.s_card1, s_palette_, "APPEARANCE & THEME", s_fonts_.card, dpi);
-                    sonic::common::DrawTechCard(mem, lay.s_card2, s_palette_, "DEFAULTS FOR NEW HOSTS", s_fonts_.card, dpi);
-                    sonic::common::DrawTechCard(mem, lay.s_card3, s_palette_, "DEVELOPER & TELEMETRY OPTIONS", s_fonts_.card, dpi);
+                    omni::common::DrawTechCard(mem, lay.s_card1, s_palette_, "APPEARANCE & THEME", s_fonts_.card, dpi);
+                    omni::common::DrawTechCard(mem, lay.s_card2, s_palette_, "DEFAULTS FOR NEW HOSTS", s_fonts_.card, dpi);
+                    omni::common::DrawTechCard(mem, lay.s_card3, s_palette_, "DEVELOPER & TELEMETRY OPTIONS", s_fonts_.card, dpi);
                 } else {
-                    sonic::common::DrawTechCard(mem, lay.l_card1, s_palette_, "LIVE DIAGNOSTIC LOGS", s_fonts_.card, dpi);
+                    omni::common::DrawTechCard(mem, lay.l_card1, s_palette_, "LIVE DIAGNOSTIC LOGS", s_fonts_.card, dpi);
                 }
 
                 // Subtle bottom-right resize grip indicator when window is not maximized
                 if (!IsZoomed(hwnd)) {
-                    int g_off  = sonic::common::ScaleDpi(8, dpi);
-                    int g_step = sonic::common::ScaleDpi(4, dpi);
-                    int g_dot  = std::max(2, sonic::common::ScaleDpi(2, dpi));
+                    int g_off  = omni::common::ScaleDpi(8, dpi);
+                    int g_step = omni::common::ScaleDpi(4, dpi);
+                    int g_dot  = std::max(2, omni::common::ScaleDpi(2, dpi));
                     for (int g = 0; g < 3; ++g) {
                         for (int h_idx = 0; h_idx <= g; ++h_idx) {
                             int gx = rc_client.right - g_off - h_idx * g_step;
                             int gy = rc_client.bottom - g_off - (g - h_idx) * g_step;
                             RECT dot = { gx, gy, gx + g_dot, gy + g_dot };
-                            sonic::common::FillSolidRectColor(mem, dot, s_palette_.accent_dim);
+                            omni::common::FillSolidRectColor(mem, dot, s_palette_.accent_dim);
                         }
                     }
                 }
@@ -1987,7 +1987,7 @@ private:
             case WM_CTLCOLOREDIT:
             case WM_CTLCOLORLISTBOX: {
                 LRESULT r = 0;
-                if (sonic::common::HandleThemedCtlColor(msg, wparam, lparam, s_brushes_, s_palette_, r)) {
+                if (omni::common::HandleThemedCtlColor(msg, wparam, lparam, s_brushes_, s_palette_, r)) {
                     return r;
                 }
                 break;
@@ -1996,31 +1996,31 @@ private:
             case WM_DRAWITEM: {
                 const DRAWITEMSTRUCT* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
                 int id = static_cast<int>(wparam);
-                sonic::common::ThemedBtnKind kind = sonic::common::ThemedBtnKind::Secondary;
+                omni::common::ThemedBtnKind kind = omni::common::ThemedBtnKind::Secondary;
                 if (id == IDC_NAV_HOSTS) {
-                    kind = (s_active_tab_ == Tab::Hosts) ? sonic::common::ThemedBtnKind::NavTabActive : sonic::common::ThemedBtnKind::NavTabIdle;
+                    kind = (s_active_tab_ == Tab::Hosts) ? omni::common::ThemedBtnKind::NavTabActive : omni::common::ThemedBtnKind::NavTabIdle;
                 } else if (id == IDC_NAV_HOST_SRV) {
-                    kind = (s_active_tab_ == Tab::HostServer) ? sonic::common::ThemedBtnKind::NavTabActive : sonic::common::ThemedBtnKind::NavTabIdle;
+                    kind = (s_active_tab_ == Tab::HostServer) ? omni::common::ThemedBtnKind::NavTabActive : omni::common::ThemedBtnKind::NavTabIdle;
                 } else if (id == IDC_NAV_SETTINGS) {
-                    kind = (s_active_tab_ == Tab::Settings) ? sonic::common::ThemedBtnKind::NavTabActive : sonic::common::ThemedBtnKind::NavTabIdle;
+                    kind = (s_active_tab_ == Tab::Settings) ? omni::common::ThemedBtnKind::NavTabActive : omni::common::ThemedBtnKind::NavTabIdle;
                 } else if (id == IDC_NAV_LOGS) {
-                    kind = (s_active_tab_ == Tab::Logs) ? sonic::common::ThemedBtnKind::NavTabActive : sonic::common::ThemedBtnKind::NavTabIdle;
+                    kind = (s_active_tab_ == Tab::Logs) ? omni::common::ThemedBtnKind::NavTabActive : omni::common::ThemedBtnKind::NavTabIdle;
                 } else if (id == IDC_BTN_CONNECT || id == IDC_BTN_SAVE_SET || id == IDC_BTN_SAVE_HOST) {
-                    kind = sonic::common::ThemedBtnKind::Primary;
+                    kind = omni::common::ThemedBtnKind::Primary;
                 } else if (id == IDC_BTN_HOST_TOGGLE) {
-                    kind = s_host_running_cached_ ? sonic::common::ThemedBtnKind::Danger : sonic::common::ThemedBtnKind::Primary;
+                    kind = s_host_running_cached_ ? omni::common::ThemedBtnKind::Danger : omni::common::ThemedBtnKind::Primary;
                 } else if (id == IDC_BTN_DEL_HOST || id == IDC_BTN_HOST_DISCONN) {
-                    kind = sonic::common::ThemedBtnKind::Danger;
+                    kind = omni::common::ThemedBtnKind::Danger;
                 }
                 HFONT f = (id == IDC_BTN_CONNECT || id == IDC_BTN_SAVE_SET) ? s_fonts_.title : s_fonts_.body;
-                sonic::common::DrawOwnerButton(dis, s_palette_, kind, f, dpi);
+                omni::common::DrawOwnerButton(dis, s_palette_, kind, f, dpi);
                 return TRUE;
             }
 
             case WM_SYSCOMMAND:
                 if ((wparam & 0xFFF0) == SC_MINIMIZE && s_store_.app_settings.minimize_to_tray) {
                     ShowWindow(hwnd, SW_HIDE);
-                    s_tray_.EnsureCreated(false, "Sonic_VD Remote Desktop (In Tray)");
+                    s_tray_.EnsureCreated(false, "Omni Remote Desktop (In Tray)");
                     return 0;
                 }
                 break;
@@ -2034,12 +2034,12 @@ private:
                 }
                 {
                     auto tray_act = s_tray_.ConsumeAction();
-                    if (tray_act == sonic::common::ClientTrayAction::Restore) {
+                    if (tray_act == omni::common::ClientTrayAction::Restore) {
                         s_tray_.Destroy();
                         ShowWindow(hwnd, SW_SHOW);
                         if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
                         SetForegroundWindow(hwnd);
-                    } else if (tray_act == sonic::common::ClientTrayAction::Exit) {
+                    } else if (tray_act == omni::common::ClientTrayAction::Exit) {
                         s_config_.accepted = false;
                         DestroyWindow(hwnd);
                         return 0;
@@ -2051,7 +2051,7 @@ private:
                     if (s_active_tab_ == Tab::HostServer) {
                         RefreshHostTab(false);
                     } else {
-                        s_host_snap_ = sonic::common::ReadHostRuntimeSnapshot();
+                        s_host_snap_ = omni::common::ReadHostRuntimeSnapshot();
                     }
                     bool host_active = s_host_snap_.agent_running || s_host_snap_.service_running;
                     int conn_cnt = (host_active && !s_host_snap_.connected_client.empty()) ? 1 : 0;
@@ -2125,7 +2125,7 @@ private:
                     }
                 } else if (id == IDC_BTN_NEW_HOST) {
                     s_selected_host_id_.clear();
-                    auto fresh = sonic::common::MakeDefaultProfileFromSettings(s_store_.app_settings);
+                    auto fresh = omni::common::MakeDefaultProfileFromSettings(s_store_.app_settings);
                     fresh.host_ip.clear();
                     LoadHostIntoForm(fresh);
                     SendMessageA(s_list_saved_, LB_SETCURSEL, static_cast<WPARAM>(-1), 0);
@@ -2137,19 +2137,19 @@ private:
                         SetWindowTextA(s_lbl_host_hint_, "Enter a valid Host IP before saving.");
                         return 0;
                     }
-                    s_selected_host_id_ = sonic::common::UpsertHostProfile(s_store_.hosts, p);
-                    sonic::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
+                    s_selected_host_id_ = omni::common::UpsertHostProfile(s_store_.hosts, p);
+                    omni::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
                     PopulateSavedHostsList();
                     SetWindowTextA(s_lbl_host_hint_, ("Saved host profile & defaults for '" + p.custom_name + "'.").c_str());
-                    SONIC_LOG_ACT("SavedHostProfile: id=%s name=%s ip=%s mons=%d mic=%d webcam=%d",
+                    OMNI_LOG_ACT("SavedHostProfile: id=%s name=%s ip=%s mons=%d mic=%d webcam=%d",
                                   s_selected_host_id_.c_str(), p.custom_name.c_str(), p.host_ip.c_str(),
                                   p.num_monitors, p.enable_mic ? 1 : 0, p.enable_webcam ? 1 : 0);
                 } else if (id == IDC_BTN_DEF_HOST) {
                     int sel = static_cast<int>(SendMessageA(s_list_saved_, LB_GETCURSEL, 0, 0));
                     if (sel >= 0 && sel < static_cast<int>(s_store_.hosts.size())) {
                         std::string hid = s_store_.hosts[static_cast<size_t>(sel)].id;
-                        sonic::common::SetDefaultHostProfile(s_store_.hosts, hid);
-                        sonic::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
+                        omni::common::SetDefaultHostProfile(s_store_.hosts, hid);
+                        omni::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
                         PopulateSavedHostsList();
                         SetWindowTextA(s_lbl_host_hint_, ("Default host set to '" + s_store_.hosts[static_cast<size_t>(sel)].custom_name + "'.").c_str());
                     }
@@ -2157,9 +2157,9 @@ private:
                     int sel = static_cast<int>(SendMessageA(s_list_saved_, LB_GETCURSEL, 0, 0));
                     if (sel >= 0 && sel < static_cast<int>(s_store_.hosts.size())) {
                         std::string removed_name = s_store_.hosts[static_cast<size_t>(sel)].custom_name;
-                        sonic::common::DeleteHostProfile(s_store_.hosts, s_store_.hosts[static_cast<size_t>(sel)].id);
-                        sonic::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
-                        int next_def = sonic::common::FindDefaultHostIndex(s_store_.hosts);
+                        omni::common::DeleteHostProfile(s_store_.hosts, s_store_.hosts[static_cast<size_t>(sel)].id);
+                        omni::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
+                        int next_def = omni::common::FindDefaultHostIndex(s_store_.hosts);
                         if (next_def >= 0) {
                             s_selected_host_id_ = s_store_.hosts[static_cast<size_t>(next_def)].id;
                             LoadHostIntoForm(s_store_.hosts[static_cast<size_t>(next_def)]);
@@ -2173,12 +2173,12 @@ private:
                     s_hosts_.clear();
                     SendMessageA(s_list_hosts_, LB_RESETCONTENT, 0, 0);
                     SendDiscoveryProbe();
-                    SONIC_LOG_ACT("LauncherScanNetwork");
+                    OMNI_LOG_ACT("LauncherScanNetwork");
                 } else if (id == IDC_BTN_IMPORT_LAN) {
                     int sel = static_cast<int>(SendMessageA(s_list_hosts_, LB_GETCURSEL, 0, 0));
                     if (sel >= 0 && sel < static_cast<int>(s_hosts_.size())) {
                         const auto& b = s_hosts_[static_cast<size_t>(sel)];
-                        auto p = sonic::common::MakeDefaultProfileFromSettings(s_store_.app_settings);
+                        auto p = omni::common::MakeDefaultProfileFromSettings(s_store_.app_settings);
                         for (const auto& existing : s_store_.hosts) {
                             if (existing.host_ip == b.host_ip) {
                                 p = existing;
@@ -2189,8 +2189,8 @@ private:
                         p.host_ip     = b.host_ip;
                         p.access_code = b.access_code;
                         p.num_monitors = std::clamp<int>(b.active_monitors, 1, 4);
-                        s_selected_host_id_ = sonic::common::UpsertHostProfile(s_store_.hosts, p);
-                        sonic::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
+                        s_selected_host_id_ = omni::common::UpsertHostProfile(s_store_.hosts, p);
+                        omni::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
                         LoadHostIntoForm(p);
                         PopulateSavedHostsList();
                         SetWindowTextA(s_lbl_host_hint_, ("Saved '" + p.custom_name + "' in Saved Hosts.").c_str());
@@ -2199,38 +2199,38 @@ private:
                     bool rdp = (SendMessageA(s_rad_rdp_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     EnableWindow(s_edit_user_, rdp ? TRUE : FALSE);
                     EnableWindow(s_edit_pass_, rdp ? TRUE : FALSE);
-                    SONIC_LOG_ACT("LauncherSessionMode: %s", rdp ? "RDP_LOGON" : "MIRROR");
+                    OMNI_LOG_ACT("LauncherSessionMode: %s", rdp ? "RDP_LOGON" : "MIRROR");
                     if (rdp) SetFocus(s_edit_user_);
                 } else if (id == IDC_RAD_THEME_SYS || id == IDC_RAD_THEME_DARK || id == IDC_RAD_THEME_LIGHT) {
-                    auto next = sonic::common::ThemePreference::System;
-                    if (id == IDC_RAD_THEME_DARK) next = sonic::common::ThemePreference::Dark;
-                    else if (id == IDC_RAD_THEME_LIGHT) next = sonic::common::ThemePreference::Light;
+                    auto next = omni::common::ThemePreference::System;
+                    if (id == IDC_RAD_THEME_DARK) next = omni::common::ThemePreference::Dark;
+                    else if (id == IDC_RAD_THEME_LIGHT) next = omni::common::ThemePreference::Light;
                     ApplyThemeAndRedraw(hwnd, next);
-                    SONIC_LOG_ACT("SettingsThemeChanged: %s", sonic::common::ThemePrefToString(next));
+                    OMNI_LOG_ACT("SettingsThemeChanged: %s", omni::common::ThemePrefToString(next));
                 } else if (id == IDC_CHK_CONSOLE) {
                     bool show = (SendMessageA(s_chk_console_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     DebugConsole::SetVisible(show);
-                    SONIC_LOG_ACT("LauncherDebugConsole: %s", show ? "ON" : "OFF");
+                    OMNI_LOG_ACT("LauncherDebugConsole: %s", show ? "ON" : "OFF");
                 } else if (id == IDC_CHK_ENH_LOG) {
                     bool enh = (SendMessageA(s_chk_enhanced_log_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    sonic::common::Logger::Instance().SetEnhancedLogging(enh);
-                    SONIC_LOG_ACT("LauncherEnhancedLog: %s", enh ? "ON" : "OFF");
+                    omni::common::Logger::Instance().SetEnhancedLogging(enh);
+                    OMNI_LOG_ACT("LauncherEnhancedLog: %s", enh ? "ON" : "OFF");
                 } else if (id == IDC_BTN_SAVE_SET) {
                     SaveAppSettingsFromUi();
                     if (s_lbl_set_status_) SetWindowTextA(s_lbl_set_status_, "Settings saved to profile.");
-                    SONIC_LOG_ACT("LauncherSettingsSaved: theme=%s fps_hud=%d console=%d enh_log=%d",
-                                  sonic::common::ThemePrefToString(s_store_.app_settings.theme),
+                    OMNI_LOG_ACT("LauncherSettingsSaved: theme=%s fps_hud=%d console=%d enh_log=%d",
+                                  omni::common::ThemePrefToString(s_store_.app_settings.theme),
                                   s_store_.app_settings.show_fps_hud ? 1 : 0,
                                   s_store_.app_settings.show_debug_console ? 1 : 0,
                                   s_store_.app_settings.enhanced_logging ? 1 : 0);
                 } else if (id == IDC_BTN_REFRESH_LOG) {
                     RefreshLogViewer();
                 } else if (id == IDC_BTN_LOGS_DIR) {
-                    SONIC_LOG_ACT("LauncherOpenLogsFolder");
-                    sonic::common::OpenLogsFolderInExplorer();
+                    OMNI_LOG_ACT("LauncherOpenLogsFolder");
+                    omni::common::OpenLogsFolderInExplorer();
                 } else if (id == IDC_BTN_CLEAR_LOGS) {
-                    sonic::common::ClearAllLogs();
-                    SONIC_LOG_ACT("LauncherClearLogs");
+                    omni::common::ClearAllLogs();
+                    OMNI_LOG_ACT("LauncherClearLogs");
                     RefreshLogViewer();
                     if (s_btn_clear_logs_) {
                         SetWindowTextA(s_btn_clear_logs_, "Logs Cleared!");
@@ -2238,17 +2238,17 @@ private:
                     }
                 } else if (id == IDC_BTN_HOST_TOGGLE) {
                     bool running = s_host_snap_.agent_running || s_host_snap_.service_running;
-                    bool ok = running ? sonic::common::StopHostEngineFromUi()
-                                      : sonic::common::StartHostEngineFromUi();
-                    SONIC_LOG_ACT("HostTabToggle: action=%s ok=%d", running ? "STOP" : "START", ok ? 1 : 0);
+                    bool ok = running ? omni::common::StopHostEngineFromUi()
+                                      : omni::common::StartHostEngineFromUi();
+                    OMNI_LOG_ACT("HostTabToggle: action=%s ok=%d", running ? "STOP" : "START", ok ? 1 : 0);
                     if (s_lbl_host_action_msg_) {
                         SetWindowTextA(s_lbl_host_action_msg_, ok ? (running ? "Stopping..." : "Starting...") : "Start Failed");
                         s_host_feedback_ticks_ = 8;
                     }
                     RefreshHostTab(false);
                 } else if (id == IDC_BTN_HOST_DISCONN) {
-                    sonic::common::SignalHostDisconnectFromUi();
-                    SONIC_LOG_ACT("HostTabDisconnectClient");
+                    omni::common::SignalHostDisconnectFromUi();
+                    OMNI_LOG_ACT("HostTabDisconnectClient");
                     if (s_lbl_host_action_msg_) {
                         SetWindowTextA(s_lbl_host_action_msg_, "Disconnecting...");
                         s_host_feedback_ticks_ = 8;
@@ -2278,19 +2278,19 @@ private:
                     bool startup = (SendMessageA(s_chk_host_startup_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     bool console = (SendMessageA(s_chk_host_console_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     bool verbose = (SendMessageA(s_chk_host_verbose_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    sonic::common::WriteHostOptionFlags(console, verbose, startup ? 1 : 0);
-                    SONIC_LOG_ACT("HostTabOptions: startup=%d console=%d verbose=%d",
+                    omni::common::WriteHostOptionFlags(console, verbose, startup ? 1 : 0);
+                    OMNI_LOG_ACT("HostTabOptions: startup=%d console=%d verbose=%d",
                                   startup ? 1 : 0, console ? 1 : 0, verbose ? 1 : 0);
                     if (s_lbl_host_action_msg_) {
                         SetWindowTextA(s_lbl_host_action_msg_, "Saved!");
                         s_host_feedback_ticks_ = 6;
                     }
                 } else if (id == IDC_BTN_HOST_OPEN_LOG) {
-                    std::string hlog = sonic::common::GetLogsDirectory() + "\\sonic_host.log";
+                    std::string hlog = omni::common::GetLogsDirectory() + "\\omni_host.log";
                     if (GetFileAttributesA(hlog.c_str()) != INVALID_FILE_ATTRIBUTES) {
                         ShellExecuteA(hwnd, "open", hlog.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                     } else {
-                        sonic::common::OpenLogsFolderInExplorer();
+                        omni::common::OpenLogsFolderInExplorer();
                     }
                 } else if (id == IDC_BTN_HOST_REFRESH) {
                     s_last_hist_sig_.clear();
@@ -2300,12 +2300,12 @@ private:
                         s_host_feedback_ticks_ = 6;
                     }
                 } else if (id == IDC_BTN_HOST_CLEAR_HIST) {
-                    sonic::common::ClearHostClientHistory();
+                    omni::common::ClearHostClientHistory();
                     s_last_hist_sig_.clear();
                     RefreshHostTab(false);
-                    SONIC_LOG_ACT("HostTabClearHistory");
+                    OMNI_LOG_ACT("HostTabClearHistory");
                 } else if (id == IDC_BTN_CANCEL || id == IDC_BTN_HOST_CLOSE) {
-                    SONIC_LOG_ACT("LauncherCancel");
+                    OMNI_LOG_ACT("LauncherCancel");
                     s_config_.accepted = false;
                     DestroyWindow(hwnd);
                 } else if (id == IDC_BTN_LOCAL_RES) {
@@ -2320,7 +2320,7 @@ private:
                     auto p = ReadHostFromForm();
                     std::string resolved_password;
                     if (s_pass_is_saved_mask_ && !s_saved_pass_dpapi_hex_.empty()) {
-                        sonic::common::DpapiDecryptSecretFromHex(s_saved_pass_dpapi_hex_, resolved_password);
+                        omni::common::DpapiDecryptSecretFromHex(s_saved_pass_dpapi_hex_, resolved_password);
                     } else {
                         char pass_buf[256] = {};
                         GetWindowTextA(s_edit_pass_, pass_buf, sizeof(pass_buf));
@@ -2334,7 +2334,7 @@ private:
                         SecureZeroMemory(resolved_password.data(), resolved_password.size());
                         MessageBoxA(hwnd,
                                     "Please enter a Windows or Active Directory username for Windows Logon.",
-                                    "Sonic_VD - Windows Logon Required",
+                                    "Omni RD - Windows Logon Required",
                                     MB_ICONWARNING | MB_OK);
                         SetFocus(s_edit_user_);
                         return 0;
@@ -2343,16 +2343,16 @@ private:
                     // Apply app-level developer settings + selected host settings
                     SaveAppSettingsFromUi();
                     if (!s_selected_host_id_.empty() &&
-                        sonic::common::FindHostIndexById(s_store_.hosts, s_selected_host_id_) >= 0) {
-                        sonic::common::UpsertHostProfile(s_store_.hosts, p);
-                        sonic::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
+                        omni::common::FindHostIndexById(s_store_.hosts, s_selected_host_id_) >= 0) {
+                        omni::common::UpsertHostProfile(s_store_.hosts, p);
+                        omni::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
                     }
                     ApplyProfileToConfig(p, s_config_);
                     s_config_.win_password = resolved_password;
                     if (!resolved_password.empty()) {
                         SecureZeroMemory(resolved_password.data(), resolved_password.size());
                     }
-                    SONIC_LOG_ACT("LauncherConnect: name=%s host=%s monitors=%d res=%dx%d match_native=%s fullscreen=%s borderless=%s mic=%s webcam=%s hud=%s console=%s enhanced_log=%s mode=%s",
+                    OMNI_LOG_ACT("LauncherConnect: name=%s host=%s monitors=%d res=%dx%d match_native=%s fullscreen=%s borderless=%s mic=%s webcam=%s hud=%s console=%s enhanced_log=%s mode=%s",
                                   s_config_.host_custom_name.c_str(),
                                   s_config_.host_ip.c_str(), s_config_.num_monitors,
                                   s_config_.win_width, s_config_.win_height,
@@ -2391,13 +2391,13 @@ private:
     }
 
     static inline ClientConnectionConfig s_config_{};
-    static inline sonic::common::ClientProfileStore s_store_{};
+    static inline omni::common::ClientProfileStore s_store_{};
     static inline std::string s_profiles_path_;
     static inline std::string s_selected_host_id_;
-    static inline sonic::common::ThemePreference s_theme_pref_ = sonic::common::ThemePreference::System;
-    static inline sonic::common::ThemePalette s_palette_{};
-    static inline sonic::common::ThemedBrushSet s_brushes_{};
-    static inline sonic::common::TopBarBtn s_hovered_top_ = sonic::common::TopBarBtn::None;
+    static inline omni::common::ThemePreference s_theme_pref_ = omni::common::ThemePreference::System;
+    static inline omni::common::ThemePalette s_palette_{};
+    static inline omni::common::ThemedBrushSet s_brushes_{};
+    static inline omni::common::TopBarBtn s_hovered_top_ = omni::common::TopBarBtn::None;
     static inline Tab s_active_tab_ = Tab::Hosts;
     static inline HWND s_hwnd_ = nullptr;
     static inline int s_win_w_ = kMinWinW;
@@ -2476,8 +2476,8 @@ private:
     static inline HWND s_chk_console_ = nullptr;
     static inline HWND s_chk_enhanced_log_ = nullptr;
     static inline HWND s_chk_min_tray_ = nullptr;
-    static inline sonic::common::ClientSingleInstanceGuard* s_single_instance_ = nullptr;
-    static inline sonic::common::ClientTrayController s_tray_{};
+    static inline omni::common::ClientSingleInstanceGuard* s_single_instance_ = nullptr;
+    static inline omni::common::ClientTrayController s_tray_{};
     static inline HWND s_lbl_set_status_ = nullptr;
     static inline HWND s_btn_save_set_ = nullptr;
 
@@ -2506,7 +2506,7 @@ private:
     static inline HWND s_btn_host_refresh_ = nullptr;
     static inline HWND s_btn_host_clear_hist_ = nullptr;
     static inline HWND s_btn_host_close_ = nullptr;
-    static inline sonic::common::HostRuntimeSnapshot s_host_snap_{};
+    static inline omni::common::HostRuntimeSnapshot s_host_snap_{};
     static inline std::vector<std::string> s_local_ips_cache_;
     static inline bool s_host_running_cached_ = false;
     static inline std::string s_last_hist_sig_;
@@ -2520,7 +2520,7 @@ private:
     };
     static inline int s_dpi_ = 96;
     static inline std::vector<FixedDipCtrl> s_fixed_dip_ctrls_;
-    static inline sonic::common::UiFontSet s_fonts_{};
+    static inline omni::common::UiFontSet s_fonts_{};
 };
 
-} // namespace sonic::client
+} // namespace omni::client

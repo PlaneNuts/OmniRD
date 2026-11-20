@@ -36,7 +36,7 @@
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "strmiids.lib")
 
-namespace sonic::host {
+namespace omni::host {
 
 using Microsoft::WRL::ComPtr;
 
@@ -77,7 +77,7 @@ public:
         ShutdownLocked();
 
         if (!d3d_device || !shared_gpu_texture || width < 16 || height < 16) {
-            SONIC_LOG_ENC(LOG_LEVEL_ERROR, "[Encoder %u] Invalid Initialize params (%p, %p, %ux%u)",
+            OMNI_LOG_ENC(LOG_LEVEL_ERROR, "[Encoder %u] Invalid Initialize params (%p, %p, %ux%u)",
                           stream_id_, static_cast<void*>(d3d_device), static_cast<void*>(shared_gpu_texture), width, height);
             return false;
         }
@@ -91,7 +91,7 @@ public:
         if (TryInitNvenc(fps, bitrate_bps)) {
             use_mf_fallback_ = false;
             initialized_ = true;
-            SONIC_LOG_ENC(LOG_LEVEL_INFO, "[NVENC Stream %u] Initialized Hardware H.264 Encoder (%ux%u @ %u fps, %u Mbps)",
+            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[NVENC Stream %u] Initialized Hardware H.264 Encoder (%ux%u @ %u fps, %u Mbps)",
                           stream_id_, width_, height_, fps, bitrate_bps / 1'000'000);
             return true;
         }
@@ -101,12 +101,12 @@ public:
         if (InitMfSoftwareFallback(fps, bitrate_bps)) {
             use_mf_fallback_ = true;
             initialized_ = true;
-            SONIC_LOG_ENC(LOG_LEVEL_INFO, "[MF Stream %u] Initialized Media Foundation H.264 Encoder (%ux%u @ %u fps, %u Mbps)",
+            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[MF Stream %u] Initialized Media Foundation H.264 Encoder (%ux%u @ %u fps, %u Mbps)",
                           stream_id_, enc_w_, enc_h_, fps, bitrate_bps / 1'000'000);
             return true;
         }
 
-        SONIC_LOG_ENC(LOG_LEVEL_ERROR, "[Encoder %u] Both NVENC and Media Foundation H.264 initialization failed (%ux%u)",
+        OMNI_LOG_ENC(LOG_LEVEL_ERROR, "[Encoder %u] Both NVENC and Media Foundation H.264 initialization failed (%ux%u)",
                       stream_id_, width, height);
         ShutdownLocked();
         return false;
@@ -322,7 +322,7 @@ public:
                 perf_enc_us_.fetch_add(enc_us, std::memory_order_relaxed);
 
                 if (encoded_frames_ <= 5 || encoded_frames_ % 300 == 0) {
-                    SONIC_LOG_ENC(LOG_LEVEL_INFO, "[NVENC Stream %u] Frame #%llu encoded: size=%u bytes, IDR=%d",
+                    OMNI_LOG_ENC(LOG_LEVEL_INFO, "[NVENC Stream %u] Frame #%llu encoded: size=%u bytes, IDR=%d",
                                   stream_id_, static_cast<unsigned long long>(frame_id),
                                   lock_bs.bitstreamSizeInBytes, is_idr ? 1 : 0);
                 }
@@ -752,7 +752,7 @@ private:
                         encoded_frames_++;
                         perf_enc_frames_.fetch_add(1, std::memory_order_relaxed);
                         if (encoded_frames_ <= 5 || encoded_frames_ % 300 == 0) {
-                            SONIC_LOG_ENC(LOG_LEVEL_INFO, "[MF Stream %u] Frame #%llu encoded: size=%lu bytes, IDR=%d",
+                            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[MF Stream %u] Frame #%llu encoded: size=%lu bytes, IDR=%d",
                                           stream_id_, static_cast<unsigned long long>(frame_id),
                                           len, is_idr ? 1 : 0);
                         }
@@ -810,7 +810,7 @@ private:
             if (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000) {
                 last_mf_err_log_us_ = capture_qpc_us;
                 HRESULT rem = d3d_device_ ? d3d_device_->GetDeviceRemovedReason() : S_OK;
-                SONIC_LOG_ENC(LOG_LEVEL_ERROR, "[MF Stream %u] D3D11 Map failed: hr=0x%08X (DeviceRemovedReason=0x%08X)",
+                OMNI_LOG_ENC(LOG_LEVEL_ERROR, "[MF Stream %u] D3D11 Map failed: hr=0x%08X (DeviceRemovedReason=0x%08X)",
                               stream_id_, static_cast<uint32_t>(hr_map), static_cast<uint32_t>(rem));
             }
             return false;
@@ -858,7 +858,7 @@ private:
         }
         if (FAILED(hr_in) && (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000)) {
             last_mf_err_log_us_ = capture_qpc_us;
-            SONIC_LOG_ENC(LOG_LEVEL_WARN, "[MF Stream %u] ProcessInput failed: hr=0x%08X",
+            OMNI_LOG_ENC(LOG_LEVEL_WARN, "[MF Stream %u] ProcessInput failed: hr=0x%08X",
                           stream_id_, static_cast<uint32_t>(hr_in));
         }
         DrainMfOutput(frame_id, capture_qpc_us);
@@ -908,5 +908,5 @@ private:
     EncodedPacketCallback packet_callback_;
 };
 
-} // namespace sonic::host
+} // namespace omni::host
 

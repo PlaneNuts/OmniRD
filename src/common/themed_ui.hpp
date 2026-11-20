@@ -19,7 +19,7 @@
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "gdi32.lib")
 
-namespace sonic::common {
+namespace omni::common {
 
 inline int ScaleDpi(int val96, int dpi) {
     int safe_dpi = (dpi > 0) ? dpi : 96;
@@ -106,7 +106,7 @@ struct TopBarLayout {
 // so WM_CTLCOLOR* matches the exact background brush behind checkboxes/labels.
 inline void TagControlSurface(HWND ctrl, int surface_kind) {
     if (ctrl) {
-        SetPropA(ctrl, "SonicSurfaceKind", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(surface_kind)));
+        SetPropA(ctrl, "OmniSurfaceKind", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(surface_kind)));
     }
 }
 
@@ -121,7 +121,7 @@ enum class UiFontRole : int {
 
 inline void TagControlFontRole(HWND ctrl, UiFontRole role) {
     if (ctrl) {
-        SetPropA(ctrl, "SonicFontRole", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(role)));
+        SetPropA(ctrl, "OmniFontRole", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(role)));
     }
 }
 
@@ -187,7 +187,7 @@ inline void SetCtrlFont(HWND ctrl, const UiFontSet& fonts, UiFontRole role) {
 inline BOOL CALLBACK FontChildEnumProc(HWND child, LPARAM lparam) {
     const auto* fonts = reinterpret_cast<const UiFontSet*>(lparam);
     if (!fonts) return FALSE;
-    INT_PTR raw = reinterpret_cast<INT_PTR>(GetPropA(child, "SonicFontRole"));
+    INT_PTR raw = reinterpret_cast<INT_PTR>(GetPropA(child, "OmniFontRole"));
     if (raw > 0) {
         if (HFONT f = fonts->ForRole(static_cast<UiFontRole>(raw))) {
             SendMessageA(child, WM_SETFONT, reinterpret_cast<WPARAM>(f), FALSE);
@@ -547,7 +547,7 @@ inline bool HandleThemedCtlColor(UINT msg,
     HWND ctrl = reinterpret_cast<HWND>(lparam);
     if (msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN) {
         SetTextColor(hdc, pal.text_primary);
-        int surface = ctrl ? static_cast<int>(reinterpret_cast<INT_PTR>(GetPropA(ctrl, "SonicSurfaceKind"))) : 0;
+        int surface = ctrl ? static_cast<int>(reinterpret_cast<INT_PTR>(GetPropA(ctrl, "OmniSurfaceKind"))) : 0;
         COLORREF bk = (surface == 1) ? pal.bg_card : (surface == 2 ? pal.bg_nav : pal.bg_window);
         HBRUSH br   = (surface == 1) ? brushes.br_card : (surface == 2 ? brushes.br_nav : brushes.br_window);
         SetBkColor(hdc, bk);
@@ -563,4 +563,4 @@ inline bool HandleThemedCtlColor(UINT msg,
     return false;
 }
 
-} // namespace sonic::common
+} // namespace omni::common

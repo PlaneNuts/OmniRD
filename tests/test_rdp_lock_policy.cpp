@@ -29,7 +29,7 @@ namespace {
 
 int g_failures = 0;
 
-#define SONIC_CHECK(cond, msg)                                                              \
+#define OMNI_CHECK(cond, msg)                                                              \
     do {                                                                                    \
         if (!(cond)) {                                                                      \
             std::cerr << "[FAIL] " << __FUNCTION__ << ":" << __LINE__ << " -> " << (msg)    \
@@ -39,40 +39,40 @@ int g_failures = 0;
     } while (0)
 
 void TestComputeRdpConnectPolicy() {
-    using sonic::host::ParsecVddManager;
+    using omni::host::ParsecVddManager;
 
     // Case 1: Host runs as LocalSystem/Winlogon-capable and console desktop is currently unlocked
     // Must attach virtual-only displays & detach local physical monitors WITHOUT locking workstation or flashing curtain on connect.
     auto d1 = ParsecVddManager::ComputeRdpConnectPolicy(true, true);
-    SONIC_CHECK(d1.should_lock_workstation == false, "Connect must NOT lock workstation before disconnect");
-    SONIC_CHECK(d1.wait_for_winlogon_desktop == false, "Connect must NOT wait for Winlogon");
-    SONIC_CHECK(d1.allow_virtual_only_now == true, "Should activate virtual-only displays and detach local monitors immediately");
-    SONIC_CHECK(d1.enable_privacy_curtain == false, "Connect must NOT flash LocalPrivacyCurtain before detaching physical displays");
+    OMNI_CHECK(d1.should_lock_workstation == false, "Connect must NOT lock workstation before disconnect");
+    OMNI_CHECK(d1.wait_for_winlogon_desktop == false, "Connect must NOT wait for Winlogon");
+    OMNI_CHECK(d1.allow_virtual_only_now == true, "Should activate virtual-only displays and detach local monitors immediately");
+    OMNI_CHECK(d1.enable_privacy_curtain == false, "Connect must NOT flash LocalPrivacyCurtain before detaching physical displays");
 
     // Case 2: Host has Winlogon access and is already on Winlogon (locked or boot before logon)
     // Detach physical displays immediately without extra lock or pre-detach curtain flash.
     auto d2 = ParsecVddManager::ComputeRdpConnectPolicy(true, false);
-    SONIC_CHECK(d2.should_lock_workstation == false, "Already on Winlogon should not re-lock");
-    SONIC_CHECK(d2.wait_for_winlogon_desktop == false, "Already on Winlogon needs no wait");
-    SONIC_CHECK(d2.allow_virtual_only_now == true, "Virtual-only attaches immediately on Winlogon to detach physical monitors");
-    SONIC_CHECK(d2.enable_privacy_curtain == false, "No pre-detach curtain flash on Winlogon");
+    OMNI_CHECK(d2.should_lock_workstation == false, "Already on Winlogon should not re-lock");
+    OMNI_CHECK(d2.wait_for_winlogon_desktop == false, "Already on Winlogon needs no wait");
+    OMNI_CHECK(d2.allow_virtual_only_now == true, "Virtual-only attaches immediately on Winlogon to detach physical monitors");
+    OMNI_CHECK(d2.enable_privacy_curtain == false, "No pre-detach curtain flash on Winlogon");
 
     // Case 3: Standard non-SYSTEM host on unlocked desktop -> attach virtual-only directly (DetachPhysicalDisplaysLocked handles curtain fallback only if OS refuses detach)
     auto d3 = ParsecVddManager::ComputeRdpConnectPolicy(false, true);
-    SONIC_CHECK(d3.should_lock_workstation == false, "Non-SYSTEM host must not lock self out of Winlogon");
-    SONIC_CHECK(d3.wait_for_winlogon_desktop == false, "Non-SYSTEM host must not wait for Winlogon");
-    SONIC_CHECK(d3.allow_virtual_only_now == true, "Non-SYSTEM host enables virtual-only directly");
-    SONIC_CHECK(d3.enable_privacy_curtain == false, "No premature curtain flash on connect");
+    OMNI_CHECK(d3.should_lock_workstation == false, "Non-SYSTEM host must not lock self out of Winlogon");
+    OMNI_CHECK(d3.wait_for_winlogon_desktop == false, "Non-SYSTEM host must not wait for Winlogon");
+    OMNI_CHECK(d3.allow_virtual_only_now == true, "Non-SYSTEM host enables virtual-only directly");
+    OMNI_CHECK(d3.enable_privacy_curtain == false, "No premature curtain flash on connect");
 
     // Case 4: Non-SYSTEM host when input desktop is already non-Default
     auto d4 = ParsecVddManager::ComputeRdpConnectPolicy(false, false);
-    SONIC_CHECK(d4.should_lock_workstation == false, "No lock needed when desktop already non-Default");
-    SONIC_CHECK(d4.allow_virtual_only_now == false, "Virtual-only deferred until input desktop is Default");
-    SONIC_CHECK(d4.enable_privacy_curtain == false, "No curtain needed when desktop already non-Default");
+    OMNI_CHECK(d4.should_lock_workstation == false, "No lock needed when desktop already non-Default");
+    OMNI_CHECK(d4.allow_virtual_only_now == false, "Virtual-only deferred until input desktop is Default");
+    OMNI_CHECK(d4.enable_privacy_curtain == false, "No curtain needed when desktop already non-Default");
 }
 
 void TestDoRectsIntersect() {
-    using sonic::host::ParsecVddManager;
+    using omni::host::ParsecVddManager;
 
     RECT r_v0{0, 0, 1920, 1080};
     RECT r_v1{1920, 0, 3840, 1080};
@@ -81,17 +81,17 @@ void TestDoRectsIntersect() {
     RECT r_disjoint{3840, 0, 4864, 768};
     RECT r_empty{0, 0, 0, 1080};
 
-    SONIC_CHECK(ParsecVddManager::DoRectsIntersect(r_v0, r_clone), "Cloned rects must intersect");
-    SONIC_CHECK(ParsecVddManager::DoRectsIntersect(r_v0, r_partial), "Partial overlap on r_v0 must intersect");
-    SONIC_CHECK(ParsecVddManager::DoRectsIntersect(r_v1, r_partial), "Partial overlap on r_v1 must intersect");
-    SONIC_CHECK(!ParsecVddManager::DoRectsIntersect(r_v0, r_v1), "Adjacent monitors sharing edge x=1920 must NOT intersect");
-    SONIC_CHECK(!ParsecVddManager::DoRectsIntersect(r_v0, r_disjoint), "Disjoint monitor must not intersect v0");
-    SONIC_CHECK(!ParsecVddManager::DoRectsIntersect(r_v1, r_disjoint), "Disjoint monitor must not intersect v1");
-    SONIC_CHECK(!ParsecVddManager::DoRectsIntersect(r_v0, r_empty), "Zero-width rect must not intersect");
+    OMNI_CHECK(ParsecVddManager::DoRectsIntersect(r_v0, r_clone), "Cloned rects must intersect");
+    OMNI_CHECK(ParsecVddManager::DoRectsIntersect(r_v0, r_partial), "Partial overlap on r_v0 must intersect");
+    OMNI_CHECK(ParsecVddManager::DoRectsIntersect(r_v1, r_partial), "Partial overlap on r_v1 must intersect");
+    OMNI_CHECK(!ParsecVddManager::DoRectsIntersect(r_v0, r_v1), "Adjacent monitors sharing edge x=1920 must NOT intersect");
+    OMNI_CHECK(!ParsecVddManager::DoRectsIntersect(r_v0, r_disjoint), "Disjoint monitor must not intersect v0");
+    OMNI_CHECK(!ParsecVddManager::DoRectsIntersect(r_v1, r_disjoint), "Disjoint monitor must not intersect v1");
+    OMNI_CHECK(!ParsecVddManager::DoRectsIntersect(r_v0, r_empty), "Zero-width rect must not intersect");
 }
 
 void TestFilterNonOverlappingNativeRects() {
-    using sonic::host::ParsecVddManager;
+    using omni::host::ParsecVddManager;
 
     std::vector<ParsecVddManager::NativeDisplayRect> native_rects = {
         {R"(\\.\DISPLAY1)", RECT{0, 0, 1920, 1080}, 60, true},
@@ -104,61 +104,61 @@ void TestFilterNonOverlappingNativeRects() {
     };
 
     auto kept = ParsecVddManager::FilterNonOverlappingNativeRects(native_rects, virtual_rects);
-    SONIC_CHECK(kept.size() == 1, "Only disjoint physical monitor DISPLAY3 should remain for curtain");
+    OMNI_CHECK(kept.size() == 1, "Only disjoint physical monitor DISPLAY3 should remain for curtain");
     if (kept.size() == 1) {
-        SONIC_CHECK(kept[0].device_name == R"(\\.\DISPLAY3)", "Kept monitor must be DISPLAY3");
-        SONIC_CHECK(kept[0].rect.left == 3840 && kept[0].rect.right == 4864, "DISPLAY3 bounds preserved");
+        OMNI_CHECK(kept[0].device_name == R"(\\.\DISPLAY3)", "Kept monitor must be DISPLAY3");
+        OMNI_CHECK(kept[0].rect.left == 3840 && kept[0].rect.right == 4864, "DISPLAY3 bounds preserved");
     }
 
     auto kept_no_vdd = ParsecVddManager::FilterNonOverlappingNativeRects(native_rects, {});
-    SONIC_CHECK(kept_no_vdd.size() == 3, "Without virtual rects all native rects remain");
+    OMNI_CHECK(kept_no_vdd.size() == 3, "Without virtual rects all native rects remain");
 }
 
 void TestUsersMatchAndExtractBareUsername() {
-    using sonic::host::HostSessionManager;
+    using omni::host::HostSessionManager;
 
-    SONIC_CHECK(HostSessionManager::ExtractBareUsername(".\\Alice") == "alice", "Dot-backslash prefix stripped and lowercased");
-    SONIC_CHECK(HostSessionManager::ExtractBareUsername("CORP\\Alice") == "alice", "Domain-backslash prefix stripped and lowercased");
-    SONIC_CHECK(HostSessionManager::ExtractBareUsername("alice@corp.local") == "alice", "UPN suffix stripped");
+    OMNI_CHECK(HostSessionManager::ExtractBareUsername(".\\Alice") == "alice", "Dot-backslash prefix stripped and lowercased");
+    OMNI_CHECK(HostSessionManager::ExtractBareUsername("CORP\\Alice") == "alice", "Domain-backslash prefix stripped and lowercased");
+    OMNI_CHECK(HostSessionManager::ExtractBareUsername("alice@corp.local") == "alice", "UPN suffix stripped");
 
-    SONIC_CHECK(HostSessionManager::UsersMatch("CORP\\Alice", "alice@corp.local"), "Domain and UPN formats must match case-insensitively");
-    SONIC_CHECK(HostSessionManager::UsersMatch(".\\Bob", "Bob"), "Local dot-backslash and bare name must match");
-    SONIC_CHECK(!HostSessionManager::UsersMatch("Alice", "Bob"), "Different users must not match");
-    SONIC_CHECK(!HostSessionManager::UsersMatch("", "Alice"), "Empty user must not match");
+    OMNI_CHECK(HostSessionManager::UsersMatch("CORP\\Alice", "alice@corp.local"), "Domain and UPN formats must match case-insensitively");
+    OMNI_CHECK(HostSessionManager::UsersMatch(".\\Bob", "Bob"), "Local dot-backslash and bare name must match");
+    OMNI_CHECK(!HostSessionManager::UsersMatch("Alice", "Bob"), "Different users must not match");
+    OMNI_CHECK(!HostSessionManager::UsersMatch("", "Alice"), "Empty user must not match");
 }
 
 void TestAuthenticateWindowsUserRejectsInvalid() {
-    using sonic::host::HostSessionManager;
+    using omni::host::HostSessionManager;
 
     std::string msg;
     auto st_empty = HostSessionManager::AuthenticateWindowsUser("", ".", "secret", msg);
-    SONIC_CHECK(st_empty == sonic::AUTH_STATUS_INVALID_CREDENTIALS, "Empty username must return AUTH_STATUS_INVALID_CREDENTIALS");
+    OMNI_CHECK(st_empty == omni::AUTH_STATUS_INVALID_CREDENTIALS, "Empty username must return AUTH_STATUS_INVALID_CREDENTIALS");
 
-    auto st_bad = HostSessionManager::AuthenticateWindowsUser("__sonic_vd_nonexistent_9999__", ".", "invalid_pw_123!", msg);
-    SONIC_CHECK(st_bad == sonic::AUTH_STATUS_INVALID_CREDENTIALS, "Bogus credentials must return AUTH_STATUS_INVALID_CREDENTIALS");
+    auto st_bad = HostSessionManager::AuthenticateWindowsUser("__omni_rd_nonexistent_9999__", ".", "invalid_pw_123!", msg);
+    OMNI_CHECK(st_bad == omni::AUTH_STATUS_INVALID_CREDENTIALS, "Bogus credentials must return AUTH_STATUS_INVALID_CREDENTIALS");
 }
 
 void TestStartupProcessCapabilities() {
-    using sonic::host::HostStartupManager;
+    using omni::host::HostStartupManager;
 
     bool is_sys = HostStartupManager::IsRunningAsSystem();
     bool can_winlogon = HostStartupManager::CanAccessWinlogonDesktop();
     if (is_sys) {
-        SONIC_CHECK(can_winlogon, "LocalSystem must always report Winlogon desktop access");
+        OMNI_CHECK(can_winlogon, "LocalSystem must always report Winlogon desktop access");
     }
     std::cout << "[INFO] IsRunningAsSystem=" << (is_sys ? 1 : 0)
               << " CanAccessWinlogonDesktop=" << (can_winlogon ? 1 : 0) << std::endl;
 }
 
 void TestProtocolPacketSizes() {
-    SONIC_CHECK(sizeof(sonic::VideoPacketHeader) == 16, "VideoPacketHeader wire size must be 16 bytes");
-    SONIC_CHECK(sizeof(sonic::SessionAuthRequestPacket) == 212, "SessionAuthRequestPacket wire size must be 212 bytes");
-    SONIC_CHECK(sizeof(sonic::SessionAuthResponsePacket) == 164, "SessionAuthResponsePacket wire size must be 164 bytes");
+    OMNI_CHECK(sizeof(omni::VideoPacketHeader) == 16, "VideoPacketHeader wire size must be 16 bytes");
+    OMNI_CHECK(sizeof(omni::SessionAuthRequestPacket) == 212, "SessionAuthRequestPacket wire size must be 212 bytes");
+    OMNI_CHECK(sizeof(omni::SessionAuthResponsePacket) == 164, "SessionAuthResponsePacket wire size must be 164 bytes");
 }
 
 void TestResolveClientMouseTarget() {
-    using sonic::common::ClientStreamWindowRect;
-    using sonic::common::ResolveClientMouseTarget;
+    using omni::common::ClientStreamWindowRect;
+    using omni::common::ResolveClientMouseTarget;
 
     // Case 1: Fullscreen dual 1080p monitors side by side
     std::vector<ClientStreamWindowRect> dual_fs = {
@@ -167,23 +167,23 @@ void TestResolveClientMouseTarget() {
     };
 
     auto r_inside = ResolveClientMouseTarget(0, 500.0f, 300.0f, true, dual_fs);
-    SONIC_CHECK(r_inside.stream_id == 0 && !r_inside.rerouted, "Cursor inside Stream 0 must stay on Stream 0");
-    SONIC_CHECK(r_inside.local_x == 500.0f && r_inside.local_y == 300.0f, "Local coords preserved inside Stream 0");
+    OMNI_CHECK(r_inside.stream_id == 0 && !r_inside.rerouted, "Cursor inside Stream 0 must stay on Stream 0");
+    OMNI_CHECK(r_inside.local_x == 500.0f && r_inside.local_y == 300.0f, "Local coords preserved inside Stream 0");
 
     // Dragging rightward out of Stream 0 into Stream 1 while Window 0 holds SDL mouse capture
     auto r_right = ResolveClientMouseTarget(0, 2400.0f, 400.0f, true, dual_fs);
-    SONIC_CHECK(r_right.stream_id == 1 && r_right.rerouted, "Dragging past right edge of Stream 0 must reroute to Stream 1");
-    SONIC_CHECK(r_right.local_x == 480.0f && r_right.local_y == 400.0f, "Rerouted Stream 1 coords must map gx=2400 -> local_x=480");
-    SONIC_CHECK(r_right.win_w == 1920 && r_right.win_h == 1080, "Target window dimensions must match Stream 1");
+    OMNI_CHECK(r_right.stream_id == 1 && r_right.rerouted, "Dragging past right edge of Stream 0 must reroute to Stream 1");
+    OMNI_CHECK(r_right.local_x == 480.0f && r_right.local_y == 400.0f, "Rerouted Stream 1 coords must map gx=2400 -> local_x=480");
+    OMNI_CHECK(r_right.win_w == 1920 && r_right.win_h == 1080, "Target window dimensions must match Stream 1");
 
     // Dragging leftward from Stream 1 back into Stream 0
     auto r_left = ResolveClientMouseTarget(1, -200.0f, 350.0f, true, dual_fs);
-    SONIC_CHECK(r_left.stream_id == 0 && r_left.rerouted, "Dragging past left edge of Stream 1 must reroute back to Stream 0");
-    SONIC_CHECK(r_left.local_x == 1720.0f && r_left.local_y == 350.0f, "Rerouted Stream 0 coords must map gx=1720 -> local_x=1720");
+    OMNI_CHECK(r_left.stream_id == 0 && r_left.rerouted, "Dragging past left edge of Stream 1 must reroute back to Stream 0");
+    OMNI_CHECK(r_left.local_x == 1720.0f && r_left.local_y == 350.0f, "Rerouted Stream 0 coords must map gx=1720 -> local_x=1720");
 
     // When allow_cross_window=false, stay on source stream
     auto r_no_cross = ResolveClientMouseTarget(0, 2400.0f, 400.0f, false, dual_fs);
-    SONIC_CHECK(r_no_cross.stream_id == 0 && !r_no_cross.rerouted, "Must not reroute when allow_cross_window=false");
+    OMNI_CHECK(r_no_cross.stream_id == 0 && !r_no_cross.rerouted, "Must not reroute when allow_cross_window=false");
 
     // Case 2: Side-by-side windowed mode with a 40px desktop gap between Stream 0 and Stream 1
     std::vector<ClientStreamWindowRect> dual_win = {
@@ -191,63 +191,63 @@ void TestResolveClientMouseTarget() {
         {1, 1360, 50, 1280, 720},
     };
     auto r_gap_near_1 = ResolveClientMouseTarget(0, 1310.0f, 300.0f, true, dual_win);
-    SONIC_CHECK(r_gap_near_1.stream_id == 1 && r_gap_near_1.rerouted, "Dragging past midpoint of gap must bridge to Stream 1");
-    SONIC_CHECK(r_gap_near_1.local_x == 0.0f, "Gap bridge onto Stream 1 must enter cleanly at left edge x=0");
+    OMNI_CHECK(r_gap_near_1.stream_id == 1 && r_gap_near_1.rerouted, "Dragging past midpoint of gap must bridge to Stream 1");
+    OMNI_CHECK(r_gap_near_1.local_x == 0.0f, "Gap bridge onto Stream 1 must enter cleanly at left edge x=0");
 }
 
 void TestCapturePacingIntervals() {
-    using sonic::common::ComputeCaptureMinIntervalUs;
-    using sonic::common::ComputeEffectiveActivityAgeUs;
-    using sonic::common::ComputeIdleFloorIntervalUs;
+    using omni::common::ComputeCaptureMinIntervalUs;
+    using omni::common::ComputeEffectiveActivityAgeUs;
+    using omni::common::ComputeIdleFloorIntervalUs;
 
     int64_t pace60 = ComputeCaptureMinIntervalUs(60);
-    SONIC_CHECK(pace60 >= 15000 && pace60 <= 16667, "60 Hz pacing interval must prevent >65 Hz bursts");
+    OMNI_CHECK(pace60 >= 15000 && pace60 <= 16667, "60 Hz pacing interval must prevent >65 Hz bursts");
 
     int64_t pace120 = ComputeCaptureMinIntervalUs(120);
-    SONIC_CHECK(pace120 >= 7000 && pace120 <= 8334, "120 Hz pacing interval must support ~120 FPS");
+    OMNI_CHECK(pace120 >= 7000 && pace120 <= 8334, "120 Hz pacing interval must support ~120 FPS");
 
-    SONIC_CHECK(ComputeIdleFloorIntervalUs(20'000) == 16'000, "Recent activity (<250ms) keeps 60 Hz floor");
-    SONIC_CHECK(ComputeIdleFloorIntervalUs(200'000) == 16'000, "Active tail (200ms) keeps 60 Hz across animation gaps");
-    SONIC_CHECK(ComputeIdleFloorIntervalUs(260'000) == 250'000, "Idle desktop (>=250ms) relaxes to 4 FPS (250ms)");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(20'000) == 16'000, "Recent activity (<250ms) keeps 60 Hz floor");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(200'000) == 16'000, "Active tail (200ms) keeps 60 Hz across animation gaps");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(260'000) == 250'000, "Idle desktop (>=250ms) relaxes to 4 FPS (250ms)");
 
     // Remote mouse/key input wakes capture out of idle floor immediately even before dirty pixels appear
     int64_t no_input_age = ComputeEffectiveActivityAgeUs(2'000'000, 500'000, 0);
-    SONIC_CHECK(no_input_age == 1'500'000 && ComputeIdleFloorIntervalUs(no_input_age) == 250'000,
+    OMNI_CHECK(no_input_age == 1'500'000 && ComputeIdleFloorIntervalUs(no_input_age) == 250'000,
                 "Without input boost, stale dirty frame remains idle");
 
     int64_t input_boosted_age = ComputeEffectiveActivityAgeUs(2'000'000, 500'000, 1'980'000);
-    SONIC_CHECK(input_boosted_age == 20'000 && ComputeIdleFloorIntervalUs(input_boosted_age) == 16'000,
+    OMNI_CHECK(input_boosted_age == 20'000 && ComputeIdleFloorIntervalUs(input_boosted_age) == 16'000,
                 "Fresh remote input must immediately arm 60 Hz capture floor");
 }
 
 void TestThemeResolutionAndPersistence() {
-    using namespace sonic::common;
+    using namespace omni::common;
 
     auto sys_dark  = ResolveThemePalette(ThemePreference::System, false);
     auto sys_light = ResolveThemePalette(ThemePreference::System, true);
-    SONIC_CHECK(sys_dark.is_dark == true, "System pref must follow OS Dark");
-    SONIC_CHECK(sys_light.is_dark == false, "System pref must follow OS Light");
-    SONIC_CHECK(ColorG(sys_dark.accent) == 255 && ColorR(sys_dark.accent) < 80, "Dark theme must use neon green accent");
+    OMNI_CHECK(sys_dark.is_dark == true, "System pref must follow OS Dark");
+    OMNI_CHECK(sys_light.is_dark == false, "System pref must follow OS Light");
+    OMNI_CHECK(ColorG(sys_dark.accent) == 255 && ColorR(sys_dark.accent) < 80, "Dark theme must use neon green accent");
 
     auto force_dark  = ResolveThemePalette(ThemePreference::Dark, true);
     auto force_light = ResolveThemePalette(ThemePreference::Light, false);
-    SONIC_CHECK(force_dark.is_dark == true, "Explicit Dark overrides OS Light");
-    SONIC_CHECK(force_light.is_dark == false, "Explicit Light overrides OS Dark");
+    OMNI_CHECK(force_dark.is_dark == true, "Explicit Dark overrides OS Light");
+    OMNI_CHECK(force_light.is_dark == false, "Explicit Light overrides OS Dark");
 
-    SONIC_CHECK(CycleThemePreference(ThemePreference::System) == ThemePreference::Dark, "Cycle System->Dark");
-    SONIC_CHECK(CycleThemePreference(ThemePreference::Dark)   == ThemePreference::Light, "Cycle Dark->Light");
-    SONIC_CHECK(CycleThemePreference(ThemePreference::Light)  == ThemePreference::System, "Cycle Light->System");
+    OMNI_CHECK(CycleThemePreference(ThemePreference::System) == ThemePreference::Dark, "Cycle System->Dark");
+    OMNI_CHECK(CycleThemePreference(ThemePreference::Dark)   == ThemePreference::Light, "Cycle Dark->Light");
+    OMNI_CHECK(CycleThemePreference(ThemePreference::Light)  == ThemePreference::System, "Cycle Light->System");
 
     char tmp_dir[MAX_PATH] = {};
     GetTempPathA(MAX_PATH, tmp_dir);
-    std::string test_ini = std::string(tmp_dir) + "sonic_vd_theme_test.ini";
-    SONIC_CHECK(SaveThemePreferenceToPath(ThemePreference::Light, test_ini), "Theme INI write must succeed");
-    SONIC_CHECK(LoadThemePreferenceFromPath(test_ini) == ThemePreference::Light, "Theme INI read must roundtrip Light");
+    std::string test_ini = std::string(tmp_dir) + "omni_rd_theme_test.ini";
+    OMNI_CHECK(SaveThemePreferenceToPath(ThemePreference::Light, test_ini), "Theme INI write must succeed");
+    OMNI_CHECK(LoadThemePreferenceFromPath(test_ini) == ThemePreference::Light, "Theme INI read must roundtrip Light");
     DeleteFileA(test_ini.c_str());
 }
 
 void TestMultiHostProfilePersistence() {
-    using namespace sonic::common;
+    using namespace omni::common;
 
     ClientProfileStore store;
     store.app_settings.theme = ThemePreference::Dark;
@@ -266,7 +266,7 @@ void TestMultiHostProfilePersistence() {
     h1.rdp_user_logon = true;
     h1.win_username = "CORP\\terrell";
     std::string id1 = UpsertHostProfile(store.hosts, h1);
-    SONIC_CHECK(store.hosts.size() == 1 && store.hosts[0].is_default, "First saved host becomes default");
+    OMNI_CHECK(store.hosts.size() == 1 && store.hosts[0].is_default, "First saved host becomes default");
 
     SavedHostProfile h2;
     h2.custom_name = "Home Dev VM";
@@ -275,190 +275,190 @@ void TestMultiHostProfilePersistence() {
     h2.enable_mic = false;
     h2.enable_webcam = false;
     std::string id2 = UpsertHostProfile(store.hosts, h2);
-    SONIC_CHECK(store.hosts.size() == 2 && id1 != id2, "Multiple distinct host profiles supported");
-    SONIC_CHECK(SetDefaultHostProfile(store.hosts, id2), "SetDefaultHostProfile must succeed");
-    SONIC_CHECK(!store.hosts[0].is_default && store.hosts[1].is_default, "Default flag transfers cleanly");
+    OMNI_CHECK(store.hosts.size() == 2 && id1 != id2, "Multiple distinct host profiles supported");
+    OMNI_CHECK(SetDefaultHostProfile(store.hosts, id2), "SetDefaultHostProfile must succeed");
+    OMNI_CHECK(!store.hosts[0].is_default && store.hosts[1].is_default, "Default flag transfers cleanly");
 
     char tmp_dir[MAX_PATH] = {};
     GetTempPathA(MAX_PATH, tmp_dir);
-    std::string test_ini = std::string(tmp_dir) + "sonic_vd_profiles_test.ini";
-    SONIC_CHECK(SaveClientProfilesToPath(store, test_ini), "Profile store write must succeed");
+    std::string test_ini = std::string(tmp_dir) + "omni_rd_profiles_test.ini";
+    OMNI_CHECK(SaveClientProfilesToPath(store, test_ini), "Profile store write must succeed");
 
     ClientProfileStore loaded = LoadClientProfilesFromPath(test_ini);
     DeleteFileA(test_ini.c_str());
 
-    SONIC_CHECK(loaded.app_settings.theme == ThemePreference::Dark, "Loaded app theme matches");
-    SONIC_CHECK(loaded.app_settings.show_fps_hud == true, "Loaded FPS HUD setting matches");
-    SONIC_CHECK(loaded.hosts.size() == 2, "Loaded host count == 2");
+    OMNI_CHECK(loaded.app_settings.theme == ThemePreference::Dark, "Loaded app theme matches");
+    OMNI_CHECK(loaded.app_settings.show_fps_hud == true, "Loaded FPS HUD setting matches");
+    OMNI_CHECK(loaded.hosts.size() == 2, "Loaded host count == 2");
     if (loaded.hosts.size() == 2) {
-        SONIC_CHECK(loaded.hosts[0].custom_name == "Workstation RTX", "Host 1 custom name preserved");
-        SONIC_CHECK(loaded.hosts[0].num_monitors == 3 && loaded.hosts[0].win_width == 1920 && loaded.hosts[0].borderless,
+        OMNI_CHECK(loaded.hosts[0].custom_name == "Workstation RTX", "Host 1 custom name preserved");
+        OMNI_CHECK(loaded.hosts[0].num_monitors == 3 && loaded.hosts[0].win_width == 1920 && loaded.hosts[0].borderless,
                     "Host 1 custom display options preserved");
-        SONIC_CHECK(loaded.hosts[0].enable_mic && loaded.hosts[0].enable_webcam && loaded.hosts[0].win_username == "CORP\\terrell",
+        OMNI_CHECK(loaded.hosts[0].enable_mic && loaded.hosts[0].enable_webcam && loaded.hosts[0].win_username == "CORP\\terrell",
                     "Host 1 peripheral & username options preserved");
-        SONIC_CHECK(loaded.hosts[1].custom_name == "Home Dev VM" && loaded.hosts[1].is_default && !loaded.hosts[1].enable_mic,
+        OMNI_CHECK(loaded.hosts[1].custom_name == "Home Dev VM" && loaded.hosts[1].is_default && !loaded.hosts[1].enable_mic,
                     "Host 2 custom name, default flag & peripheral options preserved");
     }
 
-    SONIC_CHECK(DeleteHostProfile(loaded.hosts, id2), "Delete default host transfers default cleanly");
-    SONIC_CHECK(loaded.hosts.size() == 1 && loaded.hosts[0].is_default, "Remaining host promoted to default");
+    OMNI_CHECK(DeleteHostProfile(loaded.hosts, id2), "Delete default host transfers default cleanly");
+    OMNI_CHECK(loaded.hosts.size() == 1 && loaded.hosts[0].is_default, "Remaining host promoted to default");
 }
 
 void TestShouldBlockLocalHardwareInput() {
-    using sonic::host::ParsecVddManager;
+    using omni::host::ParsecVddManager;
 
-    SONIC_CHECK(!ParsecVddManager::ShouldBlockLocalHardwareInput(false, false, 0, sonic::SONIC_INJECTED_INPUT_TAG),
+    OMNI_CHECK(!ParsecVddManager::ShouldBlockLocalHardwareInput(false, false, 0, omni::OMNI_INJECTED_INPUT_TAG),
                 "Physical local input must pass when Privacy Mode input lock is OFF");
-    SONIC_CHECK(!ParsecVddManager::ShouldBlockLocalHardwareInput(true, false, sonic::SONIC_INJECTED_INPUT_TAG, sonic::SONIC_INJECTED_INPUT_TAG),
-                "Sonic_VD tagged SendInput event must pass when Privacy Mode input lock is ON");
-    SONIC_CHECK(!ParsecVddManager::ShouldBlockLocalHardwareInput(true, true, 0, sonic::SONIC_INJECTED_INPUT_TAG),
+    OMNI_CHECK(!ParsecVddManager::ShouldBlockLocalHardwareInput(true, false, omni::OMNI_INJECTED_INPUT_TAG, omni::OMNI_INJECTED_INPUT_TAG),
+                "Omni_RD tagged SendInput event must pass when Privacy Mode input lock is ON");
+    OMNI_CHECK(!ParsecVddManager::ShouldBlockLocalHardwareInput(true, true, 0, omni::OMNI_INJECTED_INPUT_TAG),
                 "OS LLMHF_INJECTED / LLKHF_INJECTED synthetic input must pass");
-    SONIC_CHECK(ParsecVddManager::ShouldBlockLocalHardwareInput(true, false, 0, sonic::SONIC_INJECTED_INPUT_TAG),
+    OMNI_CHECK(ParsecVddManager::ShouldBlockLocalHardwareInput(true, false, 0, omni::OMNI_INJECTED_INPUT_TAG),
                 "Raw local physical / Hyper-V VM mouse/keyboard input must be blocked during Privacy Mode");
 }
 
 void TestToolbarLayoutStrictPillAndMetrics() {
-    using namespace sonic::common;
+    using namespace omni::common;
 
     const int kWinW = 1920;
     auto lay = ComputeSessionToolbarLayout(kWinW, false, false, false, false, true);
-    SONIC_CHECK(lay.button_count == 7, "Top session toolbar must contain 7 buttons (with Webcam & Gamepad toggles)");
+    OMNI_CHECK(lay.button_count == 7, "Top session toolbar must contain 7 buttons (with Webcam & Gamepad toggles)");
 
     // Verify CMD / LOGS removed and all labels have >= 10px left/right padding (no text bleed)
     float grip_w_text = static_cast<float>(std::strlen(lay.grip_label)) * SessionToolbarLayout::kFontCharW;
-    SONIC_CHECK(lay.grip_text_x >= lay.grip_rect.x + 8.0f &&
+    OMNI_CHECK(lay.grip_text_x >= lay.grip_rect.x + 8.0f &&
                 (lay.grip_text_x + grip_w_text) <= (lay.grip_rect.x + lay.grip_rect.w - 8.0f),
                 "Grip label must have generous left/right margin");
     float prev_right = lay.grip_rect.x + lay.grip_rect.w;
     for (int i = 0; i < lay.button_count; ++i) {
         const auto& btn = lay.buttons[i];
         std::string lbl(btn.label);
-        SONIC_CHECK(lbl.find("CMD") == std::string::npos && lbl.find("LOGS") == std::string::npos,
+        OMNI_CHECK(lbl.find("CMD") == std::string::npos && lbl.find("LOGS") == std::string::npos,
                     "CMD and LOGS must not appear in top toolbar");
         float text_w = static_cast<float>(lbl.size()) * SessionToolbarLayout::kFontCharW;
-        SONIC_CHECK(btn.rect.x > prev_right, "Toolbar buttons must never overlap");
-        SONIC_CHECK(btn.text_x >= btn.rect.x + 8.0f &&
+        OMNI_CHECK(btn.rect.x > prev_right, "Toolbar buttons must never overlap");
+        OMNI_CHECK(btn.text_x >= btn.rect.x + 8.0f &&
                     (btn.text_x + text_w) <= (btn.rect.x + btn.rect.w - 8.0f),
                     "Toolbar button text must have >=8px padding inside box so text never bleeds");
         prev_right = btn.rect.x + btn.rect.w;
     }
-    SONIC_CHECK(prev_right < lay.bar_rect.x + lay.bar_rect.w, "Last button fits cleanly inside bar_rect");
+    OMNI_CHECK(prev_right < lay.bar_rect.x + lay.bar_rect.w, "Last button fits cleanly inside bar_rect");
 
     // Strict pill hover gate: hovering over a browser tab near top (e.g. y=12, or pill center at y=10)
     // must NOT open the bar; ONLY touching the actual pill (y<=6 inside pill X) opens it.
     float pill_cx = lay.pill_rect.x + lay.pill_rect.w * 0.5f;
-    SONIC_CHECK(!UpdateToolbarOpenState(false, false, kWinW, pill_cx, 10.0f),
+    OMNI_CHECK(!UpdateToolbarOpenState(false, false, kWinW, pill_cx, 10.0f),
                 "Hovering below the small green pill (y=10) must NOT pop open the toolbar");
-    SONIC_CHECK(!UpdateToolbarOpenState(false, false, kWinW, lay.pill_rect.x - 10.0f, 3.0f),
+    OMNI_CHECK(!UpdateToolbarOpenState(false, false, kWinW, lay.pill_rect.x - 10.0f, 3.0f),
                 "Hovering horizontally outside the green pill at y=3 must NOT pop open the toolbar");
-    SONIC_CHECK(UpdateToolbarOpenState(false, false, kWinW, pill_cx, 4.0f),
+    OMNI_CHECK(UpdateToolbarOpenState(false, false, kWinW, pill_cx, 4.0f),
                 "Actually touching the green pill (y=4) MUST open the toolbar");
-    SONIC_CHECK(UpdateToolbarOpenState(true, false, kWinW, lay.bar_rect.x + 12.0f, 24.0f),
+    OMNI_CHECK(UpdateToolbarOpenState(true, false, kWinW, lay.bar_rect.x + 12.0f, 24.0f),
                 "Moving onto expanded toolbar buttons keeps toolbar open");
-    SONIC_CHECK(!UpdateToolbarOpenState(true, false, kWinW, pill_cx, 40.0f),
+    OMNI_CHECK(!UpdateToolbarOpenState(true, false, kWinW, pill_cx, 40.0f),
                 "Moving pointer below expanded toolbar collapses it immediately");
-    SONIC_CHECK(HitTestSessionToolbarButton(lay, false, lay.buttons[0].rect.x + 5.0f, 12.0f) == SessionToolbarAction::None,
+    OMNI_CHECK(HitTestSessionToolbarButton(lay, false, lay.buttons[0].rect.x + 5.0f, 12.0f) == SessionToolbarAction::None,
                 "Collapsed toolbar must never intercept top-edge clicks");
-    SONIC_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[1].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Border,
+    OMNI_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[1].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Border,
                 "Expanded toolbar accurately hits BORDER (F11) button");
-    SONIC_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[3].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Webcam,
+    OMNI_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[3].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Webcam,
                 "Expanded toolbar accurately hits CAM button");
-    SONIC_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[4].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Gamepad,
+    OMNI_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[4].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Gamepad,
                 "Expanded toolbar accurately hits PAD button");
-    SONIC_CHECK(std::string(lay.buttons[3].label) == "CAM: OFF" && !lay.buttons[3].active,
+    OMNI_CHECK(std::string(lay.buttons[3].label) == "CAM: OFF" && !lay.buttons[3].active,
                 "Webcam button displays CAM: OFF when disabled");
-    SONIC_CHECK(std::string(lay.buttons[4].label) == "PAD: ON" && lay.buttons[4].active,
+    OMNI_CHECK(std::string(lay.buttons[4].label) == "PAD: ON" && lay.buttons[4].active,
                 "Gamepad button displays PAD: ON when enabled");
 
     auto lay_cam_on = ComputeSessionToolbarLayout(kWinW, false, false, false, true, false);
-    SONIC_CHECK(std::string(lay_cam_on.buttons[3].label) == "CAM: ON" && lay_cam_on.buttons[3].active,
+    OMNI_CHECK(std::string(lay_cam_on.buttons[3].label) == "CAM: ON" && lay_cam_on.buttons[3].active,
                 "Webcam button displays CAM: ON when enabled");
-    SONIC_CHECK(std::string(lay_cam_on.buttons[4].label) == "PAD: OFF" && !lay_cam_on.buttons[4].active,
+    OMNI_CHECK(std::string(lay_cam_on.buttons[4].label) == "PAD: OFF" && !lay_cam_on.buttons[4].active,
                 "Gamepad button displays PAD: OFF when disabled");
 
     // Connection uptime formatting & FramePacingTracker percentiles
-    SONIC_CHECK(FormatDurationHhMmSs(0) == "00:00:00", "0s formats cleanly");
-    SONIC_CHECK(FormatDurationHhMmSs(3725) == "01:02:05", "3725s formats as 01:02:05");
+    OMNI_CHECK(FormatDurationHhMmSs(0) == "00:00:00", "0s formats cleanly");
+    OMNI_CHECK(FormatDurationHhMmSs(3725) == "01:02:05", "3725s formats as 01:02:05");
 
     FramePacingTracker tracker;
     for (int i = 0; i < 98; ++i) tracker.RecordPresentInterval(16.5);
     tracker.RecordPresentInterval(28.0); // 1 jank >25ms
     tracker.RecordPresentInterval(55.0); // 1 freeze >50ms + >25ms
     auto win_stats = tracker.ConsumeWindow(100, 1, 1); // 2 dropped
-    SONIC_CHECK(win_stats.total_dropped == 2, "Total dropped = decode drop + overwritten render");
-    SONIC_CHECK(win_stats.jank_25ms == 2 && win_stats.freeze_50ms == 1, "Jank/freeze counts tracked accurately");
-    SONIC_CHECK(win_stats.p50_ms >= 16.4 && win_stats.p50_ms <= 16.6, "P50 frametime reflects steady 60 FPS");
-    SONIC_CHECK(win_stats.p99_ms >= 28.0, "P99 captures tail spike");
-    SONIC_CHECK(win_stats.drop_pct > 1.9 && win_stats.drop_pct < 2.1, "DropPct = 2 / 102 ~= 1.96%");
-    SONIC_CHECK(win_stats.smoothness_pct > 95.0 && win_stats.smoothness_pct < 97.0, "Smoothness penalizes jank + drops");
+    OMNI_CHECK(win_stats.total_dropped == 2, "Total dropped = decode drop + overwritten render");
+    OMNI_CHECK(win_stats.jank_25ms == 2 && win_stats.freeze_50ms == 1, "Jank/freeze counts tracked accurately");
+    OMNI_CHECK(win_stats.p50_ms >= 16.4 && win_stats.p50_ms <= 16.6, "P50 frametime reflects steady 60 FPS");
+    OMNI_CHECK(win_stats.p99_ms >= 28.0, "P99 captures tail spike");
+    OMNI_CHECK(win_stats.drop_pct > 1.9 && win_stats.drop_pct < 2.1, "DropPct = 2 / 102 ~= 1.96%");
+    OMNI_CHECK(win_stats.smoothness_pct > 95.0 && win_stats.smoothness_pct < 97.0, "Smoothness penalizes jank + drops");
 }
 
 void TestConnectingAnimRandomRange() {
-    using namespace sonic::common;
+    using namespace omni::common;
 
-    SONIC_CHECK(ConnectingAnimStepToMs(-5) == 5000, "Underflow step clamps to 5000ms (5.0s)");
-    SONIC_CHECK(ConnectingAnimStepToMs(0) == 5000, "Step 0 equals 5000ms (5.0s)");
-    SONIC_CHECK(ConnectingAnimStepToMs(7) == 5700, "Step 7 equals 5700ms (5.7s)");
-    SONIC_CHECK(ConnectingAnimStepToMs(20) == 7000, "Step 20 equals 7000ms (7.0s)");
-    SONIC_CHECK(ConnectingAnimStepToMs(99) == 7000, "Overflow step clamps to 7000ms (7.0s)");
+    OMNI_CHECK(ConnectingAnimStepToMs(-5) == 5000, "Underflow step clamps to 5000ms (5.0s)");
+    OMNI_CHECK(ConnectingAnimStepToMs(0) == 5000, "Step 0 equals 5000ms (5.0s)");
+    OMNI_CHECK(ConnectingAnimStepToMs(7) == 5700, "Step 7 equals 5700ms (5.7s)");
+    OMNI_CHECK(ConnectingAnimStepToMs(20) == 7000, "Step 20 equals 7000ms (7.0s)");
+    OMNI_CHECK(ConnectingAnimStepToMs(99) == 7000, "Overflow step clamps to 7000ms (7.0s)");
 
     int64_t first = ComputeRandomConnectingAnimMs();
     bool saw_variation = false;
     for (int i = 0; i < 64; ++i) {
         int64_t d = ComputeRandomConnectingAnimMs();
-        SONIC_CHECK(d >= 5000 && d <= 7000, "Randomized duration must stay within [5.0s, 7.0s]");
-        SONIC_CHECK((d % 100) == 0, "Randomized duration must be in 0.1s (100ms) steps");
+        OMNI_CHECK(d >= 5000 && d <= 7000, "Randomized duration must stay within [5.0s, 7.0s]");
+        OMNI_CHECK((d % 100) == 0, "Randomized duration must be in 0.1s (100ms) steps");
         if (d != first) saw_variation = true;
     }
-    SONIC_CHECK(saw_variation, "Randomized connecting durations should vary across samples");
+    OMNI_CHECK(saw_variation, "Randomized connecting durations should vary across samples");
 }
 
 void TestClipboardSyncProtocolAndLoopPrevention() {
-    using namespace sonic::common;
+    using namespace omni::common;
 
     // 1. Multi-fragment reassembly (125 * 28 = 3500B payload -> 3 fragments: 1200 + 1200 + 1100)
     std::string big_text;
     big_text.reserve(3500);
     for (int i = 0; i < 125; ++i) {
-        big_text += "Sonic_VD clipboard <-> sync\n";
+        big_text += "Omni_RD clipboard <-> sync\n";
     }
-    auto frags = BuildClipboardFragments(big_text, sonic::INPUT_MSG_CLIPBOARD, 42);
-    SONIC_CHECK(frags.size() == 3, "3500B payload splits cleanly into 3 fragments");
+    auto frags = BuildClipboardFragments(big_text, omni::INPUT_MSG_CLIPBOARD, 42);
+    OMNI_CHECK(frags.size() == 3, "3500B payload splits cleanly into 3 fragments");
 
     ClipboardReassembler reasm;
     std::string out;
     // Out-of-order fragment delivery (2, 0, 1)
-    SONIC_CHECK(!reasm.AcceptFragment(frags[2].data(), frags[2].size(), out), "Wait until all 3 fragments arrive");
-    SONIC_CHECK(!reasm.AcceptFragment(frags[0].data(), frags[0].size(), out), "Still missing fragment 1");
-    SONIC_CHECK(reasm.AcceptFragment(frags[1].data(), frags[1].size(), out), "Completes on last missing fragment");
-    SONIC_CHECK(out == big_text, "Reassembled UTF-8 text must match original byte-for-byte");
+    OMNI_CHECK(!reasm.AcceptFragment(frags[2].data(), frags[2].size(), out), "Wait until all 3 fragments arrive");
+    OMNI_CHECK(!reasm.AcceptFragment(frags[0].data(), frags[0].size(), out), "Still missing fragment 1");
+    OMNI_CHECK(reasm.AcceptFragment(frags[1].data(), frags[1].size(), out), "Completes on last missing fragment");
+    OMNI_CHECK(out == big_text, "Reassembled UTF-8 text must match original byte-for-byte");
 
     // 2. Echo loop suppression state machine
     ClipboardSyncState sync;
     sync.SeedSequence(10);
-    SONIC_CHECK(!sync.ShouldReadLocalOnSequence(10), "Unchanged sequence must not re-read clipboard");
+    OMNI_CHECK(!sync.ShouldReadLocalOnSequence(10), "Unchanged sequence must not re-read clipboard");
     uint64_t h_remote = ComputeClipboardFnv1a64("RemoteCopiedText");
     sync.RecordRemoteApplied(h_remote, 11, 1000);
-    SONIC_CHECK(!sync.ShouldReadLocalOnSequence(11), "Sequence bump from remote apply is ignored");
+    OMNI_CHECK(!sync.ShouldReadLocalOnSequence(11), "Sequence bump from remote apply is ignored");
     uint64_t tmp_hash = 0;
     // Even if another OS agent bumps sequence immediately with same remote payload, suppress echo!
-    SONIC_CHECK(!sync.ShouldSendReadText("RemoteCopiedText", 1200, tmp_hash),
+    OMNI_CHECK(!sync.ShouldSendReadText("RemoteCopiedText", 1200, tmp_hash),
                 "Recent remote clipboard apply must suppress loopback echo");
     // New different local copy is sent immediately!
-    SONIC_CHECK(sync.ShouldSendReadText("LocalUserCopy", 1250, tmp_hash),
+    OMNI_CHECK(sync.ShouldSendReadText("LocalUserCopy", 1250, tmp_hash),
                 "Distinct local copy must transmit immediately");
 
     // 3. Reject empty or oversized payloads cleanly
-    SONIC_CHECK(BuildClipboardFragments("", sonic::INPUT_MSG_CLIPBOARD, 1).empty(), "Empty clipboard not sent");
-    std::string oversized_text(sonic::common::CLIPBOARD_TEXT_MAX_BYTES + 1, 'A');
-    SONIC_CHECK(BuildClipboardFragments(oversized_text, sonic::INPUT_MSG_CLIPBOARD, 1, sonic::CLIPBOARD_FORMAT_TEXT).empty(),
+    OMNI_CHECK(BuildClipboardFragments("", omni::INPUT_MSG_CLIPBOARD, 1).empty(), "Empty clipboard not sent");
+    std::string oversized_text(omni::common::CLIPBOARD_TEXT_MAX_BYTES + 1, 'A');
+    OMNI_CHECK(BuildClipboardFragments(oversized_text, omni::INPUT_MSG_CLIPBOARD, 1, omni::CLIPBOARD_FORMAT_TEXT).empty(),
                 "Oversized clipboard text rejected");
 
     // 4. Multi-fragment File-Drop (CF_HDROP serialization) round-trip + path safety checks
-    SONIC_CHECK(!IsSafeRelativeClipboardPath("../evil.exe"), "Reject parent traversal path");
-    SONIC_CHECK(!IsSafeRelativeClipboardPath("C:\\Windows\\system.ini"), "Reject drive-rooted path");
-    SONIC_CHECK(!IsSafeRelativeClipboardPath("/etc/passwd"), "Reject leading slash path");
-    SONIC_CHECK(IsSafeRelativeClipboardPath("Docs/report_final.pdf"), "Accept clean relative subpath");
+    OMNI_CHECK(!IsSafeRelativeClipboardPath("../evil.exe"), "Reject parent traversal path");
+    OMNI_CHECK(!IsSafeRelativeClipboardPath("C:\\Windows\\system.ini"), "Reject drive-rooted path");
+    OMNI_CHECK(!IsSafeRelativeClipboardPath("/etc/passwd"), "Reject leading slash path");
+    OMNI_CHECK(IsSafeRelativeClipboardPath("Docs/report_final.pdf"), "Accept clean relative subpath");
 
     std::vector<std::string> tx_roots = { "hello.txt", "SubDir" };
     std::vector<ClipboardFileEntry> tx_files = {
@@ -466,9 +466,9 @@ void TestClipboardSyncProtocolAndLoopPrevention() {
         { "SubDir/nested.bin", std::string(2400, 'N') }
     };
     std::string file_blob;
-    SONIC_CHECK(SerializeClipboardFiles(tx_roots, tx_files, file_blob), "Serialize files for CF_HDROP sync");
-    auto ffrags = BuildClipboardFragments(file_blob, sonic::INPUT_MSG_CLIPBOARD, 99, sonic::CLIPBOARD_FORMAT_FILES);
-    SONIC_CHECK(ffrags.size() >= 3, "Packed file payload splits cleanly into multiple fragments");
+    OMNI_CHECK(SerializeClipboardFiles(tx_roots, tx_files, file_blob), "Serialize files for CF_HDROP sync");
+    auto ffrags = BuildClipboardFragments(file_blob, omni::INPUT_MSG_CLIPBOARD, 99, omni::CLIPBOARD_FORMAT_FILES);
+    OMNI_CHECK(ffrags.size() >= 3, "Packed file payload splits cleanly into multiple fragments");
 
     ClipboardReassembler file_reasm;
     std::string rx_blob;
@@ -477,33 +477,33 @@ void TestClipboardSyncProtocolAndLoopPrevention() {
     for (size_t i = ffrags.size(); i > 0; --i) {
         completed = file_reasm.AcceptFragment(ffrags[i - 1].data(), ffrags[i - 1].size(), rx_blob, &rx_fmt);
     }
-    SONIC_CHECK(completed, "Out-of-order file fragments reassemble completely");
-    SONIC_CHECK(rx_fmt == sonic::CLIPBOARD_FORMAT_FILES, "Reassembled format must equal CLIPBOARD_FORMAT_FILES");
+    OMNI_CHECK(completed, "Out-of-order file fragments reassemble completely");
+    OMNI_CHECK(rx_fmt == omni::CLIPBOARD_FORMAT_FILES, "Reassembled format must equal CLIPBOARD_FORMAT_FILES");
     std::vector<std::string> rx_roots;
     std::vector<ClipboardFileEntry> rx_files;
-    SONIC_CHECK(DeserializeClipboardFiles(rx_blob, rx_roots, rx_files), "Deserialize reassembled file blob");
-    SONIC_CHECK(rx_roots == tx_roots && rx_files.size() == 2 && rx_files[1].content == tx_files[1].content,
+    OMNI_CHECK(DeserializeClipboardFiles(rx_blob, rx_roots, rx_files), "Deserialize reassembled file blob");
+    OMNI_CHECK(rx_roots == tx_roots && rx_files.size() == 2 && rx_files[1].content == tx_files[1].content,
                 "Round-tripped file names and bytes must match byte-for-byte");
 }
 
 void TestLocalUnlockDisconnectPolicy() {
-    using namespace sonic::host;
-    SONIC_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(false, true, false),
+    using namespace omni::host;
+    OMNI_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(false, true, false),
                 "Mirror session does not disconnect on local unlock");
-    SONIC_CHECK(HostSessionManager::ShouldDisconnectOnLocalUnlock(true, false, true),
+    OMNI_CHECK(HostSessionManager::ShouldDisconnectOnLocalUnlock(true, false, true),
                 "Different user at local console must always disconnect remote session");
-    SONIC_CHECK(HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, false),
+    OMNI_CHECK(HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, false),
                 "Same user unlocking locally without recent remote Winlogon input must disconnect remote session");
-    SONIC_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, true),
+    OMNI_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, true),
                 "Remote user unlocking or approving UAC on Winlogon must keep remote session active");
 }
 
 void TestHostClientHistoryAndProtocol() {
-    using namespace sonic::common;
+    using namespace omni::common;
 
-    SONIC_CHECK(sizeof(sonic::SessionAuthRequestPacket) == 212,
+    OMNI_CHECK(sizeof(omni::SessionAuthRequestPacket) == 212,
                 "Base SessionAuthRequestPacket must stay 212 bytes for backward compatibility");
-    SONIC_CHECK(sizeof(sonic::SessionAuthExtendedPacket) == sizeof(sonic::SessionAuthRequestPacket) + 144,
+    OMNI_CHECK(sizeof(omni::SessionAuthExtendedPacket) == sizeof(omni::SessionAuthRequestPacket) + 144,
                 "Extended auth packet must append hostname/user/version cleanly");
 
     std::vector<HostClientHistoryEntry> entries;
@@ -525,8 +525,8 @@ void TestHostClientHistoryAndProtocol() {
     e2.last_connected_str = "2023-11-14 22:16:40";
     UpsertClientHistoryEntry(entries, e2);
 
-    SONIC_CHECK(entries.size() == 2, "Two distinct clients produce two unique entries");
-    SONIC_CHECK(entries[0].client_name == "Laptop-B", "Most recent client must sort first");
+    OMNI_CHECK(entries.size() == 2, "Two distinct clients produce two unique entries");
+    OMNI_CHECK(entries[0].client_name == "Laptop-B", "Most recent client must sort first");
 
     // Reconnect first client (case-insensitive key match + sanitization check)
     HostClientHistoryEntry e1_again;
@@ -538,65 +538,65 @@ void TestHostClientHistoryAndProtocol() {
     e1_again.last_connected_str = "2023-11-14 22:18:20";
     UpsertClientHistoryEntry(entries, e1_again);
 
-    SONIC_CHECK(entries.size() == 2, "Reconnecting same unique client must deduplicate rather than duplicate");
-    SONIC_CHECK(entries[0].client_ip == "192.168.1.55", "Updated unique client sorts to top");
-    SONIC_CHECK(entries[0].session_count == 2, "Session count increments for unique client");
-    SONIC_CHECK(entries[0].client_name.find('|') == std::string::npos &&
+    OMNI_CHECK(entries.size() == 2, "Reconnecting same unique client must deduplicate rather than duplicate");
+    OMNI_CHECK(entries[0].client_ip == "192.168.1.55", "Updated unique client sorts to top");
+    OMNI_CHECK(entries[0].session_count == 2, "Session count increments for unique client");
+    OMNI_CHECK(entries[0].client_name.find('|') == std::string::npos &&
                 entries[0].client_name.find('\n') == std::string::npos,
                 "Sanitized client name must strip delimiter and newline characters");
 
     char tmp_dir[MAX_PATH] = {};
     GetTempPathA(MAX_PATH, tmp_dir);
-    std::string hist_path = std::string(tmp_dir) + "sonic_vd_test_client_history.ini";
-    SONIC_CHECK(SaveHostClientHistory(entries, hist_path), "SaveHostClientHistory succeeds");
+    std::string hist_path = std::string(tmp_dir) + "omni_rd_test_client_history.ini";
+    OMNI_CHECK(SaveHostClientHistory(entries, hist_path), "SaveHostClientHistory succeeds");
     auto loaded = LoadHostClientHistory(hist_path);
-    SONIC_CHECK(loaded.size() == 2 && loaded[0].connection_type == "Mirror" &&
+    OMNI_CHECK(loaded.size() == 2 && loaded[0].connection_type == "Mirror" &&
                 loaded[0].last_connected_str == "2023-11-14 22:18:20" &&
                 loaded[1].client_name == "Laptop-B",
                 "LoadHostClientHistory restores exact unique entries & timestamps");
-    SONIC_CHECK(ClearHostClientHistory(hist_path), "ClearHostClientHistory succeeds");
-    SONIC_CHECK(LoadHostClientHistory(hist_path).empty(), "Cleared client history loads empty");
+    OMNI_CHECK(ClearHostClientHistory(hist_path), "ClearHostClientHistory succeeds");
+    OMNI_CHECK(LoadHostClientHistory(hist_path).empty(), "Cleared client history loads empty");
     DeleteFileA(hist_path.c_str());
 
     // Self-beacon suppression for LAN auto-discovery
     std::vector<std::string> self_ips = { "192.168.1.138", "10.0.0.5" };
-    SONIC_CHECK(IsSelfHostBeacon("SONIC-CLIENT", "192.168.1.138", "sonic-client", self_ips),
+    OMNI_CHECK(IsSelfHostBeacon("OMNI-CLIENT", "192.168.1.138", "omni-client", self_ips),
                 "Same machine hostname/IP must be filtered as self");
-    SONIC_CHECK(IsSelfHostBeacon("OTHER-ALIAS", "192.168.1.138", "SONIC-CLIENT", self_ips),
+    OMNI_CHECK(IsSelfHostBeacon("OTHER-ALIAS", "192.168.1.138", "OMNI-CLIENT", self_ips),
                 "Different hostname with same local IP must be filtered as self");
-    SONIC_CHECK(IsSelfHostBeacon("OTHER-ALIAS", "127.0.0.1", "SONIC-CLIENT", self_ips),
+    OMNI_CHECK(IsSelfHostBeacon("OTHER-ALIAS", "127.0.0.1", "OMNI-CLIENT", self_ips),
                 "Loopback beacon must be filtered as self");
-    SONIC_CHECK(!IsSelfHostBeacon("SONIC-HOST", "192.168.1.101", "SONIC-CLIENT", self_ips),
+    OMNI_CHECK(!IsSelfHostBeacon("OMNI-HOST", "192.168.1.101", "OMNI-CLIENT", self_ips),
                 "Remote LAN host must NOT be filtered as self");
 }
 
 void TestUnifiedHostLoggerAndOverride() {
-    using sonic::common::Logger;
+    using omni::common::Logger;
 
     char tmp_dir[MAX_PATH] = {};
     GetTempPathA(MAX_PATH, tmp_dir);
-    std::string test_dir = std::string(tmp_dir) + "sonic_vd_logger_test_" + std::to_string(GetCurrentProcessId());
+    std::string test_dir = std::string(tmp_dir) + "omni_rd_logger_test_" + std::to_string(GetCurrentProcessId());
     std::error_code ec;
     std::filesystem::remove_all(test_dir, ec);
 
     char prev_buf[MAX_PATH] = {};
-    DWORD prev_len = GetEnvironmentVariableA("SONIC_VD_LOG_DIR", prev_buf, MAX_PATH);
-    SetEnvironmentVariableA("SONIC_VD_LOG_DIR", test_dir.c_str());
+    DWORD prev_len = GetEnvironmentVariableA("OMNI_RD_LOG_DIR", prev_buf, MAX_PATH);
+    SetEnvironmentVariableA("OMNI_RD_LOG_DIR", test_dir.c_str());
 
-    std::string expected_log = test_dir + "\\sonic_host.log";
-    Logger::Instance().Init("sonic_host", /*single_log_file=*/true);
-    SONIC_CHECK(Logger::Instance().GetCurrentLogPath() == expected_log,
-                "SONIC_VD_LOG_DIR override must direct unified log to custom test directory");
-    SONIC_LOG_INFO("Logger session #1 line");
+    std::string expected_log = test_dir + "\\omni_host.log";
+    Logger::Instance().Init("omni_host", /*single_log_file=*/true);
+    OMNI_CHECK(Logger::Instance().GetCurrentLogPath() == expected_log,
+                "OMNI_RD_LOG_DIR override must direct unified log to custom test directory");
+    OMNI_LOG_INFO("Logger session #1 line");
     Logger::Instance().Shutdown();
 
-    Logger::Instance().Init("sonic_host", /*single_log_file=*/true);
-    SONIC_LOG_INFO("Logger session #2 line");
+    Logger::Instance().Init("omni_host", /*single_log_file=*/true);
+    OMNI_LOG_INFO("Logger session #2 line");
     Logger::Instance().Shutdown();
 
     FILE* fp = nullptr;
     fopen_s(&fp, expected_log.c_str(), "rb");
-    SONIC_CHECK(fp != nullptr, "Unified sonic_host.log must exist and be readable");
+    OMNI_CHECK(fp != nullptr, "Unified omni_host.log must exist and be readable");
     std::string content;
     if (fp) {
         char buf[512];
@@ -605,90 +605,90 @@ void TestUnifiedHostLoggerAndOverride() {
         }
         std::fclose(fp);
     }
-    SONIC_CHECK(content.find("Logger session #1 line") != std::string::npos,
+    OMNI_CHECK(content.find("Logger session #1 line") != std::string::npos,
                 "Unified log must preserve session #1 lines across restarts");
-    SONIC_CHECK(content.find("Logger session #2 line") != std::string::npos,
+    OMNI_CHECK(content.find("Logger session #2 line") != std::string::npos,
                 "Unified log must append session #2 lines into same file");
 
     if (prev_len > 0) {
-        SetEnvironmentVariableA("SONIC_VD_LOG_DIR", prev_buf);
+        SetEnvironmentVariableA("OMNI_RD_LOG_DIR", prev_buf);
     } else {
-        SetEnvironmentVariableA("SONIC_VD_LOG_DIR", nullptr);
+        SetEnvironmentVariableA("OMNI_RD_LOG_DIR", nullptr);
     }
     std::filesystem::remove_all(test_dir, ec);
 }
 
 void TestLauncherDialogResizeLayout() {
-    using Dlg = sonic::client::ClientLauncherDialog;
+    using Dlg = omni::client::ClientLauncherDialog;
 
     auto lay_small = Dlg::ComputeDialogLayout(640, 480);
-    SONIC_CHECK(lay_small.cw == Dlg::kMinWinW && lay_small.ch == Dlg::kMinWinH,
+    OMNI_CHECK(lay_small.cw == Dlg::kMinWinW && lay_small.ch == Dlg::kMinWinH,
                 "ComputeDialogLayout must clamp sizes below kMinWinW/kMinWinH");
 
     auto lay_min = Dlg::ComputeDialogLayout(Dlg::kMinWinW, Dlg::kMinWinH);
     auto lay_mid = Dlg::ComputeDialogLayout(1120, 820);
     auto lay_big = Dlg::ComputeDialogLayout(1920, 1080);
 
-    SONIC_CHECK(lay_min.h_card1l.right < lay_min.h_card1r.left,
+    OMNI_CHECK(lay_min.h_card1l.right < lay_min.h_card1r.left,
                 "Connect dual list cards must remain horizontally separated");
-    SONIC_CHECK(lay_mid.main_w > lay_min.main_w && lay_big.main_w > lay_mid.main_w,
+    OMNI_CHECK(lay_mid.main_w > lay_min.main_w && lay_big.main_w > lay_mid.main_w,
                 "Main panel width must scale monotonically as window widens");
-    SONIC_CHECK((lay_mid.h_card1l.bottom - lay_mid.h_card1l.top) >
+    OMNI_CHECK((lay_mid.h_card1l.bottom - lay_mid.h_card1l.top) >
                 (lay_min.h_card1l.bottom - lay_min.h_card1l.top),
                 "Saved/LAN list cards must expand vertically as height increases");
-    SONIC_CHECK((lay_big.hs_card3.bottom - lay_big.hs_card3.top) >
+    OMNI_CHECK((lay_big.hs_card3.bottom - lay_big.hs_card3.top) >
                 (lay_mid.hs_card3.bottom - lay_mid.hs_card3.top),
                 "Host history card must expand vertically with window height");
-    SONIC_CHECK((lay_big.s_card3.bottom - lay_big.s_card3.top) >
+    OMNI_CHECK((lay_big.s_card3.bottom - lay_big.s_card3.top) >
                 (lay_mid.s_card3.bottom - lay_mid.s_card3.top),
                 "Settings developer card must expand vertically with window height");
-    SONIC_CHECK((lay_big.l_card1.bottom - lay_big.l_card1.top) >
+    OMNI_CHECK((lay_big.l_card1.bottom - lay_big.l_card1.top) >
                 (lay_mid.l_card1.bottom - lay_mid.l_card1.top),
                 "Logs viewer card must expand vertically with window height");
-    SONIC_CHECK(lay_big.side_card.bottom < lay_big.ch &&
+    OMNI_CHECK(lay_big.side_card.bottom < lay_big.ch &&
                 lay_big.footer_y < lay_big.ch &&
                 lay_big.h_card3.bottom < lay_big.footer_y,
                 "Sidebar, footer, and Connect bottom card must stay cleanly within client bounds");
 
     // Per-monitor DPI scaling (150% = 144 DPI, 200% = 192 DPI)
-    SONIC_CHECK(sonic::common::ScaleDpi(100, 96) == 100, "ScaleDpi at 100% DPI must be 1:1");
-    SONIC_CHECK(sonic::common::ScaleDpi(100, 144) == 150, "ScaleDpi at 150% DPI must scale by 1.5x");
-    SONIC_CHECK(sonic::common::ScaleDpi(100, 192) == 200, "ScaleDpi at 200% DPI must scale by 2.0x");
-    SONIC_CHECK(sonic::common::UnscaleDpi(200, 192) == 100, "UnscaleDpi must round-trip physical pixels to DIPs");
+    OMNI_CHECK(omni::common::ScaleDpi(100, 96) == 100, "ScaleDpi at 100% DPI must be 1:1");
+    OMNI_CHECK(omni::common::ScaleDpi(100, 144) == 150, "ScaleDpi at 150% DPI must scale by 1.5x");
+    OMNI_CHECK(omni::common::ScaleDpi(100, 192) == 200, "ScaleDpi at 200% DPI must scale by 2.0x");
+    OMNI_CHECK(omni::common::UnscaleDpi(200, 192) == 100, "UnscaleDpi must round-trip physical pixels to DIPs");
 
-    auto lay_150 = Dlg::ComputeDialogLayout(sonic::common::ScaleDpi(Dlg::kMinWinW, 144),
-                                            sonic::common::ScaleDpi(Dlg::kMinWinH, 144), 144);
-    auto lay_200 = Dlg::ComputeDialogLayout(sonic::common::ScaleDpi(Dlg::kMinWinW, 192),
-                                            sonic::common::ScaleDpi(Dlg::kMinWinH, 192), 192);
-    SONIC_CHECK(lay_150.sidebar_w == sonic::common::ScaleDpi(Dlg::kSidebarW, 144) &&
-                lay_200.sidebar_w == sonic::common::ScaleDpi(Dlg::kSidebarW, 192),
+    auto lay_150 = Dlg::ComputeDialogLayout(omni::common::ScaleDpi(Dlg::kMinWinW, 144),
+                                            omni::common::ScaleDpi(Dlg::kMinWinH, 144), 144);
+    auto lay_200 = Dlg::ComputeDialogLayout(omni::common::ScaleDpi(Dlg::kMinWinW, 192),
+                                            omni::common::ScaleDpi(Dlg::kMinWinH, 192), 192);
+    OMNI_CHECK(lay_150.sidebar_w == omni::common::ScaleDpi(Dlg::kSidebarW, 144) &&
+                lay_200.sidebar_w == omni::common::ScaleDpi(Dlg::kSidebarW, 192),
                 "Sidebar width must scale with Windows monitor DPI");
-    SONIC_CHECK(lay_150.top_bar_h == sonic::common::ScaleDpi(Dlg::kTopBarH, 144) &&
-                lay_200.top_bar_h == sonic::common::ScaleDpi(Dlg::kTopBarH, 192),
+    OMNI_CHECK(lay_150.top_bar_h == omni::common::ScaleDpi(Dlg::kTopBarH, 144) &&
+                lay_200.top_bar_h == omni::common::ScaleDpi(Dlg::kTopBarH, 192),
                 "Top bar height must scale with Windows monitor DPI");
-    SONIC_CHECK(lay_150.h_card1l.right < lay_150.h_card1r.left &&
+    OMNI_CHECK(lay_150.h_card1l.right < lay_150.h_card1r.left &&
                 lay_200.h_card1l.right < lay_200.h_card1r.left,
                 "Scaled cards must preserve non-overlapping margins at 150% and 200% DPI");
-    SONIC_CHECK(lay_200.side_card.bottom < lay_200.ch &&
+    OMNI_CHECK(lay_200.side_card.bottom < lay_200.ch &&
                 lay_200.footer_y < lay_200.ch &&
                 lay_200.h_card3.bottom < lay_200.footer_y,
                 "Scaled layout at 200% DPI must remain inside client bounds");
 }
 
 void TestVirtualWebcamAndProtocol() {
-    using namespace sonic::common;
-    using namespace sonic::host;
+    using namespace omni::common;
+    using namespace omni::host;
 
     char prev_vcam_env[MAX_PATH] = {};
-    DWORD prev_vcam_len = GetEnvironmentVariableA("SONIC_VD_VCAM_TEST_FILE", prev_vcam_env, MAX_PATH);
+    DWORD prev_vcam_len = GetEnvironmentVariableA("OMNI_RD_VCAM_TEST_FILE", prev_vcam_env, MAX_PATH);
     std::filesystem::path test_vcam_file =
-        std::filesystem::temp_directory_path() / ("SonicVD_TestVCam_" + std::to_string(GetCurrentProcessId()) + ".bin");
+        std::filesystem::temp_directory_path() / ("OmniRD_TestVCam_" + std::to_string(GetCurrentProcessId()) + ".bin");
     std::error_code vcam_ec;
     std::filesystem::remove(test_vcam_file, vcam_ec);
-    SetEnvironmentVariableA("SONIC_VD_VCAM_TEST_FILE", test_vcam_file.string().c_str());
+    SetEnvironmentVariableA("OMNI_RD_VCAM_TEST_FILE", test_vcam_file.string().c_str());
 
-    SONIC_CHECK(kSonicVCamShmMagic == 0x5343414Du, "VCam shared memory magic must equal SCAM");
-    SONIC_CHECK(sizeof(SharedWebcamFrameBuffer) > kSonicVCamMaxWidth * kSonicVCamMaxHeight * 4,
+    OMNI_CHECK(kOmniVCamShmMagic == 0x4F43414Du, "VCam shared memory magic must equal OCAM");
+    OMNI_CHECK(sizeof(SharedWebcamFrameBuffer) > kOmniVCamMaxWidth * kOmniVCamMaxHeight * 4,
                 "SharedWebcamFrameBuffer must hold full 720p BGRA32 frame");
 
     // 1. Test WIC JPEG encoding + HostPeripheralManager::OnWebcamFragment reassembly (out-of-order)
@@ -697,7 +697,7 @@ void TestVirtualWebcamAndProtocol() {
     {
         Microsoft::WRL::ComPtr<IWICImagingFactory> fac;
         HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac));
-        SONIC_CHECK(SUCCEEDED(hr) && fac, "WIC factory must initialize");
+        OMNI_CHECK(SUCCEEDED(hr) && fac, "WIC factory must initialize");
         if (SUCCEEDED(hr) && fac) {
             constexpr uint32_t w = 320, h = 240;
             std::vector<uint8_t> bgr24(w * h * 3, 0);
@@ -720,9 +720,9 @@ void TestVirtualWebcamAndProtocol() {
             frm->SetSize(w, h);
             WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
             HRESULT hr_pf = frm->SetPixelFormat(&pf);
-            SONIC_CHECK(SUCCEEDED(hr_pf) && pf == GUID_WICPixelFormat24bppBGR, "WIC JPEG encoder must accept 24bppBGR");
+            OMNI_CHECK(SUCCEEDED(hr_pf) && pf == GUID_WICPixelFormat24bppBGR, "WIC JPEG encoder must accept 24bppBGR");
             HRESULT hr_wp = frm->WritePixels(h, w * 3, w * h * 3, bgr24.data());
-            SONIC_CHECK(SUCCEEDED(hr_wp), "WIC JPEG WritePixels must succeed");
+            OMNI_CHECK(SUCCEEDED(hr_wp), "WIC JPEG WritePixels must succeed");
             frm->Commit();
             enc->Commit();
             STATSTG st = {};
@@ -734,20 +734,20 @@ void TestVirtualWebcamAndProtocol() {
             strm->Read(jpeg_bytes.data(), static_cast<ULONG>(jpeg_bytes.size()), &rd);
         }
     }
-    SONIC_CHECK(!jpeg_bytes.empty(), "WIC JPEG test frame must encode to non-empty buffer");
+    OMNI_CHECK(!jpeg_bytes.empty(), "WIC JPEG test frame must encode to non-empty buffer");
 
     // Host peripheral manager writes shared memory sink & tests fragment reassembly + stop packet
     HostPeripheralManager mgr;
     mgr.Initialize();
 
-    uint16_t frags = static_cast<uint16_t>((jpeg_bytes.size() + sonic::MAX_UDP_PAYLOAD_SIZE - 1) / sonic::MAX_UDP_PAYLOAD_SIZE);
-    SONIC_CHECK(frags >= 1, "Encoded JPEG must span >= 1 UDP fragment");
+    uint16_t frags = static_cast<uint16_t>((jpeg_bytes.size() + omni::MAX_UDP_PAYLOAD_SIZE - 1) / omni::MAX_UDP_PAYLOAD_SIZE);
+    OMNI_CHECK(frags >= 1, "Encoded JPEG must span >= 1 UDP fragment");
     for (uint16_t f = frags; f > 0; --f) {
         uint16_t idx = f - 1;
-        size_t off = static_cast<size_t>(idx) * sonic::MAX_UDP_PAYLOAD_SIZE;
-        size_t len = (std::min)(sonic::MAX_UDP_PAYLOAD_SIZE, jpeg_bytes.size() - off);
-        sonic::WebcamFragmentHeader hdr = {};
-        hdr.msg_type = sonic::INPUT_MSG_WEBCAM_FRAGMENT;
+        size_t off = static_cast<size_t>(idx) * omni::MAX_UDP_PAYLOAD_SIZE;
+        size_t len = (std::min)(omni::MAX_UDP_PAYLOAD_SIZE, jpeg_bytes.size() - off);
+        omni::WebcamFragmentHeader hdr = {};
+        hdr.msg_type = omni::INPUT_MSG_WEBCAM_FRAGMENT;
         hdr.pixel_format = 2; // JPEG
         hdr.width = 320;
         hdr.height = 240;
@@ -757,20 +757,20 @@ void TestVirtualWebcamAndProtocol() {
         hdr.client_time_us = 123456789ULL;
         mgr.OnWebcamFragment(hdr, jpeg_bytes.data() + off, len);
     }
-    SONIC_CHECK(mgr.GetWebcamFrames() == 1, "Out-of-order JPEG webcam fragments must decode & publish frame");
+    OMNI_CHECK(mgr.GetWebcamFrames() == 1, "Out-of-order JPEG webcam fragments must decode & publish frame");
 
     HANDLE hFile = INVALID_HANDLE_VALUE;
     HANDLE hMap = OpenSharedWebcamMappingForRead(&hFile);
-    SONIC_CHECK(hMap != nullptr, "Virtual Webcam shared memory mapping must be openable for read");
+    OMNI_CHECK(hMap != nullptr, "Virtual Webcam shared memory mapping must be openable for read");
     if (hMap) {
         const auto* view = static_cast<const SharedWebcamFrameBuffer*>(
             MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(SharedWebcamFrameBuffer)));
-        SONIC_CHECK(view != nullptr, "Must map SharedWebcamFrameBuffer view");
+        OMNI_CHECK(view != nullptr, "Must map SharedWebcamFrameBuffer view");
         if (view) {
-            SONIC_CHECK(view->magic == kSonicVCamShmMagic, "Shared buffer magic must match");
-            SONIC_CHECK(view->active == 1, "Shared buffer must mark active=1 after live frame");
-            SONIC_CHECK(view->width == 320 && view->height == 240, "Shared buffer dimensions must equal 320x240");
-            SONIC_CHECK(view->pixels[1] > 180, "Decoded BGRA pixel green channel must be preserved");
+            OMNI_CHECK(view->magic == kOmniVCamShmMagic, "Shared buffer magic must match");
+            OMNI_CHECK(view->active == 1, "Shared buffer must mark active=1 after live frame");
+            OMNI_CHECK(view->width == 320 && view->height == 240, "Shared buffer dimensions must equal 320x240");
+            OMNI_CHECK(view->pixels[1] > 180, "Decoded BGRA pixel green channel must be preserved");
             UnmapViewOfFile(view);
         }
         CloseHandle(hMap);
@@ -778,50 +778,50 @@ void TestVirtualWebcamAndProtocol() {
     if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
 
     // Send stop packet -> active must transition to 0
-    sonic::WebcamFragmentHeader stop_hdr = {};
-    stop_hdr.msg_type = sonic::INPUT_MSG_WEBCAM_FRAGMENT;
+    omni::WebcamFragmentHeader stop_hdr = {};
+    stop_hdr.msg_type = omni::INPUT_MSG_WEBCAM_FRAGMENT;
     stop_hdr.pixel_format = 255;
     stop_hdr.total_fragments = 1;
     mgr.OnWebcamFragment(stop_hdr, nullptr, 0);
-    SONIC_CHECK(!mgr.IsWebcamConsumerActive(), "Webcam consumer must be inactive when no app is streaming");
+    OMNI_CHECK(!mgr.IsWebcamConsumerActive(), "Webcam consumer must be inactive when no app is streaming");
 
-    // 2. Verify sonic_vcam.dll COM Media Source & on-demand consumer signaling directly in-proc
+    // 2. Verify omni_vcam.dll COM Media Source & on-demand consumer signaling directly in-proc
     char exe_dir[MAX_PATH] = {};
     if (GetModuleFileNameA(nullptr, exe_dir, MAX_PATH)) {
         if (char* sl = std::strrchr(exe_dir, '\\')) *(sl + 1) = '\0';
-        std::string vcam_dll = std::string(exe_dir) + "sonic_vcam.dll";
+        std::string vcam_dll = std::string(exe_dir) + "omni_vcam.dll";
         HMODULE hVCam = LoadLibraryExA(vcam_dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         if (hVCam) {
             using PfnDllGetClassObject = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, LPVOID*);
             auto pGetCF = reinterpret_cast<PfnDllGetClassObject>(GetProcAddress(hVCam, "DllGetClassObject"));
-            SONIC_CHECK(pGetCF != nullptr, "sonic_vcam.dll must export DllGetClassObject");
+            OMNI_CHECK(pGetCF != nullptr, "omni_vcam.dll must export DllGetClassObject");
             if (pGetCF) {
                 Microsoft::WRL::ComPtr<IClassFactory> cf;
-                HRESULT hcf = pGetCF(CLSID_SonicVDVirtualCamSource, IID_IClassFactory, &cf);
-                SONIC_CHECK(SUCCEEDED(hcf) && cf, "DllGetClassObject must return class factory");
+                HRESULT hcf = pGetCF(CLSID_OmniRDVirtualCamSource, IID_IClassFactory, &cf);
+                OMNI_CHECK(SUCCEEDED(hcf) && cf, "DllGetClassObject must return class factory");
                 if (cf) {
                     Microsoft::WRL::ComPtr<IMFActivate> act;
                     HRESULT hact = cf->CreateInstance(nullptr, __uuidof(IMFActivate), &act);
-                    SONIC_CHECK(SUCCEEDED(hact) && act, "Class factory must instantiate IMFActivate for FrameServer");
+                    OMNI_CHECK(SUCCEEDED(hact) && act, "Class factory must instantiate IMFActivate for FrameServer");
                     Microsoft::WRL::ComPtr<IMFMediaSourceEx> src;
                     HRESULT hsrc = act ? act->ActivateObject(__uuidof(IMFMediaSourceEx), &src)
                                        : cf->CreateInstance(nullptr, __uuidof(IMFMediaSourceEx), &src);
-                    SONIC_CHECK(SUCCEEDED(hsrc) && src, "IMFActivate::ActivateObject must instantiate IMFMediaSourceEx");
+                    OMNI_CHECK(SUCCEEDED(hsrc) && src, "IMFActivate::ActivateObject must instantiate IMFMediaSourceEx");
                     // Regression check for 0xC00D3E85 (MF_E_SHUTDOWN): FrameServer releases IMFActivate right after
                     // ActivateObject() while keeping IMFMediaSourceEx alive; destroying IMFActivate MUST NOT shutdown src!
                     act.Reset();
                     if (src) {
                         Microsoft::WRL::ComPtr<IMFPresentationDescriptor> pd;
                         HRESULT hpd = src->CreatePresentationDescriptor(&pd);
-                        SONIC_CHECK(SUCCEEDED(hpd) && pd, "MediaSource must create PresentationDescriptor");
+                        OMNI_CHECK(SUCCEEDED(hpd) && pd, "MediaSource must create PresentationDescriptor");
                         DWORD dwChars = 0;
                         src->GetCharacteristics(&dwChars);
-                        SONIC_CHECK((dwChars & MFMEDIASOURCE_IS_LIVE) != 0, "Virtual camera source must report MFMEDIASOURCE_IS_LIVE");
+                        OMNI_CHECK((dwChars & MFMEDIASOURCE_IS_LIVE) != 0, "Virtual camera source must report MFMEDIASOURCE_IS_LIVE");
                         Microsoft::WRL::ComPtr<IMFSampleAllocatorControl> alloc_ctrl;
                         HRESULT ha = src->QueryInterface(__uuidof(IMFSampleAllocatorControl), &alloc_ctrl);
                         DWORD in_sid = 99;
                         MFSampleAllocatorUsage usage = MFSampleAllocatorUsage_DoesNotAllocate;
-                        SONIC_CHECK(SUCCEEDED(ha) && alloc_ctrl &&
+                        OMNI_CHECK(SUCCEEDED(ha) && alloc_ctrl &&
                                     SUCCEEDED(alloc_ctrl->GetAllocatorUsage(0, &in_sid, &usage)) &&
                                     usage == MFSampleAllocatorUsage_UsesProvidedAllocator,
                                     "Virtual camera source must expose IMFSampleAllocatorControl for FrameServer preview");
@@ -846,14 +846,14 @@ void TestVirtualWebcamAndProtocol() {
                                     }
                                 }
                             }
-                            SONIC_CHECK(mt_cnt >= 14 && has_1080p && has_720p && has_480p && has_360p,
-                                        "Sonic_VD Virtual Webcam must advertise 1080p, 720p, 480p, 360p and all standard modes");
+                            OMNI_CHECK(mt_cnt >= 14 && has_1080p && has_720p && has_480p && has_360p,
+                                        "Omni RD Virtual Webcam must advertise 1080p, 720p, 480p, 360p and all standard modes");
 
                             PROPVARIANT var;
                             PropVariantInit(&var);
                             HRESULT hst = src->Start(pd.Get(), nullptr, &var);
-                            SONIC_CHECK(SUCCEEDED(hst), "IMFMediaSourceEx::Start must succeed");
-                            SONIC_CHECK(mgr.IsWebcamConsumerActive(), "Virtual camera Start must signal active consumer demand");
+                            OMNI_CHECK(SUCCEEDED(hst), "IMFMediaSourceEx::Start must succeed");
+                            OMNI_CHECK(mgr.IsWebcamConsumerActive(), "Virtual camera Start must signal active consumer demand");
                             // Pull MENewStream + MEStreamStarted / MEMediaSample
                             Microsoft::WRL::ComPtr<IMFMediaStream> stream;
                             for (int i = 0; i < 4 && !stream; ++i) {
@@ -871,10 +871,10 @@ void TestVirtualWebcamAndProtocol() {
                                     }
                                 }
                             }
-                            SONIC_CHECK(stream != nullptr, "MediaSource Start must emit MENewStream with IMFMediaStream");
+                            OMNI_CHECK(stream != nullptr, "MediaSource Start must emit MENewStream with IMFMediaStream");
                             if (stream) {
                                 HRESULT hrs = stream->RequestSample(nullptr);
-                                SONIC_CHECK(SUCCEEDED(hrs), "IMFMediaStream::RequestSample must succeed");
+                                OMNI_CHECK(SUCCEEDED(hrs), "IMFMediaStream::RequestSample must succeed");
                                 bool got_sample = false;
                                 for (int i = 0; i < 6 && !got_sample; ++i) {
                                     Microsoft::WRL::ComPtr<IMFMediaEvent> sev;
@@ -896,10 +896,10 @@ void TestVirtualWebcamAndProtocol() {
                                         }
                                     }
                                 }
-                                SONIC_CHECK(got_sample, "Virtual camera stream must deliver non-empty IMFSample");
+                                OMNI_CHECK(got_sample, "Virtual camera stream must deliver non-empty IMFSample");
                             }
                             src->Stop();
-                            SONIC_CHECK(!mgr.IsWebcamConsumerActive(), "Virtual camera Stop must clear active consumer demand");
+                            OMNI_CHECK(!mgr.IsWebcamConsumerActive(), "Virtual camera Stop must clear active consumer demand");
                         }
                         src->Shutdown();
                     }
@@ -909,7 +909,7 @@ void TestVirtualWebcamAndProtocol() {
         }
     }
 
-    // 3. Verify OS MFEnumDeviceSources + FrameServer SourceReader streaming against "Sonic_VD Virtual Webcam"
+    // 3. Verify OS MFEnumDeviceSources + FrameServer SourceReader streaming against "Omni RD Virtual Webcam"
     {
         Microsoft::WRL::ComPtr<IMFAttributes> enum_attrs;
         if (SUCCEEDED(MFCreateAttributes(&enum_attrs, 1)) && enum_attrs) {
@@ -917,18 +917,18 @@ void TestVirtualWebcamAndProtocol() {
             IMFActivate** devices = nullptr;
             UINT32 count = 0;
             HRESULT he = MFEnumDeviceSources(enum_attrs.Get(), &devices, &count);
-            bool found_sonic_vcam = false;
-            IMFActivate* sonic_act = nullptr;
+            bool found_omni_vcam = false;
+            IMFActivate* omni_act = nullptr;
             if (SUCCEEDED(he) && devices) {
                 for (UINT32 i = 0; i < count; ++i) {
                     WCHAR* fname = nullptr;
                     UINT32 flen = 0;
                     if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &fname, &flen)) && fname) {
-                        if (wcsstr(fname, kSonicVCamFriendlyNameW) != nullptr) {
-                            found_sonic_vcam = true;
-                            if (!sonic_act) {
-                                sonic_act = devices[i];
-                                sonic_act->AddRef();
+                        if (wcsstr(fname, kOmniVCamFriendlyNameW) != nullptr) {
+                            found_omni_vcam = true;
+                            if (!omni_act) {
+                                omni_act = devices[i];
+                                omni_act->AddRef();
                             }
                         }
                         CoTaskMemFree(fname);
@@ -937,14 +937,14 @@ void TestVirtualWebcamAndProtocol() {
                 }
                 CoTaskMemFree(devices);
             }
-            std::printf("[TestVCam] MFEnumDeviceSources count=%u found_sonic_vcam=%d has_local_vcam=%d\n",
-                        count, found_sonic_vcam ? 1 : 0, mgr.HasActiveVirtualCamera() ? 1 : 0);
+            std::printf("[TestVCam] MFEnumDeviceSources count=%u found_omni_vcam=%d has_local_vcam=%d\n",
+                        count, found_omni_vcam ? 1 : 0, mgr.HasActiveVirtualCamera() ? 1 : 0);
             if (mgr.HasActiveVirtualCamera()) {
-                SONIC_CHECK(found_sonic_vcam, "Windows MFEnumDeviceSources must expose 'Sonic_VD Virtual Webcam' when Virtual Camera is started");
+                OMNI_CHECK(found_omni_vcam, "Windows MFEnumDeviceSources must expose 'Omni RD Virtual Webcam' when Virtual Camera is started");
             }
-            if (sonic_act) {
+            if (omni_act) {
                 Microsoft::WRL::ComPtr<IMFMediaSource> os_src;
-                HRESULT hact_os = sonic_act->ActivateObject(__uuidof(IMFMediaSource), &os_src);
+                HRESULT hact_os = omni_act->ActivateObject(__uuidof(IMFMediaSource), &os_src);
                 std::printf("[TestVCam] OS ActivateObject hr=0x%08lX\n", static_cast<unsigned long>(hact_os));
                 if (SUCCEEDED(hact_os) && os_src) {
                     Microsoft::WRL::ComPtr<IMFSourceReader> reader;
@@ -967,60 +967,60 @@ void TestVirtualWebcamAndProtocol() {
                                 break;
                             }
                         }
-                        SONIC_CHECK(got_os_frame, "Windows FrameServer must deliver at least one non-empty frame from Sonic_VD Virtual Webcam");
+                        OMNI_CHECK(got_os_frame, "Windows FrameServer must deliver at least one non-empty frame from Omni RD Virtual Webcam");
                     }
                     os_src->Shutdown();
                 }
-                sonic_act->Release();
+                omni_act->Release();
             }
         }
     }
 
     // Universal webcam format scoring checks (supports any webcam: raw YUV/RGB preferred over MJPG, MJPG-only still supported)
     {
-        using namespace sonic::common;
+        using namespace omni::common;
         int s_mjpg = ScoreWebcamCandidateSpec(WebcamRawKind::Mjpg, 640, 480, 30, 1);
         int s_nv12 = ScoreWebcamCandidateSpec(WebcamRawKind::PlanarYuv, 640, 480, 30, 1);
         int s_yuy2 = ScoreWebcamCandidateSpec(WebcamRawKind::PackedYuv, 640, 480, 30, 1);
         int s_rgb  = ScoreWebcamCandidateSpec(WebcamRawKind::PackedRgb, 640, 480, 30, 1);
         int s_1080_nv12 = ScoreWebcamCandidateSpec(WebcamRawKind::PlanarYuv, 1920, 1080, 30, 1);
         int s_small_rgb = ScoreWebcamCandidateSpec(WebcamRawKind::PackedRgb, 160, 120, 30, 1);
-        SONIC_CHECK(s_rgb < s_nv12 && s_nv12 < s_yuy2 && s_yuy2 < s_mjpg,
+        OMNI_CHECK(s_rgb < s_nv12 && s_nv12 < s_yuy2 && s_yuy2 < s_mjpg,
                     "Webcam format selector must prefer raw RGB/NV12/YUY2 over MJPG so any webcam avoids broken MJPG blit");
-        SONIC_CHECK(s_1080_nv12 < s_mjpg,
+        OMNI_CHECK(s_1080_nv12 < s_mjpg,
                     "Raw 1080p NV12 must still beat MJPG 640x480 before MJPG fallback");
-        SONIC_CHECK(s_small_rgb < s_mjpg || s_small_rgb > 0,
+        OMNI_CHECK(s_small_rgb < s_mjpg || s_small_rgb > 0,
                     "Small raw webcam modes (<320x240) remain selectable when no larger raw mode exists");
         int s_1080_mjpg = ScoreWebcamCandidateSpec(WebcamRawKind::Mjpg, 1920, 1080, 30, 1);
-        SONIC_CHECK(s_1080_mjpg < s_yuy2,
+        OMNI_CHECK(s_1080_mjpg < s_yuy2,
                     "Full-HD 1080p 30fps MJPG must beat capped 640x480 YUY2 so HD webcams use full resolution");
-        SONIC_CHECK(s_1080_nv12 < s_1080_mjpg,
+        OMNI_CHECK(s_1080_nv12 < s_1080_mjpg,
                     "Raw 1080p NV12 must beat 1080p MJPG when both exist at 30fps");
     }
     mgr.Shutdown();
     if (prev_vcam_len > 0) {
-        SetEnvironmentVariableA("SONIC_VD_VCAM_TEST_FILE", prev_vcam_env);
+        SetEnvironmentVariableA("OMNI_RD_VCAM_TEST_FILE", prev_vcam_env);
     } else {
-        SetEnvironmentVariableA("SONIC_VD_VCAM_TEST_FILE", nullptr);
+        SetEnvironmentVariableA("OMNI_RD_VCAM_TEST_FILE", nullptr);
     }
     std::filesystem::remove(test_vcam_file, vcam_ec);
     if (SUCCEEDED(hr_co)) CoUninitialize();
 }
 
 void TestDisplayMigrationMapping() {
-    using namespace sonic::common;
+    using namespace omni::common;
 
-    SONIC_CHECK(SelectTargetMonitorOrdinal(0, 2) == 0, "Monitor 0 stays on Monitor 0");
-    SONIC_CHECK(SelectTargetMonitorOrdinal(1, 2) == 1, "Monitor 1 restores onto physical Monitor 1");
-    SONIC_CHECK(SelectTargetMonitorOrdinal(2, 2) == 1, "Monitor 2 clamps cleanly to last physical monitor");
-    SONIC_CHECK(SelectTargetMonitorOrdinal(1, 1) == 0, "Single physical monitor fallback maps to 0");
+    OMNI_CHECK(SelectTargetMonitorOrdinal(0, 2) == 0, "Monitor 0 stays on Monitor 0");
+    OMNI_CHECK(SelectTargetMonitorOrdinal(1, 2) == 1, "Monitor 1 restores onto physical Monitor 1");
+    OMNI_CHECK(SelectTargetMonitorOrdinal(2, 2) == 1, "Monitor 2 clamps cleanly to last physical monitor");
+    OMNI_CHECK(SelectTargetMonitorOrdinal(1, 1) == 0, "Single physical monitor fallback maps to 0");
 
     // 1) Matching resolution on Monitor #1 (1920,0..3840,1032): exact 1:1 restoration
     DisplayWorkRect src_mon1{ 1920, 0, 3840, 1032 };
     DisplayWorkRect dst_mon1{ 1920, 0, 3840, 1032 };
     DisplayWorkRect win1{ 2120, 120, 3020, 820 };
     auto m1 = ComputeMigratedWindowPlacement(src_mon1, dst_mon1, win1, win1, false, true);
-    SONIC_CHECK(m1.x == 2120 && m1.y == 120 && m1.w == 900 && m1.h == 700,
+    OMNI_CHECK(m1.x == 2120 && m1.y == 120 && m1.w == 900 && m1.h == 700,
                 "Matching resolution Monitor #1 window must restore at exact (2120,120) 900x700");
 
     // 2) Cross-resolution restoration from 1280x680 virtual monitor #1 to negative-left physical monitor (-1920,0..0,1032)
@@ -1028,105 +1028,134 @@ void TestDisplayMigrationMapping() {
     DisplayWorkRect dst_left{ -1920, 0, 0, 1032 };
     DisplayWorkRect right_half{ 1920, 0, 2540, 660 };
     auto m2 = ComputeMigratedWindowPlacement(src_720p, dst_left, right_half, right_half, false, false);
-    SONIC_CHECK(m2.x >= -970 && m2.x < 0 && m2.w == 620 && (m2.x + m2.w) <= 0,
+    OMNI_CHECK(m2.x >= -970 && m2.x < 0 && m2.w == 620 && (m2.x + m2.w) <= 0,
                 "Scaled window from 720p virtual Monitor #1 stays proportionally on negative-left physical Monitor #1");
 
     // 3) Maximized window uses normal_rect dimensions & remains within target physical monitor bounds
     DisplayWorkRect max_outer{ 1912, -8, 3848, 1040 };
     DisplayWorkRect normal_mon1{ 2050, 80, 3250, 880 };
     auto m3 = ComputeMigratedWindowPlacement(src_mon1, dst_mon1, max_outer, normal_mon1, true, true);
-    SONIC_CHECK(m3.x == 2050 && m3.y == 80 && m3.w == 1200 && m3.h == 800,
+    OMNI_CHECK(m3.x == 2050 && m3.y == 80 && m3.w == 1200 && m3.h == 800,
                 "Maximized window restores normal rect cleanly inside physical Monitor #1 before maximizing");
 
     // 4) Virtual display DPI step calculation preserves desktop taskbar size
-    SONIC_CHECK(ComputeTargetDpiScaleRel(120, 96, 0, -2, 4) == 1,
+    OMNI_CHECK(ComputeTargetDpiScaleRel(120, 96, 0, -2, 4) == 1,
                 "125% physical desktop (120 DPI) promotes 100% virtual display (96 DPI) by +1 step");
-    SONIC_CHECK(ComputeTargetDpiScaleRel(144, 96, 0, -2, 4) == 2,
+    OMNI_CHECK(ComputeTargetDpiScaleRel(144, 96, 0, -2, 4) == 2,
                 "150% physical desktop (144 DPI) promotes 100% virtual display (96 DPI) by +2 steps");
-    SONIC_CHECK(ComputeTargetDpiScaleRel(96, 96, 0, -2, 4) == 0,
+    OMNI_CHECK(ComputeTargetDpiScaleRel(96, 96, 0, -2, 4) == 0,
                 "100% physical desktop keeps 0 step offset");
-    SONIC_CHECK(sizeof(sonic::WebcamEnablePacket) == 4,
+    OMNI_CHECK(sizeof(omni::WebcamEnablePacket) == 4,
                 "WebcamEnablePacket must be exact 4-byte wire size");
+
+    // 5) Minimized window migration uses normal_rect (never -32000,-32000 iconic coords)
+    DisplayWorkRect iconic_rect{ -32000, -32000, -31840, -31960 };
+    auto m4 = ComputeMigratedWindowPlacement(src_mon1, dst_mon1, iconic_rect, normal_mon1, false, true, true);
+    OMNI_CHECK(m4.x == 2050 && m4.y == 80 && m4.w == 1200 && m4.h == 800,
+                "Minimized window must preserve its normal restore rect on target monitor instead of (-32000,-32000)");
+
+    // 6) Active-session off-stream taskbar restore detection & snapping
+    DisplayWorkRect streamed[2] = {
+        { 0, 0, 1920, 1080 },
+        { 1920, 0, 3840, 1080 },
+    };
+    DisplayWorkRect on_stream{ 200, 120, 1000, 720 };
+    DisplayWorkRect cross_edge{ 1880, 120, 2400, 720 };
+    DisplayWorkRect stranded_right{ 3900, 100, 4900, 800 };
+    DisplayWorkRect stranded_left{ -1600, 100, -200, 800 };
+    OMNI_CHECK(IsWindowVisibleOnAnyStreamedMonitor(on_stream, streamed, 2),
+                "Window on Stream 0 must be considered visible");
+    OMNI_CHECK(IsWindowVisibleOnAnyStreamedMonitor(cross_edge, streamed, 2),
+                "Window straddling Stream 0/1 boundary must not be relocated during multi-mon usage");
+    OMNI_CHECK(!IsWindowVisibleOnAnyStreamedMonitor(stranded_right, streamed, 2),
+                "Window restored onto unstreamed physical monitor (x>=3840) must be flagged off-stream");
+    OMNI_CHECK(!IsWindowVisibleOnAnyStreamedMonitor(stranded_left, streamed, 2),
+                "Window restored onto negative unstreamed monitor must be flagged off-stream");
+    auto snapped = SnapOffstreamWindowToWorkRect(stranded_right, { 0, 0, 1920, 1032 });
+    OMNI_CHECK(snapped.x >= 0 && (snapped.x + snapped.w) <= 1920 &&
+                snapped.y >= 0 && (snapped.y + snapped.h) <= 1032 &&
+                snapped.w == 1000 && snapped.h == 700,
+                "Snapped off-stream window must preserve size and land centered inside Stream 0 work area");
 }
 
 void TestCredProvAndMicSink() {
-    using namespace sonic;
-    using namespace sonic::common;
-    using namespace sonic::host;
+    using namespace omni;
+    using namespace omni::common;
+    using namespace omni::host;
 
     // 1. Account / Domain parsing (DOMAIN\user, user@domain.com UPN, .\user, plain user)
     std::wstring dom, usr;
     ParseCredAccountAndDomain("GAMELOFT\\terrell.eaton", "", dom, usr);
-    SONIC_CHECK(dom == L"GAMELOFT" && usr == L"terrell.eaton",
+    OMNI_CHECK(dom == L"GAMELOFT" && usr == L"terrell.eaton",
                 "DOMAIN\\user must split cleanly into domain='GAMELOFT' and user='terrell.eaton'");
     ParseCredAccountAndDomain("gameloft/terrell.eaton", "", dom, usr);
-    SONIC_CHECK(dom == L"gameloft" && usr == L"terrell.eaton",
+    OMNI_CHECK(dom == L"gameloft" && usr == L"terrell.eaton",
                 "DOMAIN/user forward slash syntax must split cleanly");
     ParseCredAccountAndDomain("terrell.eaton@gameloft.com", "FALLBACK", dom, usr);
-    SONIC_CHECK(dom.empty() && usr == L"terrell.eaton@gameloft.com",
+    OMNI_CHECK(dom.empty() && usr == L"terrell.eaton@gameloft.com",
                 "UPN user@domain.com must clear LogonDomainName for LSA Kerberos");
 
     // 2. KERB_INTERACTIVE_UNLOCK_LOGON relative offset packing verification
     BYTE* raw_pack = nullptr;
     DWORD raw_sz = 0;
     HRESULT hp = PackKerbInteractiveUnlockLogon(L"GAMELOFT", L"terrell.eaton", L"S3cr3t!Pass", true, &raw_pack, &raw_sz);
-    SONIC_CHECK(SUCCEEDED(hp) && raw_pack && raw_sz > sizeof(KERB_INTERACTIVE_UNLOCK_LOGON),
+    OMNI_CHECK(SUCCEEDED(hp) && raw_pack && raw_sz > sizeof(KERB_INTERACTIVE_UNLOCK_LOGON),
                 "PackKerbInteractiveUnlockLogon must allocate contiguous packed buffer");
     if (SUCCEEDED(hp) && raw_pack) {
         const auto* pUnlock = reinterpret_cast<const KERB_INTERACTIVE_UNLOCK_LOGON*>(raw_pack);
-        SONIC_CHECK(pUnlock->Logon.MessageType == KerbWorkstationUnlockLogon,
+        OMNI_CHECK(pUnlock->Logon.MessageType == KerbWorkstationUnlockLogon,
                     "Unlock mode must serialize KerbWorkstationUnlockLogon MessageType");
         const ULONG_PTR dom_off = reinterpret_cast<ULONG_PTR>(pUnlock->Logon.LogonDomainName.Buffer);
         const ULONG_PTR usr_off = reinterpret_cast<ULONG_PTR>(pUnlock->Logon.UserName.Buffer);
         const ULONG_PTR pwd_off = reinterpret_cast<ULONG_PTR>(pUnlock->Logon.Password.Buffer);
-        SONIC_CHECK(dom_off == sizeof(KERB_INTERACTIVE_UNLOCK_LOGON),
+        OMNI_CHECK(dom_off == sizeof(KERB_INTERACTIVE_UNLOCK_LOGON),
                     "Domain string buffer must be encoded as relative offset immediately after struct");
-        SONIC_CHECK(std::memcmp(raw_pack + usr_off, L"terrell.eaton", pUnlock->Logon.UserName.Length) == 0 &&
+        OMNI_CHECK(std::memcmp(raw_pack + usr_off, L"terrell.eaton", pUnlock->Logon.UserName.Length) == 0 &&
                     std::memcmp(raw_pack + pwd_off, L"S3cr3t!Pass", pUnlock->Logon.Password.Length) == 0,
                     "Packed relative offsets must match serialized username & password bytes");
         CoTaskMemFree(raw_pack);
     }
 
     // 3. Anti-false-kick-out unlock guard checks (UAC return & AD auto-unlock must NEVER kick same user!)
-    SONIC_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, false, false, false),
+    OMNI_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, false, false, false),
                 "UAC Winlogon->Default return (!was_session_locked) must NOT disconnect same user");
-    SONIC_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, false, true, true),
+    OMNI_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, false, true, true),
                 "Active AD Credential Provider auto-unlock must NOT disconnect same user");
-    SONIC_CHECK(HostSessionManager::ShouldDisconnectOnLocalUnlock(true, false, true, true, true),
+    OMNI_CHECK(HostSessionManager::ShouldDisconnectOnLocalUnlock(true, false, true, true, true),
                 "Different Windows user logging into Host console must ALWAYS disconnect");
 
-    // 4. Verify compiled sonic_credprov.dll exports COM Credential Provider and returns 0 when unarmed
-    HMODULE hCp = LoadLibraryA("sonic_credprov.dll");
-    if (!hCp) hCp = LoadLibraryA("Release\\sonic_credprov.dll");
-    if (!hCp) hCp = LoadLibraryA("build\\Release\\sonic_credprov.dll");
-    SONIC_CHECK(hCp != nullptr, "sonic_credprov.dll must load cleanly");
+    // 4. Verify compiled omni_credprov.dll exports COM Credential Provider and returns 0 when unarmed
+    HMODULE hCp = LoadLibraryA("omni_credprov.dll");
+    if (!hCp) hCp = LoadLibraryA("Release\\omni_credprov.dll");
+    if (!hCp) hCp = LoadLibraryA("build\\Release\\omni_credprov.dll");
+    OMNI_CHECK(hCp != nullptr, "omni_credprov.dll must load cleanly");
     if (hCp) {
         using PfnGetClass = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, void**);
         auto pGetClass = reinterpret_cast<PfnGetClass>(GetProcAddress(hCp, "DllGetClassObject"));
-        SONIC_CHECK(pGetClass != nullptr, "sonic_credprov.dll must export DllGetClassObject");
+        OMNI_CHECK(pGetClass != nullptr, "omni_credprov.dll must export DllGetClassObject");
         if (pGetClass) {
             CLSID cp_clsid = {};
-            CLSIDFromString(kSonicCredProvClsidStrW, &cp_clsid);
+            CLSIDFromString(kOmniCredProvClsidStrW, &cp_clsid);
             Microsoft::WRL::ComPtr<IClassFactory> cf;
             HRESULT hcf = pGetClass(cp_clsid, IID_PPV_ARGS(&cf));
-            SONIC_CHECK(SUCCEEDED(hcf) && cf, "DllGetClassObject must return factory for SonicVDCredProvider CLSID");
+            OMNI_CHECK(SUCCEEDED(hcf) && cf, "DllGetClassObject must return factory for OmniRDCredProvider CLSID");
             if (SUCCEEDED(hcf) && cf) {
                 Microsoft::WRL::ComPtr<ICredentialProvider> prov;
                 HRESULT hpr = cf->CreateInstance(nullptr, IID_PPV_ARGS(&prov));
-                SONIC_CHECK(SUCCEEDED(hpr) && prov, "CreateInstance must return ICredentialProvider");
+                OMNI_CHECK(SUCCEEDED(hpr) && prov, "CreateInstance must return ICredentialProvider");
                 if (SUCCEEDED(hpr) && prov) {
                     Microsoft::WRL::ComPtr<ICredentialProviderSetUserArray> set_ua;
-                    SONIC_CHECK(SUCCEEDED(prov.As(&set_ua)) && set_ua,
-                                "SonicCredProvider must implement V2 ICredentialProviderSetUserArray for Win11 auto-unlock");
-                    SONIC_CHECK(SUCCEEDED(prov->SetUsageScenario(CPUS_UNLOCK_WORKSTATION, 0)),
-                                "SonicCredProvider must accept CPUS_UNLOCK_WORKSTATION");
-                    SONIC_CHECK(prov->SetUsageScenario(CPUS_CREDUI, 0) == E_NOTIMPL,
-                                "SonicCredProvider must leave CPUS_CREDUI untouched");
+                    OMNI_CHECK(SUCCEEDED(prov.As(&set_ua)) && set_ua,
+                                "OmniCredProvider must implement V2 ICredentialProviderSetUserArray for Win11 auto-unlock");
+                    OMNI_CHECK(SUCCEEDED(prov->SetUsageScenario(CPUS_UNLOCK_WORKSTATION, 0)),
+                                "OmniCredProvider must accept CPUS_UNLOCK_WORKSTATION");
+                    OMNI_CHECK(prov->SetUsageScenario(CPUS_CREDUI, 0) == E_NOTIMPL,
+                                "OmniCredProvider must leave CPUS_CREDUI untouched");
                     DWORD cnt = 99, def_idx = 99;
                     BOOL auto_logon = TRUE;
-                    SONIC_CHECK(SUCCEEDED(prov->GetCredentialCount(&cnt, &def_idx, &auto_logon)) &&
+                    OMNI_CHECK(SUCCEEDED(prov->GetCredentialCount(&cnt, &def_idx, &auto_logon)) &&
                                 cnt == 0 && !auto_logon,
-                                "Unarmed SonicCredProvider must expose 0 tiles locally");
+                                "Unarmed OmniCredProvider must expose 0 tiles locally");
                 }
             }
         }
@@ -1187,7 +1216,7 @@ void TestCredProvAndMicSink() {
         mic_mgr.OnMicrophonePacket(tone);
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    SONIC_CHECK(mic_mgr.GetMicPackets() == 15, "HostPeripheralManager must ingest incoming 48kHz Mono PCM packets");
+    OMNI_CHECK(mic_mgr.GetMicPackets() == 15, "HostPeripheralManager must ingest incoming 48kHz Mono PCM packets");
 
     if (cap_reader && cap_fmt) {
         double peak_abs = 0.0;
@@ -1220,7 +1249,7 @@ void TestCredProvAndMicSink() {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         std::cout << "[TestMic] Real CABLE Input -> CABLE Output loopback peak amplitude=" << peak_abs << std::endl;
-        SONIC_CHECK(peak_abs > 0.05, "WASAPI CABLE Output must capture non-silent 440Hz loopback audio fed into CABLE Input");
+        OMNI_CHECK(peak_abs > 0.05, "WASAPI CABLE Output must capture non-silent 440Hz loopback audio fed into CABLE Input");
         cap_client->Stop();
         CoTaskMemFree(cap_fmt);
     }
@@ -1231,21 +1260,21 @@ void TestCredProvAndMicSink() {
 }
 
 void TestDpapiAndWebcamDefaults() {
-    using namespace sonic::common;
+    using namespace omni::common;
 
     // 1. Webcam defaults ON across AppSettings & new Host profiles
     ClientAppSettings def_set;
-    SONIC_CHECK(def_set.default_enable_webcam, "ClientAppSettings must default enable_webcam=true");
+    OMNI_CHECK(def_set.default_enable_webcam, "ClientAppSettings must default enable_webcam=true");
     SavedHostProfile def_host = MakeDefaultProfileFromSettings(def_set);
-    SONIC_CHECK(def_host.enable_webcam, "New SavedHostProfile must default enable_webcam=true");
+    OMNI_CHECK(def_host.enable_webcam, "New SavedHostProfile must default enable_webcam=true");
 
     // 2. DPAPI AD password encryption/decryption roundtrip (never stores plaintext in INI)
-    const std::string secret = "AdP@ssword!2026#Sonic";
+    const std::string secret = "AdP@ssword!2026#Omni";
     std::string hex_enc = DpapiEncryptSecretToHex(secret);
-    SONIC_CHECK(!hex_enc.empty() && hex_enc.find(secret) == std::string::npos,
+    OMNI_CHECK(!hex_enc.empty() && hex_enc.find(secret) == std::string::npos,
                 "DPAPI encrypted hex must be non-empty and never contain plaintext");
     std::string decrypted;
-    SONIC_CHECK(DpapiDecryptSecretFromHex(hex_enc, decrypted) && decrypted == secret,
+    OMNI_CHECK(DpapiDecryptSecretFromHex(hex_enc, decrypted) && decrypted == secret,
                 "DPAPI decryption must recover exact original AD password");
 
     ClientProfileStore store;
@@ -1259,66 +1288,66 @@ void TestDpapiAndWebcamDefaults() {
 
     char tmp_dir[MAX_PATH] = {};
     GetTempPathA(MAX_PATH, tmp_dir);
-    std::string ini_path = std::string(tmp_dir) + "sonic_vd_dpapi_test.ini";
-    SONIC_CHECK(SaveClientProfilesToPath(store, ini_path), "DPAPI profile save must succeed");
+    std::string ini_path = std::string(tmp_dir) + "omni_rd_dpapi_test.ini";
+    OMNI_CHECK(SaveClientProfilesToPath(store, ini_path), "DPAPI profile save must succeed");
 
     std::ifstream raw_in(ini_path);
     std::string raw_text((std::istreambuf_iterator<char>(raw_in)), std::istreambuf_iterator<char>());
     raw_in.close();
-    SONIC_CHECK(raw_text.find(secret) == std::string::npos && raw_text.find("ad_pass_dpapi=") != std::string::npos,
+    OMNI_CHECK(raw_text.find(secret) == std::string::npos && raw_text.find("ad_pass_dpapi=") != std::string::npos,
                 "INI file must contain ad_pass_dpapi= ciphertext and never plaintext password");
 
     ClientProfileStore reloaded = LoadClientProfilesFromPath(ini_path);
     DeleteFileA(ini_path.c_str());
-    SONIC_CHECK(reloaded.hosts.size() == 1 && reloaded.hosts[0].encrypted_password_hex == hex_enc,
+    OMNI_CHECK(reloaded.hosts.size() == 1 && reloaded.hosts[0].encrypted_password_hex == hex_enc,
                 "Reloaded profile must preserve DPAPI encrypted password blob");
     std::string reloaded_plain;
-    SONIC_CHECK(DpapiDecryptSecretFromHex(reloaded.hosts[0].encrypted_password_hex, reloaded_plain) &&
+    OMNI_CHECK(DpapiDecryptSecretFromHex(reloaded.hosts[0].encrypted_password_hex, reloaded_plain) &&
                 reloaded_plain == secret,
                 "Reloaded DPAPI blob must decrypt back to original password");
 }
 
 void TestRdpResourcesParityAndSingleInstance() {
-    using namespace sonic;
-    using namespace sonic::common;
+    using namespace omni;
+    using namespace omni::common;
 
     // 1. Wire protocol constants & WinKeyRedirectMode rules
-    SONIC_CHECK(DEFAULT_TCP_RESOURCE_PORT == 48013, "TCP resource bridge must default to port 48013");
-    SONIC_CHECK(INPUT_MSG_MIC_ENABLE == 18, "INPUT_MSG_MIC_ENABLE enum ID must equal 18");
-    SONIC_CHECK(CLIPBOARD_FORMAT_IMAGE == 2, "CLIPBOARD_FORMAT_IMAGE enum ID must equal 2");
+    OMNI_CHECK(DEFAULT_TCP_RESOURCE_PORT == 48013, "TCP resource bridge must default to port 48013");
+    OMNI_CHECK(INPUT_MSG_MIC_ENABLE == 18, "INPUT_MSG_MIC_ENABLE enum ID must equal 18");
+    OMNI_CHECK(CLIPBOARD_FORMAT_IMAGE == 2, "CLIPBOARD_FORMAT_IMAGE enum ID must equal 2");
 
-    SONIC_CHECK(!ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::FullscreenOnly), true, false, false),
+    OMNI_CHECK(!ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::FullscreenOnly), true, false, false),
                 "FullscreenOnly must keep Win key local while windowed");
-    SONIC_CHECK(ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::FullscreenOnly), true, true, false),
+    OMNI_CHECK(ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::FullscreenOnly), true, true, false),
                 "FullscreenOnly must forward Win key while fullscreen");
-    SONIC_CHECK(IsSystemKeyComboVk(VK_TAB, true, false) && IsSystemKeyComboVk(VK_ESCAPE, false, true) &&
+    OMNI_CHECK(IsSystemKeyComboVk(VK_TAB, true, false) && IsSystemKeyComboVk(VK_ESCAPE, false, true) &&
                 !IsSystemKeyComboVk('A', false, false),
                 "IsSystemKeyComboVk must match Alt+Tab / Ctrl+Esc / Win and ignore regular keys");
-    SONIC_CHECK(ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::AlwaysRemote), true, false, false),
-                "AlwaysRemote must forward Win key when Sonic window focused (even windowed)");
-    SONIC_CHECK(!ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::AlwaysRemote), true, true, true),
+    OMNI_CHECK(ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::AlwaysRemote), true, false, false),
+                "AlwaysRemote must forward Win key when Omni window focused (even windowed)");
+    OMNI_CHECK(!ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::AlwaysRemote), true, true, true),
                 "Locked input must never forward system keys");
-    SONIC_CHECK(!ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::AlwaysLocal), true, true, false),
+    OMNI_CHECK(!ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::AlwaysLocal), true, true, false),
                 "AlwaysLocal must keep Win key local even in fullscreen");
-    SONIC_CHECK(!ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::AlwaysRemote), false, true, false),
-                "Unfocused Sonic window must never intercept system keys");
+    OMNI_CHECK(!ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::AlwaysRemote), false, true, false),
+                "Unfocused Omni window must never intercept system keys");
 
     // 2. Drive Path Sandboxing (anti-traversal & strict allowlist)
     std::string mapped;
     bool is_root = false;
-    SONIC_CHECK(SanitizeClientDrivePath("/DavWWWRoot", "*", mapped, &is_root) && is_root,
+    OMNI_CHECK(SanitizeClientDrivePath("/DavWWWRoot", "*", mapped, &is_root) && is_root,
                 "/DavWWWRoot must map cleanly to root drive enumeration");
-    SONIC_CHECK(!SanitizeClientDrivePath("/DavWWWRoot/Drive_C/../../Windows/System32", "*", mapped, &is_root),
+    OMNI_CHECK(!SanitizeClientDrivePath("/DavWWWRoot/Drive_C/../../Windows/System32", "*", mapped, &is_root),
                 "Directory traversal '..' must be rejected");
-    SONIC_CHECK(!SanitizeClientDrivePath("/DavWWWRoot/Drive_C/test.txt:stream", "*", mapped, &is_root),
+    OMNI_CHECK(!SanitizeClientDrivePath("/DavWWWRoot/Drive_C/test.txt:stream", "*", mapped, &is_root),
                 "Alternate data stream colon syntax must be rejected");
-    SONIC_CHECK(!SanitizeClientDrivePath("/Drive_Z/secret.txt", "C", mapped, &is_root),
+    OMNI_CHECK(!SanitizeClientDrivePath("/Drive_Z/secret.txt", "C", mapped, &is_root),
                 "Drive outside user allowlist must be rejected");
     auto fixed_drives = ParseAllowedDrivesSpec("*");
     if (!fixed_drives.empty()) {
-        std::string sample_uri = std::string("/DavWWWRoot/Drive_") + fixed_drives[0] + "/SonicTestDir/file.txt";
-        std::string expected_win = std::string(1, fixed_drives[0]) + ":\\SonicTestDir\\file.txt";
-        SONIC_CHECK(SanitizeClientDrivePath(sample_uri, "*", mapped, &is_root) && !is_root && mapped == expected_win,
+        std::string sample_uri = std::string("/DavWWWRoot/Drive_") + fixed_drives[0] + "/OmniTestDir/file.txt";
+        std::string expected_win = std::string(1, fixed_drives[0]) + ":\\OmniTestDir\\file.txt";
+        OMNI_CHECK(SanitizeClientDrivePath(sample_uri, "*", mapped, &is_root) && !is_root && mapped == expected_win,
                     "SanitizeClientDrivePath must resolve allowlisted fixed drive URI accurately");
     }
 
@@ -1351,7 +1380,7 @@ void TestRdpResourcesParityAndSingleInstance() {
             }
             CloseClipboard();
 
-            SONIC_CHECK(Win32GetClipboardImagePng(png_out) && png_out.size() > 24 &&
+            OMNI_CHECK(Win32GetClipboardImagePng(png_out) && png_out.size() > 24 &&
                         static_cast<uint8_t>(png_out[0]) == 0x89 && png_out[1] == 'P' && png_out[2] == 'N' && png_out[3] == 'G',
                         "Win32GetClipboardImagePng must encode CF_DIB to valid PNG bytes via WIC");
             std::string png_str = png_out;
@@ -1363,9 +1392,9 @@ void TestRdpResourcesParityAndSingleInstance() {
             for (const auto& f : frags) {
                 if (reasm.AcceptFragment(f.data(), f.size(), reasm_out, &reasm_fmt)) got_clip = true;
             }
-            SONIC_CHECK(got_clip && reasm_fmt == CLIPBOARD_FORMAT_IMAGE && reasm_out == png_str,
+            OMNI_CHECK(got_clip && reasm_fmt == CLIPBOARD_FORMAT_IMAGE && reasm_out == png_str,
                         "ClipboardReassembler must preserve CLIPBOARD_FORMAT_IMAGE PNG payload end-to-end");
-            SONIC_CHECK(Win32SetClipboardImagePng(png_str),
+            OMNI_CHECK(Win32SetClipboardImagePng(png_str),
                         "Win32SetClipboardImagePng must decode PNG bytes back into CF_DIB cleanly");
         }
         if (SUCCEEDED(hr_com)) CoUninitialize();
@@ -1378,7 +1407,7 @@ void TestRdpResourcesParityAndSingleInstance() {
 
         TcpResourceHostBridge host_bridge;
         host_bridge.SetAutoProvisionOsResources(false); // keep test strictly non-elevated & side-effect free
-        SONIC_CHECK(host_bridge.Start(48913, 48985, 48990),
+        OMNI_CHECK(host_bridge.Start(48913, 48985, 48990),
                     "TcpResourceHostBridge must bind loopback test ports cleanly");
 
         std::mutex prt_mtx;
@@ -1393,9 +1422,9 @@ void TestRdpResourcesParityAndSingleInstance() {
             got_print = true;
             prt_cv.notify_all();
         });
-        SONIC_CHECK(client_bridge.Start("127.0.0.1", 48913, true, "*", true, "", false, true),
+        OMNI_CHECK(client_bridge.Start("127.0.0.1", 48913, true, "*", true, "", false, true),
                     "TcpResourceClientBridge must connect to loopback TcpResourceHostBridge");
-        SONIC_CHECK(host_bridge.WaitForClientConnection(3000),
+        OMNI_CHECK(host_bridge.WaitForClientConnection(3000),
                     "Host bridge must accept authenticated Client TCP resource channel");
 
         // Verify Print Spool TCP -> SRDP Ch 2 -> Client Callback
@@ -1406,7 +1435,7 @@ void TestRdpResourcesParityAndSingleInstance() {
             sa.sin_port = htons(48990);
             inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
             if (connect(psock, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0) {
-                const char* kFakePdf = "%PDF-1.4\n%SonicVDTestPrint\n%%EOF\n";
+                const char* kFakePdf = "%PDF-1.4\n%OmniRDTestPrint\n%%EOF\n";
                 SendAllSocket(psock, kFakePdf, strlen(kFakePdf));
             }
             closesocket(psock);
@@ -1415,14 +1444,14 @@ void TestRdpResourcesParityAndSingleInstance() {
             std::unique_lock<std::mutex> lk(prt_mtx);
             prt_cv.wait_for(lk, std::chrono::milliseconds(3000), [&]() { return got_print; });
         }
-        SONIC_CHECK(got_print && printed_pdf.size() >= 10 &&
+        OMNI_CHECK(got_print && printed_pdf.size() >= 10 &&
                     std::memcmp(printed_pdf.data(), "%PDF-1.4", 8) == 0,
                     "Spooled PDF print job must stream cleanly over TCP resource channel to Client");
 
         // Verify WebDAV HTTP Loopback OPTIONS + PROPFIND + PUT + GET + DELETE against temp file
         char tmp_dir[MAX_PATH] = {};
         GetTempPathA(MAX_PATH, tmp_dir);
-        std::string tmp_file = std::string(tmp_dir) + "sonic_webdav_roundtrip_" + std::to_string(GetCurrentProcessId()) + ".txt";
+        std::string tmp_file = std::string(tmp_dir) + "omni_webdav_roundtrip_" + std::to_string(GetCurrentProcessId()) + ".txt";
         if (tmp_file.size() >= 3 && tmp_file[1] == ':') {
             std::string dav_rel = "/Drive_" + std::string(1, static_cast<char>(std::toupper(tmp_file[0]))) + "/";
             for (size_t i = 3; i < tmp_file.size(); ++i) {
@@ -1450,26 +1479,26 @@ void TestRdpResourcesParityAndSingleInstance() {
                 return out;
             };
 
-            std::string put_body = "SonicVD_WebDAV_Test_OK";
+            std::string put_body = "OmniRD_WebDAV_Test_OK";
             std::string put_req = "PUT " + dav_rel + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
                                   std::to_string(put_body.size()) + "\r\nConnection: close\r\n\r\n" + put_body;
             std::string put_resp = send_http(put_req);
-            SONIC_CHECK(put_resp.find("201 Created") != std::string::npos,
+            OMNI_CHECK(put_resp.find("201 Created") != std::string::npos,
                         "WebDAV PUT must write sandboxed client file via SRDP channel");
 
             std::string pf_req = "PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\nConnection: close\r\n\r\n";
             std::string pf_resp = send_http(pf_req);
-            SONIC_CHECK(pf_resp.find("207 Multi-Status") != std::string::npos && pf_resp.find("Drive_") != std::string::npos,
+            OMNI_CHECK(pf_resp.find("207 Multi-Status") != std::string::npos && pf_resp.find("Drive_") != std::string::npos,
                         "WebDAV PROPFIND / must return 207 Multi-Status listing client Drive_<X>");
 
             std::string get_req = "GET " + dav_rel + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
             std::string get_resp = send_http(get_req);
-            SONIC_CHECK(get_resp.find("200 OK") != std::string::npos && get_resp.find(put_body) != std::string::npos,
+            OMNI_CHECK(get_resp.find("200 OK") != std::string::npos && get_resp.find(put_body) != std::string::npos,
                         "WebDAV GET must read exact written bytes back across TCP bridge");
 
             std::string del_req = "DELETE " + dav_rel + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
             std::string del_resp = send_http(del_req);
-            SONIC_CHECK(del_resp.find("204 No Content") != std::string::npos,
+            OMNI_CHECK(del_resp.find("204 No Content") != std::string::npos,
                         "WebDAV DELETE must remove temp test file cleanly");
             DeleteFileA(tmp_file.c_str());
         }
@@ -1478,7 +1507,7 @@ void TestRdpResourcesParityAndSingleInstance() {
         for (int i = 0; i < 20 && host_bridge.GetLastClientLocation().empty(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        SONIC_CHECK(host_bridge.GetLastClientLocation().find("ClientTZ=") != std::string::npos,
+        OMNI_CHECK(host_bridge.GetLastClientLocation().find("ClientTZ=") != std::string::npos,
                     "Client Location metadata must propagate cleanly over SRDP Ch 4");
 
         client_bridge.Stop();
@@ -1489,7 +1518,7 @@ void TestRdpResourcesParityAndSingleInstance() {
     {
         char tmp_dir[MAX_PATH] = {};
         GetTempPathA(MAX_PATH, tmp_dir);
-        std::string ini_path = std::string(tmp_dir) + "sonic_vd_v3_resources.ini";
+        std::string ini_path = std::string(tmp_dir) + "omni_rd_v3_resources.ini";
 
         ClientProfileStore st;
         st.app_settings.minimize_to_tray = true;
@@ -1511,18 +1540,18 @@ void TestRdpResourcesParityAndSingleInstance() {
         p.enable_location = true;
         UpsertHostProfile(st.hosts, p);
 
-        SONIC_CHECK(SaveClientProfilesToPath(st, ini_path), "INI v3 save must succeed");
+        OMNI_CHECK(SaveClientProfilesToPath(st, ini_path), "INI v3 save must succeed");
         ClientProfileStore loaded = LoadClientProfilesFromPath(ini_path);
         DeleteFileA(ini_path.c_str());
 
-        SONIC_CHECK(loaded.app_settings.ini_version == 3 &&
+        OMNI_CHECK(loaded.app_settings.ini_version == 3 &&
                     loaded.app_settings.minimize_to_tray &&
                     loaded.app_settings.default_win_key_mode == 1 &&
                     loaded.hosts.size() == 1,
                     "App settings minimize_to_tray & defaults must survive INI v3 save/load");
         if (!loaded.hosts.empty()) {
             const auto& lh = loaded.hosts[0];
-            SONIC_CHECK(!lh.enable_host_audio && lh.win_key_mode == 1 &&
+            OMNI_CHECK(!lh.enable_host_audio && lh.win_key_mode == 1 &&
                         lh.enable_clipboard && lh.enable_printers &&
                         lh.enable_drives && lh.shared_drives == "C,D" &&
                         lh.preferred_webcam == "Logi C615" && !lh.enable_gamepad &&
@@ -1534,17 +1563,17 @@ void TestRdpResourcesParityAndSingleInstance() {
 
     // 6. Single-Instance Mutex & Restore Event Signaling
     {
-        std::string mtx_name = "Local\\SonicVDTestMtx_" + std::to_string(GetCurrentProcessId());
-        std::string ev_name  = "Local\\SonicVDTestEv_" + std::to_string(GetCurrentProcessId());
+        std::string mtx_name = "Local\\OmniRDTestMtx_" + std::to_string(GetCurrentProcessId());
+        std::string ev_name  = "Local\\OmniRDTestEv_" + std::to_string(GetCurrentProcessId());
         ClientSingleInstanceGuard primary;
         ClientSingleInstanceGuard secondary;
-        SONIC_CHECK(primary.AcquireOrSignalExisting(mtx_name.c_str(), ev_name.c_str()),
+        OMNI_CHECK(primary.AcquireOrSignalExisting(mtx_name.c_str(), ev_name.c_str()),
                     "First instance must acquire single-instance mutex");
-        SONIC_CHECK(!primary.PollRestoreRequested(),
+        OMNI_CHECK(!primary.PollRestoreRequested(),
                     "Restore event must not be signaled before second instance launches");
-        SONIC_CHECK(!secondary.AcquireOrSignalExisting(mtx_name.c_str(), ev_name.c_str()),
+        OMNI_CHECK(!secondary.AcquireOrSignalExisting(mtx_name.c_str(), ev_name.c_str()),
                     "Second interactive instance must detect existing instance and exit cleanly");
-        SONIC_CHECK(primary.PollRestoreRequested(),
+        OMNI_CHECK(primary.PollRestoreRequested(),
                     "Second launch attempt must signal primary instance to restore & focus");
         primary.Release();
     }
@@ -1553,6 +1582,7 @@ void TestRdpResourcesParityAndSingleInstance() {
 } // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     TestComputeRdpConnectPolicy();
     TestDoRectsIntersect();
     TestFilterNonOverlappingNativeRects();

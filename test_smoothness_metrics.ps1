@@ -7,16 +7,16 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$hostExe = Join-Path $BinDir "sonic_host.exe"
-$clientExe = Join-Path $BinDir "sonic_client.exe"
+$hostExe = Join-Path $BinDir "omni_host.exe"
+$clientExe = Join-Path $BinDir "omni_client.exe"
 
 if (-not (Test-Path $hostExe)) { throw "Missing $hostExe" }
 if (-not (Test-Path $clientExe)) { throw "Missing $clientExe" }
 
-$logDir = Join-Path $env:TEMP ("SonicVD_SmoothLogs_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+$logDir = Join-Path $env:TEMP ("OmniRD_SmoothLogs_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-$prevSonicLogDir = $env:SONIC_VD_LOG_DIR
-$env:SONIC_VD_LOG_DIR = $logDir
+$prevOmniLogDir = $env:OMNI_RD_LOG_DIR
+$env:OMNI_RD_LOG_DIR = $logDir
 
 function Start-SmoothnessStressPattern {
     # Renders a high-frequency moving gradient + scrolling text grid (~60 Hz) to force every frame dirty
@@ -24,7 +24,7 @@ function Start-SmoothnessStressPattern {
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "Sonic_VD Quantitative Smoothness & Drop Pattern (60 Hz)"
+$form.Text = "Omni_RD Quantitative Smoothness & Drop Pattern (60 Hz)"
 $form.Width = 960
 $form.Height = 540
 $form.StartPosition = "Manual"
@@ -69,14 +69,14 @@ $closeTimer.Start()
 }
 
 Write-Host "====================================================================" -ForegroundColor Green
-Write-Host " Sonic_VD Quantitative Frame-Drop & Smoothness Benchmark" -ForegroundColor Green
+Write-Host " Omni_RD Quantitative Frame-Drop & Smoothness Benchmark" -ForegroundColor Green
 Write-Host " Duration: $DurationSeconds s | Ports: :$VideoPort / :$InputPort" -ForegroundColor Green
 Write-Host "====================================================================" -ForegroundColor Green
 
 $patternProc = Start-SmoothnessStressPattern
 Start-Sleep -Milliseconds 450
 
-$unifiedHostLog = Join-Path $logDir "sonic_host.log"
+$unifiedHostLog = Join-Path $logDir "omni_host.log"
 $hostLogOffset = if (Test-Path $unifiedHostLog) { (Get-Item $unifiedHostLog).Length } else { 0L }
 
 function Read-LogTailFromOffset([string]$Path, [long]$Offset) {
@@ -122,14 +122,14 @@ try {
     }
 }
 finally {
-    $env:SONIC_VD_LOG_DIR = $prevSonicLogDir
+    $env:OMNI_RD_LOG_DIR = $prevOmniLogDir
     if ($patternProc -and -not $patternProc.HasExited) { $patternProc | Stop-Process -Force -ErrorAction SilentlyContinue }
     if ($cProc -and -not $cProc.HasExited) { $cProc | Stop-Process -Force -ErrorAction SilentlyContinue }
     if ($hProc -and -not $hProc.HasExited) { $hProc | Stop-Process -Force -ErrorAction SilentlyContinue }
 }
 
 $hLog = Get-Item $unifiedHostLog -ErrorAction SilentlyContinue
-$cLog = Get-ChildItem $logDir -Filter "sonic_client_*.log" | Where-Object { $_.LastWriteTime -ge $startTime.AddSeconds(-2) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$cLog = Get-ChildItem $logDir -Filter "omni_client_*.log" | Where-Object { $_.LastWriteTime -ge $startTime.AddSeconds(-2) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 
 if (-not $hLog -or -not $cLog) {
     throw "Missing host or client log files after benchmark run"

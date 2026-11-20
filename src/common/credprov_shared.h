@@ -19,14 +19,14 @@
 #include <thread>
 #include <vector>
 
-namespace sonic::common {
+namespace omni::common {
 
-// {6C2E8D41-4F7A-4A5B-9E32-7D8B1A9C3F20}
-inline constexpr const wchar_t* kSonicCredProvClsidStrW = L"{6C2E8D41-4F7A-4A5B-9E32-7D8B1A9C3F20}";
-inline constexpr const char*    kSonicCredProvClsidStrA = "{6C2E8D41-4F7A-4A5B-9E32-7D8B1A9C3F20}";
-inline constexpr const wchar_t* kSonicCredProvPipeNameW = L"\\\\.\\pipe\\SonicVDCredProv";
-inline constexpr const wchar_t* kSonicCredProvReadyEventW = L"Global\\SonicVDCredProvReady";
-inline constexpr uint32_t       kSonicCredProvMagic     = 0x53435056u; // 'SCPV'
+// {7D3F9E52-508B-4B6C-AF43-8E9C2B0D4031}
+inline constexpr const wchar_t* kOmniCredProvClsidStrW = L"{7D3F9E52-508B-4B6C-AF43-8E9C2B0D4031}";
+inline constexpr const char*    kOmniCredProvClsidStrA = "{7D3F9E52-508B-4B6C-AF43-8E9C2B0D4031}";
+inline constexpr const wchar_t* kOmniCredProvPipeNameW = L"\\\\.\\pipe\\OmniRDCredProv";
+inline constexpr const wchar_t* kOmniCredProvReadyEventW = L"Global\\OmniRDCredProvReady";
+inline constexpr uint32_t       kOmniCredProvMagic     = 0x4F435056u; // 'OCPV'
 
 #ifndef STATUS_SUCCESS
 constexpr NTSTATUS kStatusSuccess = 0;
@@ -35,7 +35,7 @@ constexpr NTSTATUS kStatusSuccess = STATUS_SUCCESS;
 #endif
 
 #pragma pack(push, 1)
-struct SonicCredUnlockPayload {
+struct OmniCredUnlockPayload {
     uint32_t magic;
     uint32_t consume_on_read; // 0 = peek (GetCredentialCount), 1 = consume (GetSerialization)
     wchar_t  domain[128];
@@ -177,7 +177,7 @@ inline SECURITY_ATTRIBUTES CreateSystemOnlySecurityAttributes(PSECURITY_DESCRIPT
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = FALSE;
     *out_sd = nullptr;
-    // Allow only NT AUTHORITY\SYSTEM full control (LogonUI.exe & SonicVDHostService both run as SYSTEM)
+    // Allow only NT AUTHORITY\SYSTEM full control (LogonUI.exe & OmniRDHostService both run as SYSTEM)
     ConvertStringSecurityDescriptorToSecurityDescriptorW(
         L"O:SYG:SYD:(A;;GA;;;SY)",
         SDDL_REVISION_1,
@@ -197,7 +197,7 @@ public:
         if (running_.exchange(true, std::memory_order_acq_rel)) return;
         PSECURITY_DESCRIPTOR sd = nullptr;
         SECURITY_ATTRIBUTES sa = CreateSystemOnlySecurityAttributes(&sd);
-        ready_event_ = CreateEventW(sd ? &sa : nullptr, TRUE, FALSE, kSonicCredProvReadyEventW);
+        ready_event_ = CreateEventW(sd ? &sa : nullptr, TRUE, FALSE, kOmniCredProvReadyEventW);
         if (sd) LocalFree(sd);
 
         worker_ = std::thread([this]() { ServeLoop(); });
@@ -207,7 +207,7 @@ public:
         running_.store(false, std::memory_order_release);
         ClearArmedCredential();
         // Wake blocked ConnectNamedPipe by opening a brief client connection if needed
-        HANDLE hWake = CreateFileW(kSonicCredProvPipeNameW, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        HANDLE hWake = CreateFileW(kOmniCredProvPipeNameW, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (hWake != INVALID_HANDLE_VALUE) CloseHandle(hWake);
         if (worker_.joinable()) worker_.join();
         if (ready_event_) {
@@ -229,7 +229,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             SecureZeroPayloadLocked();
-            payload_.magic = kSonicCredProvMagic;
+            payload_.magic = kOmniCredProvMagic;
             payload_.consume_on_read = 0;
             wcsncpy_s(payload_.domain, dom.c_str(), _TRUNCATE);
             wcsncpy_s(payload_.username, usr.c_str(), _TRUNCATE);
@@ -259,11 +259,11 @@ private:
             PSECURITY_DESCRIPTOR sd = nullptr;
             SECURITY_ATTRIBUTES sa = CreateSystemOnlySecurityAttributes(&sd);
             HANDLE hPipe = CreateNamedPipeW(
-                kSonicCredProvPipeNameW,
+                kOmniCredProvPipeNameW,
                 PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
                 4,
-                sizeof(SonicCredUnlockPayload),
+                sizeof(OmniCredUnlockPayload),
                 sizeof(uint32_t),
                 2000,
                 sd ? &sa : nullptr);
@@ -279,7 +279,7 @@ private:
                 DWORD br = 0;
                 ReadFile(hPipe, &req_cmd, sizeof(req_cmd), &br, nullptr);
 
-                SonicCredUnlockPayload out_pkt = {};
+                OmniCredUnlockPayload out_pkt = {};
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     ULONGLONG now_ms = GetTickCount64();
@@ -311,9 +311,9 @@ private:
     std::thread worker_;
     HANDLE ready_event_ = nullptr;
     std::mutex mu_;
-    SonicCredUnlockPayload payload_{};
+    OmniCredUnlockPayload payload_{};
     bool armed_ = false;
     ULONGLONG armed_tick_ms_ = 0;
 };
 
-} // namespace sonic::common
+} // namespace omni::common

@@ -23,7 +23,7 @@
 
 #include "protocol.h"
 
-namespace sonic::common {
+namespace omni::common {
 
 constexpr size_t CLIPBOARD_TEXT_MAX_BYTES = 65536;
 
@@ -374,7 +374,7 @@ inline bool Win32GetClipboardFilesPayload(std::string& out_blob) {
 
 inline std::filesystem::path GetClipboardDropStagingRoot() {
     std::error_code ec;
-    std::filesystem::path prog_data("C:\\ProgramData\\Sonic_VD\\clipboard_drop");
+    std::filesystem::path prog_data("C:\\ProgramData\\Omni_RD\\clipboard_drop");
     std::filesystem::create_directories(prog_data, ec);
     if (!ec && std::filesystem::exists(prog_data, ec)) {
         return prog_data;
@@ -382,8 +382,8 @@ inline std::filesystem::path GetClipboardDropStagingRoot() {
     wchar_t tmp_buf[MAX_PATH] = {};
     DWORD len = GetTempPathW(MAX_PATH, tmp_buf);
     std::filesystem::path fallback = (len > 0)
-        ? (std::filesystem::path(tmp_buf) / L"Sonic_VD_Drop")
-        : std::filesystem::path(L"C:\\Temp\\Sonic_VD_Drop");
+        ? (std::filesystem::path(tmp_buf) / L"Omni_RD_Drop")
+        : std::filesystem::path(L"C:\\Temp\\Omni_RD_Drop");
     std::filesystem::create_directories(fallback, ec);
     return fallback;
 }
@@ -932,4 +932,4 @@ private:
     int64_t last_sent_ms_ = 0;
 };
 
-} // namespace sonic::common
+} // namespace omni::common

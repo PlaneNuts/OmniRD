@@ -37,7 +37,7 @@
 
 #pragma comment(lib, "ws2_32.lib")
 
-namespace sonic::host {
+namespace omni::host {
 
 // ============================================================================
 // Phase 3, 5 & 6 (Host): Multiplexed UDP Video Sender & Input/Peripheral Receiver
@@ -146,7 +146,7 @@ public:
             }
         }
 
-        SONIC_LOG_NET(LOG_LEVEL_WARN, "%s", msg.c_str());
+        OMNI_LOG_NET(LOG_LEVEL_WARN, "%s", msg.c_str());
         if (was_rdp && session_ended_cb_) {
             // Restore physical displays WITHOUT locking since another user is actively logged in locally
             rdp_session_started_us_.store(0, std::memory_order_release);
@@ -212,11 +212,11 @@ public:
         return (now_us >= last_us) && ((now_us - last_us) <= window_us);
     }
 
-    void SetCredUnlockServer(sonic::common::HostCredUnlockServer* srv) {
+    void SetCredUnlockServer(omni::common::HostCredUnlockServer* srv) {
         cred_unlock_srv_ = srv;
     }
 
-    void SetTcpResourceBridge(sonic::common::TcpResourceHostBridge* bridge) {
+    void SetTcpResourceBridge(omni::common::TcpResourceHostBridge* bridge) {
         tcp_res_bridge_ = bridge;
     }
 
@@ -286,7 +286,7 @@ public:
         if (!input_bound) {
             int bind_err = WSAGetLastError();
             std::printf("[Net] Error: could not bind input port %u (error %d).\n", input_port, bind_err);
-            SONIC_LOG_NET(LOG_LEVEL_ERROR, "Failed to bind input UDP port %u after retries (err=%d)", input_port, bind_err);
+            OMNI_LOG_NET(LOG_LEVEL_ERROR, "Failed to bind input UDP port %u after retries (err=%d)", input_port, bind_err);
         }
 
         // 3. Create UDP LAN Discovery & Beacon Socket (Port 48012)
@@ -322,7 +322,7 @@ public:
                           const std::string& access_code, const std::string& gpu_name,
                           uint8_t active_monitors, uint16_t input_port, uint16_t video_port) {
         std::lock_guard<std::mutex> lock(send_mutex_);
-        std::memcpy(beacon_.magic, "SNDC", 4);
+        std::memcpy(beacon_.magic, "OMDC", 4);
         beacon_.is_probe = 0;
         beacon_.active_monitors = active_monitors;
         beacon_.host_input_port = input_port;
@@ -642,10 +642,10 @@ public:
         }
     }
 
-    void SendClipboardPayload(const std::string& payload, uint8_t format = sonic::CLIPBOARD_FORMAT_TEXT) {
+    void SendClipboardPayload(const std::string& payload, uint8_t format = omni::CLIPBOARD_FORMAT_TEXT) {
         if (!has_active_client_.load(std::memory_order_acquire) || payload.empty()) return;
         uint32_t tid = clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
-        auto pkts = sonic::common::BuildClipboardFragments(payload, 0, tid, format);
+        auto pkts = omni::common::BuildClipboardFragments(payload, 0, tid, format);
         if (pkts.empty()) return;
 
         sockaddr_in dst = {};
@@ -684,12 +684,12 @@ public:
                 Sleep(1);
             }
         }
-        SONIC_LOG_ACT("ClipboardSentHostToClient: fmt=%u bytes=%zu frags=%zu",
+        OMNI_LOG_ACT("ClipboardSentHostToClient: fmt=%u bytes=%zu frags=%zu",
                       static_cast<unsigned>(format), payload.size(), pkts.size());
     }
 
     void SendClipboardText(const std::string& utf8) {
-        SendClipboardPayload(utf8, sonic::CLIPBOARD_FORMAT_TEXT);
+        SendClipboardPayload(utf8, omni::CLIPBOARD_FORMAT_TEXT);
     }
 
     void Shutdown(bool preserve_session_for_handoff = false) {
@@ -798,7 +798,7 @@ private:
                             clipboard_sync_.SeedSequence(GetClipboardSequenceNumber());
                         } else {
                             std::string local_clip;
-                            uint8_t local_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
+                            uint8_t local_fmt = omni::CLIPBOARD_FORMAT_TEXT;
                             int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
                             if (clipboard_sync_.PollLocalPayload(local_clip, local_fmt, now_ms)) {
                                 SendClipboardPayload(local_clip, local_fmt);
@@ -841,7 +841,7 @@ private:
                 } else {
                     std::printf("[Host] Remote client timed out after 20s inactivity; stream paused.\n");
                 }
-                SONIC_LOG_NET(LOG_LEVEL_INFO, "Client timed out after 20s inactivity; paused capture & streaming.");
+                OMNI_LOG_NET(LOG_LEVEL_INFO, "Client timed out after 20s inactivity; paused capture & streaming.");
             }
 
             sender_len = sizeof(sender_addr);
@@ -877,7 +877,7 @@ private:
                     }
                     char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
                     inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
-                    SONIC_LOG_NET(LOG_LEVEL_INFO, "Connection request from %s (%s, Mode: %s, User: '%s', Port: %u)",
+                    OMNI_LOG_NET(LOG_LEVEL_INFO, "Connection request from %s (%s, Mode: %s, User: '%s', Port: %u)",
                                   ip_buf, client_hostname.empty() ? "unknown" : client_hostname.c_str(),
                                   (req.session_mode == SESSION_MODE_RDP_LOGON) ? "RDP_LOGON" : "MIRROR",
                                   req.username, req.client_video_port);
@@ -931,11 +931,11 @@ private:
                             }
                             HostStartupManager::SaveActiveClientSession(
                                 ip_buf, vport, req_mons, SESSION_MODE_RDP_LOGON, req.username);
-                            sonic::common::RecordClientConnectionToHistory(
+                            omni::common::RecordClientConnectionToHistory(
                                 client_hostname, ip_buf, client_user, client_version, req_mons,
                                 std::string("RDP User Logon (") + req.username + ")");
                             std::printf("[Auth] %s\n", auth_msg.c_str());
-                            SONIC_LOG_NET(LOG_LEVEL_INFO, "Authentication succeeded for %s: %s (requested_monitors=%u)",
+                            OMNI_LOG_NET(LOG_LEVEL_INFO, "Authentication succeeded for %s: %s (requested_monitors=%u)",
                                           req.username, auth_msg.c_str(), req_mons);
 
                             int64_t auth_now_us = QpcClock::NowMicroseconds();
@@ -954,11 +954,11 @@ private:
                             if (session_locked && cred_unlock_srv_) {
                                 cred_unlock_srv_->ArmUnlock(req.username, req.domain, req.password);
                                 last_auto_unlock_armed_us_.store(auth_now_us, std::memory_order_release);
-                                SONIC_LOG_ACT("CredProvAutoUnlockArmed: user='%s' session=%lu winlogon=%d",
+                                OMNI_LOG_ACT("CredProvAutoUnlockArmed: user='%s' session=%lu winlogon=%d",
                                               req.username, static_cast<unsigned long>(cur_sid),
                                               IsInputDesktopWinlogon() ? 1 : 0);
                                 std::thread([]() {
-                                    // Trigger SAS & dismiss Win11 LockApp curtain so SonicCredProvider unlocks seamlessly
+                                    // Trigger SAS & dismiss Win11 LockApp curtain so OmniCredProvider unlocks seamlessly
                                     HMODULE hSas = LoadLibraryA("sas.dll");
                                     if (hSas) {
                                         using PfnSendSAS = VOID(WINAPI*)(BOOL);
@@ -972,7 +972,7 @@ private:
                                         INPUT space[2] = {};
                                         space[0].type = INPUT_KEYBOARD;
                                         space[0].ki.wVk = VK_SPACE;
-                                        space[0].ki.dwExtraInfo = SONIC_INJECTED_INPUT_TAG;
+                                        space[0].ki.dwExtraInfo = OMNI_INJECTED_INPUT_TAG;
                                         space[1] = space[0];
                                         space[1].ki.dwFlags = KEYEVENTF_KEYUP;
                                         SendInput(2, space, sizeof(INPUT));
@@ -988,7 +988,7 @@ private:
                                                  req_mons,
                                                  lock_policy.should_lock_workstation);
                             }
-                            SONIC_LOG_ACT("HostSessionConnectDisplayIsolation: user='%s' allow_vonly=%d lock_on_connect=%d can_winlogon=%d default_desk=%d",
+                            OMNI_LOG_ACT("HostSessionConnectDisplayIsolation: user='%s' allow_vonly=%d lock_on_connect=%d can_winlogon=%d default_desk=%d",
                                           req.username,
                                           lock_policy.allow_virtual_only_now ? 1 : 0,
                                           lock_policy.should_lock_workstation ? 1 : 0,
@@ -1000,7 +1000,7 @@ private:
                             if (force_idr_cb_) force_idr_cb_();
                         } else {
                             std::printf("[Auth] Rejected remote logon from %s: %s\n", req.username, auth_msg.c_str());
-                            SONIC_LOG_NET(LOG_LEVEL_WARN, "Authentication failed for %s: %s", req.username, auth_msg.c_str());
+                            OMNI_LOG_NET(LOG_LEVEL_WARN, "Authentication failed for %s: %s", req.username, auth_msg.c_str());
                         }
                     } else {
                         uint16_t vport = req.client_video_port > 0 ? req.client_video_port : ntohs(default_video_port_);
@@ -1018,7 +1018,7 @@ private:
                         }
                         HostStartupManager::SaveActiveClientSession(
                             ip_buf, vport, req_mons, SESSION_MODE_MIRROR, "");
-                        sonic::common::RecordClientConnectionToHistory(
+                        omni::common::RecordClientConnectionToHistory(
                             client_hostname, ip_buf, client_user, client_version, req_mons,
                             "Direct Mirror");
                         resp.status = AUTH_STATUS_OK;
@@ -1031,7 +1031,7 @@ private:
                         SendAuthResult(resp);
                         BroadcastTopology();
                         CheckAndSendCursorUpdate(true);
-                        SONIC_LOG_NET(LOG_LEVEL_INFO, "Mirror session connected from %s (Monitors: %u)", ip_buf, resp.active_monitors);
+                        OMNI_LOG_NET(LOG_LEVEL_INFO, "Mirror session connected from %s (Monitors: %u)", ip_buf, resp.active_monitors);
                         if (force_idr_cb_) force_idr_cb_();
                     }
                 }
@@ -1042,7 +1042,7 @@ private:
             if (msg_type == INPUT_MSG_SET_RESOLUTION) {
                 if (recvd >= static_cast<int>(sizeof(ResolutionChangePacket))) {
                     const auto& res_pkt = *reinterpret_cast<const ResolutionChangePacket*>(buf);
-                    SONIC_LOG_ACT("ClientResolutionRequest: stream=%u requested=%ux%u",
+                    OMNI_LOG_ACT("ClientResolutionRequest: stream=%u requested=%ux%u",
                                   res_pkt.stream_id, res_pkt.width, res_pkt.height);
                     HostSessionManager::TryMatchClientResolution(res_pkt.width, res_pkt.height, res_pkt.stream_id);
                     if (force_idr_cb_) force_idr_cb_();
@@ -1061,8 +1061,8 @@ private:
 
             // Dispatch Clean Client Disconnect (Restore physical displays & Lock Workstation natively if RDP session)
             if (msg_type == INPUT_MSG_CLIENT_DISCONNECT) {
-                SONIC_LOG_NET(LOG_LEVEL_INFO, "Client disconnected cleanly; pausing stream & restoring host state");
-                SONIC_LOG_ACT("ClientDisconnected: clean_disconnect=1");
+                OMNI_LOG_NET(LOG_LEVEL_INFO, "Client disconnected cleanly; pausing stream & restoring host state");
+                OMNI_LOG_ACT("ClientDisconnected: clean_disconnect=1");
                 has_active_client_.store(false, std::memory_order_release);
                 HostSessionManager::SetLocalLockScreenCurtain(false, "");
                 {
@@ -1142,17 +1142,17 @@ private:
             }
             if (msg_type == INPUT_MSG_CLIPBOARD) {
                 std::string clip_payload;
-                uint8_t clip_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
+                uint8_t clip_fmt = omni::CLIPBOARD_FORMAT_TEXT;
                 if (clipboard_reassembler_.AcceptFragment(buf, static_cast<size_t>(recvd), clip_payload, &clip_fmt)) {
                     if (IsInputDesktopDefault()) {
                         SwitchThreadToInputDesktop();
                         int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
                         if (clipboard_sync_.ApplyRemotePayload(clip_payload, clip_fmt, now_ms)) {
-                            SONIC_LOG_ACT("ClipboardAppliedHostFromClient: fmt=%u bytes=%zu",
+                            OMNI_LOG_ACT("ClipboardAppliedHostFromClient: fmt=%u bytes=%zu",
                                           static_cast<unsigned>(clip_fmt), clip_payload.size());
                         } else {
-                            SONIC_LOG_WARN("[Clipboard] Failed to apply clipboard payload on Host (fmt=%u bytes=%zu err=%lu)",
+                            OMNI_LOG_WARN("[Clipboard] Failed to apply clipboard payload on Host (fmt=%u bytes=%zu err=%lu)",
                                            static_cast<unsigned>(clip_fmt), clip_payload.size(), GetLastError());
                         }
                     }
@@ -1321,7 +1321,7 @@ private:
         static thread_local uint64_t last_input_err_us = 0;
         input_count++;
         if (input_count <= 5 || input_count % 300 == 0) {
-            SONIC_LOG_INPUT(LOG_LEVEL_INFO, "Input #%llu: type=%u stream=%u pos=(%d,%d) vscreen=(%d,%d %dx%d) vk=%u btn=0x%02X",
+            OMNI_LOG_INPUT(LOG_LEVEL_INFO, "Input #%llu: type=%u stream=%u pos=(%d,%d) vscreen=(%d,%d %dx%d) vk=%u btn=0x%02X",
                             static_cast<unsigned long long>(input_count), pkt.msg_type, pkt.stream_id,
                             pkt.virtual_x, pkt.virtual_y,
                             GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
@@ -1331,9 +1331,9 @@ private:
 
         auto send_input_with_retry = [&](INPUT& in) -> UINT {
             if (in.type == INPUT_MOUSE) {
-                in.mi.dwExtraInfo = SONIC_INJECTED_INPUT_TAG;
+                in.mi.dwExtraInfo = OMNI_INJECTED_INPUT_TAG;
             } else if (in.type == INPUT_KEYBOARD) {
-                in.ki.dwExtraInfo = SONIC_INJECTED_INPUT_TAG;
+                in.ki.dwExtraInfo = OMNI_INJECTED_INPUT_TAG;
             }
             UINT s = SendInput(1, &in, sizeof(INPUT));
             if (s == 0) {
@@ -1344,7 +1344,7 @@ private:
                     last_input_err_us = now_us;
                     char desk_name[64] = {};
                     GetDesktopName(GetThreadDesktop(GetCurrentThreadId()), desk_name, sizeof(desk_name));
-                    SONIC_LOG_INPUT(LOG_LEVEL_WARN, "SendInput(type=%lu) failed err=%lu on desktop '%s'",
+                    OMNI_LOG_INPUT(LOG_LEVEL_WARN, "SendInput(type=%lu) failed err=%lu on desktop '%s'",
                                     in.type, GetLastError(), desk_name);
                 }
             }
@@ -1366,7 +1366,7 @@ private:
             mi.mi.dx = std::clamp(static_cast<LONG>(nx), 0L, 65535L);
             mi.mi.dy = std::clamp(static_cast<LONG>(ny), 0L, 65535L);
             mi.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-            mi.mi.dwExtraInfo = SONIC_INJECTED_INPUT_TAG;
+            mi.mi.dwExtraInfo = OMNI_INJECTED_INPUT_TAG;
             return mi;
         };
 
@@ -1375,7 +1375,7 @@ private:
             if (send_input_with_retry(mi) == 0) {
                 if (now_us - last_input_err_us >= 5'000'000) {
                     last_input_err_us = now_us;
-                    SONIC_LOG_INPUT(LOG_LEVEL_WARN, "SendInput abs (%d,%d -> %ld,%ld) failed (err=%lu); trying SetCursorPos",
+                    OMNI_LOG_INPUT(LOG_LEVEL_WARN, "SendInput abs (%d,%d -> %ld,%ld) failed (err=%lu); trying SetCursorPos",
                                     vx, vy, mi.mi.dx, mi.mi.dy, GetLastError());
                 }
                 SetCursorPos(vx, vy);
@@ -1402,7 +1402,7 @@ private:
                 if (btn == 1) input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
                 else if (btn == 2) input.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
                 else if (btn == 3) input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
-                input.mi.dwExtraInfo = SONIC_INJECTED_INPUT_TAG;
+                input.mi.dwExtraInfo = OMNI_INJECTED_INPUT_TAG;
 
                 if (!pkt.is_relative && input.mi.dwFlags != 0) {
                     // Dispatch cursor reposition + button transition in one atomic SendInput batch
@@ -1475,7 +1475,7 @@ private:
                 int r = recvfrom(disc_sock_, reinterpret_cast<char*>(&incoming), sizeof(incoming),
                                  0, reinterpret_cast<sockaddr*>(&sender), &sender_len);
                 if (r >= static_cast<int>(sizeof(HostDiscoveryBeacon)) &&
-                    std::memcmp(incoming.magic, "SNDC", 4) == 0 && incoming.is_probe == 1) {
+                    std::memcmp(incoming.magic, "OMDC", 4) == 0 && incoming.is_probe == 1) {
                     std::lock_guard<std::mutex> lock(send_mutex_);
                     if (has_beacon_) {
                         sendto(disc_sock_, reinterpret_cast<const char*>(&beacon_), sizeof(beacon_),
@@ -1522,8 +1522,8 @@ private:
     std::function<void(bool, uint8_t, bool)> session_mode_cb_;
     std::function<void(bool, bool)> session_ended_cb_;
     HostPeripheralManager* peripheral_mgr_ = nullptr;
-    sonic::common::HostCredUnlockServer* cred_unlock_srv_ = nullptr;
-    sonic::common::TcpResourceHostBridge* tcp_res_bridge_ = nullptr;
+    omni::common::HostCredUnlockServer* cred_unlock_srv_ = nullptr;
+    omni::common::TcpResourceHostBridge* tcp_res_bridge_ = nullptr;
 
     std::atomic<bool> is_rdp_session_active_{false};
     std::atomic<int64_t> rdp_session_started_us_{0};
@@ -1540,8 +1540,8 @@ private:
     std::atomic<int64_t> last_winlogon_remote_input_us_{0};
 
     std::atomic<uint32_t> clipboard_tx_id_{1};
-    sonic::common::ClipboardReassembler clipboard_reassembler_;
-    sonic::common::ClipboardSyncState clipboard_sync_;
+    omni::common::ClipboardReassembler clipboard_reassembler_;
+    omni::common::ClipboardSyncState clipboard_sync_;
 };
 
-} // namespace sonic::host
+} // namespace omni::host

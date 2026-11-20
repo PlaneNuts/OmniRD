@@ -1,4 +1,4 @@
-LIBRARY sonic_vcam
+LIBRARY omni_vcam
 EXPORTS
     DllGetClassObject    PRIVATE
     DllCanUnloadNow      PRIVATE

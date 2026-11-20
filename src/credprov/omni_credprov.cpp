@@ -47,10 +47,10 @@ constexpr DWORD kFidTitle = 0;
 constexpr DWORD kFidStatus = 1;
 constexpr DWORD kNumFields = 2;
 
-bool QueryHostUnlockPipe(uint32_t consume_cmd, sonic::common::SonicCredUnlockPayload& out_payload) {
+bool QueryHostUnlockPipe(uint32_t consume_cmd, omni::common::OmniCredUnlockPayload& out_payload) {
     std::memset(&out_payload, 0, sizeof(out_payload));
     HANDLE hPipe = CreateFileW(
-        sonic::common::kSonicCredProvPipeNameW,
+        omni::common::kOmniCredProvPipeNameW,
         GENERIC_READ | GENERIC_WRITE,
         0,
         nullptr,
@@ -72,7 +72,7 @@ bool QueryHostUnlockPipe(uint32_t consume_cmd, sonic::common::SonicCredUnlockPay
     CloseHandle(hPipe);
 
     return ok && br == sizeof(out_payload) &&
-           out_payload.magic == sonic::common::kSonicCredProvMagic &&
+           out_payload.magic == omni::common::kOmniCredProvMagic &&
            out_payload.username[0] != L'\0' &&
            out_payload.password[0] != L'\0';
 }
@@ -89,9 +89,9 @@ HRESULT DupCoString(const wchar_t* src, PWSTR* out) {
     return S_OK;
 }
 
-class SonicCredCredential final : public ICredentialProviderCredential2 {
+class OmniCredCredential final : public ICredentialProviderCredential2 {
 public:
-    SonicCredCredential(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
+    OmniCredCredential(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
                         const std::wstring& domain,
                         const std::wstring& username,
                         const std::wstring& user_sid)
@@ -99,7 +99,7 @@ public:
         ModAddRef();
     }
 
-    ~SonicCredCredential() {
+    ~OmniCredCredential() {
         ModRelease();
     }
 
@@ -163,10 +163,10 @@ public:
     STDMETHODIMP GetStringValue(DWORD dwFieldID, PWSTR* ppwsz) override {
         if (!ppwsz) return E_POINTER;
         if (dwFieldID == kFidTitle) {
-            return DupCoString(username_.empty() ? L"Sonic_VD Remote Logon" : username_.c_str(), ppwsz);
+            return DupCoString(username_.empty() ? L"Omni RD Remote Logon" : username_.c_str(), ppwsz);
         }
         if (dwFieldID == kFidStatus) {
-            return DupCoString(L"Unlocking Sonic_VD remote session...", ppwsz);
+            return DupCoString(L"Unlocking Omni RD remote session...", ppwsz);
         }
         return E_INVALIDARG;
     }
@@ -219,20 +219,20 @@ public:
         if (ppwszOptionalStatusText) *ppwszOptionalStatusText = nullptr;
         if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
 
-        sonic::common::SonicCredUnlockPayload payload = {};
+        omni::common::OmniCredUnlockPayload payload = {};
         if (!QueryHostUnlockPipe(/*consume_cmd=*/1, payload)) {
             SecureZeroMemory(&payload, sizeof(payload));
             return S_OK;
         }
 
         CLSID clsid = {};
-        CLSIDFromString(sonic::common::kSonicCredProvClsidStrW, &clsid);
+        CLSIDFromString(omni::common::kOmniCredProvClsidStrW, &clsid);
 
         ULONG auth_pkg = 0;
-        HRESULT hr = sonic::common::RetrieveNegotiateAuthPackage(&auth_pkg);
+        HRESULT hr = omni::common::RetrieveNegotiateAuthPackage(&auth_pkg);
         if (SUCCEEDED(hr)) {
             bool is_unlock = (cpus_ == CPUS_UNLOCK_WORKSTATION);
-            hr = sonic::common::PackKerbInteractiveUnlockLogon(
+            hr = omni::common::PackKerbInteractiveUnlockLogon(
                 payload.domain,
                 payload.username,
                 payload.password,
@@ -276,13 +276,13 @@ private:
     Microsoft::WRL::ComPtr<ICredentialProviderCredentialEvents> events_;
 };
 
-class SonicCredProvider final : public ICredentialProvider, public ICredentialProviderSetUserArray {
+class OmniCredProvider final : public ICredentialProvider, public ICredentialProviderSetUserArray {
 public:
-    SonicCredProvider() {
+    OmniCredProvider() {
         ModAddRef();
     }
 
-    ~SonicCredProvider() {
+    ~OmniCredProvider() {
         UnAdvise();
         ModRelease();
     }
@@ -379,7 +379,7 @@ public:
         pfd->dwFieldID = dwIndex;
         pfd->cpft = (dwIndex == kFidTitle) ? CPFT_LARGE_TEXT : CPFT_SMALL_TEXT;
         pfd->guidFieldType = GUID_NULL;
-        HRESULT hr = DupCoString((dwIndex == kFidTitle) ? L"Sonic_VD Remote Logon" : L"Status", &pfd->pszLabel);
+        HRESULT hr = DupCoString((dwIndex == kFidTitle) ? L"Omni RD Remote Logon" : L"Status", &pfd->pszLabel);
         if (FAILED(hr)) {
             CoTaskMemFree(pfd);
             return hr;
@@ -394,14 +394,14 @@ public:
         BOOL* pbAutoLogonWithDefault) override {
         if (!pdwCount || !pdwDefault || !pbAutoLogonWithDefault) return E_POINTER;
 
-        sonic::common::SonicCredUnlockPayload payload = {};
+        omni::common::OmniCredUnlockPayload payload = {};
         if (QueryHostUnlockPipe(/*consume_cmd=*/0, payload)) {
             std::wstring dom = payload.domain;
             std::wstring usr = payload.username;
             SecureZeroMemory(&payload, sizeof(payload));
 
             std::wstring sid = ResolveTargetUserSid(dom, usr);
-            cred_.Attach(new SonicCredCredential(cpus_, dom, usr, sid));
+            cred_.Attach(new OmniCredCredential(cpus_, dom, usr, sid));
             *pdwCount = 1;
             *pdwDefault = 0;
             *pbAutoLogonWithDefault = TRUE;
@@ -487,7 +487,7 @@ private:
 
     void WatchReadyEventLoop() {
         while (!stop_watch_.load(std::memory_order_acquire)) {
-            HANDLE hReady = OpenEventW(SYNCHRONIZE, FALSE, sonic::common::kSonicCredProvReadyEventW);
+            HANDLE hReady = OpenEventW(SYNCHRONIZE, FALSE, omni::common::kOmniCredProvReadyEventW);
             if (!hReady) {
                 if (WaitForSingleObject(watch_stop_event_, 200) == WAIT_OBJECT_0) break;
                 continue;
@@ -514,7 +514,7 @@ private:
 
     std::atomic<LONG> ref_count_{1};
     CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus_ = CPUS_INVALID;
-    Microsoft::WRL::ComPtr<SonicCredCredential> cred_;
+    Microsoft::WRL::ComPtr<OmniCredCredential> cred_;
     std::mutex mu_;
     Microsoft::WRL::ComPtr<ICredentialProviderEvents> events_;
     Microsoft::WRL::ComPtr<ICredentialProviderUserArray> user_array_;
@@ -524,10 +524,10 @@ private:
     std::thread watch_thread_;
 };
 
-class SonicCredClassFactory final : public IClassFactory {
+class OmniCredClassFactory final : public IClassFactory {
 public:
-    SonicCredClassFactory() { ModAddRef(); }
-    ~SonicCredClassFactory() { ModRelease(); }
+    OmniCredClassFactory() { ModAddRef(); }
+    ~OmniCredClassFactory() { ModRelease(); }
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -557,7 +557,7 @@ public:
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
         if (!ppv) return E_POINTER;
         *ppv = nullptr;
-        auto* prov = new (std::nothrow) SonicCredProvider();
+        auto* prov = new (std::nothrow) OmniCredProvider();
         if (!prov) return E_OUTOFMEMORY;
         HRESULT hr = prov->QueryInterface(riid, ppv);
         prov->Release();
@@ -592,9 +592,9 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppv) {
     if (!ppv) return E_POINTER;
     *ppv = nullptr;
     CLSID expected = {};
-    CLSIDFromString(sonic::common::kSonicCredProvClsidStrW, &expected);
+    CLSIDFromString(omni::common::kOmniCredProvClsidStrW, &expected);
     if (rclsid != expected) return CLASS_E_CLASSNOTAVAILABLE;
-    auto* cf = new (std::nothrow) SonicCredClassFactory();
+    auto* cf = new (std::nothrow) OmniCredClassFactory();
     if (!cf) return E_OUTOFMEMORY;
     HRESULT hr = cf->QueryInterface(riid, ppv);
     cf->Release();
@@ -607,11 +607,11 @@ STDAPI DllRegisterServer() {
         return HRESULT_FROM_WIN32(GetLastError());
     }
 
-    std::wstring clsid_key = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + sonic::common::kSonicCredProvClsidStrW;
+    std::wstring clsid_key = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + omni::common::kOmniCredProvClsidStrW;
     HKEY hKey = nullptr;
     LONG rc = RegCreateKeyExW(HKEY_LOCAL_MACHINE, clsid_key.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr);
     if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
-    const wchar_t* desc = L"Sonic_VD Remote Logon Credential Provider";
+    const wchar_t* desc = L"Omni Remote Desktop Credential Provider";
     RegSetValueExW(hKey, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(desc), static_cast<DWORD>((wcslen(desc) + 1) * sizeof(wchar_t)));
     RegCloseKey(hKey);
 
@@ -624,7 +624,7 @@ STDAPI DllRegisterServer() {
     RegCloseKey(hKey);
 
     std::wstring cp_key = std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\") +
-                          sonic::common::kSonicCredProvClsidStrW;
+                          omni::common::kOmniCredProvClsidStrW;
     rc = RegCreateKeyExW(HKEY_LOCAL_MACHINE, cp_key.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr);
     if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
     RegSetValueExW(hKey, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(desc), static_cast<DWORD>((wcslen(desc) + 1) * sizeof(wchar_t)));
@@ -635,9 +635,9 @@ STDAPI DllRegisterServer() {
 
 STDAPI DllUnregisterServer() {
     std::wstring cp_key = std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\") +
-                          sonic::common::kSonicCredProvClsidStrW;
+                          omni::common::kOmniCredProvClsidStrW;
     SHDeleteKeyW(HKEY_LOCAL_MACHINE, cp_key.c_str());
-    std::wstring clsid_key = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + sonic::common::kSonicCredProvClsidStrW;
+    std::wstring clsid_key = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + omni::common::kOmniCredProvClsidStrW;
     SHDeleteKeyW(HKEY_LOCAL_MACHINE, clsid_key.c_str());
     return S_OK;
 }

@@ -6,16 +6,16 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$hostExe = Join-Path $BinDir "sonic_host.exe"
-$clientExe = Join-Path $BinDir "sonic_client.exe"
+$hostExe = Join-Path $BinDir "omni_host.exe"
+$clientExe = Join-Path $BinDir "omni_client.exe"
 
 if (-not (Test-Path $hostExe)) { throw "Missing $hostExe" }
 if (-not (Test-Path $clientExe)) { throw "Missing $clientExe" }
 
-$logDir = Join-Path $env:TEMP ("SonicVD_SpeedTestLogs_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+$logDir = Join-Path $env:TEMP ("OmniRD_SpeedTestLogs_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-$prevSonicLogDir = $env:SONIC_VD_LOG_DIR
-$env:SONIC_VD_LOG_DIR = $logDir
+$prevOmniLogDir = $env:OMNI_RD_LOG_DIR
+$env:OMNI_RD_LOG_DIR = $logDir
 
 function Start-MotionPatternWindow {
     # Spawns a separate lightweight PowerShell STA child rendering a 60 Hz moving bar so capture sees live motion
@@ -23,7 +23,7 @@ function Start-MotionPatternWindow {
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "Sonic_VD Motion Benchmark Pattern"
+$form.Text = "Omni_RD Motion Benchmark Pattern"
 $form.Width = 640
 $form.Height = 360
 $form.StartPosition = "Manual"
@@ -76,7 +76,7 @@ function Read-LogTailFromOffset([string]$Path, [long]$Offset) {
     }
 }
 
-function Run-SonicSession {
+function Run-OmniSession {
     param(
         [string]$Label,
         [int]$HostSeconds,
@@ -87,7 +87,7 @@ function Run-SonicSession {
 
     $vp = $VideoPort + $PortOffset
     $ip = $InputPort + $PortOffset
-    $unifiedHostLog = Join-Path $logDir "sonic_host.log"
+    $unifiedHostLog = Join-Path $logDir "omni_host.log"
     $hostLogOffset = if (Test-Path $unifiedHostLog) { (Get-Item $unifiedHostLog).Length } else { 0L }
     $startTime = Get-Date
 
@@ -123,7 +123,7 @@ function Run-SonicSession {
 
     Start-Sleep -Milliseconds 300
     $hLog = Get-Item $unifiedHostLog -ErrorAction SilentlyContinue
-    $cLog = Get-ChildItem $logDir -Filter "sonic_client_*.log" | Where-Object { $_.LastWriteTime -ge $startTime.AddSeconds(-2) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    $cLog = Get-ChildItem $logDir -Filter "omni_client_*.log" | Where-Object { $_.LastWriteTime -ge $startTime.AddSeconds(-2) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not $hLog -or -not $cLog) { throw "[$Label] FAIL: Missing generated logs" }
 
     return [PSCustomObject]@{
@@ -142,9 +142,9 @@ if (Test-Path $vswhere) {
         $clExe = Get-ChildItem (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter "cl.exe" -ErrorAction SilentlyContinue |
                  Where-Object { $_.FullName -match "Hostx64\\x64\\cl\.exe$" } |
                  Select-Object -First 1 -ExpandProperty FullName
-        $benchSrc = Join-Path $env:TEMP "sonic_sse2_bench.cpp"
-        $benchObj = Join-Path $env:TEMP "sonic_sse2_bench.obj"
-        $benchExe = Join-Path $env:TEMP "sonic_sse2_bench.exe"
+        $benchSrc = Join-Path $env:TEMP "omni_sse2_bench.cpp"
+        $benchObj = Join-Path $env:TEMP "omni_sse2_bench.obj"
+        $benchExe = Join-Path $env:TEMP "omni_sse2_bench.exe"
         $benchCode = @'
 #include <windows.h>
 #include <emmintrin.h>
@@ -264,7 +264,7 @@ int main() {
 # 2. Active-Motion Streaming Throughput Test (Single monitor, HUD ON)
 $motionProc = Start-MotionPatternWindow
 try {
-    $res1 = Run-SonicSession -Label "ActiveMotion1080p" -HostSeconds 14 -ClientSeconds 7 -ClientExtraArgs "--monitors 1 --size 1280 720 --show-fps" -PortOffset 0
+    $res1 = Run-OmniSession -Label "ActiveMotion1080p" -HostSeconds 14 -ClientSeconds 7 -ClientExtraArgs "--monitors 1 --size 1280 720 --show-fps" -PortOffset 0
 } finally {
     if ($motionProc -and -not $motionProc.HasExited) { $motionProc | Stop-Process -Force -ErrorAction SilentlyContinue }
 }
@@ -291,7 +291,7 @@ if ($ren1 -lt 180) { throw "[ActiveMotion1080p] FAIL: Rendered frames too low du
 # 3. Fullscreen + Resolution Request + Multi-Monitor Static Throttle Verification (--monitors 2 --fullscreen --borderless)
 $motionProc2 = Start-MotionPatternWindow
 try {
-    $res2 = Run-SonicSession -Label "FullscreenMultiMon" -HostSeconds 14 -ClientSeconds 7 -ClientExtraArgs "--monitors 2 --fullscreen --borderless" -PortOffset 20
+    $res2 = Run-OmniSession -Label "FullscreenMultiMon" -HostSeconds 14 -ClientSeconds 7 -ClientExtraArgs "--monitors 2 --fullscreen --borderless" -PortOffset 20
 } finally {
     if ($motionProc2 -and -not $motionProc2.HasExited) { $motionProc2 | Stop-Process -Force -ErrorAction SilentlyContinue }
 }
@@ -310,4 +310,4 @@ if ($cFsAct -lt 1 -or $hResReq -lt 1 -or $hResMatch -lt 1) {
 }
 
 Write-Host "`n[SpeedAndActions] ALL CHECKS PASSED!" -ForegroundColor Green
-$env:SONIC_VD_LOG_DIR = $prevSonicLogDir
+$env:OMNI_RD_LOG_DIR = $prevOmniLogDir

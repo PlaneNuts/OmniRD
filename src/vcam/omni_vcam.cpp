@@ -69,10 +69,10 @@ inline void VCamLog(const char* fmt, ...) {
     SYSTEMTIME st{};
     GetLocalTime(&st);
     std::lock_guard<std::mutex> lk(g_vcam_log_mutex);
-    CreateDirectoryA("C:\\ProgramData\\Sonic_VD", nullptr);
-    CreateDirectoryA("C:\\ProgramData\\Sonic_VD\\logs", nullptr);
+    CreateDirectoryA("C:\\ProgramData\\Omni_RD", nullptr);
+    CreateDirectoryA("C:\\ProgramData\\Omni_RD\\logs", nullptr);
     FILE* f = nullptr;
-    if (fopen_s(&f, "C:\\ProgramData\\Sonic_VD\\logs\\sonic_vcam.log", "a") == 0 && f) {
+    if (fopen_s(&f, "C:\\ProgramData\\Omni_RD\\logs\\omni_vcam.log", "a") == 0 && f) {
         std::fprintf(f, "[%04u-%02u-%02u %02u:%02u:%02u.%03u] [PID %lu TID %lu] %s\n",
                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
                      GetCurrentProcessId(), GetCurrentThreadId(), msg);
@@ -80,7 +80,7 @@ inline void VCamLog(const char* fmt, ...) {
     }
 }
 
-class SonicVCamMediaSource;
+class OmniVCamMediaSource;
 
 HRESULT CreateVideoMediaType(const GUID& subtype, UINT32 width, UINT32 height, UINT32 fps, IMFMediaType** out_type) {
     if (!out_type) return E_POINTER;
@@ -271,15 +271,15 @@ void RenderStandbyBgraFrame(std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, 
     }
 }
 
-class SonicVCamMediaStream final : public IMFMediaStream, public IKsControl, public IMFSampleAllocatorControl {
+class OmniVCamMediaStream final : public IMFMediaStream, public IKsControl, public IMFSampleAllocatorControl {
 public:
-    SonicVCamMediaStream(IMFMediaSource* parent_source, IMFStreamDescriptor* sd)
+    OmniVCamMediaStream(IMFMediaSource* parent_source, IMFStreamDescriptor* sd)
         : parent_source_(parent_source), sd_(sd) {
         ModuleAddRef();
         MFCreateEventQueue(&event_queue_);
     }
 
-    ~SonicVCamMediaStream() {
+    ~OmniVCamMediaStream() {
         Shutdown();
         ModuleRelease();
     }
@@ -538,7 +538,7 @@ private:
     void EnsureSharedMemMapped() {
         auto now = std::chrono::steady_clock::now();
         if (shm_view_) {
-            if (shm_view_->magic == sonic::common::kSonicVCamShmMagic) {
+            if (shm_view_->magic == omni::common::kOmniVCamShmMagic) {
                 return;
             }
             UnmapSharedMem();
@@ -551,19 +551,19 @@ private:
 
         HANDLE hFile = INVALID_HANDLE_VALUE;
         bool writable = false;
-        HANDLE hMap = sonic::common::OpenSharedWebcamMappingForReadWrite(&hFile, &writable);
+        HANDLE hMap = omni::common::OpenSharedWebcamMappingForReadWrite(&hFile, &writable);
         if (hMap) {
             DWORD access = writable ? FILE_MAP_ALL_ACCESS : FILE_MAP_READ;
-            void* ptr = MapViewOfFile(hMap, access, 0, 0, sizeof(sonic::common::SharedWebcamFrameBuffer));
+            void* ptr = MapViewOfFile(hMap, access, 0, 0, sizeof(omni::common::SharedWebcamFrameBuffer));
             if (!ptr && writable) {
                 writable = false;
-                ptr = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(sonic::common::SharedWebcamFrameBuffer));
+                ptr = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(omni::common::SharedWebcamFrameBuffer));
             }
             if (ptr) {
                 shm_backing_file_ = hFile;
                 shm_map_ = hMap;
-                shm_view_ = static_cast<const sonic::common::SharedWebcamFrameBuffer*>(ptr);
-                shm_view_rw_ = writable ? static_cast<sonic::common::SharedWebcamFrameBuffer*>(ptr) : nullptr;
+                shm_view_ = static_cast<const omni::common::SharedWebcamFrameBuffer*>(ptr);
+                shm_view_rw_ = writable ? static_cast<omni::common::SharedWebcamFrameBuffer*>(ptr) : nullptr;
                 return;
             }
             CloseHandle(hMap);
@@ -629,7 +629,7 @@ private:
 
             bool have_live = false;
             uint32_t src_w = 0, src_h = 0, src_stride = 0;
-            if (shm_view_ && shm_view_->magic == sonic::common::kSonicVCamShmMagic) {
+            if (shm_view_ && shm_view_->magic == omni::common::kOmniVCamShmMagic) {
                 uint64_t fid1 = shm_view_->frame_id;
                 uint32_t active = shm_view_->active;
                 uint64_t tick_ms = shm_view_->host_tick_ms;
@@ -639,7 +639,7 @@ private:
                 uint32_t sh = shm_view_->height;
                 uint32_t ss = shm_view_->stride;
                 if (recent && fid1 > 0 && sw >= 64 && sh >= 64 &&
-                    sw <= sonic::common::kSonicVCamMaxWidth && sh <= sonic::common::kSonicVCamMaxHeight &&
+                    sw <= omni::common::kOmniVCamMaxWidth && sh <= omni::common::kOmniVCamMaxHeight &&
                     ss >= sw * 4 && static_cast<size_t>(ss) * sh <= sizeof(shm_view_->pixels)) {
                     size_t copy_bytes = static_cast<size_t>(ss) * sh;
                     scratch_src.resize(copy_bytes);
@@ -798,8 +798,8 @@ private:
 
     HANDLE shm_backing_file_ = INVALID_HANDLE_VALUE;
     HANDLE shm_map_ = nullptr;
-    const sonic::common::SharedWebcamFrameBuffer* shm_view_ = nullptr;
-    sonic::common::SharedWebcamFrameBuffer* shm_view_rw_ = nullptr;
+    const omni::common::SharedWebcamFrameBuffer* shm_view_ = nullptr;
+    omni::common::SharedWebcamFrameBuffer* shm_view_rw_ = nullptr;
     ComPtr<IMFVideoSampleAllocatorEx> allocator_ex_;
     ComPtr<IMFVideoSampleAllocator> allocator_;
     bool counted_as_consumer_ = false;
@@ -808,11 +808,11 @@ private:
     uint64_t last_delivered_fid_ = 0;
 };
 
-class SonicVCamMediaSource final : public IMFMediaSourceEx, public IMFGetService, public IKsControl, public IMFSampleAllocatorControl {
+class OmniVCamMediaSource final : public IMFMediaSourceEx, public IMFGetService, public IKsControl, public IMFSampleAllocatorControl {
 public:
     static HRESULT CreateInstance(REFIID riid, void** ppv, IMFAttributes* shared_source_attrs = nullptr) {
         if (!ppv) return E_POINTER;
-        auto* src = new SonicVCamMediaSource();
+        auto* src = new OmniVCamMediaSource();
         HRESULT hr = src->Initialize(shared_source_attrs);
         if (SUCCEEDED(hr)) {
             hr = src->QueryInterface(riid, ppv);
@@ -920,7 +920,7 @@ public:
             return MF_E_UNSUPPORTED_TIME_FORMAT;
         }
 
-        ComPtr<SonicVCamMediaStream> stream_copy;
+        ComPtr<OmniVCamMediaStream> stream_copy;
         ComPtr<IMFMediaEventQueue> eq_copy;
         bool emit_new_stream = false;
         UINT32 sel_w = 640, sel_h = 480;
@@ -971,7 +971,7 @@ public:
     }
 
     STDMETHODIMP Stop() override {
-        ComPtr<SonicVCamMediaStream> stream_copy;
+        ComPtr<OmniVCamMediaStream> stream_copy;
         ComPtr<IMFMediaEventQueue> eq_copy;
         {
             std::lock_guard<std::mutex> lk(mutex_);
@@ -993,7 +993,7 @@ public:
     }
 
     STDMETHODIMP Shutdown() override {
-        ComPtr<SonicVCamMediaStream> stream_copy;
+        ComPtr<OmniVCamMediaStream> stream_copy;
         ComPtr<IMFMediaEventQueue> eq_copy;
         {
             std::lock_guard<std::mutex> lk(mutex_);
@@ -1053,7 +1053,7 @@ public:
 
     // IMFSampleAllocatorControl
     STDMETHODIMP SetDefaultAllocator(DWORD dwOutputStreamID, IUnknown* pAllocator) override {
-        ComPtr<SonicVCamMediaStream> st;
+        ComPtr<OmniVCamMediaStream> st;
         {
             std::lock_guard<std::mutex> lk(mutex_);
             if (is_shutdown_ || !stream_) return MF_E_SHUTDOWN;
@@ -1063,7 +1063,7 @@ public:
     }
 
     STDMETHODIMP GetAllocatorUsage(DWORD dwOutputStreamID, DWORD* pdwInputStreamID, MFSampleAllocatorUsage* peUsage) override {
-        ComPtr<SonicVCamMediaStream> st;
+        ComPtr<OmniVCamMediaStream> st;
         {
             std::lock_guard<std::mutex> lk(mutex_);
             if (is_shutdown_ || !stream_) return MF_E_SHUTDOWN;
@@ -1092,8 +1092,8 @@ public:
     }
 
 private:
-    SonicVCamMediaSource() { ModuleAddRef(); }
-    ~SonicVCamMediaSource() {
+    OmniVCamMediaSource() { ModuleAddRef(); }
+    ~OmniVCamMediaSource() {
         Shutdown();
         ModuleRelease();
     }
@@ -1156,7 +1156,7 @@ private:
         if (FAILED(hr)) return hr;
         pd_->SelectStream(0);
 
-        stream_.Attach(new SonicVCamMediaStream(this, sd.Get()));
+        stream_.Attach(new OmniVCamMediaStream(this, sd.Get()));
         return S_OK;
     }
 
@@ -1168,15 +1168,15 @@ private:
     ComPtr<IMFAttributes> source_attrs_;
     ComPtr<IMFAttributes> stream_attrs_;
     ComPtr<IMFPresentationDescriptor> pd_;
-    ComPtr<SonicVCamMediaStream> stream_;
+    ComPtr<OmniVCamMediaStream> stream_;
     ComPtr<IUnknown> d3d_mgr_;
 };
 
-class SonicVCamActivate final : public IMFActivate {
+class OmniVCamActivate final : public IMFActivate {
 public:
     static HRESULT CreateInstance(REFIID riid, void** ppv) {
         if (!ppv) return E_POINTER;
-        auto* act = new SonicVCamActivate();
+        auto* act = new OmniVCamActivate();
         HRESULT hr = act->Initialize();
         if (SUCCEEDED(hr)) {
             hr = act->QueryInterface(riid, ppv);
@@ -1247,7 +1247,7 @@ public:
         if (!ppv) return E_POINTER;
         std::lock_guard<std::mutex> lk(mutex_);
         if (!source_) {
-            HRESULT hr = SonicVCamMediaSource::CreateInstance(
+            HRESULT hr = OmniVCamMediaSource::CreateInstance(
                 __uuidof(IMFMediaSourceEx),
                 reinterpret_cast<void**>(source_.ReleaseAndGetAddressOf()),
                 attrs_.Get());
@@ -1265,11 +1265,11 @@ public:
     }
 
 private:
-    SonicVCamActivate() { ModuleAddRef(); }
-    ~SonicVCamActivate() {
+    OmniVCamActivate() { ModuleAddRef(); }
+    ~OmniVCamActivate() {
         // NOTE: Do NOT call ShutdownObject() here! Callers (including Windows FrameServer)
         // invoke ActivateObject() and then release IMFActivate while keeping the returned
-        // IMFMediaSource alive; shutting down in ~SonicVCamActivate() caused MF_E_SHUTDOWN (0xC00D3E85).
+        // IMFMediaSource alive; shutting down in ~OmniVCamActivate() caused MF_E_SHUTDOWN (0xC00D3E85).
         source_.Reset();
         attrs_.Reset();
         ModuleRelease();
@@ -1285,10 +1285,10 @@ private:
     ComPtr<IMFMediaSourceEx> source_;
 };
 
-class SonicVCamClassFactory final : public IClassFactory {
+class OmniVCamClassFactory final : public IClassFactory {
 public:
-    SonicVCamClassFactory() { ModuleAddRef(); }
-    ~SonicVCamClassFactory() { ModuleRelease(); }
+    OmniVCamClassFactory() { ModuleAddRef(); }
+    ~OmniVCamClassFactory() { ModuleRelease(); }
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -1317,9 +1317,9 @@ public:
     STDMETHODIMP CreateInstance(IUnknown* pUnkOuter, REFIID riid, void** ppv) override {
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
         if (riid == __uuidof(IMFMediaSource) || riid == __uuidof(IMFMediaSourceEx)) {
-            return SonicVCamMediaSource::CreateInstance(riid, ppv);
+            return OmniVCamMediaSource::CreateInstance(riid, ppv);
         }
-        return SonicVCamActivate::CreateInstance(riid, ppv);
+        return OmniVCamActivate::CreateInstance(riid, ppv);
     }
 
     STDMETHODIMP LockServer(BOOL fLock) override {
@@ -1333,12 +1333,12 @@ private:
 };
 
 HRESULT RegisterInHive(HKEY root, const char* dll_path) {
-    std::string clsid_key = std::string("SOFTWARE\\Classes\\CLSID\\") + sonic::common::kSonicVCamClsidStrA;
+    std::string clsid_key = std::string("SOFTWARE\\Classes\\CLSID\\") + omni::common::kOmniVCamClsidStrA;
     HKEY hClsid = nullptr;
     LONG rc = RegCreateKeyExA(root, clsid_key.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hClsid, nullptr);
     if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
 
-    const char* name = "Sonic_VD Virtual Webcam Source";
+    const char* name = "Omni RD Virtual Webcam Source";
     RegSetValueExA(hClsid, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(name), static_cast<DWORD>(std::strlen(name) + 1));
 
     HKEY hInproc = nullptr;
@@ -1354,7 +1354,7 @@ HRESULT RegisterInHive(HKEY root, const char* dll_path) {
 }
 
 void UnregisterFromHive(HKEY root) {
-    std::string clsid_key = std::string("SOFTWARE\\Classes\\CLSID\\") + sonic::common::kSonicVCamClsidStrA;
+    std::string clsid_key = std::string("SOFTWARE\\Classes\\CLSID\\") + omni::common::kOmniVCamClsidStrA;
     RegDeleteTreeA(root, clsid_key.c_str());
 }
 
@@ -1375,10 +1375,10 @@ STDAPI DllCanUnloadNow() {
 STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
     if (!ppv) return E_POINTER;
     *ppv = nullptr;
-    if (rclsid != sonic::common::CLSID_SonicVDVirtualCamSource) {
+    if (rclsid != omni::common::CLSID_OmniRDVirtualCamSource) {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
-    auto* cf = new SonicVCamClassFactory();
+    auto* cf = new OmniVCamClassFactory();
     HRESULT hr = cf->QueryInterface(riid, ppv);
     cf->Release();
     return hr;

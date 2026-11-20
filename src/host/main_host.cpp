@@ -55,8 +55,8 @@
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using namespace std::chrono_literals;
-using namespace sonic;
-using namespace sonic::host;
+using namespace omni;
+using namespace omni::host;
 
 constexpr UINT WM_TRAYICON       = WM_APP + 50;
 constexpr int  ID_TRAY_OPEN       = 2001;
@@ -107,7 +107,7 @@ static std::string GetLocalLanIp() {
 }
 
 static std::string GetHostComputerName() {
-    char buf[64] = "SONIC-HOST";
+    char buf[64] = "OMNI-HOST";
     DWORD sz = sizeof(buf);
     GetComputerNameA(buf, &sz);
     return std::string(buf);
@@ -147,30 +147,30 @@ struct HostDashboardInfo {
 
 static HostDashboardInfo g_dash_info;
 static HWND g_lbl_pin = nullptr;
-static sonic::common::ThemePreference g_host_theme_pref = sonic::common::ThemePreference::System;
-static sonic::common::ThemePalette g_host_palette{};
-static sonic::common::ThemedBrushSet g_host_brushes{};
-static sonic::common::UiFontSet g_host_fonts{};
-static sonic::common::TopBarBtn g_host_hovered_top = sonic::common::TopBarBtn::None;
+static omni::common::ThemePreference g_host_theme_pref = omni::common::ThemePreference::System;
+static omni::common::ThemePalette g_host_palette{};
+static omni::common::ThemedBrushSet g_host_brushes{};
+static omni::common::UiFontSet g_host_fonts{};
+static omni::common::TopBarBtn g_host_hovered_top = omni::common::TopBarBtn::None;
 
-static void ApplyHostTheme(HWND hwnd, sonic::common::ThemePreference pref, bool persist) {
+static void ApplyHostTheme(HWND hwnd, omni::common::ThemePreference pref, bool persist) {
     g_host_theme_pref = pref;
     if (persist) {
-        sonic::common::SaveThemePreference(pref);
+        omni::common::SaveThemePreference(pref);
     }
-    g_host_palette = sonic::common::ResolveThemePalette(pref, sonic::common::DetectOsLightTheme());
+    g_host_palette = omni::common::ResolveThemePalette(pref, omni::common::DetectOsLightTheme());
     g_host_brushes.Rebuild(g_host_palette);
     g_host_fonts.Rebuild(g_host_palette.is_dark);
     if (hwnd) {
-        sonic::common::ApplyModernWindowChrome(hwnd, g_host_palette, 14, true);
-        sonic::common::ApplyFontsRecursive(hwnd, g_host_fonts);
-        sonic::common::ApplyControlThemeRecursive(hwnd, g_host_palette.is_dark);
+        omni::common::ApplyModernWindowChrome(hwnd, g_host_palette, 14, true);
+        omni::common::ApplyFontsRecursive(hwnd, g_host_fonts);
+        omni::common::ApplyControlThemeRecursive(hwnd, g_host_palette.is_dark);
         InvalidateRect(hwnd, nullptr, TRUE);
         UpdateWindow(hwnd);
     }
 }
 
-static sonic::host::HostNetworkEngine* g_net_engine_ptr = nullptr;
+static omni::host::HostNetworkEngine* g_net_engine_ptr = nullptr;
 
 struct HostStreamPipeline {
     std::mutex pipeline_mutex;
@@ -178,15 +178,15 @@ struct HostStreamPipeline {
     std::vector<std::unique_ptr<NvencD3D11Encoder>> encoders;
     std::vector<std::thread> capture_threads;
     TopologyPacket topo = {};
-    sonic::host::HostNetworkEngine* net_engine = nullptr;
+    omni::host::HostNetworkEngine* net_engine = nullptr;
     uint32_t bitrate_mbps = 35;
     std::string gpu_name;
 
-    void Initialize(sonic::host::HostNetworkEngine* engine, uint32_t bitrate, const std::string& gpu) {
+    void Initialize(omni::host::HostNetworkEngine* engine, uint32_t bitrate, const std::string& gpu) {
         net_engine = engine;
         bitrate_mbps = bitrate;
         gpu_name = gpu;
-        std::memcpy(topo.magic, "SNVD", 4);
+        std::memcpy(topo.magic, "OMRD", 4);
     }
 
     size_t GetDesiredMonitors() const { return desired_monitors_; }
@@ -274,7 +274,7 @@ struct HostStreamPipeline {
         StopStreamsOnlyLocked();
         if (lock_workstation_after) {
             bool lock_ok = HostStartupManager::LockConsoleWorkStation();
-            SONIC_LOG_ACT("HostSessionLockOnDisconnect: locked=%d", lock_ok ? 1 : 0);
+            OMNI_LOG_ACT("HostSessionLockOnDisconnect: locked=%d", lock_ok ? 1 : 0);
             if (lock_ok) {
                 auto lock_deadline = std::chrono::steady_clock::now() + 450ms;
                 while (IsInputDesktopDefault() && std::chrono::steady_clock::now() < lock_deadline) {
@@ -294,7 +294,7 @@ struct HostStreamPipeline {
 
     void ReconfigureStreams(size_t target_count, bool virtual_only, bool lock_workstation_after = false) {
         std::lock_guard<std::mutex> life_lk(lifecycle_mutex_);
-        SONIC_LOG_INFO("[Pipeline] Reconfiguring streams (target=%zu, virtual_only=%d, lock=%d)...",
+        OMNI_LOG_INFO("[Pipeline] Reconfiguring streams (target=%zu, virtual_only=%d, lock=%d)...",
                        target_count, virtual_only ? 1 : 0, lock_workstation_after ? 1 : 0);
         StopStreamsOnlyLocked();
         if (!virtual_only) {
@@ -353,7 +353,7 @@ struct HostStreamPipeline {
 
         // Provision Parsec Virtual Displays BEFORE locking workstation & starting capture so
         // physical displays detach while still shielded and Winlogon opens strictly on Parsec VDD.
-        SONIC_LOG_INFO("[Pipeline] Client requested %zu monitor(s) (virtual_only=%d). Active capturers: %zu. Ensuring dedicated Parsec VDD...",
+        OMNI_LOG_INFO("[Pipeline] Client requested %zu monitor(s) (virtual_only=%d). Active capturers: %zu. Ensuring dedicated Parsec VDD...",
                        requested_count, virtual_only ? 1 : 0, cur_count);
         std::printf("[Pipeline] Client requested %zu monitor(s) (%s). Ensuring dedicated Parsec Virtual Displays...\n",
                     target_count, virtual_only ? "Virtual-Only" : "Mirror+Extend");
@@ -367,7 +367,7 @@ struct HostStreamPipeline {
 
         if (lock_after_virtual_ready) {
             bool lock_ok = HostStartupManager::LockConsoleWorkStation();
-            SONIC_LOG_ACT("HostSessionLockAfterVirtualReady: locked=%d vonly_achieved=%d",
+            OMNI_LOG_ACT("HostSessionLockAfterVirtualReady: locked=%d vonly_achieved=%d",
                           lock_ok ? 1 : 0, vonly_achieved ? 1 : 0);
             if (lock_ok) {
                 auto lock_deadline = std::chrono::steady_clock::now() + 450ms;
@@ -375,15 +375,15 @@ struct HostStreamPipeline {
                     std::this_thread::sleep_for(25ms);
                 }
                 SwitchThreadToInputDesktop();
-                SONIC_LOG_NET(LOG_LEVEL_INFO, "Post-virtual-detach Winlogon transition check: active_default=%d",
+                OMNI_LOG_NET(LOG_LEVEL_INFO, "Post-virtual-detach Winlogon transition check: active_default=%d",
                               IsInputDesktopDefault() ? 1 : 0);
             }
         }
 
         auto outputs = EnumerateActiveOutputs(&local_gpu_name, virtual_only);
-        SONIC_LOG_INFO("[Pipeline] EnumerateActiveOutputs found %zu output(s) on GPU '%s'", outputs.size(), local_gpu_name.c_str());
+        OMNI_LOG_INFO("[Pipeline] EnumerateActiveOutputs found %zu output(s) on GPU '%s'", outputs.size(), local_gpu_name.c_str());
         for (size_t o = 0; o < outputs.size(); ++o) {
-            SONIC_LOG_INFO("  Output #%zu: device='%S', coords=(%ld,%ld,%ld,%ld)",
+            OMNI_LOG_INFO("  Output #%zu: device='%S', coords=(%ld,%ld,%ld,%ld)",
                            o, outputs[o].device_name.c_str(),
                            outputs[o].desktop_coords.left, outputs[o].desktop_coords.top,
                            outputs[o].desktop_coords.right, outputs[o].desktop_coords.bottom);
@@ -393,7 +393,7 @@ struct HostStreamPipeline {
         gpu_name = local_gpu_name;
         size_t available = std::min<size_t>(outputs.size(), target_count);
         if (available <= capturers.size()) {
-            SONIC_LOG_WARN("[Pipeline] Cannot add more streams yet: outputs=%zu, target=%zu, active_capturers=%zu",
+            OMNI_LOG_WARN("[Pipeline] Cannot add more streams yet: outputs=%zu, target=%zu, active_capturers=%zu",
                            outputs.size(), target_count, capturers.size());
             return;
         }
@@ -426,7 +426,7 @@ struct HostStreamPipeline {
                 cap->SetSharedInputActivityFlag(net_engine->InputActivityTimestampPtr(sid));
             }
             if (!cap->Initialize()) {
-                SONIC_LOG_ERROR("[Pipeline] Failed to initialize capturer for Stream %u ('%S')",
+                OMNI_LOG_ERROR("[Pipeline] Failed to initialize capturer for Stream %u ('%S')",
                                 sid, outputs[i].device_name.c_str());
                 continue;
             }
@@ -474,7 +474,7 @@ struct HostStreamPipeline {
                 cap->SetResolutionChangedCallback([this, cap_ptr, enc_ptr, sid, stream_bitrate](
                     uint32_t stream_id, uint32_t new_w, uint32_t new_h) {
                     std::lock_guard<std::mutex> lock(pipeline_mutex);
-                    SONIC_LOG_INFO("[Pipeline] Dynamically adapting Stream %u to %ux%u...", stream_id, new_w, new_h);
+                    OMNI_LOG_INFO("[Pipeline] Dynamically adapting Stream %u to %ux%u...", stream_id, new_w, new_h);
                     std::printf("[Pipeline] Dynamically adapting Stream %u to %ux%u...\n", stream_id, new_w, new_h);
 
                     enc_ptr->Shutdown();
@@ -485,7 +485,7 @@ struct HostStreamPipeline {
                             new_h,
                             240,
                             stream_bitrate * 1'000'000)) {
-                        SONIC_LOG_ERROR("[Pipeline] Failed to re-initialize encoder for Stream %u (%ux%u)", stream_id, new_w, new_h);
+                        OMNI_LOG_ERROR("[Pipeline] Failed to re-initialize encoder for Stream %u (%ux%u)", stream_id, new_w, new_h);
                     }
 
                     SyncTopologyFromDesktopLocked(true);
@@ -494,7 +494,7 @@ struct HostStreamPipeline {
 
                 encoders.push_back(std::move(enc));
             } else {
-                SONIC_LOG_ERROR("[Pipeline] Failed to initialize encoder for Stream %u (%ux%u)",
+                OMNI_LOG_ERROR("[Pipeline] Failed to initialize encoder for Stream %u (%ux%u)",
                                 sid, cap->GetWidth(), cap->GetHeight());
                 continue;
             }
@@ -520,12 +520,12 @@ struct HostStreamPipeline {
             added_any = true;
             std::printf("[Pipeline] Streaming Monitor %u (%dx%d at %d,%d) to Client!\n",
                         sid, md.width, md.height, md.desktop_left, md.desktop_top);
-            SONIC_LOG_INFO("[Pipeline] Started Monitor Stream %u ('%S', %dx%d at %d,%d, total_active=%zu)",
+            OMNI_LOG_INFO("[Pipeline] Started Monitor Stream %u ('%S', %dx%d at %d,%d, total_active=%zu)",
                            sid, info.device_name.c_str(), md.width, md.height, md.desktop_left, md.desktop_top, capturers.size());
         }
 
         if (capturers.size() < target_count) {
-            SONIC_LOG_WARN("[Pipeline] Active streams (%zu) < requested (%zu) after EnsureStreams!",
+            OMNI_LOG_WARN("[Pipeline] Active streams (%zu) < requested (%zu) after EnsureStreams!",
                            capturers.size(), target_count);
         }
 
@@ -546,7 +546,7 @@ struct HostStreamPipeline {
     void SyncTopologyFromDesktopLocked(bool force_broadcast) {
         if (capturers.empty()) return;
         TopologyPacket updated = {};
-        std::memcpy(updated.magic, "SNVD", 4);
+        std::memcpy(updated.magic, "OMRD", 4);
         updated.num_monitors = static_cast<uint8_t>(std::min<size_t>(capturers.size(), 4));
 
         for (size_t c = 0; c < capturers.size() && c < 4; ++c) {
@@ -597,6 +597,16 @@ struct HostStreamPipeline {
         return capturers.size();
     }
 
+    std::vector<RECT> GetStreamedRects() {
+        std::lock_guard<std::mutex> lock(pipeline_mutex);
+        std::vector<RECT> out;
+        out.reserve(capturers.size());
+        for (const auto& c : capturers) {
+            if (c) out.push_back(c->GetDesktopCoords());
+        }
+        return out;
+    }
+
     std::string GetGpuName() {
         std::lock_guard<std::mutex> lock(pipeline_mutex);
         return gpu_name.empty() ? "Windows Display Adapter" : gpu_name;
@@ -643,7 +653,7 @@ struct HostStreamPipeline {
             }
             double enc_fps = static_cast<double>(enc_frames) / secs;
 
-            SONIC_LOG_PERF(LOG_LEVEL_INFO,
+            OMNI_LOG_PERF(LOG_LEVEL_INFO,
                            "[Stream %zu | %ux%u] CapFps=%.1f CapAvgMs=%.2f Dirty=%llu Idle=%llu (%s) | EncFps=%.1f EncAvgMs=%.2f AvgKB=%.1f (%s)",
                            i, cap->GetWidth(), cap->GetHeight(),
                            cap_fps, cap_avg_ms,
@@ -668,7 +678,7 @@ struct HostStreamPipeline {
         encoders.clear();
         capturers.clear();
         ZeroMemory(&topo, sizeof(topo));
-        std::memcpy(topo.magic, "SNVD", 4);
+        std::memcpy(topo.magic, "OMRD", 4);
     }
 
     void StopAll() {
@@ -713,7 +723,7 @@ static void AddOrUpdateTrayIcon(HWND hwnd) {
         g_tray_nid.hIcon = LoadIconA(nullptr, IDI_APPLICATION);
     }
     std::snprintf(g_tray_nid.szTip, sizeof(g_tray_nid.szTip),
-                  "Sonic_VD Host Server v%s (%s)", SONIC_VD_VERSION_STR, g_dash_info.lan_ip.c_str());
+                  "Omni RD Host Server v%s (%s)", OMNI_RD_VERSION_STR, g_dash_info.lan_ip.c_str());
 
     if (g_tray_added) {
         Shell_NotifyIconA(NIM_MODIFY, &g_tray_nid);
@@ -736,12 +746,12 @@ static void MinimizeHostToTray(HWND hwnd) {
     ShowWindow(hwnd, SW_HIDE);
 }
 
-// Launches the unified Sonic_VD application directly onto the Host tab if present alongside sonic_host.exe
+// Launches the unified Omni_RD application directly onto the Host tab if present alongside omni_host.exe
 static bool LaunchUnifiedAppOnHostTab() {
     char exe_dir[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exe_dir, MAX_PATH);
     if (char* sl = std::strrchr(exe_dir, '\\')) *sl = '\0';
-    std::string client_exe = std::string(exe_dir) + "\\sonic_client.exe";
+    std::string client_exe = std::string(exe_dir) + "\\omni_client.exe";
     if (GetFileAttributesA(client_exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
         return false;
     }
@@ -749,11 +759,11 @@ static bool LaunchUnifiedAppOnHostTab() {
     return true;
 }
 
-// Restores the Host Dashboard window (or opens the unified Sonic_VD app Host tab)
+// Restores the Host Dashboard window (or opens the unified Omni_RD app Host tab)
 static void RestoreHostFromTray(HWND hwnd) {
     if (LaunchUnifiedAppOnHostTab()) return;
     if (!hwnd) return;
-    ApplyHostTheme(hwnd, sonic::common::LoadThemePreference(), false);
+    ApplyHostTheme(hwnd, omni::common::LoadThemePreference(), false);
     ShowWindow(hwnd, SW_SHOW);
     ShowWindow(hwnd, SW_RESTORE);
     SetForegroundWindow(hwnd);
@@ -770,20 +780,20 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
         return 0;
     }
 
-    sonic::common::TopBarLayout top_lay = sonic::common::ComputeTopBarLayout(kHostWinW, kHostTopBarH, true);
+    omni::common::TopBarLayout top_lay = omni::common::ComputeTopBarLayout(kHostWinW, kHostTopBarH, true);
 
     switch (msg) {
         case WM_CREATE: {
-            g_host_theme_pref = sonic::common::LoadThemePreference();
-            g_host_palette = sonic::common::ResolveThemePalette(g_host_theme_pref, sonic::common::DetectOsLightTheme());
+            g_host_theme_pref = omni::common::LoadThemePreference();
+            g_host_palette = omni::common::ResolveThemePalette(g_host_theme_pref, omni::common::DetectOsLightTheme());
             g_host_brushes.Rebuild(g_host_palette);
             g_host_fonts.Rebuild(g_host_palette.is_dark);
 
-            auto add_lbl = [&](const char* txt, int x, int y, int w, int h, sonic::common::UiFontRole role) {
+            auto add_lbl = [&](const char* txt, int x, int y, int w, int h, omni::common::UiFontRole role) {
                 HWND ctl = CreateWindowExA(0, "STATIC", txt, WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
                                            x, y, w, h, hwnd, nullptr, nullptr, nullptr);
-                sonic::common::SetCtrlFont(ctl, g_host_fonts, role);
-                sonic::common::TagControlSurface(ctl, 1);
+                omni::common::SetCtrlFont(ctl, g_host_fonts, role);
+                omni::common::TagControlSurface(ctl, 1);
                 return ctl;
             };
 
@@ -791,33 +801,33 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             std::string line2 = "Host LAN IP Address:  " + g_dash_info.lan_ip + "  (Port " + std::to_string(g_dash_info.input_port) + ")";
             std::string line3 = "Display & Encoder:    " + std::to_string(g_dash_info.monitor_count) + " Display(s) on " + g_dash_info.gpu_name;
 
-            add_lbl(line1.c_str(), 34, 90, 512, 20, sonic::common::UiFontRole::Body);
-            add_lbl(line2.c_str(), 34, 114, 512, 20, sonic::common::UiFontRole::Body);
-            g_lbl_displays = add_lbl(line3.c_str(), 34, 138, 512, 22, sonic::common::UiFontRole::Body);
+            add_lbl(line1.c_str(), 34, 90, 512, 20, omni::common::UiFontRole::Body);
+            add_lbl(line2.c_str(), 34, 114, 512, 20, omni::common::UiFontRole::Body);
+            g_lbl_displays = add_lbl(line3.c_str(), 34, 138, 512, 22, omni::common::UiFontRole::Body);
 
-            add_lbl("Session Access PIN:", 34, 182, 155, 24, sonic::common::UiFontRole::Body);
-            g_lbl_pin = add_lbl(g_dash_info.access_code.c_str(), 196, 174, 240, 36, sonic::common::UiFontRole::Code);
+            add_lbl("Session Access PIN:", 34, 182, 155, 24, omni::common::UiFontRole::Body);
+            g_lbl_pin = add_lbl(g_dash_info.access_code.c_str(), 196, 174, 240, 36, omni::common::UiFontRole::Code);
 
             // Live Telemetry Card labels (2-line tall status so long RDP/monitor hints never clip!)
             g_lbl_status = add_lbl("Status: Listening for Client on UDP :48011 (Broadcasting LAN Beacon on :48012)...",
-                                   34, 280, 512, 38, sonic::common::UiFontRole::Body);
+                                   34, 280, 512, 38, omni::common::UiFontRole::Body);
             g_lbl_stats  = add_lbl("Frames Encoded: 0  |  Network Sent: 0.00 MB  |  Peripherals Active: Ready",
-                                   34, 326, 512, 28, sonic::common::UiFontRole::Body);
+                                   34, 326, 512, 28, omni::common::UiFontRole::Body);
 
             // Server Controls & Diagnostics Card
             g_chk_startup = CreateWindowExA(0, "BUTTON", "Run Host at Windows Startup (Boot before login)",
                                              WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                              34, 412, 340, 22, hwnd, reinterpret_cast<HMENU>(1004), nullptr, nullptr);
-            sonic::common::SetCtrlFont(g_chk_startup, g_host_fonts, sonic::common::UiFontRole::Body);
+            omni::common::SetCtrlFont(g_chk_startup, g_host_fonts, omni::common::UiFontRole::Body);
             SendMessageA(g_chk_startup, BM_SETCHECK, HostStartupManager::IsStartupEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
-            sonic::common::TagControlSurface(g_chk_startup, 1);
+            omni::common::TagControlSurface(g_chk_startup, 1);
 
             g_chk_console = CreateWindowExA(0, "BUTTON", "Show Debug Console Window (CMD Output)",
                                             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                             34, 440, 340, 22, hwnd, reinterpret_cast<HMENU>(1002), nullptr, nullptr);
-            sonic::common::SetCtrlFont(g_chk_console, g_host_fonts, sonic::common::UiFontRole::Body);
+            omni::common::SetCtrlFont(g_chk_console, g_host_fonts, omni::common::UiFontRole::Body);
             SendMessageA(g_chk_console, BM_SETCHECK, DebugConsole::IsVisible() ? BST_CHECKED : BST_UNCHECKED, 0);
-            sonic::common::TagControlSurface(g_chk_console, 1);
+            omni::common::TagControlSurface(g_chk_console, 1);
 
             DebugConsole::SetCloseCallback([](bool visible) {
                 if (g_chk_console) {
@@ -828,30 +838,30 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             g_chk_enhanced_log = CreateWindowExA(0, "BUTTON", "Enable Enhanced Diagnostic Logging (Verbose)",
                                                  WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                                  34, 468, 340, 22, hwnd, reinterpret_cast<HMENU>(1006), nullptr, nullptr);
-            sonic::common::SetCtrlFont(g_chk_enhanced_log, g_host_fonts, sonic::common::UiFontRole::Body);
+            omni::common::SetCtrlFont(g_chk_enhanced_log, g_host_fonts, omni::common::UiFontRole::Body);
             SendMessageA(g_chk_enhanced_log, BM_SETCHECK,
-                         sonic::common::Logger::Instance().IsEnhancedLoggingEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
-            sonic::common::TagControlSurface(g_chk_enhanced_log, 1);
+                         omni::common::Logger::Instance().IsEnhancedLoggingEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+            omni::common::TagControlSurface(g_chk_enhanced_log, 1);
 
             HWND btn_disconnect = CreateWindowExA(0, "BUTTON", "Disconnect Client",
                                                   WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                                   390, 412, 156, 30, hwnd, reinterpret_cast<HMENU>(1003), nullptr, nullptr);
-            sonic::common::SetCtrlFont(btn_disconnect, g_host_fonts, sonic::common::UiFontRole::Body);
+            omni::common::SetCtrlFont(btn_disconnect, g_host_fonts, omni::common::UiFontRole::Body);
 
             HWND btn_stop = CreateWindowExA(0, "BUTTON", "Stop Host Server",
                                             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                             390, 450, 156, 30, hwnd, reinterpret_cast<HMENU>(1001), nullptr, nullptr);
-            sonic::common::SetCtrlFont(btn_stop, g_host_fonts, sonic::common::UiFontRole::Body);
+            omni::common::SetCtrlFont(btn_stop, g_host_fonts, omni::common::UiFontRole::Body);
 
             HWND btn_logs = CreateWindowExA(0, "BUTTON", "Open Logs Folder",
                                             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                             34, 496, 155, 28, hwnd, reinterpret_cast<HMENU>(1005), nullptr, nullptr);
-            sonic::common::SetCtrlFont(btn_logs, g_host_fonts, sonic::common::UiFontRole::Small);
+            omni::common::SetCtrlFont(btn_logs, g_host_fonts, omni::common::UiFontRole::Small);
 
             HWND btn_clear_logs = CreateWindowExA(0, "BUTTON", "Clear Logs",
                                                   WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                                   200, 496, 125, 28, hwnd, reinterpret_cast<HMENU>(1007), nullptr, nullptr);
-            sonic::common::SetCtrlFont(btn_clear_logs, g_host_fonts, sonic::common::UiFontRole::Small);
+            omni::common::SetCtrlFont(btn_clear_logs, g_host_fonts, omni::common::UiFontRole::Small);
 
             AddOrUpdateTrayIcon(hwnd);
             return 0;
@@ -861,15 +871,15 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
             ScreenToClient(hwnd, &pt);
             if (pt.y >= 0 && pt.y < kHostTopBarH &&
-                sonic::common::HitTestTopBarButtons(top_lay, pt) == sonic::common::TopBarBtn::None) {
+                omni::common::HitTestTopBarButtons(top_lay, pt) == omni::common::TopBarBtn::None) {
                 return HTCAPTION;
             }
             return HTCLIENT;
         }
 
         case WM_NCMOUSEMOVE:
-            if (g_host_hovered_top != sonic::common::TopBarBtn::None) {
-                g_host_hovered_top = sonic::common::TopBarBtn::None;
+            if (g_host_hovered_top != omni::common::TopBarBtn::None) {
+                g_host_hovered_top = omni::common::TopBarBtn::None;
                 RECT bar_rc = { 0, 0, kHostWinW, kHostTopBarH };
                 InvalidateRect(hwnd, &bar_rc, FALSE);
             }
@@ -877,7 +887,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
 
         case WM_MOUSEMOVE: {
             POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
-            auto h = sonic::common::HitTestTopBarButtons(top_lay, pt);
+            auto h = omni::common::HitTestTopBarButtons(top_lay, pt);
             if (h != g_host_hovered_top) {
                 g_host_hovered_top = h;
                 RECT bar_rc = { 0, 0, kHostWinW, kHostTopBarH };
@@ -888,16 +898,16 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
 
         case WM_LBUTTONUP: {
             POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
-            auto hit = sonic::common::HitTestTopBarButtons(top_lay, pt);
-            if (hit == sonic::common::TopBarBtn::Close) {
-                SONIC_LOG_ACT("HostDashboardMinimized: trigger=close_x");
+            auto hit = omni::common::HitTestTopBarButtons(top_lay, pt);
+            if (hit == omni::common::TopBarBtn::Close) {
+                OMNI_LOG_ACT("HostDashboardMinimized: trigger=close_x");
                 MinimizeHostToTray(hwnd);
-            } else if (hit == sonic::common::TopBarBtn::Minimize) {
+            } else if (hit == omni::common::TopBarBtn::Minimize) {
                 ShowWindow(hwnd, SW_MINIMIZE);
-            } else if (hit == sonic::common::TopBarBtn::Theme) {
-                auto next = sonic::common::CycleThemePreference(g_host_theme_pref);
+            } else if (hit == omni::common::TopBarBtn::Theme) {
+                auto next = omni::common::CycleThemePreference(g_host_theme_pref);
                 ApplyHostTheme(hwnd, next, true);
-                SONIC_LOG_ACT("HostThemeChanged: %s", sonic::common::ThemePrefToString(next));
+                OMNI_LOG_ACT("HostThemeChanged: %s", omni::common::ThemePrefToString(next));
             }
             return 0;
         }
@@ -915,15 +925,15 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             HBITMAP bmp = CreateCompatibleBitmap(hdc, rc_client.right, rc_client.bottom);
             HGDIOBJ old_bmp = SelectObject(mem, bmp);
 
-            sonic::common::DrawWindowChromeAndTopBar(
+            omni::common::DrawWindowChromeAndTopBar(
                 mem, rc_client.right, rc_client.bottom, 0,
                 top_lay, g_host_palette, g_host_theme_pref,
-                "SONIC_VD  //  HOST SERVER DASHBOARD  v" SONIC_VD_VERSION_STR,
+                "OMNI RD  //  HOST SERVER DASHBOARD  v" OMNI_RD_VERSION_STR,
                 g_host_hovered_top, g_host_fonts.title, g_host_fonts.hint);
 
-            sonic::common::DrawTechCard(mem, { 18, 56,  kHostWinW - 18, 234 }, g_host_palette, "HOST CONNECTION DETAILS (LAN BEACON ACTIVE)", g_host_fonts.card);
-            sonic::common::DrawTechCard(mem, { 18, 246, kHostWinW - 18, 366 }, g_host_palette, "LIVE STREAMING & PERIPHERAL TELEMETRY", g_host_fonts.card);
-            sonic::common::DrawTechCard(mem, { 18, 378, kHostWinW - 18, kHostWinH - 14 }, g_host_palette, "SERVER CONTROLS & DIAGNOSTICS", g_host_fonts.card);
+            omni::common::DrawTechCard(mem, { 18, 56,  kHostWinW - 18, 234 }, g_host_palette, "HOST CONNECTION DETAILS (LAN BEACON ACTIVE)", g_host_fonts.card);
+            omni::common::DrawTechCard(mem, { 18, 246, kHostWinW - 18, 366 }, g_host_palette, "LIVE STREAMING & PERIPHERAL TELEMETRY", g_host_fonts.card);
+            omni::common::DrawTechCard(mem, { 18, 378, kHostWinW - 18, kHostWinH - 14 }, g_host_palette, "SERVER CONTROLS & DIAGNOSTICS", g_host_fonts.card);
 
             BitBlt(hdc, 0, 0, rc_client.right, rc_client.bottom, mem, 0, 0, SRCCOPY);
             SelectObject(mem, old_bmp);
@@ -936,7 +946,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
         case WM_CTLCOLORSTATIC:
         case WM_CTLCOLORBTN: {
             LRESULT r = 0;
-            if (sonic::common::HandleThemedCtlColor(msg, wparam, lparam, g_host_brushes, g_host_palette, r)) {
+            if (omni::common::HandleThemedCtlColor(msg, wparam, lparam, g_host_brushes, g_host_palette, r)) {
                 if (reinterpret_cast<HWND>(lparam) == g_lbl_pin) {
                     SetTextColor(reinterpret_cast<HDC>(wparam), g_host_palette.text_accent);
                 }
@@ -948,9 +958,9 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
         case WM_DRAWITEM: {
             const DRAWITEMSTRUCT* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
             int id = static_cast<int>(wparam);
-            auto kind = (id == 1001) ? sonic::common::ThemedBtnKind::Danger : sonic::common::ThemedBtnKind::Secondary;
+            auto kind = (id == 1001) ? omni::common::ThemedBtnKind::Danger : omni::common::ThemedBtnKind::Secondary;
             HFONT f = (id == 1005 || id == 1007) ? g_host_fonts.hint : g_host_fonts.body;
-            sonic::common::DrawOwnerButton(dis, g_host_palette, kind, f);
+            omni::common::DrawOwnerButton(dis, g_host_palette, kind, f);
             return TRUE;
         }
 
@@ -976,7 +986,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
 
         case WM_SYSCOMMAND: {
             if ((wparam & 0xFFF0) == SC_MINIMIZE) {
-                SONIC_LOG_ACT("HostDashboardMinimized: trigger=minimize_btn");
+                OMNI_LOG_ACT("HostDashboardMinimized: trigger=minimize_btn");
                 MinimizeHostToTray(hwnd);
                 return 0;
             }
@@ -984,7 +994,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
         }
 
         case WM_DISPLAYCHANGE: {
-            SONIC_LOG_ACT("HostDisplayTopologyChanged: res=%ux%u",
+            OMNI_LOG_ACT("HostDisplayTopologyChanged: res=%ux%u",
                           static_cast<unsigned>(LOWORD(lparam)),
                           static_cast<unsigned>(HIWORD(lparam)));
             if (g_pipeline_ptr && g_running.load(std::memory_order_relaxed)) {
@@ -1000,21 +1010,21 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
 
         case WM_COMMAND:
             if (LOWORD(wparam) == 1001 || LOWORD(wparam) == ID_TRAY_STOP) {
-                SONIC_LOG_ACT("HostServerStopped: trigger=%s", LOWORD(wparam) == ID_TRAY_STOP ? "tray_menu" : "dashboard_btn");
+                OMNI_LOG_ACT("HostServerStopped: trigger=%s", LOWORD(wparam) == ID_TRAY_STOP ? "tray_menu" : "dashboard_btn");
                 HostStartupManager::SetManualStopState(true);
                 g_running.store(false);
                 RemoveTrayIcon();
                 DestroyWindow(hwnd);
             } else if (LOWORD(wparam) == ID_TRAY_OPEN) {
-                SONIC_LOG_ACT("HostDashboardRestored: trigger=tray_menu");
+                OMNI_LOG_ACT("HostDashboardRestored: trigger=tray_menu");
                 RestoreHostFromTray(hwnd);
             } else if (LOWORD(wparam) == 1002) {
                 bool show = (SendMessageA(g_chk_console, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 DebugConsole::SetVisible(show);
-                SONIC_LOG_ACT("HostDebugConsole: %s", show ? "ON" : "OFF");
+                OMNI_LOG_ACT("HostDebugConsole: %s", show ? "ON" : "OFF");
             } else if (LOWORD(wparam) == 1003 || LOWORD(wparam) == ID_TRAY_DISCONNECT) {
                 // Disconnect remote client locally from Host Server Dashboard without locking local user out
-                SONIC_LOG_ACT("HostDisconnectClient: trigger=%s", LOWORD(wparam) == ID_TRAY_DISCONNECT ? "tray_menu" : "dashboard_btn");
+                OMNI_LOG_ACT("HostDisconnectClient: trigger=%s", LOWORD(wparam) == ID_TRAY_DISCONNECT ? "tray_menu" : "dashboard_btn");
                 if (g_net_engine_ptr) {
                     g_net_engine_ptr->DisconnectCurrentClient("Session disconnected locally from Host Server Dashboard");
                 }
@@ -1025,13 +1035,13 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                 char exe_path[MAX_PATH] = {};
                 GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
                 HostStartupManager::SetStartupEnabled(enable, exe_path);
-                SONIC_LOG_ACT("HostAutoStartup: %s", enable ? "ENABLED" : "DISABLED");
+                OMNI_LOG_ACT("HostAutoStartup: %s", enable ? "ENABLED" : "DISABLED");
             } else if (LOWORD(wparam) == 1005 || LOWORD(wparam) == ID_TRAY_LOGS) {
-                SONIC_LOG_ACT("HostOpenLogsFolder: trigger=%s", LOWORD(wparam) == ID_TRAY_LOGS ? "tray_menu" : "dashboard_btn");
-                sonic::common::OpenLogsFolderInExplorer();
+                OMNI_LOG_ACT("HostOpenLogsFolder: trigger=%s", LOWORD(wparam) == ID_TRAY_LOGS ? "tray_menu" : "dashboard_btn");
+                omni::common::OpenLogsFolderInExplorer();
             } else if (LOWORD(wparam) == 1007 || LOWORD(wparam) == ID_TRAY_CLEAR_LOGS) {
-                auto stats = sonic::common::ClearAllLogs();
-                SONIC_LOG_ACT("HostClearLogs: removed_files=%zu", stats.deleted_files);
+                auto stats = omni::common::ClearAllLogs();
+                OMNI_LOG_ACT("HostClearLogs: removed_files=%zu", stats.deleted_files);
                 char msg_buf[128] = {};
                 std::snprintf(msg_buf, sizeof(msg_buf),
                               "Status: Logs cleared (%zu old file(s) removed).",
@@ -1039,12 +1049,12 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                 SetWindowTextA(g_lbl_status, msg_buf);
             } else if (LOWORD(wparam) == 1006) {
                 bool enable = (SendMessageA(g_chk_enhanced_log, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                sonic::common::Logger::Instance().SetEnhancedLogging(enable);
-                SONIC_LOG_ACT("HostEnhancedLogging: %s", enable ? "ON" : "OFF");
+                omni::common::Logger::Instance().SetEnhancedLogging(enable);
+                OMNI_LOG_ACT("HostEnhancedLogging: %s", enable ? "ON" : "OFF");
                 if (enable) {
                     ParsecVddManager::Instance().LogDiagnostics("EnhancedLogEnabled", LOG_LEVEL_INFO);
                     if (g_pipeline_ptr) {
-                        SONIC_LOG_INFO("[Diagnostics] Pipeline desired=%zu, active_streams=%zu, gpu='%s'",
+                        OMNI_LOG_INFO("[Diagnostics] Pipeline desired=%zu, active_streams=%zu, gpu='%s'",
                                        g_pipeline_ptr->GetDesiredMonitors(),
                                        g_pipeline_ptr->GetActiveStreamsCount(),
                                        g_pipeline_ptr->GetGpuName().c_str());
@@ -1056,7 +1066,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
         case WM_CLOSE:
             // Clicking [X] minimizes the Host Dashboard to the System Tray so the user never
             // accidentally kills the Host Server while working or streaming!
-            SONIC_LOG_ACT("HostDashboardMinimized: trigger=close_x");
+            OMNI_LOG_ACT("HostDashboardMinimized: trigger=close_x");
             MinimizeHostToTray(hwnd);
             return 0;
 
@@ -1135,7 +1145,7 @@ int main(int argc, char* argv[]) {
     }
 
     // 3. Single-Instance Coordination & SYSTEM Service Handoff:
-    // If the user double-clicks "Sonic_VD Host Server" on the Desktop while the SYSTEM agent is
+    // If the user double-clicks "Omni RD Host Server" on the Desktop while the SYSTEM agent is
     // already running in the background/tray, signal the running instance to pop up its Dashboard!
     HostStartupManager::SetManualStopState(false);
 
@@ -1151,7 +1161,7 @@ int main(int argc, char* argv[]) {
         }
 
         // If launched interactively by a user (not `--agent`) and the Windows Service is installed,
-        // start the Windows Service so it spawns the persistent SYSTEM agent, then open unified Sonic_VD Host tab.
+        // start the Windows Service so it spawns the persistent SYSTEM agent, then open unified Omni_RD Host tab.
         if (!is_agent_mode && HostStartupManager::TryStartServiceIfInstalled()) {
             if (hSingleInstanceMutex) CloseHandle(hSingleInstanceMutex);
             for (int wait_i = 0; wait_i < 20; ++wait_i) {
@@ -1171,18 +1181,18 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // Initialize unified single host log file so all host sessions (SYSTEM, Winlogon, Desktop) append to sonic_host.log
-    sonic::common::Logger::Instance().Init("sonic_host", /*single_log_file=*/true);
+    // Initialize unified single host log file so all host sessions (SYSTEM, Winlogon, Desktop) append to omni_host.log
+    omni::common::Logger::Instance().Init("omni_host", /*single_log_file=*/true);
     {
-        auto saved_host = sonic::common::ReadHostRuntimeSnapshot();
+        auto saved_host = omni::common::ReadHostRuntimeSnapshot();
         if (saved_host.verbose_log && !start_verbose_log) start_verbose_log = true;
         if (saved_host.show_console && !start_console_visible && !is_agent_mode) start_console_visible = true;
     }
     if (start_verbose_log) {
-        sonic::common::Logger::Instance().SetEnhancedLogging(true);
+        omni::common::Logger::Instance().SetEnhancedLogging(true);
     }
-    SONIC_LOG_INFO("=== Sonic_VD Host Server v%s (PID: %lu, agent=%d, gui=%d) Started ===",
-                   SONIC_VD_VERSION_STR, GetCurrentProcessId(), is_agent_mode ? 1 : 0, show_gui ? 1 : 0);
+    OMNI_LOG_INFO("=== Omni RD Host Server v%s (PID: %lu, agent=%d, gui=%d) Started ===",
+                   OMNI_RD_VERSION_STR, GetCurrentProcessId(), is_agent_mode ? 1 : 0, show_gui ? 1 : 0);
 
     g_show_dash_event = HostStartupManager::CreateOrOpenGlobalEvent(
         HostStartupManager::kShowDashEventName, FALSE, FALSE);
@@ -1190,13 +1200,13 @@ int main(int argc, char* argv[]) {
         HostStartupManager::kGracefulExitEventName, TRUE, FALSE);
 
     if (show_gui) {
-        DebugConsole::Initialize("Sonic_VD Host Server - Debug Console (CMD)", start_console_visible);
+        DebugConsole::Initialize("Omni RD Host Server - Debug Console (CMD)", start_console_visible);
     } else {
         AttachConsole(ATTACH_PARENT_PROCESS);
     }
 
     std::printf("====================================================================\n");
-    std::printf("  Sonic_VD Host: Multi-Monitor Zero-Copy DXGI/WGC -> NVENC -> UDP   \n");
+    std::printf("  Omni_RD Host: Multi-Monitor Zero-Copy DXGI/WGC -> NVENC -> UDP   \n");
     std::printf("====================================================================\n");
 
     // Attach to active input desktop (Winlogon at pre-login boot screen, or Default when logged in)
@@ -1221,7 +1231,7 @@ int main(int argc, char* argv[]) {
 
     HostNetworkEngine net_engine;
     g_net_engine_ptr = &net_engine;
-    sonic::common::HostCredUnlockServer cred_unlock_srv;
+    omni::common::HostCredUnlockServer cred_unlock_srv;
     if (!is_agent_mode || HostStartupManager::IsRunningAsSystem()) {
         cred_unlock_srv.Start();
         net_engine.SetCredUnlockServer(&cred_unlock_srv);
@@ -1232,9 +1242,9 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    sonic::common::TcpResourceHostBridge tcp_res_bridge;
+    omni::common::TcpResourceHostBridge tcp_res_bridge;
     tcp_res_bridge.SetLogger([](const std::string& msg) {
-        SONIC_LOG_NET(LOG_LEVEL_INFO, "%s", msg.c_str());
+        OMNI_LOG_NET(LOG_LEVEL_INFO, "%s", msg.c_str());
     });
     if (!is_agent_mode || HostStartupManager::IsRunningAsSystem()) {
         uint16_t res_port = (input_port == DEFAULT_INPUT_UDP_PORT)
@@ -1252,7 +1262,7 @@ int main(int argc, char* argv[]) {
         if (!actual_user.empty() && !HostSessionManager::UsersMatch(actual_user, saved_session_user)) {
             std::string reason = "Another user (" + actual_user +
                                  ") logged in to the Host session. Your remote session was disconnected.";
-            SONIC_LOG_WARN("[Security] %s (expected='%s')", reason.c_str(), saved_session_user.c_str());
+            OMNI_LOG_WARN("[Security] %s (expected='%s')", reason.c_str(), saved_session_user.c_str());
             net_engine.SendSessionNoticeTo(saved_client_ip, saved_video_port,
                                            SESSION_NOTICE_DISCONNECTED_OTHER_USER, reason);
             HostStartupManager::ClearActiveClientSession();
@@ -1410,14 +1420,14 @@ int main(int argc, char* argv[]) {
                 (desktop_default || last_vonly_retry_tp.time_since_epoch().count() == 0 ||
                  std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_vonly_retry_tp).count() >= 3)) {
                 last_vonly_retry_tp = now_tp;
-                SONIC_LOG_ACT("RdpSessionPrivacyIsolation: enforcing virtual-only display isolation (desired_monitors=%zu, desktop_default=%d)",
+                OMNI_LOG_ACT("RdpSessionPrivacyIsolation: enforcing virtual-only display isolation (desired_monitors=%zu, desktop_default=%d)",
                               pipeline.GetDesiredMonitors(), desktop_default ? 1 : 0);
                 pipeline.RequestModeAndMonitorsAsync(pipeline.GetDesiredMonitors(), true);
             }
         }
     };
 
-    sonic::common::SystemMetricsSampler perf_sampler;
+    omni::common::SystemMetricsSampler perf_sampler;
     auto last_perf_log = std::chrono::steady_clock::now();
     bool logged_first_perf = false;
     uint64_t last_perf_bytes = net_engine.GetBytesSent();
@@ -1432,10 +1442,10 @@ int main(int argc, char* argv[]) {
         uint64_t cur_bytes = net_engine.GetBytesSent();
         uint64_t cur_pkts = net_engine.GetPacketsSent();
         double sec = static_cast<double>(elapsed_ms) / 1000.0;
-        double sonic_tx_mbps = (cur_bytes >= last_perf_bytes && sec > 0.01)
+        double omni_tx_mbps = (cur_bytes >= last_perf_bytes && sec > 0.01)
             ? (static_cast<double>(cur_bytes - last_perf_bytes) * 8.0) / (sec * 1'000'000.0)
             : 0.0;
-        double sonic_pps = (cur_pkts >= last_perf_pkts && sec > 0.01)
+        double omni_pps = (cur_pkts >= last_perf_pkts && sec > 0.01)
             ? static_cast<double>(cur_pkts - last_perf_pkts) / sec
             : 0.0;
 
@@ -1445,31 +1455,31 @@ int main(int argc, char* argv[]) {
         if (active_client) logged_first_perf = true;
 
         auto snap = perf_sampler.Sample();
-        std::string sys_summary = sonic::common::SystemMetricsSampler::FormatSummary(snap);
-        SONIC_LOG_SYS(LOG_LEVEL_INFO, "[Resource] %s | SonicTx=%.2f Mbps (%.0f pps, FEC=%llu)",
-                      sys_summary.c_str(), sonic_tx_mbps, sonic_pps,
+        std::string sys_summary = omni::common::SystemMetricsSampler::FormatSummary(snap);
+        OMNI_LOG_SYS(LOG_LEVEL_INFO, "[Resource] %s | OmniTx=%.2f Mbps (%.0f pps, FEC=%llu)",
+                      sys_summary.c_str(), omni_tx_mbps, omni_pps,
                       static_cast<unsigned long long>(net_engine.GetFecPacketsSent()));
         if (active_client) {
             pipeline.LogPerfSummary(sec);
         }
     };
 
-    HANDLE hUiDisconnectEv = sonic::common::OpenOrCreateSharedEvent(sonic::common::kHostDisconnectEventName, TRUE, FALSE);
-    HANDLE hUiRefreshEv    = sonic::common::OpenOrCreateSharedEvent(sonic::common::kHostRefreshOptsEventName, TRUE, FALSE);
+    HANDLE hUiDisconnectEv = omni::common::OpenOrCreateSharedEvent(omni::common::kHostDisconnectEventName, TRUE, FALSE);
+    HANDLE hUiRefreshEv    = omni::common::OpenOrCreateSharedEvent(omni::common::kHostRefreshOptsEventName, TRUE, FALSE);
     auto last_snap_tp = std::chrono::steady_clock::time_point{};
     auto poll_ui_ipc_and_publish_state = [&](bool force_publish) {
         if (hUiDisconnectEv && WaitForSingleObject(hUiDisconnectEv, 0) == WAIT_OBJECT_0) {
             ResetEvent(hUiDisconnectEv);
-            SONIC_LOG_ACT("HostDisconnectClient: trigger=unified_ui");
-            net_engine.DisconnectCurrentClient("Session disconnected from Sonic_VD Host Tab");
+            OMNI_LOG_ACT("HostDisconnectClient: trigger=unified_ui");
+            net_engine.DisconnectCurrentClient("Session disconnected from Omni RD Host Tab");
             HostSessionManager::SetLocalLockScreenCurtain(false, "");
             if (g_lbl_status) {
                 SetWindowTextA(g_lbl_status, "Status: Remote client disconnected. Local console active.");
             }
         }
         if (hUiRefreshEv && WaitForSingleObject(hUiRefreshEv, 0) == WAIT_OBJECT_0) {
-            auto opts = sonic::common::ReadHostRuntimeSnapshot();
-            sonic::common::Logger::Instance().SetEnhancedLogging(opts.verbose_log);
+            auto opts = omni::common::ReadHostRuntimeSnapshot();
+            omni::common::Logger::Instance().SetEnhancedLogging(opts.verbose_log);
             if (show_gui && !is_agent_mode) {
                 DebugConsole::SetVisible(opts.show_console);
             }
@@ -1498,7 +1508,7 @@ int main(int argc, char* argv[]) {
         }
         last_snap_tp = now_tp;
 
-        sonic::common::HostRuntimeSnapshot snap;
+        omni::common::HostRuntimeSnapshot snap;
         snap.hostname         = g_dash_info.hostname;
         snap.lan_ip           = g_dash_info.lan_ip;
         snap.gpu_name         = g_dash_info.gpu_name;
@@ -1508,7 +1518,7 @@ int main(int argc, char* argv[]) {
         snap.video_port       = video_port;
         snap.input_port       = input_port;
         snap.show_console     = DebugConsole::IsVisible();
-        snap.verbose_log      = sonic::common::Logger::Instance().IsEnhancedLoggingEnabled();
+        snap.verbose_log      = omni::common::Logger::Instance().IsEnhancedLoggingEnabled();
         snap.frames_encoded   = pipeline.GetTotalEncodedFrames();
         snap.bytes_sent       = net_engine.GetBytesSent();
         snap.mic_pkts         = peripheral_mgr.GetMicPackets();
@@ -1520,7 +1530,7 @@ int main(int argc, char* argv[]) {
         } else {
             snap.status_text = "Listening on UDP :" + std::to_string(input_port) + " (LAN Beacon Active)";
         }
-        sonic::common::WriteHostRuntimeSnapshot(snap);
+        omni::common::WriteHostRuntimeSnapshot(snap);
     };
     poll_ui_ipc_and_publish_state(true);
 
@@ -1573,11 +1583,11 @@ int main(int argc, char* argv[]) {
             wc.hIcon = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(1));
             wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
             wc.hbrBackground = nullptr;
-            wc.lpszClassName = "SonicVDHostDashboardV2";
+            wc.lpszClassName = "OmniRDHostDashboardV2";
             RegisterClassExA(&wc);
 
-            g_host_theme_pref = sonic::common::LoadThemePreference();
-            g_host_palette = sonic::common::ResolveThemePalette(g_host_theme_pref, sonic::common::DetectOsLightTheme());
+            g_host_theme_pref = omni::common::LoadThemePreference();
+            g_host_palette = omni::common::ResolveThemePalette(g_host_theme_pref, omni::common::DetectOsLightTheme());
             g_host_brushes.Rebuild(g_host_palette);
 
             int sx = std::max(0, (GetSystemMetrics(SM_CXSCREEN) - kHostWinW) / 2);
@@ -1586,12 +1596,12 @@ int main(int argc, char* argv[]) {
             g_host_hwnd = CreateWindowExA(
                 WS_EX_APPWINDOW,
                 wc.lpszClassName,
-                "Sonic_VD Host Server Dashboard v" SONIC_VD_VERSION_STR,
+                "Omni RD Host Server Dashboard v" OMNI_RD_VERSION_STR,
                 WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU,
                 sx, sy, kHostWinW, kHostWinH,
                 nullptr, nullptr, wc.hInstance, nullptr);
-            sonic::common::ApplyModernWindowChrome(g_host_hwnd, g_host_palette, 14, true);
-            sonic::common::ApplyControlThemeRecursive(g_host_hwnd, g_host_palette.is_dark);
+            omni::common::ApplyModernWindowChrome(g_host_hwnd, g_host_palette, 14, true);
+            omni::common::ApplyControlThemeRecursive(g_host_hwnd, g_host_palette.is_dark);
             WTSRegisterSessionNotification(g_host_hwnd, NOTIFY_FOR_THIS_SESSION);
 
             // If a remote client is already connected or `--tray` was requested, start minimized in the System Tray
@@ -1641,6 +1651,20 @@ int main(int argc, char* argv[]) {
                     if (active_mons > 0) {
                         pipeline.SyncTopologyFromDesktop(false);
                     }
+                    std::string client_conn = net_engine.GetConnectedClientIp();
+                    bool is_connected = !client_conn.empty();
+                    if (is_connected && active_mons > 0 && IsInputDesktopDefault()) {
+                        static auto s_last_win_guard = std::chrono::steady_clock::time_point{};
+                        auto guard_now = std::chrono::steady_clock::now();
+                        if (s_last_win_guard.time_since_epoch().count() == 0 ||
+                            std::chrono::duration_cast<std::chrono::milliseconds>(guard_now - s_last_win_guard).count() >= 200) {
+                            s_last_win_guard = guard_now;
+                            auto srects = pipeline.GetStreamedRects();
+                            if (!srects.empty()) {
+                                ParsecVddManager::EnforceWindowsInsideStreamedMonitors(srects);
+                            }
+                        }
+                    }
                     if (active_mons != g_dash_info.monitor_count) {
                         g_dash_info.monitor_count = active_mons;
                         g_dash_info.gpu_name = pipeline.GetGpuName();
@@ -1664,8 +1688,6 @@ int main(int argc, char* argv[]) {
                     }
 
                     // 5. Auto-Minimize Host Window to System Tray when a Client connects!
-                    std::string client_conn = net_engine.GetConnectedClientIp();
-                    bool is_connected = !client_conn.empty();
                     bool rdp_blocked = ParsecVddManager::IsRemoteRdpSessionActive();
                     if (is_connected) {
                         std::string st = "Status: Connected & Streaming to Client at " + client_conn;

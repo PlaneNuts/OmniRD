@@ -5,7 +5,7 @@
 #include <limits>
 #include <vector>
 
-namespace sonic::common {
+namespace omni::common {
 
 struct ClientStreamWindowRect {
     int stream_id = 0;
@@ -24,7 +24,7 @@ struct ResolvedClientMouseTarget {
     bool rerouted = false;
 };
 
-// Routes window-relative SDL mouse coordinates across multiple Sonic_VD Client windows.
+// Routes window-relative SDL mouse coordinates across multiple Omni RD Client windows.
 // During a mouse drag (button held), Windows/SDL captures motion events to the origin window,
 // causing local_x/local_y to exceed [0..win_w, 0..win_h] as the cursor enters another monitor window.
 // Mapping via global Client desktop coordinates allows dragging windows smoothly across streams.
@@ -63,7 +63,7 @@ inline ResolvedClientMouseTarget ResolveClientMouseTarget(
     const float gx = static_cast<float>(src->left) + source_local_x;
     const float gy = static_cast<float>(src->top) + source_local_y;
 
-    // 1. Direct hit test against all open Sonic_VD monitor windows in Client desktop coordinates
+    // 1. Direct hit test against all open Omni_RD monitor windows in Client desktop coordinates
     for (const auto& w : windows) {
         if (w.width <= 0 || w.height <= 0) continue;
         const float wl = static_cast<float>(w.left);
@@ -164,4 +164,4 @@ inline bool ShouldForwardSystemKeyCombo(
     return stream_is_fullscreen;
 }
 
-} // namespace sonic::common
+} // namespace omni::common

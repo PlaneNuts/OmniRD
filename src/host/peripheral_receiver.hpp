@@ -37,7 +37,7 @@
 #pragma comment(lib, "mf.lib")
 #pragma comment(lib, "mfuuid.lib")
 
-namespace sonic::host {
+namespace omni::host {
 
 using Microsoft::WRL::ComPtr;
 
@@ -64,13 +64,13 @@ public:
     virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
 };
 
-using sonic::common::SharedWebcamFrameBuffer;
+using omni::common::SharedWebcamFrameBuffer;
 
 // ============================================================================
 // Phase 6 (Host): Peripheral Receiver & Virtual Device Injector
 // 1. Gamepads  -> ViGEmBus Kernel Bus (Virtual Xbox 360 Controller + Rumble feedback)
 // 2. Microphone -> WASAPI Low-Latency Audio Render Endpoint (VB-Cable / Virtual Mic)
-// 3. Webcam    -> Named Shared Memory + Windows 11 MF Virtual Camera (sonic_vcam.dll)
+// 3. Webcam    -> Named Shared Memory + Windows 11 MF Virtual Camera (omni_vcam.dll)
 // 4. Other USB -> USB/IP (`usbip.exe`) dynamic BusID attach/detach over TCP 3240
 // ============================================================================
 class HostPeripheralManager {
@@ -145,7 +145,7 @@ public:
             SwitchHostDefaultMicrophone(virtual_mic_capture_id_);
             mic_redirected_ = true;
             std::printf("[Peripherals] RDP-Style Mic Redirection ACTIVE: Automatically switched Host Default Mic to Virtual Mic.\n");
-            SONIC_LOG_INFO("[Audio] Host Default Microphone switched to Virtual Mic ('CABLE Output')");
+            OMNI_LOG_INFO("[Audio] Host Default Microphone switched to Virtual Mic ('CABLE Output')");
         }
 
         UINT32 padding = 0;
@@ -194,7 +194,7 @@ public:
             if (mic_redirected_ && !original_mic_capture_id_.empty()) {
                 SwitchHostDefaultMicrophone(original_mic_capture_id_);
                 mic_redirected_ = false;
-                SONIC_LOG_INFO("[Audio] Client muted microphone -> restored Host Default Microphone");
+                OMNI_LOG_INFO("[Audio] Client muted microphone -> restored Host Default Microphone");
             }
         }
     }
@@ -248,13 +248,13 @@ public:
             if (hdr.pixel_format == 2) {
                 if (DecodeJpegToBgra(webcam_accum_.data(), total_payload_bytes, webcam_decoded_bgra_, out_w, out_h) &&
                     out_w >= 64 && out_h >= 64 &&
-                    out_w <= sonic::common::kSonicVCamMaxWidth && out_h <= sonic::common::kSonicVCamMaxHeight) {
+                    out_w <= omni::common::kOmniVCamMaxWidth && out_h <= omni::common::kOmniVCamMaxHeight) {
                     src_bgra = webcam_decoded_bgra_.data();
                     src_bytes = static_cast<size_t>(out_w) * out_h * 4;
                 }
             } else if (hdr.pixel_format == 0 &&
                        hdr.width >= 64 && hdr.height >= 64 &&
-                       hdr.width <= sonic::common::kSonicVCamMaxWidth && hdr.height <= sonic::common::kSonicVCamMaxHeight) {
+                       hdr.width <= omni::common::kOmniVCamMaxWidth && hdr.height <= omni::common::kOmniVCamMaxHeight) {
                 size_t expected = static_cast<size_t>(hdr.width) * hdr.height * 4;
                 if (total_payload_bytes >= expected && expected <= sizeof(shared_webcam_view_->pixels)) {
                     out_w = hdr.width;
@@ -275,7 +275,7 @@ public:
                 InterlockedIncrement64(reinterpret_cast<volatile LONG64*>(&shared_webcam_view_->frame_id));
                 uint64_t cnt = ++webcam_frames_;
                 if (cnt == 1) {
-                    SONIC_LOG_INFO("[Webcam] Receiving remote client webcam stream (%ux%u, fmt=%u) -> Virtual Webcam active",
+                    OMNI_LOG_INFO("[Webcam] Receiving remote client webcam stream (%ux%u, fmt=%u) -> Virtual Webcam active",
                                    out_w, out_h, static_cast<unsigned>(hdr.pixel_format));
                 }
             }
@@ -401,14 +401,14 @@ public:
             }
             std::lock_guard<std::mutex> vlk(vcam_lifecycle_mutex_);
             ShutdownVirtualCamera(/*remove_device=*/true);
-            SONIC_LOG_INFO("[Webcam] Client toggled webcam OFF -> Virtual Camera stopped & removed from Host");
+            OMNI_LOG_INFO("[Webcam] Client toggled webcam OFF -> Virtual Camera stopped & removed from Host");
         } else {
             std::lock_guard<std::mutex> vlk(vcam_lifecycle_mutex_);
             if (!virtual_camera_) {
                 InitVirtualCamera(/*allow_retry=*/true);
             }
             if (!prev) {
-                SONIC_LOG_INFO("[Webcam] Client toggled webcam ON -> Virtual Camera active on Host");
+                OMNI_LOG_INFO("[Webcam] Client toggled webcam ON -> Virtual Camera active on Host");
             }
         }
     }
@@ -417,7 +417,7 @@ public:
 
     bool IsWebcamConsumerActive() const {
         const SharedWebcamFrameBuffer* view = shared_webcam_view_;
-        if (!view || view->magic != sonic::common::kSonicVCamShmMagic) return false;
+        if (!view || view->magic != omni::common::kOmniVCamShmMagic) return false;
         if (view->consumer_count == 0) return false;
         uint64_t ctick = view->consumer_tick_ms;
         uint64_t now_ms = GetTickCount64();
@@ -491,7 +491,7 @@ private:
                                 selected_device = dev;
                                 std::wprintf(L"[Peripherals] Bound Client Microphone Passthrough to Virtual Audio Cable: %ls\n",
                                              var_name.pwszVal);
-                                SONIC_LOG_INFO("[Audio] Selected Host virtual mic render sink: '%ls'", var_name.pwszVal);
+                                OMNI_LOG_INFO("[Audio] Selected Host virtual mic render sink: '%ls'", var_name.pwszVal);
                             }
                         }
                         PropVariantClear(&var_name);
@@ -507,16 +507,16 @@ private:
 
         if (!selected_device) {
             if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eCommunications, selected_device.GetAddressOf()))) {
-                SONIC_LOG_WARN("[Audio] No virtual or default communications render endpoint found for Host Mic Sink");
+                OMNI_LOG_WARN("[Audio] No virtual or default communications render endpoint found for Host Mic Sink");
                 return;
             }
             std::printf("[Peripherals] Initialized WASAPI Audio Sink on Default Communications Endpoint (install VB-Cable to expose as Virtual Mic).\n");
-            SONIC_LOG_WARN("[Audio] VB-Cable ('CABLE Input') not found; fell back to default communications render endpoint");
+            OMNI_LOG_WARN("[Audio] VB-Cable ('CABLE Input') not found; fell back to default communications render endpoint");
         }
 
         if (FAILED(selected_device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                              reinterpret_cast<void**>(audio_client_.GetAddressOf())))) {
-            SONIC_LOG_WARN("[Audio] IAudioClient::Activate failed for Host Mic Sink");
+            OMNI_LOG_WARN("[Audio] IAudioClient::Activate failed for Host Mic Sink");
             return;
         }
 
@@ -564,7 +564,7 @@ private:
             }
         }
         if (FAILED(hr)) {
-            SONIC_LOG_WARN("[Audio] Host Virtual Mic WASAPI Initialize failed hr=0x%08lX", static_cast<unsigned long>(hr));
+            OMNI_LOG_WARN("[Audio] Host Virtual Mic WASAPI Initialize failed hr=0x%08lX", static_cast<unsigned long>(hr));
             audio_client_.Reset();
             return;
         }
@@ -572,7 +572,7 @@ private:
         audio_client_->GetBufferSize(&buffer_frame_count_);
         if (SUCCEEDED(audio_client_->GetService(IID_PPV_ARGS(render_client_.GetAddressOf())))) {
             audio_client_->Start();
-            SONIC_LOG_INFO("[Audio] Host Virtual Mic WASAPI sink started (%u Hz, %u ch, %u-bit %s, buf=%u frames)",
+            OMNI_LOG_INFO("[Audio] Host Virtual Mic WASAPI sink started (%u Hz, %u ch, %u-bit %s, buf=%u frames)",
                            MIC_SAMPLE_RATE, mix_channels_, mix_bits_, mix_is_float_ ? "float" : "pcm", buffer_frame_count_);
         }
     }
@@ -681,7 +681,7 @@ private:
 
         UINT w = 0, h = 0;
         if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0 ||
-            w > sonic::common::kSonicVCamMaxWidth || h > sonic::common::kSonicVCamMaxHeight) {
+            w > omni::common::kOmniVCamMaxWidth || h > omni::common::kOmniVCamMaxHeight) {
             return false;
         }
 
@@ -709,13 +709,13 @@ private:
         char* slash = std::strrchr(exe_path, '\\');
         if (!slash) return false;
         *(slash + 1) = '\0';
-        std::string dll_path = std::string(exe_path) + "sonic_vcam.dll";
+        std::string dll_path = std::string(exe_path) + "omni_vcam.dll";
         if (GetFileAttributesA(dll_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-            SONIC_LOG_WARN("[Webcam] sonic_vcam.dll not found alongside sonic_host.exe (%s)", dll_path.c_str());
+            OMNI_LOG_WARN("[Webcam] omni_vcam.dll not found alongside omni_host.exe (%s)", dll_path.c_str());
             return false;
         }
 
-        std::string reg_key = std::string("SOFTWARE\\Classes\\CLSID\\") + sonic::common::kSonicVCamClsidStrA + "\\InprocServer32";
+        std::string reg_key = std::string("SOFTWARE\\Classes\\CLSID\\") + omni::common::kOmniVCamClsidStrA + "\\InprocServer32";
         char cur_val[MAX_PATH] = {};
         DWORD cur_sz = sizeof(cur_val);
         if (RegGetValueA(HKEY_LOCAL_MACHINE, reg_key.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, cur_val, &cur_sz) == ERROR_SUCCESS &&
@@ -730,12 +730,12 @@ private:
             HRESULT hr = pReg ? pReg() : E_FAIL;
             FreeLibrary(hMod);
             if (SUCCEEDED(hr)) {
-                SONIC_LOG_INFO("[Webcam] Registered COM virtual camera source '%s'", dll_path.c_str());
+                OMNI_LOG_INFO("[Webcam] Registered COM virtual camera source '%s'", dll_path.c_str());
                 return true;
             }
-            SONIC_LOG_WARN("[Webcam] DllRegisterServer('%s') returned hr=0x%08lX", dll_path.c_str(), static_cast<unsigned long>(hr));
+            OMNI_LOG_WARN("[Webcam] DllRegisterServer('%s') returned hr=0x%08lX", dll_path.c_str(), static_cast<unsigned long>(hr));
         } else {
-            SONIC_LOG_WARN("[Webcam] LoadLibrary('%s') failed err=%lu", dll_path.c_str(), GetLastError());
+            OMNI_LOG_WARN("[Webcam] LoadLibrary('%s') failed err=%lu", dll_path.c_str(), GetLastError());
         }
         return false;
     }
@@ -750,14 +750,14 @@ private:
             if (SUCCEEDED(hr_mf)) {
                 mf_started_ = true;
             } else {
-                SONIC_LOG_WARN("[Webcam] MFStartup(MFSTARTUP_FULL) returned hr=0x%08lX", static_cast<unsigned long>(hr_mf));
+                OMNI_LOG_WARN("[Webcam] MFStartup(MFSTARTUP_FULL) returned hr=0x%08lX", static_cast<unsigned long>(hr_mf));
             }
         }
 
         HMODULE hSensorGroup = GetModuleHandleA("mfsensorgroup.dll");
         if (!hSensorGroup) hSensorGroup = LoadLibraryA("mfsensorgroup.dll");
         if (!hSensorGroup) {
-            SONIC_LOG_WARN("[Webcam] mfsensorgroup.dll unavailable on this Windows version (requires Windows 11+)");
+            OMNI_LOG_WARN("[Webcam] mfsensorgroup.dll unavailable on this Windows version (requires Windows 11+)");
             return;
         }
 
@@ -770,7 +770,7 @@ private:
         auto pCreateVCam  = reinterpret_cast<PfnMFCreateVCam>(GetProcAddress(hSensorGroup, "MFCreateVirtualCamera"));
         if (!pCreateVCam) {
             std::printf("[Peripherals] MFCreateVirtualCamera export not found in mfsensorgroup.dll.\n");
-            SONIC_LOG_WARN("[Webcam] MFCreateVirtualCamera export not found in mfsensorgroup.dll");
+            OMNI_LOG_WARN("[Webcam] MFCreateVirtualCamera export not found in mfsensorgroup.dll");
             return;
         }
 
@@ -778,7 +778,7 @@ private:
             BOOL supported = FALSE;
             if (SUCCEEDED(pIsSupported(MFVirtualCameraType_SoftwareCameraSource, &supported)) && !supported) {
                 std::printf("[Peripherals] MFVirtualCameraType_SoftwareCameraSource not supported on this OS.\n");
-                SONIC_LOG_WARN("[Webcam] MFVirtualCameraType_SoftwareCameraSource not supported on this OS");
+                OMNI_LOG_WARN("[Webcam] MFVirtualCameraType_SoftwareCameraSource not supported on this OS");
                 return;
             }
         }
@@ -790,8 +790,8 @@ private:
                 MFVirtualCameraType_SoftwareCameraSource,
                 lt,
                 acc,
-                sonic::common::kSonicVCamFriendlyNameW,
-                sonic::common::kSonicVCamClsidStrW,
+                omni::common::kOmniVCamFriendlyNameW,
+                omni::common::kOmniVCamClsidStrW,
                 nullptr,
                 0,
                 &out_vcam);
@@ -810,7 +810,7 @@ private:
         ComPtr<IMFVirtualCamera> vcam;
         HRESULT hr_sess_all = E_FAIL;
         HRESULT hr_sess_cu = E_FAIL;
-        // Prefer Session + AllUsers so sonic_host.exe owns the clean handle lifecycle and lets
+        // Prefer Session + AllUsers so omni_host.exe owns the clean handle lifecycle and lets
         // CAM: ON/OFF show or remove the device immediately (retry only on explicit toggle settle).
         bool started = false;
         const int max_attempts = allow_retry ? 4 : 1;
@@ -829,7 +829,7 @@ private:
             std::printf("[Peripherals] MFVirtualCamera Start failed (Session_All=0x%08lX, CurrentUser=0x%08lX)\n",
                         static_cast<unsigned long>(hr_sess_all),
                         static_cast<unsigned long>(hr_sess_cu));
-            SONIC_LOG_WARN("[Webcam] MFVirtualCamera failed (Session_All=0x%08lX, CurrentUser=0x%08lX)",
+            OMNI_LOG_WARN("[Webcam] MFVirtualCamera failed (Session_All=0x%08lX, CurrentUser=0x%08lX)",
                            static_cast<unsigned long>(hr_sess_all),
                            static_cast<unsigned long>(hr_sess_cu));
             return;
@@ -837,9 +837,9 @@ private:
 
         virtual_camera_ = std::move(vcam);
         virtual_camera_is_system_ = false;
-        std::printf("[Peripherals] Windows Virtual Webcam ('Sonic_VD Virtual Webcam') started in Device Manager & apps.\n");
-        SONIC_LOG_INFO("[Webcam] Started Windows Virtual Camera 'Sonic_VD Virtual Webcam' (CLSID=%s)",
-                       sonic::common::kSonicVCamClsidStrA);
+        std::printf("[Peripherals] Windows Virtual Webcam ('Omni RD Virtual Webcam') started in Device Manager & apps.\n");
+        OMNI_LOG_INFO("[Webcam] Started Windows Virtual Camera 'Omni RD Virtual Webcam' (CLSID=%s)",
+                       omni::common::kOmniVCamClsidStrA);
     }
 
     void ShutdownVirtualCamera(bool remove_device = true) {
@@ -852,7 +852,7 @@ private:
             virtual_camera_->Shutdown();
             virtual_camera_.Reset();
             virtual_camera_is_system_ = false;
-            SONIC_LOG_INFO("[Webcam] Stopped%s Windows Virtual Camera 'Sonic_VD Virtual Webcam'",
+            OMNI_LOG_INFO("[Webcam] Stopped%s Windows Virtual Camera 'Omni RD Virtual Webcam'",
                            remove_device ? " & removed" : "");
         }
         if (remove_device) {
@@ -867,8 +867,8 @@ private:
                     if (SUCCEEDED(pCreateVCam(MFVirtualCameraType_SoftwareCameraSource,
                                               MFVirtualCameraLifetime_System,
                                               MFVirtualCameraAccess_AllUsers,
-                                              sonic::common::kSonicVCamFriendlyNameW,
-                                              sonic::common::kSonicVCamClsidStrW,
+                                              omni::common::kOmniVCamFriendlyNameW,
+                                              omni::common::kOmniVCamClsidStrW,
                                               nullptr, 0, &sys_vcam)) && sys_vcam) {
                         sys_vcam->Stop();
                         sys_vcam->Remove();
@@ -882,24 +882,24 @@ private:
     void InitSharedWebcamSink() {
         PSECURITY_DESCRIPTOR pSd = nullptr;
         SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, FALSE };
-        if (sonic::common::CreatePermissiveVCamSecurityDescriptor(&pSd)) {
+        if (omni::common::CreatePermissiveVCamSecurityDescriptor(&pSd)) {
             sa.lpSecurityDescriptor = pSd;
         }
         LPSECURITY_ATTRIBUTES psa = sa.lpSecurityDescriptor ? &sa : nullptr;
 
-        if (!sonic::common::IsSharedWebcamTestOverrideActive()) {
+        if (!omni::common::IsSharedWebcamTestOverrideActive()) {
             shared_webcam_map_ = CreateFileMappingA(
                 INVALID_HANDLE_VALUE,
                 psa,
                 PAGE_READWRITE,
                 0,
                 sizeof(SharedWebcamFrameBuffer),
-                sonic::common::kSonicVCamShmGlobalName);
+                omni::common::kOmniVCamShmGlobalName);
         }
 
-        const char* active_target = sonic::common::kSonicVCamShmGlobalName;
+        const char* active_target = omni::common::kOmniVCamShmGlobalName;
         if (!shared_webcam_map_) {
-            std::string fallback_path = sonic::common::GetSharedWebcamFileFallbackPath();
+            std::string fallback_path = omni::common::GetSharedWebcamFileFallbackPath();
             shared_webcam_file_ = CreateFileA(
                 fallback_path.c_str(),
                 GENERIC_READ | GENERIC_WRITE,
@@ -918,7 +918,7 @@ private:
                     nullptr);
                 active_target = fallback_path.c_str();
             } else {
-                SONIC_LOG_WARN("[Webcam] CreateFileA('%s') failed err=%lu", fallback_path.c_str(), GetLastError());
+                OMNI_LOG_WARN("[Webcam] CreateFileA('%s') failed err=%lu", fallback_path.c_str(), GetLastError());
             }
         }
 
@@ -931,7 +931,7 @@ private:
             shared_webcam_view_ = static_cast<SharedWebcamFrameBuffer*>(
                 MapViewOfFile(shared_webcam_map_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedWebcamFrameBuffer)));
             if (shared_webcam_view_) {
-                shared_webcam_view_->magic = sonic::common::kSonicVCamShmMagic;
+                shared_webcam_view_->magic = omni::common::kOmniVCamShmMagic;
                 shared_webcam_view_->width = 640;
                 shared_webcam_view_->height = 480;
                 shared_webcam_view_->stride = 640 * 4;
@@ -942,10 +942,10 @@ private:
                 shared_webcam_view_->host_tick_ms = 0;
                 shared_webcam_view_->consumer_tick_ms = 0;
                 std::printf("[Peripherals] Initialized Virtual Webcam Shared Sink ('%s').\n", active_target);
-                SONIC_LOG_INFO("[Webcam] Initialized Virtual Webcam Shared Sink ('%s')", active_target);
+                OMNI_LOG_INFO("[Webcam] Initialized Virtual Webcam Shared Sink ('%s')", active_target);
             }
         } else {
-            SONIC_LOG_WARN("[Webcam] CreateFileMappingA for Virtual Webcam failed err=%lu", GetLastError());
+            OMNI_LOG_WARN("[Webcam] CreateFileMappingA for Virtual Webcam failed err=%lu", GetLastError());
         }
 
         InitVirtualCamera();
@@ -996,4 +996,4 @@ private:
     std::atomic<uint64_t> webcam_frames_{0};
 };
 
-} // namespace sonic::host
+} // namespace omni::host

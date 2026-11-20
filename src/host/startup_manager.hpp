@@ -24,24 +24,24 @@
 #pragma comment(lib, "wtsapi32.lib")
 #pragma comment(lib, "userenv.lib")
 
-namespace sonic::host {
+namespace omni::host {
 
 // ============================================================================
 // Native Windows SYSTEM Service & Console Session Watchdog Manager
-// - Runs `SonicVDHostService` in Session 0 as NT AUTHORITY\SYSTEM
-// - Automatically spawns and supervises `sonic_host.exe --agent` as SYSTEM
+// - Runs `OmniRDHostService` in Session 0 as NT AUTHORITY\SYSTEM
+// - Automatically spawns and supervises `omni_host.exe --agent` as SYSTEM
 //   inside the active physical/VM Console Session (WTSGetActiveConsoleSessionId())
 // - Persists across cold reboots (pre-logon Winlogon screen), UAC prompts,
 //   user sign-ins, fast user switching, and user logoffs!
 // ============================================================================
 class HostStartupManager {
 public:
-    static constexpr const char* kServiceName        = "SonicVDHostService";
-    static constexpr const char* kServiceDisplayName = "Sonic_VD Host Server Service";
-    static constexpr const char* kAgentMutexName     = "Global\\SonicVD_Host_Agent_Mutex";
-    static constexpr const char* kShowDashEventName  = "Global\\SonicVD_Host_ShowDashboard_Event";
-    static constexpr const char* kManualStopEventName = "Global\\SonicVD_Host_ManualStop_Event";
-    static constexpr const char* kGracefulExitEventName = "Global\\SonicVD_Host_GracefulExit_Event";
+    static constexpr const char* kServiceName        = "OmniRDHostService";
+    static constexpr const char* kServiceDisplayName = "Omni Remote Desktop Host Service";
+    static constexpr const char* kAgentMutexName     = "Global\\OmniRD_Host_Agent_Mutex";
+    static constexpr const char* kShowDashEventName  = "Global\\OmniRD_Host_ShowDashboard_Event";
+    static constexpr const char* kManualStopEventName = "Global\\OmniRD_Host_ManualStop_Event";
+    static constexpr const char* kGracefulExitEventName = "Global\\OmniRD_Host_GracefulExit_Event";
 
     // Creates a permissive SECURITY_DESCRIPTOR (NULL DACL) so both SYSTEM and standard desktop users
     // can open and signal global synchronization events without UAC elevation prompts.
@@ -98,7 +98,7 @@ public:
         return signaled;
     }
 
-    // Ensures HKLM\SOFTWARE\Sonic_VD has a permissive NULL DACL so both SYSTEM and standard AD users
+    // Ensures HKLM\SOFTWARE\Omni_RD has a permissive NULL DACL so both SYSTEM and standard AD users
     // can read/write persistent session state (AccessPin, ActiveClientIp) across session transitions.
     static HKEY OpenOrCreateSharedRegistryKey(REGSAM sam_desired = KEY_READ | KEY_WRITE) {
         SECURITY_ATTRIBUTES sa = {};
@@ -106,20 +106,20 @@ public:
         InitPermissiveSecurityAttributes(sa, sd);
 
         HKEY hKey = nullptr;
-        if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Sonic_VD", 0, nullptr,
+        if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Omni_RD", 0, nullptr,
                             REG_OPTION_NON_VOLATILE, sam_desired, &sa, &hKey, nullptr) == ERROR_SUCCESS) {
             if (sam_desired & WRITE_DAC) {
                 RegSetKeySecurity(hKey, DACL_SECURITY_INFORMATION, &sd);
             }
             return hKey;
         }
-        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Sonic_VD", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Omni_RD", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
             return hKey;
         }
         return nullptr;
     }
 
-    // Persists the 6-digit Host Access PIN in HKLM\SOFTWARE\Sonic_VD so it remains stable
+    // Persists the 6-digit Host Access PIN in HKLM\SOFTWARE\Omni_RD so it remains stable
     // across user logoffs, session transitions, and reboots.
     static std::string LoadOrSavePersistentPin(const std::string& fallback_pin) {
         HKEY hKey = OpenOrCreateSharedRegistryKey(KEY_READ | KEY_WRITE);
@@ -380,14 +380,14 @@ public:
         return auto_start;
     }
 
-    // Installs/updates the native Windows Service `SonicVDHostService` and starts it immediately
+    // Installs/updates the native Windows Service `OmniRDHostService` and starts it immediately
     // so the Host always runs as a persistent SYSTEM process across logoffs and reboots.
     static bool SetStartupEnabled(bool auto_start_on_boot, const std::string& exe_path) {
         // Clean up any legacy HKLM\Run value so Windows doesn't spawn a second non-SYSTEM copy at user login
         HKEY hRun = nullptr;
         if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
                           0, KEY_WRITE, &hRun) == ERROR_SUCCESS) {
-            RegDeleteValueA(hRun, "Sonic_VD_Host");
+            RegDeleteValueA(hRun, "Omni_RD_Host");
             RegCloseKey(hRun);
         }
 
@@ -432,7 +432,7 @@ public:
         // Configure description and automatic restart recovery actions
         SERVICE_DESCRIPTIONA desc = {};
         desc.lpDescription = const_cast<LPSTR>(
-            "Sonic_VD Ultra-Low-Latency Multi-Monitor Remote Desktop Host Service. "
+            "Omni_RD Ultra-Low-Latency Multi-Monitor Remote Desktop Host Service. "
             "Maintains pre-logon boot availability and continuous streaming across user logoffs.");
         ChangeServiceConfig2A(hSvc, SERVICE_CONFIG_DESCRIPTION, &desc);
 
@@ -448,7 +448,7 @@ public:
         ChangeServiceConfig2A(hSvc, SERVICE_CONFIG_FAILURE_ACTIONS, &sfa);
 
         // Clear any manual stop flag and grant desktop users Start/Stop control on the service
-        sonic::common::GrantUsersControlOnHostService(hSvc);
+        omni::common::GrantUsersControlOnHostService(hSvc);
         DWORD auto_dw = auto_start_on_boot ? 1 : 0;
         if (HKEY hKey = OpenOrCreateSharedRegistryKey(KEY_READ | KEY_WRITE)) {
             RegSetValueExA(hKey, "HostStartupAutoDesired", 0, REG_DWORD,
@@ -500,7 +500,7 @@ public:
         return running;
     }
 
-    // Entry point when `sonic_host.exe --service` is launched by Windows Service Control Manager
+    // Entry point when `omni_host.exe --service` is launched by Windows Service Control Manager
     static int RunServiceDispatcher() {
         SERVICE_TABLE_ENTRYA table[] = {
             { const_cast<LPSTR>(kServiceName), ServiceMain },
@@ -577,7 +577,7 @@ private:
         if (Process32FirstW(hSnap, &pe)) {
             do {
                 if (pe.th32ProcessID == exclude_pid || pe.th32ProcessID == GetCurrentProcessId()) continue;
-                if (_wcsicmp(pe.szExeFile, L"sonic_host.exe") == 0) {
+                if (_wcsicmp(pe.szExeFile, L"omni_host.exe") == 0) {
                     HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
                     if (hProc) {
                         TerminateProcess(hProc, 0);
@@ -593,7 +593,7 @@ private:
     // Finds the active interactive user session:
     // Checks physical console session first; if no user is signed into the physical console,
     // also checks WTSActive sessions (such as Hyper-V Enhanced Session Mode / vmconnect or RDP)
-    // so `sonic_host.exe` always launches under the logged-in User's graphical desktop session!
+    // so `omni_host.exe` always launches under the logged-in User's graphical desktop session!
     static DWORD GetActiveInteractiveSessionId(bool& out_has_logged_in_user) {
         out_has_logged_in_user = false;
 
@@ -634,7 +634,7 @@ private:
         return console_session;
     }
 
-    // Spawns `sonic_host.exe --agent` inside the active Interactive / Console Session:
+    // Spawns `omni_host.exe --agent` inside the active Interactive / Console Session:
     // - When a Windows / Active Directory user is logged in and unlocked (`allow_user_token == true` and
     //   `WTSQueryUserToken` succeeds), spawns the Host Agent AS THE LOGGED-IN USER so it natively captures
     //   DWM surfaces, multi-monitor layout, and taskbar system tray.
@@ -778,7 +778,7 @@ private:
         s_stop_event = CreateEventA(nullptr, TRUE, FALSE, nullptr);
         s_wake_event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
 
-        // Ensure HKLM\SOFTWARE\Sonic_VD has a permissive DACL so standard AD users and SYSTEM share state
+        // Ensure HKLM\SOFTWARE\Omni_RD has a permissive DACL so standard AD users and SYSTEM share state
         HKEY hInitKey = OpenOrCreateSharedRegistryKey(KEY_READ | KEY_WRITE | WRITE_DAC);
         if (hInitKey) RegCloseKey(hInitKey);
 
@@ -786,10 +786,10 @@ private:
         HANDLE hShowEv = CreateOrOpenGlobalEvent(kShowDashEventName, FALSE, FALSE);
         HANDLE hStopEv = CreateOrOpenGlobalEvent(kManualStopEventName, TRUE, FALSE);
         HANDLE hGracefulEv = CreateOrOpenGlobalEvent(kGracefulExitEventName, TRUE, FALSE);
-        HANDLE hRefreshOptsEv = sonic::common::OpenOrCreateSharedEvent(
-            sonic::common::kHostRefreshOptsEventName, TRUE, FALSE);
-        HANDLE hDisconnectEv = sonic::common::OpenOrCreateSharedEvent(
-            sonic::common::kHostDisconnectEventName, TRUE, FALSE);
+        HANDLE hRefreshOptsEv = omni::common::OpenOrCreateSharedEvent(
+            omni::common::kHostRefreshOptsEventName, TRUE, FALSE);
+        HANDLE hDisconnectEv = omni::common::OpenOrCreateSharedEvent(
+            omni::common::kHostDisconnectEventName, TRUE, FALSE);
         if (hDisconnectEv) ResetEvent(hDisconnectEv);
         if (hGracefulEv) ResetEvent(hGracefulEv);
 
@@ -896,4 +896,4 @@ private:
     }
 };
 
-} // namespace sonic::host
+} // namespace omni::host

@@ -11,7 +11,7 @@
 #include <cstdio>
 #include "protocol.h"
 
-namespace sonic::host {
+namespace omni::host {
 
 // Helper to query the name of a Windows Desktop handle (e.g., "Default" or "Winlogon")
 inline bool GetDesktopName(HDESK hDesk, char* out_buf, size_t buf_size) {
@@ -164,4 +164,4 @@ private:
     HCURSOR cur_appstart_ = nullptr;
 };
 
-} // namespace sonic::host
+} // namespace omni::host

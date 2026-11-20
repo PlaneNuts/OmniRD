@@ -15,10 +15,10 @@
 
 #pragma comment(lib, "shell32.lib")
 
-namespace sonic::common {
+namespace omni::common {
 
-constexpr const char* kClientGuiMutexName   = "Local\\SonicVDClientGuiSingleton";
-constexpr const char* kClientGuiRestoreEv   = "Local\\SonicVDClientRestoreEvent";
+constexpr const char* kClientGuiMutexName   = "Local\\OmniRDClientGuiSingleton";
+constexpr const char* kClientGuiRestoreEv   = "Local\\OmniRDClientRestoreEvent";
 
 class ClientSingleInstanceGuard {
 public:
@@ -83,17 +83,17 @@ public:
     ClientTrayController() = default;
     ~ClientTrayController() { Destroy(); }
 
-    bool EnsureCreated(bool show_disconnect_item, const char* tooltip = "Sonic_VD Remote Desktop") {
+    bool EnsureCreated(bool show_disconnect_item, const char* tooltip = "Omni Remote Desktop") {
         show_disconnect_ = show_disconnect_item;
         if (!hwnd_) {
             WNDCLASSEXA wc{};
             wc.cbSize = sizeof(wc);
             wc.lpfnWndProc = TrayWndProc;
             wc.hInstance = GetModuleHandleA(nullptr);
-            wc.lpszClassName = "SonicVDClientTrayMsgWnd";
+            wc.lpszClassName = "OmniRDClientTrayMsgWnd";
             RegisterClassExA(&wc);
 
-            hwnd_ = CreateWindowExA(0, wc.lpszClassName, "SonicVDClientTray", 0,
+            hwnd_ = CreateWindowExA(0, wc.lpszClassName, "OmniRDClientTray", 0,
                                     0, 0, 0, 0, nullptr, nullptr, wc.hInstance, this);
             if (!hwnd_) return false;
         }
@@ -107,7 +107,7 @@ public:
             nid.uCallbackMessage = kTrayCallbackMsg;
             nid.hIcon = LoadIconA(GetModuleHandleA(nullptr), MAKEINTRESOURCEA(1));
             if (!nid.hIcon) nid.hIcon = LoadIconA(nullptr, IDI_APPLICATION);
-            strncpy_s(nid.szTip, sizeof(nid.szTip), tooltip ? tooltip : "Sonic_VD", _TRUNCATE);
+            strncpy_s(nid.szTip, sizeof(nid.szTip), tooltip ? tooltip : "Omni Remote Desktop", _TRUNCATE);
             icon_added_ = (Shell_NotifyIconA(NIM_ADD, &nid) != FALSE);
         }
         return icon_added_;
@@ -164,12 +164,12 @@ private:
                 GetCursorPos(&pt);
                 HMENU menu = CreatePopupMenu();
                 if (menu) {
-                    AppendMenuA(menu, MF_STRING, kCmdRestore, "Restore Sonic_VD Window");
+                    AppendMenuA(menu, MF_STRING, kCmdRestore, "Restore Omni RD Window");
                     if (self->show_disconnect_) {
                         AppendMenuA(menu, MF_STRING, kCmdDisconnect, "Disconnect Session");
                     }
                     AppendMenuA(menu, MF_SEPARATOR, 0, nullptr);
-                    AppendMenuA(menu, MF_STRING, kCmdExit, "Exit Sonic_VD");
+                    AppendMenuA(menu, MF_STRING, kCmdExit, "Exit Omni RD");
                     SetForegroundWindow(hwnd);
                     UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
                     DestroyMenu(menu);
@@ -193,4 +193,4 @@ private:
     std::atomic<int> pending_action_{ 0 };
 };
 
-} // namespace sonic::common
+} // namespace omni::common

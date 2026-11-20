@@ -2,10 +2,10 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Launch Sonic Host (Release)",
+            "name": "Launch Omni Host (Release)",
             "type": "cppvsdbg",
             "request": "launch",
-            "program": "${workspaceFolder}/build/Release/sonic_host.exe",
+            "program": "${workspaceFolder}/build/Release/omni_host.exe",
             "args": [],
             "stopAtEntry": false,
             "cwd": "${workspaceFolder}",
@@ -14,10 +14,10 @@
             "preLaunchTask": "CMake: Build Release"
         },
         {
-            "name": "Launch Sonic Client (Release)",
+            "name": "Launch Omni Client (Release)",
             "type": "cppvsdbg",
             "request": "launch",
-            "program": "${workspaceFolder}/build/Release/sonic_client.exe",
+            "program": "${workspaceFolder}/build/Release/omni_client.exe",
             "args": [
                 "--host-ip",
                 "127.0.0.1",

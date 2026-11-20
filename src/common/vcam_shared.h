@@ -15,26 +15,26 @@
 
 #pragma comment(lib, "advapi32.lib")
 
-namespace sonic::common {
+namespace omni::common {
 
-// {7A4E5D21-9C3B-4F82-B61E-5C8D9A2F4E10}
-inline constexpr GUID CLSID_SonicVDVirtualCamSource = {
-    0x7a4e5d21, 0x9c3b, 0x4f82, { 0xb6, 0x1e, 0x5c, 0x8d, 0x9a, 0x2f, 0x4e, 0x10 }
+// {8B5F6E32-0D4C-4A93-872F-6D9E0B3F5E21}
+inline constexpr GUID CLSID_OmniRDVirtualCamSource = {
+    0x8b5f6e32, 0x0d4c, 0x4a93, { 0x87, 0x2f, 0x6d, 0x9e, 0x0b, 0x3f, 0x5e, 0x21 }
 };
 
-inline constexpr wchar_t kSonicVCamClsidStrW[]    = L"{7A4E5D21-9C3B-4F82-B61E-5C8D9A2F4E10}";
-inline constexpr char    kSonicVCamClsidStrA[]    = "{7A4E5D21-9C3B-4F82-B61E-5C8D9A2F4E10}";
-inline constexpr wchar_t kSonicVCamFriendlyNameW[] = L"Sonic_VD Virtual Webcam";
+inline constexpr wchar_t kOmniVCamClsidStrW[]    = L"{8B5F6E32-0D4C-4A93-872F-6D9E0B3F5E21}";
+inline constexpr char    kOmniVCamClsidStrA[]    = "{8B5F6E32-0D4C-4A93-872F-6D9E0B3F5E21}";
+inline constexpr wchar_t kOmniVCamFriendlyNameW[] = L"Omni RD Virtual Webcam";
 
-inline constexpr char    kSonicVCamShmGlobalName[] = "Global\\SonicVD_VirtualWebcam";
-inline constexpr char    kSonicVCamShmLocalName[]  = "Local\\SonicVD_VirtualWebcam";
-inline constexpr uint32_t kSonicVCamShmMagic       = 0x5343414Du; // "SCAM"
-inline constexpr uint32_t kSonicVCamMaxWidth       = 1920;
-inline constexpr uint32_t kSonicVCamMaxHeight      = 1080;
+inline constexpr char    kOmniVCamShmGlobalName[] = "Global\\OmniRD_VirtualWebcam";
+inline constexpr char    kOmniVCamShmLocalName[]  = "Local\\OmniRD_VirtualWebcam";
+inline constexpr uint32_t kOmniVCamShmMagic       = 0x4F43414Du; // "OCAM"
+inline constexpr uint32_t kOmniVCamMaxWidth       = 1920;
+inline constexpr uint32_t kOmniVCamMaxHeight      = 1080;
 
 #pragma pack(push, 4)
 struct SharedWebcamFrameBuffer {
-    uint32_t magic;            // kSonicVCamShmMagic ("SCAM")
+    uint32_t magic;            // kOmniVCamShmMagic ("OCAM")
     uint32_t width;
     uint32_t height;
     uint32_t stride;
@@ -44,27 +44,27 @@ struct SharedWebcamFrameBuffer {
     uint64_t timestamp_us;
     uint64_t host_tick_ms;
     uint64_t consumer_tick_ms; // Latest GetTickCount64() heartbeat from active consumer(s)
-    uint8_t  pixels[kSonicVCamMaxWidth * kSonicVCamMaxHeight * 4]; // Up to 720p BGRA32
+    uint8_t  pixels[kOmniVCamMaxWidth * kOmniVCamMaxHeight * 4]; // Up to 720p BGRA32
 };
 #pragma pack(pop)
 
 inline std::string GetSharedWebcamFileFallbackPath() {
     char env_path[MAX_PATH] = {};
-    if (GetEnvironmentVariableA("SONIC_VD_VCAM_TEST_FILE", env_path, sizeof(env_path)) > 0 && env_path[0] != '\0') {
+    if (GetEnvironmentVariableA("OMNI_RD_VCAM_TEST_FILE", env_path, sizeof(env_path)) > 0 && env_path[0] != '\0') {
         return std::string(env_path);
     }
     char prog_data[MAX_PATH] = {};
     if (GetEnvironmentVariableA("ProgramData", prog_data, sizeof(prog_data)) > 0 && prog_data[0] != '\0') {
-        std::string dir = std::string(prog_data) + "\\Sonic_VD";
+        std::string dir = std::string(prog_data) + "\\Omni_RD";
         CreateDirectoryA(dir.c_str(), nullptr);
         return dir + "\\vcam_shm.bin";
     }
-    return "C:\\ProgramData\\Sonic_VD\\vcam_shm.bin";
+    return "C:\\ProgramData\\Omni_RD\\vcam_shm.bin";
 }
 
 inline bool IsSharedWebcamTestOverrideActive() {
     char env_path[MAX_PATH] = {};
-    return GetEnvironmentVariableA("SONIC_VD_VCAM_TEST_FILE", env_path, sizeof(env_path)) > 0 && env_path[0] != '\0';
+    return GetEnvironmentVariableA("OMNI_RD_VCAM_TEST_FILE", env_path, sizeof(env_path)) > 0 && env_path[0] != '\0';
 }
 
 // Grants full access to SYSTEM/Admins/LocalService/NetworkService, read+write to Authenticated Users
@@ -84,7 +84,7 @@ inline HANDLE OpenSharedWebcamMappingForRead(HANDLE* out_backing_file = nullptr)
     if (out_backing_file) *out_backing_file = INVALID_HANDLE_VALUE;
 
     if (!IsSharedWebcamTestOverrideActive()) {
-        HANDLE hMap = OpenFileMappingA(FILE_MAP_READ, FALSE, kSonicVCamShmGlobalName);
+        HANDLE hMap = OpenFileMappingA(FILE_MAP_READ, FALSE, kOmniVCamShmGlobalName);
         if (hMap) return hMap;
     }
 
@@ -117,7 +117,7 @@ inline HANDLE OpenSharedWebcamMappingForReadWrite(HANDLE* out_backing_file = nul
     if (out_writable) *out_writable = false;
 
     if (!IsSharedWebcamTestOverrideActive()) {
-        HANDLE hMap = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, kSonicVCamShmGlobalName);
+        HANDLE hMap = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, kOmniVCamShmGlobalName);
         if (hMap) {
             if (out_writable) *out_writable = true;
             return hMap;
@@ -184,4 +184,4 @@ inline int ScoreWebcamCandidateSpec(
     return fmt_penalty + res_gap + over_1080 + fps_pen + tiny_pen;
 }
 
-} // namespace sonic::common
+} // namespace omni::common

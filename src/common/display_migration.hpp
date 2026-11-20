@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace sonic::common {
+namespace omni::common {
 
 struct DisplayWorkRect {
     long left = 0;
@@ -31,13 +31,14 @@ inline MigratedWindowRect ComputeMigratedWindowPlacement(
     const DisplayWorkRect& win_rect,
     const DisplayWorkRect& normal_rect,
     bool is_maximized,
-    bool has_normal_rect) {
+    bool has_normal_rect,
+    bool is_minimized = false) {
     long src_w = std::max<long>(320, src_work.right - src_work.left);
     long src_h = std::max<long>(240, src_work.bottom - src_work.top);
     long dst_w = std::max<long>(320, dst_work.right - dst_work.left);
     long dst_h = std::max<long>(240, dst_work.bottom - dst_work.top);
 
-    bool use_normal = (is_maximized && has_normal_rect &&
+    bool use_normal = ((is_maximized || is_minimized) && has_normal_rect &&
                        (normal_rect.right - normal_rect.left) >= 200 &&
                        (normal_rect.bottom - normal_rect.top) >= 150);
     const DisplayWorkRect& basis = use_normal ? normal_rect : win_rect;
@@ -74,6 +75,49 @@ inline MigratedWindowRect ComputeMigratedWindowPlacement(
     return MigratedWindowRect{ nx, ny, w, h };
 }
 
+// Returns true when a visible window has meaningful presence (center point inside OR >= 64px visible overlap)
+// inside at least one streamed monitor rectangle. Used to catch windows restored by taskbar clicks onto
+// un-detached physical monitors or stale off-screen coordinates.
+inline bool IsWindowVisibleOnAnyStreamedMonitor(
+    const DisplayWorkRect& win_rect,
+    const DisplayWorkRect* streamed_rects,
+    size_t streamed_count) {
+    if (!streamed_rects || streamed_count == 0) return true;
+    long cx = (win_rect.left + win_rect.right) / 2;
+    long cy = (win_rect.top + win_rect.bottom) / 2;
+    for (size_t i = 0; i < streamed_count; ++i) {
+        const auto& sr = streamed_rects[i];
+        if (cx >= sr.left && cx < sr.right && cy >= sr.top && cy < sr.bottom) {
+            return true;
+        }
+        long ix_l = std::max(win_rect.left, sr.left);
+        long ix_t = std::max(win_rect.top, sr.top);
+        long ix_r = std::min(win_rect.right, sr.right);
+        long ix_b = std::min(win_rect.bottom, sr.bottom);
+        if ((ix_r - ix_l) >= 64 && (ix_b - ix_t) >= 48) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Clamps an off-screen or unstreamed-monitor window cleanly into the destination streamed work area.
+inline MigratedWindowRect SnapOffstreamWindowToWorkRect(
+    const DisplayWorkRect& win_rect,
+    const DisplayWorkRect& dst_work) {
+    long dst_w = std::max<long>(320, dst_work.right - dst_work.left);
+    long dst_h = std::max<long>(240, dst_work.bottom - dst_work.top);
+    long raw_w = win_rect.right - win_rect.left;
+    long raw_h = win_rect.bottom - win_rect.top;
+    long w = (raw_w >= 200) ? std::clamp<long>(raw_w, 200, dst_w)
+                            : std::max<long>(480, (dst_w * 3) / 4);
+    long h = (raw_h >= 150) ? std::clamp<long>(raw_h, 150, dst_h)
+                            : std::max<long>(320, (dst_h * 3) / 4);
+    long nx = dst_work.left + std::max<long>(0, (dst_w - w) / 2);
+    long ny = dst_work.top + std::max<long>(0, (dst_h - h) / 2);
+    return MigratedWindowRect{ nx, ny, w, h };
+}
+
 // Converts effective Windows monitor DPI (96=100%, 120=125%, 144=150%, etc.) to 25% step units
 inline int32_t DpiToQuarterStepIndex(uint32_t dpi) {
     if (dpi < 96) dpi = 96;
@@ -96,4 +140,4 @@ inline int32_t ComputeTargetDpiScaleRel(
     return next_rel;
 }
 
-} // namespace sonic::common
+} // namespace omni::common

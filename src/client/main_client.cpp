@@ -46,8 +46,8 @@
 #include "../common/logger.hpp"
 
 using namespace std::chrono_literals;
-using namespace sonic;
-using namespace sonic::client;
+using namespace omni;
+using namespace omni::client;
 
 // Thread-safe Decoded Frame Buffer & Smart-Sizing UI State per Monitor Stream
 struct StreamRenderState {
@@ -132,7 +132,7 @@ struct StreamRenderState {
     uint64_t cumulative_latency_samples = 0;
     bool has_prev_present_tp = false;
     std::chrono::steady_clock::time_point prev_frame_present_tp{};
-    sonic::common::FramePacingTracker pacing_tracker;
+    omni::common::FramePacingTracker pacing_tracker;
 };
 
 static bool IsStreamInConnectingStage(const StreamRenderState* s,
@@ -140,8 +140,8 @@ static bool IsStreamInConnectingStage(const StreamRenderState* s,
     if (!s) return false;
     if (!s->nv12_texture) return true;
     int64_t target_ms = std::clamp<int64_t>(s->connecting_anim_target_ms,
-                                            sonic::common::kConnectAnimMinMs,
-                                            sonic::common::kConnectAnimMaxMs);
+                                            omni::common::kConnectAnimMinMs,
+                                            omni::common::kConnectAnimMaxMs);
     return std::chrono::duration_cast<std::chrono::milliseconds>(now - s->connect_start_tp).count() < target_ms;
 }
 
@@ -161,8 +161,8 @@ static void UpdateStreamWindowTitle(StreamRenderState* s, const std::string& hos
                     static_cast<uint32_t>(cur_h) == s->frame_height);
     char title_buf[192];
     std::snprintf(title_buf, sizeof(title_buf),
-                  "Sonic_VD v%s Monitor %u - Connected to %s (%ux%u -> %s %dx%d)",
-                  SONIC_VD_VERSION_STR, s->stream_id, host_ip.c_str(),
+                  "Omni RD v%s Monitor %u - Connected to %s (%ux%u -> %s %dx%d)",
+                  OMNI_RD_VERSION_STR, s->stream_id, host_ip.c_str(),
                   s->frame_width, s->frame_height,
                   is_1to1 ? "Native 1:1" : "Smart-Sized",
                   cur_w, cur_h);
@@ -213,7 +213,7 @@ static SDL_HitTestResult SDLCALL BorderlessWindowHitTest(SDL_Window* win, const 
     }
 
     bool toolbar_open = (state && state->toolbar_open);
-    auto lay = sonic::common::ComputeSessionToolbarLayout(w, false, false, false);
+    auto lay = omni::common::ComputeSessionToolbarLayout(w, false, false, false);
 
     bool is_borderless = (SDL_GetWindowFlags(win) & SDL_WINDOW_BORDERLESS) != 0;
     if (is_borderless) {
@@ -297,7 +297,7 @@ static void ToggleStreamFullscreen(StreamRenderState* s, bool global_borderless,
         s->resize_log_pending = false;
         std::printf("[Client] Window %u Full-Screen Borderless ON (%dx%d covering taskbar, requested native Host match)\n",
                     s->stream_id, mon_w, mon_h);
-        SONIC_LOG_ACT("Fullscreen ON: stream=%u monitor_rect=(%d,%d %dx%d) saved_window=%dx%d requested_host_res=%dx%d",
+        OMNI_LOG_ACT("Fullscreen ON: stream=%u monitor_rect=(%d,%d %dx%d) saved_window=%dx%d requested_host_res=%dx%d",
                       s->stream_id, mon_x, mon_y, mon_w, mon_h, s->saved_w, s->saved_h, mon_w, mon_h);
     } else {
         s->is_fullscreen = false;
@@ -318,7 +318,7 @@ static void ToggleStreamFullscreen(StreamRenderState* s, bool global_borderless,
         s->resize_log_pending = false;
         std::printf("[Client] Window %u Full-Screen Borderless OFF (restored %dx%d)\n",
                     s->stream_id, s->saved_w, s->saved_h);
-        SONIC_LOG_ACT("Fullscreen OFF: stream=%u restored_window=(%d,%d %dx%d) borderless=%s",
+        OMNI_LOG_ACT("Fullscreen OFF: stream=%u restored_window=(%d,%d %dx%d) borderless=%s",
                       s->stream_id, s->saved_x, s->saved_y, s->saved_w, s->saved_h,
                       global_borderless ? "ON" : "OFF");
     }
@@ -326,9 +326,9 @@ static void ToggleStreamFullscreen(StreamRenderState* s, bool global_borderless,
 
 inline void SetSdlColor(SDL_Renderer* r, COLORREF c, uint8_t alpha = 255) {
     SDL_SetRenderDrawColor(r,
-                           sonic::common::ColorR(c),
-                           sonic::common::ColorG(c),
-                           sonic::common::ColorB(c),
+                           omni::common::ColorR(c),
+                           omni::common::ColorG(c),
+                           omni::common::ColorB(c),
                            alpha);
 }
 
@@ -418,7 +418,7 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
                                        int64_t elapsed_ms,
                                        int64_t target_anim_ms,
                                        bool stream_ready,
-                                       const sonic::common::ThemePalette& pal) {
+                                       const omni::common::ThemePalette& pal) {
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     SetSdlColor(ren, pal.bg_window, 255);
     SDL_RenderClear(ren);
@@ -461,7 +461,7 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     SetSdlColor(ren, pal.bg_nav, 255);
     SDL_RenderFillRect(ren, &hdr);
     SetSdlColor(ren, pal.accent, 255);
-    SDL_RenderDebugText(ren, sx + 16.0f, sy + 10.0f, "SONIC_VD // UPLINK HANDSHAKE");
+    SDL_RenderDebugText(ren, sx + 16.0f, sy + 10.0f, "OMNI RD // UPLINK HANDSHAKE");
 
     char mon_badge[64];
     std::snprintf(mon_badge, sizeof(mon_badge), "STREAM %u", stream_id);
@@ -648,7 +648,7 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
 static void RenderStreamWindow(StreamRenderState* s,
                                const std::string& host_label,
                                bool show_fps_hud,
-                               const sonic::common::ThemePalette& pal,
+                               const omni::common::ThemePalette& pal,
                                const std::string& host_node_name = "",
                                const std::string& client_node_name = "") {
     if (!s || !s->renderer || !s->window) return;
@@ -719,7 +719,7 @@ static void RenderStreamWindow(StreamRenderState* s,
         SetSdlColor(s->renderer, pal.accent, 200);
         SDL_RenderRect(s->renderer, &resize_grip);
 
-        std::string uptime_str = sonic::common::FormatDurationHhMmSs(s->session_uptime_sec);
+        std::string uptime_str = omni::common::FormatDurationHhMmSs(s->session_uptime_sec);
         char audio_str[24];
         if (s->current_audio_latency_ms >= 0.0) {
             std::snprintf(audio_str, sizeof(audio_str), "%4.1f ms", s->current_audio_latency_ms);
@@ -769,7 +769,7 @@ static void RenderStreamWindow(StreamRenderState* s,
     }
 
     // Draw Top-Center Floating Session Control Bar using shared layout geometry & strict pill hover
-    auto tb_lay = sonic::common::ComputeSessionToolbarLayout(
+    auto tb_lay = omni::common::ComputeSessionToolbarLayout(
         win_w, s->is_fullscreen, show_fps_hud, s->input_locked, s->webcam_enabled, s->gamepad_enabled);
     bool show_expanded_bar = (!s->relative_mouse_mode && s->toolbar_open);
 
@@ -903,7 +903,7 @@ static uint32_t SdlKeyToWin32Vk(SDL_Scancode scancode, SDL_Keycode key, uint16_t
 struct LowLevelWinKeyHookContext {
     std::mutex mtx;
     ClientNetworkEngine* net = nullptr;
-    sonic::common::WinKeyRedirectMode mode = sonic::common::WinKeyRedirectMode::FullscreenOnly;
+    omni::common::WinKeyRedirectMode mode = omni::common::WinKeyRedirectMode::FullscreenOnly;
     bool input_locked = false;
     bool is_fullscreen = false;
     uint8_t focused_stream_id = 0;
@@ -912,7 +912,7 @@ struct LowLevelWinKeyHookContext {
 };
 static LowLevelWinKeyHookContext g_winkey_ctx;
 
-static LRESULT CALLBACK SonicLowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+static LRESULT CALLBACK OmniLowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION && lParam) {
         const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
         uint32_t vk = kb->vkCode;
@@ -937,8 +937,8 @@ static LRESULT CALLBACK SonicLowLevelKeyboardProc(int nCode, WPARAM wParam, LPAR
                     }
                 }
                 if (focused && g_winkey_ctx.net &&
-                    sonic::common::IsSystemKeyComboVk(vk, alt_down, ctrl_down)) {
-                    forward = sonic::common::ShouldForwardSystemKeyCombo(
+                    omni::common::IsSystemKeyComboVk(vk, alt_down, ctrl_down)) {
+                    forward = omni::common::ShouldForwardSystemKeyCombo(
                         static_cast<int>(g_winkey_ctx.mode), true, g_winkey_ctx.is_fullscreen, g_winkey_ctx.input_locked);
                     net_ptr = g_winkey_ctx.net;
                 }
@@ -967,8 +967,8 @@ int main(int argc, char* argv[]) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    sonic::common::Logger::Instance().Init("sonic_client");
-    SONIC_LOG_INFO("=== Sonic_VD Client v%s (PID: %lu) Started ===", SONIC_VD_VERSION_STR, GetCurrentProcessId());
+    omni::common::Logger::Instance().Init("omni_client");
+    OMNI_LOG_INFO("=== Omni RD Client v%s (PID: %lu) Started ===", OMNI_RD_VERSION_STR, GetCurrentProcessId());
 
     std::string host_ip = "127.0.0.1";
     uint16_t video_port = DEFAULT_VIDEO_UDP_PORT;
@@ -1057,7 +1057,7 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--show-fps") {
             show_fps_hud = true;
         } else if (arg == "--verbose-log") {
-            sonic::common::Logger::Instance().SetEnhancedLogging(true);
+            omni::common::Logger::Instance().SetEnhancedLogging(true);
         } else if (arg == "--usbip-bus" && i + 1 < argc) {
             usbip_bus_id = argv[++i];
         } else if (arg == "--size" && i + 2 < argc) {
@@ -1081,9 +1081,9 @@ int main(int argc, char* argv[]) {
     }
 
     const bool is_interactive_gui = (duration_seconds == 0 && !allow_multiple);
-    sonic::common::ClientSingleInstanceGuard single_instance;
+    omni::common::ClientSingleInstanceGuard single_instance;
     if (is_interactive_gui && !single_instance.AcquireOrSignalExisting()) {
-        SONIC_LOG_INFO("Another Sonic_VD Client GUI instance is already open; signaled restore and exiting.");
+        OMNI_LOG_INFO("Another Omni RD Client GUI instance is already open; signaled restore and exiting.");
         timeEndPeriod(1);
         return 0;
     }
@@ -1091,7 +1091,7 @@ int main(int argc, char* argv[]) {
     if (duration_seconds > 0) {
         AttachConsole(ATTACH_PARENT_PROCESS);
     } else {
-        DebugConsole::Initialize("Sonic_VD v" SONIC_VD_VERSION_STR " - Debug Console (CMD)", show_debug_console);
+        DebugConsole::Initialize("Omni RD v" OMNI_RD_VERSION_STR " - Debug Console (CMD)", show_debug_console);
     }
 
     // Ensure clicking an unfocused monitor window (especially switching between multi-monitor
@@ -1107,7 +1107,7 @@ int main(int argc, char* argv[]) {
     while (true) {
         std::string host_display_label = host_ip;
         std::string host_node_name = host_ip;
-        std::string client_node_name = "SONIC-CLIENT";
+        std::string client_node_name = "OMNI-CLIENT";
         {
             char cn[64] = {};
             DWORD csz = sizeof(cn);
@@ -1155,7 +1155,7 @@ int main(int argc, char* argv[]) {
             cfg.minimize_to_tray = minimize_to_tray;
             cfg.show_fps_hud = show_fps_hud;
             cfg.show_debug_console = DebugConsole::IsVisible();
-            cfg.enhanced_logging = sonic::common::Logger::Instance().IsEnhancedLoggingEnabled();
+            cfg.enhanced_logging = omni::common::Logger::Instance().IsEnhancedLoggingEnabled();
             cfg.rdp_user_logon = rdp_user_logon;
             cfg.win_username = win_username;
             cfg.win_password = win_password;
@@ -1199,18 +1199,18 @@ int main(int argc, char* argv[]) {
             DebugConsole::SetVisible(cfg.show_debug_console);
         }
 
-        const sonic::common::ThemePalette session_palette = sonic::common::GetActiveThemePalette();
+        const omni::common::ThemePalette session_palette = omni::common::GetActiveThemePalette();
 
         std::printf("====================================================================\n");
-        std::printf("  Sonic_VD v%s SDL3 Client: Multi-Window Hardware Decode & Input Sync\n", SONIC_VD_VERSION_STR);
+        std::printf("  Omni RD v%s SDL3 Client: Multi-Window Hardware Decode & Input Sync\n", OMNI_RD_VERSION_STR);
         std::printf("====================================================================\n");
 
-        int64_t session_connect_anim_ms = sonic::common::ComputeRandomConnectingAnimMs();
-        SONIC_LOG_INFO("Connecting to host %s (video port %u, input port %u), monitors=%d, res=%dx%d, mode=%s, connect_anim=%.1fs",
+        int64_t session_connect_anim_ms = omni::common::ComputeRandomConnectingAnimMs();
+        OMNI_LOG_INFO("Connecting to host %s (video port %u, input port %u), monitors=%d, res=%dx%d, mode=%s, connect_anim=%.1fs",
                        host_ip.c_str(), video_port, input_port, num_windows, win_width, win_height,
                        rdp_user_logon ? "Windows/AD Logon" : "Mirror Session",
                        static_cast<double>(session_connect_anim_ms) / 1000.0);
-        SONIC_LOG_ACT("SessionStart: host=%s monitors=%d req_res=%dx%d match_host_native=%s start_fullscreen=%s borderless=%s mic=%s webcam=%s stats_hud=%s console=%s enhanced_log=%s mode=%s usbip=%s connect_anim_ms=%lld",
+        OMNI_LOG_ACT("SessionStart: host=%s monitors=%d req_res=%dx%d match_host_native=%s start_fullscreen=%s borderless=%s mic=%s webcam=%s stats_hud=%s console=%s enhanced_log=%s mode=%s usbip=%s connect_anim_ms=%lld",
                       host_ip.c_str(), num_windows, win_width, win_height,
                       match_host_native ? "ON" : "OFF",
                       start_fullscreen ? "ON" : "OFF",
@@ -1219,7 +1219,7 @@ int main(int argc, char* argv[]) {
                       enable_webcam ? "ON" : "OFF",
                       show_fps_hud ? "ON" : "OFF",
                       DebugConsole::IsVisible() ? "ON" : "OFF",
-                      sonic::common::Logger::Instance().IsEnhancedLoggingEnabled() ? "ON" : "OFF",
+                      omni::common::Logger::Instance().IsEnhancedLoggingEnabled() ? "ON" : "OFF",
                       rdp_user_logon ? "RDP_LOGON" : "MIRROR",
                       usbip_bus_id.empty() ? "none" : usbip_bus_id.c_str(),
                       static_cast<long long>(session_connect_anim_ms));
@@ -1282,7 +1282,7 @@ int main(int argc, char* argv[]) {
 
         std::mutex remote_clip_mutex;
         std::string pending_remote_clip;
-        uint8_t pending_remote_clip_format = sonic::CLIPBOARD_FORMAT_TEXT;
+        uint8_t pending_remote_clip_format = omni::CLIPBOARD_FORMAT_TEXT;
         bool has_pending_remote_clip = false;
         net_engine.SetClipboardCallback([&remote_clip_mutex, &pending_remote_clip, &pending_remote_clip_format, &has_pending_remote_clip](const std::string& payload, uint8_t format) {
             std::lock_guard<std::mutex> lock(remote_clip_mutex);
@@ -1304,7 +1304,7 @@ int main(int argc, char* argv[]) {
                     int64_t host_cap_client_time = static_cast<int64_t>(capture_qpc_us) - net_engine.GetClockOffsetUs();
                     latency_ms = static_cast<double>(recv_time_us - host_cap_client_time) / 1000.0;
                 }
-                SONIC_LOG_DEC(LOG_LEVEL_DEBUG, "[Stream %u] Frame #%u received: size=%zu bytes, latency=%.2f ms",
+                OMNI_LOG_DEC(LOG_LEVEL_DEBUG, "[Stream %u] Frame #%u received: size=%zu bytes, latency=%.2f ms",
                               stream_id, frame_id, size, latency_ms);
             }
             if (stream_id < decoders.size() && decoders[stream_id]) {
@@ -1312,12 +1312,12 @@ int main(int argc, char* argv[]) {
             }
         });
 
-        SONIC_LOG_NET(LOG_LEVEL_INFO, "Connecting to Host %s (Video Port: %u, Input Port: %u, Mode: %s)",
+        OMNI_LOG_NET(LOG_LEVEL_INFO, "Connecting to Host %s (Video Port: %u, Input Port: %u, Mode: %s)",
                       host_ip.c_str(), video_port, input_port, rdp_user_logon ? "RDP_LOGON" : "MIRROR");
 
         if (!net_engine.Initialize(host_ip, video_port, input_port, static_cast<uint8_t>(num_windows), !rdp_user_logon)) {
             std::printf("[Client] Failed to initialize UDP Receiver on port %u\n", video_port);
-            SONIC_LOG_NET(LOG_LEVEL_ERROR, "Failed to initialize UDP Receiver on port %u", video_port);
+            OMNI_LOG_NET(LOG_LEVEL_ERROR, "Failed to initialize UDP Receiver on port %u", video_port);
             break;
         }
 
@@ -1336,14 +1336,14 @@ int main(int argc, char* argv[]) {
         char local_comp[64] = {};
         DWORD comp_sz = sizeof(local_comp);
         if (!GetComputerNameA(local_comp, &comp_sz)) {
-            std::snprintf(local_comp, sizeof(local_comp), "Sonic-Client");
+            std::snprintf(local_comp, sizeof(local_comp), "Omni-Client");
         }
         char local_user[64] = {};
         DWORD user_sz = sizeof(local_user);
         GetUserNameA(local_user, &user_sz);
         std::snprintf(auth_ext.client_hostname, sizeof(auth_ext.client_hostname), "%s", local_comp);
         std::snprintf(auth_ext.client_user, sizeof(auth_ext.client_user), "%s", local_user);
-        std::snprintf(auth_ext.client_version, sizeof(auth_ext.client_version), "%s", SONIC_VD_VERSION_STR);
+        std::snprintf(auth_ext.client_version, sizeof(auth_ext.client_version), "%s", OMNI_RD_VERSION_STR);
 
         net_engine.SendAuthRequest(auth_ext);
 
@@ -1379,10 +1379,10 @@ int main(int argc, char* argv[]) {
             if (!got_resp) {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
                 net_engine.Shutdown();
-                SONIC_LOG_NET(LOG_LEVEL_ERROR, "Timed out waiting for Host authentication response from %s", host_ip.c_str());
+                OMNI_LOG_NET(LOG_LEVEL_ERROR, "Timed out waiting for Host authentication response from %s", host_ip.c_str());
                 MessageBoxA(nullptr,
-                            "Timed out waiting for Host authentication response.\nVerify the Host IP address and ensure Sonic_VD Host Server is running.",
-                            "Sonic_VD - Host Unreachable",
+                            "Timed out waiting for Host authentication response.\nVerify the Host IP address and ensure Omni RD Host Server is running.",
+                            "Omni RD - Host Unreachable",
                             MB_ICONERROR | MB_OK);
                 if (show_launcher_gui) continue;
                 break;
@@ -1391,16 +1391,16 @@ int main(int argc, char* argv[]) {
             if (resp_copy.status != AUTH_STATUS_OK) {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
                 net_engine.Shutdown();
-                SONIC_LOG_NET(LOG_LEVEL_ERROR, "Host authentication denied: %s", resp_copy.message);
+                OMNI_LOG_NET(LOG_LEVEL_ERROR, "Host authentication denied: %s", resp_copy.message);
                 MessageBoxA(nullptr,
                             resp_copy.message,
-                            "Sonic_VD - Windows / Active Directory Logon Denied",
+                            "Omni RD - Windows / Active Directory Logon Denied",
                             MB_ICONERROR | MB_OK);
                 if (show_launcher_gui) continue;
                 break;
             }
             std::printf("[Auth] %s\n", resp_copy.message);
-            SONIC_LOG_NET(LOG_LEVEL_INFO, "Host authentication accepted: %s", resp_copy.message);
+            OMNI_LOG_NET(LOG_LEVEL_INFO, "Host authentication accepted: %s", resp_copy.message);
             net_engine.SendControlMessage(INPUT_MSG_CLIENT_HELLO, static_cast<uint8_t>(num_windows));
         }
 
@@ -1415,7 +1415,7 @@ int main(int argc, char* argv[]) {
             state->last_known_h = win_height;
 
             char title[96];
-            std::snprintf(title, sizeof(title), "Sonic_VD v%s - Monitor %d", SONIC_VD_VERSION_STR, i);
+            std::snprintf(title, sizeof(title), "Omni RD v%s - Monitor %d", OMNI_RD_VERSION_STR, i);
 
             SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
             if (borderless) {
@@ -1432,7 +1432,7 @@ int main(int argc, char* argv[]) {
             if (HWND sdl_hwnd = static_cast<HWND>(SDL_GetPointerProperty(
                     SDL_GetWindowProperties(state->window),
                     SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr))) {
-                sonic::common::ApplyModernWindowChrome(sdl_hwnd, session_palette, 12, false);
+                omni::common::ApplyModernWindowChrome(sdl_hwnd, session_palette, 12, false);
             }
 
             // Enable custom hit-testing for borderless window moving & 8-way edge/corner resizing
@@ -1470,7 +1470,7 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             const char* sdl_ren_name = state->renderer ? SDL_GetRendererName(state->renderer) : "none";
-            SONIC_LOG_ACT("StreamInit: stream=%d window=%dx%d fullscreen=%s borderless=%s renderer=%s decoder=%s (%s @ %s)",
+            OMNI_LOG_ACT("StreamInit: stream=%d window=%dx%d fullscreen=%s borderless=%s renderer=%s decoder=%s (%s @ %s)",
                           i, state->last_known_w, state->last_known_h,
                           state->is_fullscreen ? "ON" : "OFF",
                           borderless ? "ON" : "OFF",
@@ -1543,9 +1543,9 @@ int main(int argc, char* argv[]) {
         });
 
         // 4.5 Start Multiplexed TCP Local Resources Bridge (Drives, Printers, COM Ports, Location)
-        sonic::common::TcpResourceClientBridge tcp_res_client;
+        omni::common::TcpResourceClientBridge tcp_res_client;
         tcp_res_client.SetLogger([](const std::string& msg) {
-            SONIC_LOG_NET(LOG_LEVEL_INFO, "%s", msg.c_str());
+            OMNI_LOG_NET(LOG_LEVEL_INFO, "%s", msg.c_str());
         });
         if (enable_drives || enable_printers || enable_ports || enable_location) {
             uint16_t res_port = (input_port == DEFAULT_INPUT_UDP_PORT)
@@ -1556,11 +1556,11 @@ int main(int argc, char* argv[]) {
         }
 
         // 4.6 Install WH_KEYBOARD_LL hook when running interactive session so Win/Alt+Tab follow RDP rule
-        sonic::common::ClientTrayController session_tray;
+        omni::common::ClientTrayController session_tray;
         {
             std::lock_guard<std::mutex> lk(g_winkey_ctx.mtx);
             g_winkey_ctx.net = &net_engine;
-            g_winkey_ctx.mode = static_cast<sonic::common::WinKeyRedirectMode>(std::clamp(win_key_mode, 0, 2));
+            g_winkey_ctx.mode = static_cast<omni::common::WinKeyRedirectMode>(std::clamp(win_key_mode, 0, 2));
             g_winkey_ctx.stream_hwnds.clear();
             for (const auto& s : streams) {
                 HWND h = static_cast<HWND>(SDL_GetPointerProperty(
@@ -1572,7 +1572,7 @@ int main(int argc, char* argv[]) {
             g_winkey_ctx.input_locked = false;
         }
         if (duration_seconds == 0 && win_key_mode != 2) {
-            g_winkey_ctx.hook = SetWindowsHookExA(WH_KEYBOARD_LL, SonicLowLevelKeyboardProc, GetModuleHandleA(nullptr), 0);
+            g_winkey_ctx.hook = SetWindowsHookExA(WH_KEYBOARD_LL, OmniLowLevelKeyboardProc, GetModuleHandleA(nullptr), 0);
         }
 
         std::printf("[Client] Listening on UDP :%u | Connected to Host %s:%u\n", video_port, host_ip.c_str(), input_port);
@@ -1587,13 +1587,13 @@ int main(int argc, char* argv[]) {
         auto start_time = std::chrono::steady_clock::now();
         auto last_hello_time = start_time;
         auto last_clipboard_poll = start_time;
-        sonic::common::ClipboardSyncState clipboard_sync;
+        omni::common::ClipboardSyncState clipboard_sync;
         clipboard_sync.SeedSequence(GetClipboardSequenceNumber());
         auto last_ui_redraw = start_time;
         auto last_bitrate_time = start_time;
         uint64_t last_bytes_received = net_engine.GetBytesReceived();
         double measured_bitrate_mbps = 0.0;
-        sonic::common::SystemMetricsSampler perf_sampler;
+        omni::common::SystemMetricsSampler perf_sampler;
         auto last_perf_log = start_time;
         bool logged_first_perf = false;
         uint64_t last_perf_bytes = net_engine.GetBytesReceived();
@@ -1608,11 +1608,11 @@ int main(int argc, char* argv[]) {
             return 0;
         };
 
-        auto build_stream_window_rects = [&streams]() -> std::vector<sonic::common::ClientStreamWindowRect> {
-            std::vector<sonic::common::ClientStreamWindowRect> rects;
+        auto build_stream_window_rects = [&streams]() -> std::vector<omni::common::ClientStreamWindowRect> {
+            std::vector<omni::common::ClientStreamWindowRect> rects;
             rects.reserve(streams.size());
             for (const auto& s : streams) {
-                sonic::common::ClientStreamWindowRect r{};
+                omni::common::ClientStreamWindowRect r{};
                 r.stream_id = static_cast<int>(s->stream_id);
                 SDL_GetWindowPosition(s->window, &r.left, &r.top);
                 SDL_GetWindowSize(s->window, &r.width, &r.height);
@@ -1637,7 +1637,7 @@ int main(int argc, char* argv[]) {
                 }
             }
             std::printf("[Client] Window Borderless Mode: %s\n", borderless ? "ON" : "OFF");
-            SONIC_LOG_ACT("BorderlessMode: %s (streams=%zu)", borderless ? "ON" : "OFF", streams.size());
+            OMNI_LOG_ACT("BorderlessMode: %s (streams=%zu)", borderless ? "ON" : "OFF", streams.size());
         };
 
         while (running) {
@@ -1653,7 +1653,7 @@ int main(int argc, char* argv[]) {
             }
             {
                 auto tray_act = session_tray.ConsumeAction();
-                if (tray_act == sonic::common::ClientTrayAction::Restore) {
+                if (tray_act == omni::common::ClientTrayAction::Restore) {
                     session_tray.Destroy();
                     for (const auto& s : streams) {
                         if (s->window) {
@@ -1662,12 +1662,12 @@ int main(int argc, char* argv[]) {
                             SDL_RaiseWindow(s->window);
                         }
                     }
-                } else if (tray_act == sonic::common::ClientTrayAction::Disconnect) {
+                } else if (tray_act == omni::common::ClientTrayAction::Disconnect) {
                     net_engine.SendDisconnect();
                     disconnect_to_launcher = show_launcher_gui;
                     running = false;
                     break;
-                } else if (tray_act == sonic::common::ClientTrayAction::Exit) {
+                } else if (tray_act == omni::common::ClientTrayAction::Exit) {
                     net_engine.SendDisconnect();
                     disconnect_to_launcher = false;
                     running = false;
@@ -1749,14 +1749,14 @@ int main(int argc, char* argv[]) {
                     peripherals.HandleSdlEvent(ev);
                     switch (ev.type) {
                     case SDL_EVENT_QUIT:
-                        SONIC_LOG_ACT("SessionDisconnect: reason=sdl_quit");
+                        OMNI_LOG_ACT("SessionDisconnect: reason=sdl_quit");
                         net_engine.SendDisconnect();
                         running = false;
                         disconnect_to_launcher = false;
                         break;
 
                     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-                        SONIC_LOG_ACT("SessionDisconnect: reason=window_close return_to_launcher=%s",
+                        OMNI_LOG_ACT("SessionDisconnect: reason=window_close return_to_launcher=%s",
                                       show_launcher_gui ? "YES" : "NO");
                         net_engine.SendDisconnect();
                         running = false;
@@ -1768,9 +1768,9 @@ int main(int argc, char* argv[]) {
                             for (const auto& s : streams) {
                                 if (s->window) SDL_HideWindow(s->window);
                             }
-                            std::string tip = "Sonic_VD - Connected to " + host_ip;
+                            std::string tip = "Omni RD - Connected to " + host_ip;
                             session_tray.EnsureCreated(true, tip.c_str());
-                            SONIC_LOG_ACT("SessionMinimizedToTray");
+                            OMNI_LOG_ACT("SessionMinimizedToTray");
                         }
                         break;
 
@@ -1815,7 +1815,7 @@ int main(int argc, char* argv[]) {
                             int cur_w = 1280, cur_h = 720;
                             SDL_GetWindowSize(st->window, &cur_w, &cur_h);
                             if (win_hwnd && GetCursorPos(&pt_scr) && ScreenToClient(win_hwnd, &pt_scr)) {
-                                auto lay = sonic::common::ComputeSessionToolbarLayout(
+                                auto lay = omni::common::ComputeSessionToolbarLayout(
                                     cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, st->webcam_enabled, st->gamepad_enabled);
                                 still_in_bar = lay.bar_rect.Contains(
                                     static_cast<float>(pt_scr.x), static_cast<float>(pt_scr.y), 6.0f, 6.0f);
@@ -1838,7 +1838,7 @@ int main(int argc, char* argv[]) {
                         if (is_down && ev.key.key == SDLK_F5 && (ev.key.mod & (SDL_KMOD_ALT | SDL_KMOD_CTRL)) == 0) {
                             sharpen_enabled = !sharpen_enabled;
                             std::printf("[Client] Luma Edge Sharpening: %s\n", sharpen_enabled ? "ON" : "OFF");
-                            SONIC_LOG_ACT("SharpenToggle: %s (hotkey=F5)", sharpen_enabled ? "ON" : "OFF");
+                            OMNI_LOG_ACT("SharpenToggle: %s (hotkey=F5)", sharpen_enabled ? "ON" : "OFF");
                             break;
                         }
                         if (is_down && ev.key.key == SDLK_F6) {
@@ -1849,7 +1849,7 @@ int main(int argc, char* argv[]) {
                         if (is_down && ev.key.key == SDLK_F7) {
                             show_fps_hud = !show_fps_hud;
                             std::printf("[Client] Developer FPS & Latency HUD: %s\n", show_fps_hud ? "ON" : "OFF");
-                            SONIC_LOG_ACT("StatsHud: %s (hotkey=F7 stream=%d)", show_fps_hud ? "ON" : "OFF", win_idx);
+                            OMNI_LOG_ACT("StatsHud: %s (hotkey=F7 stream=%d)", show_fps_hud ? "ON" : "OFF", win_idx);
                             for (auto& s : streams) s->ui_dirty = true;
                             break;
                         }
@@ -1861,17 +1861,17 @@ int main(int argc, char* argv[]) {
                                 s->ui_dirty = true;
                             }
                             std::printf("[Input] Relative Mouse Mode: %s\n", relative_mouse_mode ? "ON" : "OFF");
-                            SONIC_LOG_ACT("RelativeMouseLock: %s (hotkey=F8)", relative_mouse_mode ? "ON" : "OFF");
+                            OMNI_LOG_ACT("RelativeMouseLock: %s (hotkey=F8)", relative_mouse_mode ? "ON" : "OFF");
                             break;
                         }
                         if (is_down && ev.key.key == SDLK_F9) {
                             if (ev.key.mod & SDL_KMOD_SHIFT) {
                                 net_engine.SendControlMessage(INPUT_MSG_REQUEST_IDR);
                                 std::printf("[Input] Sent Force-IDR request to Host (Shift+F9).\n");
-                                SONIC_LOG_ACT("ForceIdrRequest: hotkey=Shift+F9");
+                                OMNI_LOG_ACT("ForceIdrRequest: hotkey=Shift+F9");
                             } else {
-                                SONIC_LOG_ACT("OpenLogsFolder: hotkey=F9");
-                                sonic::common::OpenLogsFolderInExplorer();
+                                OMNI_LOG_ACT("OpenLogsFolder: hotkey=F9");
+                                omni::common::OpenLogsFolderInExplorer();
                             }
                             break;
                         }
@@ -1882,7 +1882,7 @@ int main(int argc, char* argv[]) {
                                 s->webcam_enabled = cam_on;
                                 s->ui_dirty = true;
                             }
-                            SONIC_LOG_ACT("WebcamToggle: %s (hotkey=F10)", cam_on ? "ON" : "OFF");
+                            OMNI_LOG_ACT("WebcamToggle: %s (hotkey=F10)", cam_on ? "ON" : "OFF");
                             break;
                         }
                         if (is_down && ev.key.key == SDLK_F11) {
@@ -1893,7 +1893,7 @@ int main(int argc, char* argv[]) {
                         if (is_down && ev.key.key == SDLK_F12) {
                             bool new_vis = !DebugConsole::IsVisible();
                             DebugConsole::SetVisible(new_vis);
-                            SONIC_LOG_ACT("DebugConsole: %s (hotkey=F12)", new_vis ? "ON" : "OFF");
+                            OMNI_LOG_ACT("DebugConsole: %s (hotkey=F12)", new_vis ? "ON" : "OFF");
                             for (auto& s : streams) s->ui_dirty = true;
                             break;
                         }
@@ -1901,7 +1901,7 @@ int main(int argc, char* argv[]) {
                         if (!streams[win_idx]->input_locked) {
                             uint32_t vk = SdlKeyToWin32Vk(ev.key.scancode, ev.key.key, ev.key.raw);
                             if (vk == VK_LWIN || vk == VK_RWIN) {
-                                if (!sonic::common::ShouldForwardSystemKeyCombo(
+                                if (!omni::common::ShouldForwardSystemKeyCombo(
                                         win_key_mode, true, streams[win_idx]->is_fullscreen, streams[win_idx]->input_locked)) {
                                     break; // Keep Windows key strictly on local PC
                                 }
@@ -1930,7 +1930,7 @@ int main(int argc, char* argv[]) {
                         bool was_open = st->toolbar_open;
                         st->mouse_x = ev.motion.x;
                         st->mouse_y = ev.motion.y;
-                        bool now_open = sonic::common::UpdateToolbarOpenState(
+                        bool now_open = omni::common::UpdateToolbarOpenState(
                             was_open, relative_mouse_mode, cur_w, ev.motion.x, ev.motion.y);
                         st->toolbar_open = now_open;
                         auto ui_now = std::chrono::steady_clock::now();
@@ -2017,7 +2017,7 @@ int main(int argc, char* argv[]) {
                                 int target_h = cur_h;
 
                                 if (allow_cross && out_of_src && streams.size() > 1) {
-                                    auto resolved = sonic::common::ResolveClientMouseTarget(
+                                    auto resolved = omni::common::ResolveClientMouseTarget(
                                         stream_idx, ev.motion.x, ev.motion.y, true, build_stream_window_rects());
                                     target_stream = resolved.stream_id;
                                     target_x = resolved.local_x;
@@ -2028,7 +2028,7 @@ int main(int argc, char* argv[]) {
                                         int pair_key = (stream_idx << 8) | target_stream;
                                         if (last_drag_reroute_pair != pair_key) {
                                             last_drag_reroute_pair = pair_key;
-                                            SONIC_LOG_ACT("CrossWindowDragReroute: from_stream=%d to_stream=%d global_rel=(%.0f,%.0f) target_local=(%.0f,%.0f)",
+                                            OMNI_LOG_ACT("CrossWindowDragReroute: from_stream=%d to_stream=%d global_rel=(%.0f,%.0f) target_local=(%.0f,%.0f)",
                                                           stream_idx, target_stream, ev.motion.x, ev.motion.y, target_x, target_y);
                                         }
                                     }
@@ -2069,7 +2069,7 @@ int main(int argc, char* argv[]) {
                                     // Clicked [X] to dismiss HUD
                                     if (ev.button.x >= st->hud_x + hw - 30.0f && ev.button.y <= st->hud_y + 20.0f) {
                                         show_fps_hud = false;
-                                        SONIC_LOG_ACT("StatsHud: OFF (trigger=hud_close_btn stream=%d)", stream_idx);
+                                        OMNI_LOG_ACT("StatsHud: OFF (trigger=hud_close_btn stream=%d)", stream_idx);
                                         for (auto& s : streams) s->ui_dirty = true;
                                         break;
                                     }
@@ -2087,10 +2087,10 @@ int main(int argc, char* argv[]) {
                             } else {
                                 if (st->hud_dragging || st->hud_resizing) {
                                     if (st->hud_dragging) {
-                                        SONIC_LOG_ACT("HudMoved: stream=%d pos=(%.0f,%.0f)", stream_idx, st->hud_x, st->hud_y);
+                                        OMNI_LOG_ACT("HudMoved: stream=%d pos=(%.0f,%.0f)", stream_idx, st->hud_x, st->hud_y);
                                     }
                                     if (st->hud_resizing) {
-                                        SONIC_LOG_ACT("HudResized: stream=%d size=%.0fx%.0f", stream_idx, st->hud_w, st->hud_h);
+                                        OMNI_LOG_ACT("HudResized: stream=%d size=%.0fx%.0f", stream_idx, st->hud_w, st->hud_h);
                                     }
                                     st->hud_dragging = false;
                                     st->hud_resizing = false;
@@ -2104,14 +2104,14 @@ int main(int argc, char* argv[]) {
                         // When collapsed, clicks near the top edge pass straight through to the remote Host OS.
                         int cur_w = 1280, cur_h = 720;
                         SDL_GetWindowSize(st->window, &cur_w, &cur_h);
-                        auto tb_lay = sonic::common::ComputeSessionToolbarLayout(
+                        auto tb_lay = omni::common::ComputeSessionToolbarLayout(
                             cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, st->webcam_enabled, st->gamepad_enabled);
                         if (!relative_mouse_mode && st->toolbar_open &&
                             tb_lay.bar_rect.Contains(ev.button.x, ev.button.y)) {
                             if (down && ev.button.button == SDL_BUTTON_LEFT) {
-                                auto hit = sonic::common::HitTestSessionToolbarButton(
+                                auto hit = omni::common::HitTestSessionToolbarButton(
                                     tb_lay, st->toolbar_open, ev.button.x, ev.button.y);
-                                using Act = sonic::common::SessionToolbarAction;
+                                using Act = omni::common::SessionToolbarAction;
                                 if (hit == Act::DragGrip) {
                                     HWND win_hwnd = static_cast<HWND>(SDL_GetPointerProperty(
                                         SDL_GetWindowProperties(st->window),
@@ -2129,7 +2129,7 @@ int main(int argc, char* argv[]) {
                                     for (auto& s : streams) s->ui_dirty = true;
                                 } else if (hit == Act::Stats) {
                                     show_fps_hud = !show_fps_hud;
-                                    SONIC_LOG_ACT("StatsHud: %s (trigger=toolbar stream=%d)", show_fps_hud ? "ON" : "OFF", stream_idx);
+                                    OMNI_LOG_ACT("StatsHud: %s (trigger=toolbar stream=%d)", show_fps_hud ? "ON" : "OFF", stream_idx);
                                     for (auto& s : streams) s->ui_dirty = true;
                                 } else if (hit == Act::Webcam) {
                                     peripherals.ToggleWebcam();
@@ -2138,7 +2138,7 @@ int main(int argc, char* argv[]) {
                                         s->webcam_enabled = cam_on;
                                         s->ui_dirty = true;
                                     }
-                                    SONIC_LOG_ACT("WebcamToggle: %s (trigger=toolbar stream=%d)", cam_on ? "ON" : "OFF", stream_idx);
+                                    OMNI_LOG_ACT("WebcamToggle: %s (trigger=toolbar stream=%d)", cam_on ? "ON" : "OFF", stream_idx);
                                 } else if (hit == Act::Gamepad) {
                                     peripherals.ToggleGamepads();
                                     bool pad_on = peripherals.IsGamepadEnabled();
@@ -2146,17 +2146,17 @@ int main(int argc, char* argv[]) {
                                         s->gamepad_enabled = pad_on;
                                         s->ui_dirty = true;
                                     }
-                                    SONIC_LOG_ACT("GamepadToggle: %s (trigger=toolbar stream=%d)", pad_on ? "ON" : "OFF", stream_idx);
+                                    OMNI_LOG_ACT("GamepadToggle: %s (trigger=toolbar stream=%d)", pad_on ? "ON" : "OFF", stream_idx);
                                 } else if (hit == Act::InputLock) {
                                     st->input_locked = !st->input_locked;
                                     std::printf("[Client] Stream %d Input Locked: %s\n",
                                                 stream_idx, st->input_locked ? "YES (LOCKED)" : "NO (ACTIVE)");
-                                    SONIC_LOG_ACT("InputLock: stream=%d state=%s (trigger=toolbar)",
+                                    OMNI_LOG_ACT("InputLock: stream=%d state=%s (trigger=toolbar)",
                                                   stream_idx, st->input_locked ? "LOCKED" : "ACTIVE");
                                     st->ui_dirty = true;
                                 } else if (hit == Act::Disconnect) {
                                     std::printf("[Client] Disconnecting from Host %s...\n", host_ip.c_str());
-                                    SONIC_LOG_ACT("SessionDisconnect: reason=toolbar_button host=%s", host_ip.c_str());
+                                    OMNI_LOG_ACT("SessionDisconnect: reason=toolbar_button host=%s", host_ip.c_str());
                                     net_engine.SendDisconnect();
                                     disconnect_to_launcher = true;
                                     running = false;
@@ -2174,7 +2174,7 @@ int main(int argc, char* argv[]) {
                             bool out_of_src = (ev.button.x < 0.0f || ev.button.x >= static_cast<float>(cur_w) ||
                                                ev.button.y < 0.0f || ev.button.y >= static_cast<float>(cur_h));
                             if ((!down || out_of_src) && out_of_src && streams.size() > 1) {
-                                auto resolved = sonic::common::ResolveClientMouseTarget(
+                                auto resolved = omni::common::ResolveClientMouseTarget(
                                     stream_idx, ev.button.x, ev.button.y, true, build_stream_window_rects());
                                 target_stream = resolved.stream_id;
                                 target_x = resolved.local_x;
@@ -2229,7 +2229,7 @@ int main(int argc, char* argv[]) {
                 int64_t clip_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(clip_now_tp.time_since_epoch()).count();
                 {
                     std::string to_apply;
-                    uint8_t apply_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
+                    uint8_t apply_fmt = omni::CLIPBOARD_FORMAT_TEXT;
                     bool do_apply = false;
                     {
                         std::lock_guard<std::mutex> lock(remote_clip_mutex);
@@ -2241,7 +2241,7 @@ int main(int argc, char* argv[]) {
                         }
                     }
                     if (do_apply && clipboard_sync.ApplyRemotePayload(to_apply, apply_fmt, clip_now_ms)) {
-                        SONIC_LOG_ACT("ClipboardAppliedClientFromHost: fmt=%u bytes=%zu",
+                        OMNI_LOG_ACT("ClipboardAppliedClientFromHost: fmt=%u bytes=%zu",
                                       static_cast<unsigned>(apply_fmt), to_apply.size());
                     }
                 }
@@ -2253,10 +2253,10 @@ int main(int argc, char* argv[]) {
                     }
                     if (any_unlocked) {
                         std::string local_clip;
-                        uint8_t local_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
+                        uint8_t local_fmt = omni::CLIPBOARD_FORMAT_TEXT;
                         if (clipboard_sync.PollLocalPayload(local_clip, local_fmt, clip_now_ms)) {
                             net_engine.SendClipboardPayload(local_clip, local_fmt);
-                            SONIC_LOG_ACT("ClipboardSentClientToHost: fmt=%u bytes=%zu",
+                            OMNI_LOG_ACT("ClipboardSentClientToHost: fmt=%u bytes=%zu",
                                           static_cast<unsigned>(local_fmt), local_clip.size());
                         }
                     }
@@ -2284,13 +2284,13 @@ int main(int argc, char* argv[]) {
                 uint64_t delta_bytes = (cur_bytes >= last_perf_bytes) ? (cur_bytes - last_perf_bytes) : 0;
                 uint64_t delta_pkts = (cur_pkts >= last_perf_pkts) ? (cur_pkts - last_perf_pkts) : 0;
                 double secs = static_cast<double>(perf_elapsed_ms) / 1000.0;
-                double sonic_rx_mbps = (secs > 0.0) ? ((static_cast<double>(delta_bytes) * 8.0) / (secs * 1000000.0)) : 0.0;
-                double sonic_pps = (secs > 0.0) ? (static_cast<double>(delta_pkts) / secs) : 0.0;
+                double omni_rx_mbps = (secs > 0.0) ? ((static_cast<double>(delta_bytes) * 8.0) / (secs * 1000000.0)) : 0.0;
+                double omni_pps = (secs > 0.0) ? (static_cast<double>(delta_pkts) / secs) : 0.0;
 
                 auto snap = perf_sampler.Sample();
-                std::string sys_summary = sonic::common::SystemMetricsSampler::FormatSummary(snap);
-                SONIC_LOG_SYS(LOG_LEVEL_INFO, "[Resource] %s | SonicRx=%.2f Mbps (%.0f pps, FEC=%llu)",
-                              sys_summary.c_str(), sonic_rx_mbps, sonic_pps,
+                std::string sys_summary = omni::common::SystemMetricsSampler::FormatSummary(snap);
+                OMNI_LOG_SYS(LOG_LEVEL_INFO, "[Resource] %s | OmniRx=%.2f Mbps (%.0f pps, FEC=%llu)",
+                              sys_summary.c_str(), omni_rx_mbps, omni_pps,
                               static_cast<unsigned long long>(net_engine.GetFecRecoveredCount()));
 
                 for (size_t i = 0; i < streams.size(); ++i) {
@@ -2307,7 +2307,7 @@ int main(int argc, char* argv[]) {
                         : 0.0;
                     double dec_fps = (secs > 0.0) ? (static_cast<double>(dstats.frames_decoded) / secs) : 0.0;
                     double audio_lat_ms = peripherals.GetEstimatedAudioLatencyMs();
-                    SONIC_LOG_PERF(LOG_LEVEL_INFO,
+                    OMNI_LOG_PERF(LOG_LEVEL_INFO,
                                    "[Stream %zu | %ux%u] RenFps=%.1f RenAvgMs=%.2f RenOverwritten=%llu | DecFps=%.1f DecAvgMs=%.2f DecQ=%zu DecDrop=%llu | Drop=%llu DropPct=%.2f%% P50=%.2fms P95=%.2fms P99=%.2fms Jitter=%.2fms Jank25ms=%llu Freeze50ms=%llu Smoothness=%.1f%% VideoLat=%.2fms AudioLat=%.1fms | Mode=%s (%s @ %s)",
                                    i, s->frame_width, s->frame_height,
                                    ren_fps, ren_avg_ms, static_cast<unsigned long long>(s->perf_overwritten_frames),
@@ -2338,7 +2338,7 @@ int main(int argc, char* argv[]) {
                     std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - s->last_resize_event_tp).count() >= 250) {
                     bool is_1to1 = (static_cast<uint32_t>(s->last_known_w) == s->frame_width &&
                                     static_cast<uint32_t>(s->last_known_h) == s->frame_height);
-                    SONIC_LOG_ACT("WindowResized: stream=%u from=%dx%d to=%dx%d video=%ux%u scaling=%s fullscreen=%s",
+                    OMNI_LOG_ACT("WindowResized: stream=%u from=%dx%d to=%dx%d video=%ux%u scaling=%s fullscreen=%s",
                                   s->stream_id, s->resize_start_w, s->resize_start_h,
                                   s->last_known_w, s->last_known_h,
                                   s->frame_width, s->frame_height,
@@ -2421,7 +2421,7 @@ int main(int argc, char* argv[]) {
                             s->last_known_w = static_cast<int>(fw);
                             s->last_known_h = static_cast<int>(fh);
                             s->resize_log_pending = false;
-                            SONIC_LOG_ACT("NativeResizeApplied: stream=%u size=%ux%u (MatchHostNative=ON)",
+                            OMNI_LOG_ACT("NativeResizeApplied: stream=%u size=%ux%u (MatchHostNative=ON)",
                                           s->stream_id, fw, fh);
                         }
                     }
@@ -2493,7 +2493,7 @@ int main(int argc, char* argv[]) {
                                     s->current_fps,
                                     s->current_latency_ms,
                                     s->current_bitrate_mbps);
-                        SONIC_LOG_DEC(LOG_LEVEL_INFO, "[Stream %u | %ux%u] Frame #%llu | FPS: %.1f | Latency: %.2f ms | Throughput: %.2f Mbps | FEC: %llu",
+                        OMNI_LOG_DEC(LOG_LEVEL_INFO, "[Stream %u | %ux%u] Frame #%llu | FPS: %.1f | Latency: %.2f ms | Throughput: %.2f Mbps | FEC: %llu",
                                       s->stream_id, s->frame_width, s->frame_height,
                                       static_cast<unsigned long long>(s->rendered_count),
                                       s->current_fps, s->current_latency_ms, s->current_bitrate_mbps,
@@ -2552,8 +2552,8 @@ int main(int argc, char* argv[]) {
                     for (size_t i = 0; i < streams.size(); ++i) {
                         char wait_title[128];
                         std::snprintf(wait_title, sizeof(wait_title),
-                                      "Sonic_VD v%s Monitor %zu - Waiting for Host (%s:%u)...",
-                                      SONIC_VD_VERSION_STR, i, host_ip.c_str(), input_port);
+                                      "Omni RD v%s Monitor %zu - Waiting for Host (%s:%u)...",
+                                      OMNI_RD_VERSION_STR, i, host_ip.c_str(), input_port);
                         SDL_SetWindowTitle(streams[i]->window, wait_title);
                     }
                 }
@@ -2577,7 +2577,7 @@ int main(int argc, char* argv[]) {
 
         std::printf("\n====================================================================\n");
         std::printf("[Summary] Client Session Ended (Uptime=%s):\n",
-                    sonic::common::FormatDurationHhMmSs(
+                    omni::common::FormatDurationHhMmSs(
                         std::chrono::duration_cast<std::chrono::seconds>(
                             std::chrono::steady_clock::now() - start_time).count()).c_str());
         for (size_t i = 0; i < streams.size(); ++i) {
@@ -2604,7 +2604,7 @@ int main(int argc, char* argv[]) {
                         sess_pace.smoothness_pct,
                         avg_vid_lat,
                         aud_lat);
-            SONIC_LOG_DEC(LOG_LEVEL_INFO,
+            OMNI_LOG_DEC(LOG_LEVEL_INFO,
                           "[Summary] Stream %zu: Decoded=%llu | Rendered=%llu | Dropped=%llu | DropPct=%.2f%% | P50=%.2fms | P95=%.2fms | P99=%.2fms | Jitter=%.2fms | Jank25ms=%llu | Freeze50ms=%llu | Smoothness=%.1f%% | AvgLatency=%.2fms | AudioLatency=%.1fms | Mode=%s",
                           i, static_cast<unsigned long long>(dec_cnt), static_cast<unsigned long long>(ren_cnt),
                           static_cast<unsigned long long>(sess_pace.total_dropped), sess_pace.drop_pct,
@@ -2648,9 +2648,9 @@ int main(int argc, char* argv[]) {
             if (notice_copy.empty()) {
                 notice_copy = "Another user logged in to the Host session. Your remote session was disconnected.";
             }
-            SONIC_LOG_NET(LOG_LEVEL_WARN, "Session ended by Host notice: %s", notice_copy.c_str());
+            OMNI_LOG_NET(LOG_LEVEL_WARN, "Session ended by Host notice: %s", notice_copy.c_str());
             if (show_launcher_gui) {
-                MessageBoxA(nullptr, notice_copy.c_str(), "Sonic_VD - Session Disconnected", MB_ICONWARNING | MB_OK);
+                MessageBoxA(nullptr, notice_copy.c_str(), "Omni RD - Session Disconnected", MB_ICONWARNING | MB_OK);
             } else {
                 std::printf("[Client] %s\n", notice_copy.c_str());
             }

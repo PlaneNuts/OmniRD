@@ -27,7 +27,7 @@
 #include "../common/logger.hpp"
 #include "../common/protocol.h"
 
-namespace sonic::host {
+namespace omni::host {
 
 using namespace std::chrono_literals;
 
@@ -95,11 +95,11 @@ public:
         return false;
     }
 
-    void LogDiagnostics(const char* context, sonic::common::LogLevel level = sonic::common::LogLevel::Info) {
+    void LogDiagnostics(const char* context, omni::common::LogLevel level = omni::common::LogLevel::Info) {
         auto dev_status = parsec_vdd::QueryDeviceStatus(&parsec_vdd::VDD_CLASS_GUID, parsec_vdd::VDD_HARDWARE_ID);
         bool handle_ok = (vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE);
         int vdd_ver = handle_ok ? parsec_vdd::VddVersion(vdd_handle_) : -1;
-        SONIC_LOG_VDD(level, "[%s] VDD status=%s, handle=%s, ver=0.%d, tracked_displays=%zu",
+        OMNI_LOG_VDD(level, "[%s] VDD status=%s, handle=%s, ver=0.%d, tracked_displays=%zu",
                       context ? context : "Diag",
                       VddDeviceStatusToString(dev_status),
                       handle_ok ? "OPEN" : "INVALID",
@@ -115,7 +115,7 @@ public:
             DEVMODEA cur = {};
             cur.dmSize = sizeof(cur);
             bool has_cur = EnumDisplaySettingsA(dd.DeviceName, ENUM_CURRENT_SETTINGS, &cur) != FALSE;
-            SONIC_LOG_VDD(level, "  Adapter[%lu] dev='%s' str='%s' flags=0x%08lX (att=%d pri=%d mir=%d) cur=%lux%lu@%lu pos=(%ld,%ld)",
+            OMNI_LOG_VDD(level, "  Adapter[%lu] dev='%s' str='%s' flags=0x%08lX (att=%d pri=%d mir=%d) cur=%lux%lu@%lu pos=(%ld,%ld)",
                           i, dd.DeviceName, dd.DeviceString, dd.StateFlags,
                           attached ? 1 : 0, primary ? 1 : 0, mirror ? 1 : 0,
                           has_cur ? cur.dmPelsWidth : 0, has_cur ? cur.dmPelsHeight : 0,
@@ -126,7 +126,7 @@ public:
                 DISPLAY_DEVICEA mon = {};
                 mon.cb = sizeof(mon);
                 if (!EnumDisplayDevicesA(dd.DeviceName, j, &mon, 0)) break;
-                SONIC_LOG_VDD(level, "    Monitor[%lu] name='%s' str='%s' id='%s' flags=0x%08lX",
+                OMNI_LOG_VDD(level, "    Monitor[%lu] name='%s' str='%s' id='%s' flags=0x%08lX",
                               j, mon.DeviceName, mon.DeviceString, mon.DeviceID, mon.StateFlags);
             }
             ZeroMemory(&dd, sizeof(dd));
@@ -202,14 +202,14 @@ public:
 
     // Determines whether a low-level WH_MOUSE_LL / WH_KEYBOARD_LL event should be suppressed
     // while Privacy Mode / virtual-only isolation is active on WinSta0\Default.
-    // Passes Sonic_VD remote-injected SendInput() events (expected_sonic_tag / is_injected_flag)
+    // Passes Omni_RD remote-injected SendInput() events (expected_omni_tag / is_injected_flag)
     // and suppresses raw local physical hardware / VM-console input.
     static bool ShouldBlockLocalHardwareInput(bool privacy_input_lock_enabled,
                                               bool is_injected_flag,
                                               ULONG_PTR extra_info,
-                                              ULONG_PTR expected_sonic_tag) {
+                                              ULONG_PTR expected_omni_tag) {
         if (!privacy_input_lock_enabled) return false;
-        if (extra_info == expected_sonic_tag || is_injected_flag) return false;
+        if (extra_info == expected_omni_tag || is_injected_flag) return false;
         return true;
     }
 
@@ -241,7 +241,7 @@ public:
         auto vrects = GetAttachedVirtualDisplayRects();
         auto safe_rects = FilterNonOverlappingNativeRects(native_rects, vrects);
         if (safe_rects.size() < native_rects.size()) {
-            SONIC_LOG_VDD(LOG_LEVEL_WARN,
+            OMNI_LOG_VDD(LOG_LEVEL_WARN,
                           "Skipped %zu native rect(s) overlapping Parsec Virtual Displays from LocalPrivacyCurtain.",
                           native_rects.size() - safe_rects.size());
         }
@@ -315,7 +315,7 @@ public:
 
     void RestorePhysicalDisplaysIfOrphaned(bool active_rdp_virtual_only) {
         if (!active_rdp_virtual_only && HasDetachedPhysicalDisplaysInRegistry()) {
-            SONIC_LOG_VDD(LOG_LEVEL_WARN, "Detected orphaned detached physical displays from previous session; restoring now...");
+            OMNI_LOG_VDD(LOG_LEVEL_WARN, "Detected orphaned detached physical displays from previous session; restoring now...");
             RestorePhysicalDisplays(false);
         }
     }
@@ -378,7 +378,7 @@ public:
                                        spd.rect.left, spd.rect.top, dm);
                     DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (spd.is_primary ? CDS_SET_PRIMARY : 0);
                     LONG rc = ChangeDisplaySettingsExA(spd.device_name.c_str(), &dm, nullptr, flags, nullptr);
-                    SONIC_LOG_VDD(LOG_LEVEL_INFO, "Restore physical '%s' (%dx%d@%lu pos=%ld,%ld pri=%d) rc=%ld",
+                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "Restore physical '%s' (%dx%d@%lu pos=%ld,%ld pri=%d) rc=%ld",
                                   spd.device_name.c_str(), w, h, spd.hz, spd.rect.left, spd.rect.top,
                                   spd.is_primary ? 1 : 0, rc);
                 }
@@ -395,19 +395,19 @@ public:
                     }
                 }
                 LONG commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
-                SONIC_LOG_VDD(LOG_LEVEL_INFO, "Commit RestorePhysicalDisplays ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Commit RestorePhysicalDisplays ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
                 std::this_thread::sleep_for(250ms);
             }
 
             if (FindNativeAttachedDisplayRects().empty()) {
                 if (saved_physical_displays_.size() != 1) {
                     LONG sdc_ext = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-                    SONIC_LOG_VDD(LOG_LEVEL_INFO, "Fallback SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY) rc=%ld", sdc_ext);
+                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "Fallback SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY) rc=%ld", sdc_ext);
                     std::this_thread::sleep_for(250ms);
                 }
                 if (FindNativeAttachedDisplayRects().empty()) {
                     LONG sdc_int = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_INTERNAL | SDC_APPLY);
-                    SONIC_LOG_VDD(LOG_LEVEL_INFO, "Fallback SetDisplayConfig(SDC_TOPOLOGY_INTERNAL | SDC_APPLY) rc=%ld", sdc_int);
+                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "Fallback SetDisplayConfig(SDC_TOPOLOGY_INTERNAL | SDC_APPLY) rc=%ld", sdc_int);
                     std::this_thread::sleep_for(250ms);
                 }
             }
@@ -433,7 +433,7 @@ public:
                 int idx = added_displays_.back();
                 added_displays_.pop_back();
                 parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
-                SONIC_LOG_VDD(LOG_LEVEL_INFO, "Removed temporary RDP virtual display index %d after physical restore", idx);
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Removed temporary RDP virtual display index %d after physical restore", idx);
             }
             if (!virtual_win_snaps.empty()) {
                 std::this_thread::sleep_for(150ms);
@@ -505,7 +505,7 @@ public:
                 int idx = added_displays_.back();
                 added_displays_.pop_back();
                 parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
-                SONIC_LOG_VDD(LOG_LEVEL_INFO, "Removed unneeded virtual display index %d (native_count=%d, target_total=%d)",
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Removed unneeded virtual display index %d (native_count=%d, target_total=%d)",
                               idx, native_count, needed_total);
                 removed_any = true;
             }
@@ -518,7 +518,7 @@ public:
         if (IsRemoteRdpSessionActive() && FindAllParsecDisplayNames(false).empty()) {
             static std::atomic<bool> logged_rdp_warn{false};
             if (!logged_rdp_warn.exchange(true)) {
-                SONIC_LOG_VDD(LOG_LEVEL_WARN,
+                OMNI_LOG_VDD(LOG_LEVEL_WARN,
                               "Host session is running under Microsoft Remote Display Adapter (RDP / Hyper-V Enhanced Session), "
                               "which prevents Windows from exposing Parsec Virtual Displays. Switch Host VM to Basic Session / Local Console "
                               "to enable multi-monitor virtual displays.");
@@ -528,7 +528,7 @@ public:
 
         if (!running_.load()) {
             if (!Initialize()) {
-                SONIC_LOG_VDD(LOG_LEVEL_WARN, "Parsec VDD unavailable for target_total=%d (needed_parsec=%d); keeping native layout.",
+                OMNI_LOG_VDD(LOG_LEVEL_WARN, "Parsec VDD unavailable for target_total=%d (needed_parsec=%d); keeping native layout.",
                               needed_total, needed_parsec);
                 if (!virtual_only) {
                     EnsureExtendedDesktopLayout(width, height, hz, needed_parsec, false);
@@ -547,7 +547,7 @@ public:
             int idx = added_displays_.back();
             added_displays_.pop_back();
             parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
-            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Removed virtual display index %d (needed_parsec=%d)", idx, needed_parsec);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Removed virtual display index %d (needed_parsec=%d)", idx, needed_parsec);
             changed = true;
         }
 
@@ -561,7 +561,7 @@ public:
         int exposed_count = ready_count;
 
         int attached_before = static_cast<int>(FindAllParsecDisplayNames(true).size());
-        SONIC_LOG_VDD(LOG_LEVEL_INFO, "EnsureDisplays(target=%d, virtual_only=%d, native=%d, needed_parsec=%d): tracked=%zu, ready_parsec=%d, attached_parsec=%d, changed=%d",
+        OMNI_LOG_VDD(LOG_LEVEL_INFO, "EnsureDisplays(target=%d, virtual_only=%d, native=%d, needed_parsec=%d): tracked=%zu, ready_parsec=%d, attached_parsec=%d, changed=%d",
                       needed_total, virtual_only ? 1 : 0, native_count, needed_parsec, added_displays_.size(),
                       exposed_count, attached_before, changed ? 1 : 0);
 
@@ -599,7 +599,7 @@ public:
 
     bool Initialize() {
         auto dev_status = parsec_vdd::QueryDeviceStatus(&parsec_vdd::VDD_CLASS_GUID, parsec_vdd::VDD_HARDWARE_ID);
-        SONIC_LOG_VDD(LOG_LEVEL_INFO, "Initializing Parsec VDD (pre-open QueryDeviceStatus=%s)",
+        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Initializing Parsec VDD (pre-open QueryDeviceStatus=%s)",
                       VddDeviceStatusToString(dev_status));
 
         // 1. Try opening device handle directly first
@@ -608,12 +608,12 @@ public:
         if (vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE) {
             int version = parsec_vdd::VddVersion(vdd_handle_);
             std::printf("[VDD] Connected to Parsec VDD (v0.%d)\n", version);
-            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Connected to Parsec VDD directly (v0.%d)", version);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Connected to Parsec VDD directly (v0.%d)", version);
             StartHeartbeat();
             return true;
         }
         DWORD first_err = GetLastError();
-        SONIC_LOG_VDD(LOG_LEVEL_WARN, "Initial OpenDeviceHandle failed (err=%lu, status=%s). Trying auto-provisioning...",
+        OMNI_LOG_VDD(LOG_LEVEL_WARN, "Initial OpenDeviceHandle failed (err=%lu, status=%s). Trying auto-provisioning...",
                       first_err, VddDeviceStatusToString(dev_status));
 
         // 2. If handle could not be opened, check if parsec-vdd-setup.exe / nefconw / mm.inf can install it
@@ -629,7 +629,7 @@ public:
             std::printf("[VDD] Auto-installing Parsec VDD via parsec-vdd-setup.exe /S...\n");
             DWORD rc = 0;
             bool ok = RunSilentCommand("\"" + setup_exe + "\" /S _?=\"" + dir + "\"", dir.c_str(), &rc);
-            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Ran parsec-vdd-setup.exe /S (ok=%d, exit=%lu)", ok ? 1 : 0, rc);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Ran parsec-vdd-setup.exe /S (ok=%d, exit=%lu)", ok ? 1 : 0, rc);
             std::this_thread::sleep_for(1500ms);
         }
 
@@ -643,27 +643,27 @@ public:
             std::printf("[VDD] Auto-provisioning Parsec VDD driver into DriverStore...\n");
             DWORD rc_pnp = 0;
             bool ok_pnp = RunSilentCommand("pnputil.exe /add-driver \"" + inf + "\" /install", vdd_work_dir.c_str(), &rc_pnp);
-            SONIC_LOG_VDD(LOG_LEVEL_INFO, "pnputil /add-driver '%s' (ok=%d, exit=%lu)", inf.c_str(), ok_pnp ? 1 : 0, rc_pnp);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "pnputil /add-driver '%s' (ok=%d, exit=%lu)", inf.c_str(), ok_pnp ? 1 : 0, rc_pnp);
 
             if (GetFileAttributesA(vddinstall_bat.c_str()) != INVALID_FILE_ATTRIBUTES) {
                 DWORD rc_bat = 0;
                 bool ok_bat = RunSilentCommand("cmd.exe /c \"" + vddinstall_bat + "\"", vdd_work_dir.c_str(), &rc_bat);
-                SONIC_LOG_VDD(LOG_LEVEL_INFO, "vddinstall.bat (ok=%d, exit=%lu)", ok_bat ? 1 : 0, rc_bat);
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "vddinstall.bat (ok=%d, exit=%lu)", ok_bat ? 1 : 0, rc_bat);
             } else if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
                 DWORD rc1 = 0, rc2 = 0, rc3 = 0;
                 RunSilentCommand("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\Parsec\\VDA --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"", vdd_work_dir.c_str(), &rc1);
                 RunSilentCommand("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\Parsec\\VDA", vdd_work_dir.c_str(), &rc2);
                 RunSilentCommand("\"" + nefcon + "\" --install-driver --inf-path \"" + inf + "\"", vdd_work_dir.c_str(), &rc3);
-                SONIC_LOG_VDD(LOG_LEVEL_INFO, "nefconw remove=%lu, create=%lu, install=%lu", rc1, rc2, rc3);
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "nefconw remove=%lu, create=%lu, install=%lu", rc1, rc2, rc3);
             }
             if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
                 DWORD rc_en = 0;
                 RunSilentCommand("\"" + nefcon + "\" --enable-device-node --hardware-id Root\\Parsec\\VDA", vdd_work_dir.c_str(), &rc_en);
-                SONIC_LOG_VDD(LOG_LEVEL_INFO, "nefconw --enable-device-node exit=%lu", rc_en);
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "nefconw --enable-device-node exit=%lu", rc_en);
             }
             std::this_thread::sleep_for(1500ms);
         } else {
-            SONIC_LOG_VDD(LOG_LEVEL_WARN, "Driver INF not found at '%s' (dir='%s')", inf.c_str(), dir.c_str());
+            OMNI_LOG_VDD(LOG_LEVEL_WARN, "Driver INF not found at '%s' (dir='%s')", inf.c_str(), dir.c_str());
         }
 
         SetLastError(0);
@@ -673,10 +673,10 @@ public:
             DWORD final_err = GetLastError();
             std::printf("[VDD] Parsec VDD handle unavailable (error %lu). Continuing with physical displays only.\n", final_err);
             if (has_setup_exe || has_inf) {
-                SONIC_LOG_VDD(LOG_LEVEL_ERROR, "Parsec VDD handle unavailable after setup (err=%lu, status=%s). Multi-monitor virtual displays cannot be created!",
+                OMNI_LOG_VDD(LOG_LEVEL_ERROR, "Parsec VDD handle unavailable after setup (err=%lu, status=%s). Multi-monitor virtual displays cannot be created!",
                               final_err, VddDeviceStatusToString(dev_status));
             } else {
-                SONIC_LOG_VDD(LOG_LEVEL_WARN, "Parsec VDD not installed (status=%s) and no driver payload in '%s'; continuing with physical displays.",
+                OMNI_LOG_VDD(LOG_LEVEL_WARN, "Parsec VDD not installed (status=%s) and no driver payload in '%s'; continuing with physical displays.",
                               VddDeviceStatusToString(dev_status), dir.c_str());
             }
             LogDiagnostics("VDD Init Fallback", LOG_LEVEL_INFO);
@@ -685,7 +685,7 @@ public:
 
         int version = parsec_vdd::VddVersion(vdd_handle_);
         std::printf("[VDD] Connected to Parsec VDD (v0.%d)\n", version);
-        SONIC_LOG_VDD(LOG_LEVEL_INFO, "Connected to Parsec VDD after provisioning (v0.%d, status=%s)",
+        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Connected to Parsec VDD after provisioning (v0.%d, status=%s)",
                       version, VddDeviceStatusToString(dev_status));
         StartHeartbeat();
         return true;
@@ -711,11 +711,11 @@ public:
         if (idx >= 0) {
             added_displays_.push_back(idx);
             std::printf("[VDD] Hot-plugged virtual display index %d.\n", idx);
-            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Hot-plugged virtual display index %d (total tracked=%zu)",
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Hot-plugged virtual display index %d (total tracked=%zu)",
                           idx, added_displays_.size());
             std::this_thread::sleep_for(200ms);
         } else {
-            SONIC_LOG_VDD(LOG_LEVEL_ERROR, "VddAddDisplay failed (rc=%d, err=%lu, total tracked=%zu)",
+            OMNI_LOG_VDD(LOG_LEVEL_ERROR, "VddAddDisplay failed (rc=%d, err=%lu, total tracked=%zu)",
                           idx, GetLastError(), added_displays_.size());
         }
         return idx;
@@ -918,16 +918,38 @@ public:
         }
 
         std::vector<std::string> attached_devs = FindAllParsecDisplayNames(true);
-        SONIC_LOG_VDD(LOG_LEVEL_INFO, "EnsureExtendedDesktopLayout: native=%zu, parsec=%zu (%zu attached, first='%s'), target_parsec=%d, virtual_only=%d",
+        OMNI_LOG_VDD(LOG_LEVEL_INFO, "EnsureExtendedDesktopLayout: native=%zu, parsec=%zu (%zu attached, first='%s'), target_parsec=%d, virtual_only=%d",
                       native_rects.size(), parsec_devs.size(), attached_devs.size(),
                       parsec_devs.empty() ? "none" : parsec_devs[0].c_str(),
                       target_parsec_count, virtual_only ? 1 : 0);
+
+        // Detach any extra attached Parsec displays beyond target_parsec_count so Windows never keeps unstreamed displays active
+        if (target_parsec_count >= 0 && attached_devs.size() > parsec_devs.size()) {
+            for (const auto& adev : attached_devs) {
+                bool keep = false;
+                for (const auto& pdev : parsec_devs) {
+                    if (_stricmp(adev.c_str(), pdev.c_str()) == 0) {
+                        keep = true;
+                        break;
+                    }
+                }
+                if (!keep) {
+                    DEVMODEA off_dm = {};
+                    off_dm.dmSize = sizeof(off_dm);
+                    off_dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+                    LONG drc = ChangeDisplaySettingsExA(adev.c_str(), &off_dm, nullptr,
+                                                        CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "Detached extra Parsec display '%s' beyond target=%d rc=%ld",
+                                  adev.c_str(), target_parsec_count, drc);
+                }
+            }
+        }
 
         if (!parsec_devs.empty()) {
             // Wake any newly hot-plugged virtual outputs first if Windows left them unattached
             if (attached_devs.size() < parsec_devs.size()) {
                 LONG sdc_rc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-                SONIC_LOG_VDD(LOG_LEVEL_INFO, "Pre-layout SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY) rc=%ld", sdc_rc);
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Pre-layout SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY) rc=%ld", sdc_rc);
                 std::this_thread::sleep_for(300ms);
             }
 
@@ -940,7 +962,7 @@ public:
                 BuildTargetDevMode(dev_name, static_cast<int>(req_w), static_cast<int>(req_h), req_hz, pos_x, pos_y, dm);
                 DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (is_primary ? CDS_SET_PRIMARY : 0);
                 LONG rc = ChangeDisplaySettingsExA(dev_name, &dm, nullptr, flags, nullptr);
-                SONIC_LOG_VDD(LOG_LEVEL_INFO, "ChangeDisplaySettingsExA('%s', %lux%lu@%lu, pos=(%ld,%ld), pri=%d) rc=%ld",
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "ChangeDisplaySettingsExA('%s', %lux%lu@%lu, pos=(%ld,%ld), pri=%d) rc=%ld",
                               dev_name, dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency, pos_x, pos_y,
                               is_primary ? 1 : 0, rc);
                 if (rc != DISP_CHANGE_SUCCESSFUL) {
@@ -952,7 +974,7 @@ public:
                         fb.dmPosition.y = pos_y;
                         fb.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
                         LONG rc2 = ChangeDisplaySettingsExA(dev_name, &fb, nullptr, flags, nullptr);
-                        SONIC_LOG_VDD(LOG_LEVEL_WARN, "Fallback ChangeDisplaySettingsExA('%s', %lux%lu) rc=%ld",
+                        OMNI_LOG_VDD(LOG_LEVEL_WARN, "Fallback ChangeDisplaySettingsExA('%s', %lux%lu) rc=%ld",
                                       dev_name, fb.dmPelsWidth, fb.dmPelsHeight, rc2);
                         return rc2;
                     }
@@ -995,7 +1017,7 @@ public:
 
             // Commit desktop layout cleanly
             LONG commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
-            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Commit ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Commit ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
 
             // If an adapter refused Primary migration and stayed anchored at (0,0) colliding with Parsec Display 0,
             // fall back cleanly to extending Parsec displays to the right of the remaining native display(s).
@@ -1018,7 +1040,7 @@ public:
                     for (const auto& nr : post_nat) {
                         fallback_x = std::max(fallback_x, nr.rect.right);
                     }
-                    SONIC_LOG_VDD(LOG_LEVEL_WARN, "Adapter kept native display at (%ld,%ld); parking %zu Parsec display(s) non-overlapping at x=%ld...",
+                    OMNI_LOG_VDD(LOG_LEVEL_WARN, "Adapter kept native display at (%ld,%ld); parking %zu Parsec display(s) non-overlapping at x=%ld...",
                                   p0_dm.dmPosition.x, p0_dm.dmPosition.y, parsec_devs.size(), fallback_x);
                     for (size_t p = 0; p < parsec_devs.size(); ++p) {
                         apply_mode(parsec_devs[p].c_str(), fallback_x, 0, false);
@@ -1030,15 +1052,15 @@ public:
 
             auto post_attached = FindAllParsecDisplayNames(true);
             if (post_attached.size() < parsec_devs.size()) {
-                SONIC_LOG_VDD(LOG_LEVEL_WARN, "Only %zu/%zu Parsec displays attached after commit; retrying SetDisplayConfig(EXTEND)...",
+                OMNI_LOG_VDD(LOG_LEVEL_WARN, "Only %zu/%zu Parsec displays attached after commit; retrying SetDisplayConfig(EXTEND)...",
                               post_attached.size(), parsec_devs.size());
                 LONG retry_sdc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
                 std::this_thread::sleep_for(300ms);
                 post_attached = FindAllParsecDisplayNames(true);
-                SONIC_LOG_VDD(LOG_LEVEL_INFO, "Retry SetDisplayConfig rc=%ld -> %zu/%zu attached",
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Retry SetDisplayConfig rc=%ld -> %zu/%zu attached",
                               retry_sdc, post_attached.size(), parsec_devs.size());
             } else {
-                SONIC_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied cleanly with %zu attached Parsec Virtual Display(s)",
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied cleanly with %zu attached Parsec Virtual Display(s)",
                               post_attached.size());
             }
             if (target_virtual_dpi >= 96) {
@@ -1049,7 +1071,7 @@ public:
 
         // Fallback: If Parsec VDD is unavailable, arrange whatever native displays exist
         LONG native_rc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-        SONIC_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied to native displays (rc=%ld)", native_rc);
+        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied to native displays (rc=%ld)", native_rc);
     }
 
     void Shutdown(bool preserve_detached_for_handoff = false) {
@@ -1167,7 +1189,7 @@ private:
             EnsureThreadStarted();
             if (tid_.load(std::memory_order_acquire) != 0) {
                 if (!PostThreadMessageA(tid_.load(std::memory_order_acquire), kMsgSyncCurtain, 0, 0)) {
-                    SONIC_LOG_VDD(LOG_LEVEL_WARN, "PostThreadMessageA(kMsgSyncCurtain hook) failed err=%lu", GetLastError());
+                    OMNI_LOG_VDD(LOG_LEVEL_WARN, "PostThreadMessageA(kMsgSyncCurtain hook) failed err=%lu", GetLastError());
                 }
             }
         }
@@ -1185,7 +1207,7 @@ private:
             }
             if (tid_.load(std::memory_order_acquire) != 0) {
                 if (!PostThreadMessageA(tid_.load(std::memory_order_acquire), kMsgSyncCurtain, 0, 0)) {
-                    SONIC_LOG_VDD(LOG_LEVEL_WARN, "PostThreadMessageA(kMsgSyncCurtain) failed err=%lu", GetLastError());
+                    OMNI_LOG_VDD(LOG_LEVEL_WARN, "PostThreadMessageA(kMsgSyncCurtain) failed err=%lu", GetLastError());
                 }
             }
         }
@@ -1198,7 +1220,7 @@ private:
             }
             if (tid_.load(std::memory_order_acquire) != 0) {
                 if (!PostThreadMessageA(tid_.load(std::memory_order_acquire), kMsgSyncCurtain, 0, 0)) {
-                    SONIC_LOG_VDD(LOG_LEVEL_WARN, "PostThreadMessageA(kMsgSyncCurtain) failed err=%lu", GetLastError());
+                    OMNI_LOG_VDD(LOG_LEVEL_WARN, "PostThreadMessageA(kMsgSyncCurtain) failed err=%lu", GetLastError());
                 }
             }
         }
@@ -1232,7 +1254,7 @@ private:
                               true,
                               (ms->flags & LLMHF_INJECTED) != 0,
                               ms->dwExtraInfo,
-                              SONIC_INJECTED_INPUT_TAG)) {
+                              OMNI_INJECTED_INPUT_TAG)) {
                     return 1;
                 }
             }
@@ -1254,7 +1276,7 @@ private:
                         true,
                         (kb->flags & LLKHF_INJECTED) != 0,
                         kb->dwExtraInfo,
-                        SONIC_INJECTED_INPUT_TAG)) {
+                        OMNI_INJECTED_INPUT_TAG)) {
                     return 1;
                 }
             }
@@ -1347,7 +1369,7 @@ private:
             }
             if (hDesk) {
                 if (!SetThreadDesktop(hDesk)) {
-                    SONIC_LOG_VDD(LOG_LEVEL_WARN, "Curtain SetThreadDesktop failed err=%lu", GetLastError());
+                    OMNI_LOG_VDD(LOG_LEVEL_WARN, "Curtain SetThreadDesktop failed err=%lu", GetLastError());
                 }
             }
 
@@ -1357,9 +1379,9 @@ private:
             WNDCLASSEXA wc = { sizeof(wc) };
             wc.lpfnWndProc = CurtainWndProc;
             wc.hInstance = GetModuleHandleA(nullptr);
-            wc.lpszClassName = "SonicVDLocalPrivacyCurtainWnd";
+            wc.lpszClassName = "OmniRDLocalPrivacyCurtainWnd";
             if (!RegisterClassExA(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-                SONIC_LOG_VDD(LOG_LEVEL_WARN, "Curtain RegisterClassExA failed err=%lu", GetLastError());
+                OMNI_LOG_VDD(LOG_LEVEL_WARN, "Curtain RegisterClassExA failed err=%lu", GetLastError());
             }
 
             tid_.store(GetCurrentThreadId(), std::memory_order_release);
@@ -1384,17 +1406,17 @@ private:
                     if (!mouse_hook) {
                         mouse_hook = SetWindowsHookExA(WH_MOUSE_LL, LowLevelMouseProc, hmod, 0);
                         if (!mouse_hook) {
-                            SONIC_LOG_VDD(LOG_LEVEL_WARN, "SetWindowsHookExA(WH_MOUSE_LL) failed err=%lu", GetLastError());
+                            OMNI_LOG_VDD(LOG_LEVEL_WARN, "SetWindowsHookExA(WH_MOUSE_LL) failed err=%lu", GetLastError());
                         }
                     }
                     if (!kbd_hook) {
                         kbd_hook = SetWindowsHookExA(WH_KEYBOARD_LL, LowLevelKeyboardProc, hmod, 0);
                         if (!kbd_hook) {
-                            SONIC_LOG_VDD(LOG_LEVEL_WARN, "SetWindowsHookExA(WH_KEYBOARD_LL) failed err=%lu", GetLastError());
+                            OMNI_LOG_VDD(LOG_LEVEL_WARN, "SetWindowsHookExA(WH_KEYBOARD_LL) failed err=%lu", GetLastError());
                         }
                     }
                     if (mouse_hook || kbd_hook) {
-                        SONIC_LOG_VDD(LOG_LEVEL_INFO, "Privacy local hardware input lock ARMED (mouse=%d kbd=%d).",
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Privacy local hardware input lock ARMED (mouse=%d kbd=%d).",
                                       mouse_hook ? 1 : 0, kbd_hook ? 1 : 0);
                     }
                 } else {
@@ -1408,7 +1430,7 @@ private:
                         kbd_hook = nullptr;
                     }
                     if (had_any) {
-                        SONIC_LOG_VDD(LOG_LEVEL_INFO, "Privacy local hardware input lock RELEASED.");
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Privacy local hardware input lock RELEASED.");
                     }
                 }
             };
@@ -1467,13 +1489,13 @@ private:
                     int h = std::max<int>(100, nd.rect.bottom - nd.rect.top);
                     HWND hwnd = CreateWindowExA(
                         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
-                        "SonicVDLocalPrivacyCurtainWnd",
-                        "Sonic_VD Privacy Lock",
+                        "OmniRDLocalPrivacyCurtainWnd",
+                        "Omni_RD Privacy Lock",
                         WS_POPUP,
                         nd.rect.left, nd.rect.top, w, h,
                         nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
                     if (!hwnd) {
-                        SONIC_LOG_VDD(LOG_LEVEL_WARN, "Curtain CreateWindowExA failed err=%lu", GetLastError());
+                        OMNI_LOG_VDD(LOG_LEVEL_WARN, "Curtain CreateWindowExA failed err=%lu", GetLastError());
                         continue;
                     }
 
@@ -1482,11 +1504,11 @@ private:
                     bool excluded = (pSetDisplayAffinity && pSetDisplayAffinity(hwnd, kWdaExcludeFromCapture) != FALSE);
                     if (!excluded) {
                         if (req_wda) {
-                            SONIC_LOG_VDD(LOG_LEVEL_WARN, "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) unavailable (err=%lu); skipping overlapping privacy overlay.", GetLastError());
+                            OMNI_LOG_VDD(LOG_LEVEL_WARN, "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) unavailable (err=%lu); skipping overlapping privacy overlay.", GetLastError());
                             DestroyWindow(hwnd);
                             continue;
                         }
-                        SONIC_LOG_VDD(LOG_LEVEL_INFO, "WDA_EXCLUDEFROMCAPTURE unavailable (err=%lu), keeping opaque curtain on non-captured physical display.", GetLastError());
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO, "WDA_EXCLUDEFROMCAPTURE unavailable (err=%lu), keeping opaque curtain on non-captured physical display.", GetLastError());
                     }
                     InvalidateRect(hwnd, nullptr, TRUE);
                     new_hwnds.push_back(hwnd);
@@ -1496,7 +1518,7 @@ private:
                 destroy_list(hwnds);
                 hwnds.swap(new_hwnds);
                 active_rects.swap(new_rects);
-                SONIC_LOG_VDD(LOG_LEVEL_INFO, "LocalPrivacyCurtain synced: %zu window(s) active (tid=%lu)", hwnds.size(), GetCurrentThreadId());
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "LocalPrivacyCurtain synced: %zu window(s) active (tid=%lu)", hwnds.size(), GetCurrentThreadId());
             };
 
             sync_hooks();
@@ -1613,7 +1635,7 @@ private:
         if (GetClassNameA(hwnd, cls, sizeof(cls)) > 0) {
             static const char* const kSkipClasses[] = {
                 "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
-                "SonicVDLocalPrivacyCurtainWnd", "SonicVDHostDashboard",
+                "OmniRDLocalPrivacyCurtainWnd", "OmniRDHostDashboard",
                 "Windows.UI.Core.CoreWindow", "IME", "MSCTFIME UI",
                 "EdgeUiInputTopWndClass", "NotifyIconOverflowWindow",
                 "TopLevelWindowForOverflowXamlIsland"
@@ -1667,34 +1689,8 @@ private:
                 auto* c = reinterpret_cast<EnumCtx*>(lp);
                 if (!ShouldMigrateWindow(hwnd)) return TRUE;
 
-                HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                size_t ord = SIZE_MAX;
-                for (size_t i = 0; i < c->mons->size(); ++i) {
-                    if ((*c->mons)[i].hmon == hm) {
-                        ord = i;
-                        break;
-                    }
-                }
-                if (ord == SIZE_MAX) {
-                    RECT wr = {};
-                    if (GetWindowRect(hwnd, &wr)) {
-                        LONG cx = (wr.left + wr.right) / 2;
-                        LONG cy = (wr.top + wr.bottom) / 2;
-                        for (size_t i = 0; i < c->mons->size(); ++i) {
-                            const RECT& mr = (*c->mons)[i].rc_monitor;
-                            if (cx >= mr.left && cx < mr.right && cy >= mr.top && cy < mr.bottom) {
-                                ord = i;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (ord == SIZE_MAX) return TRUE;
-
                 OpenWindowSnapshot s;
                 s.hwnd = hwnd;
-                s.src_ordinal = ord;
-                s.src_work = (*c->mons)[ord].rc_work;
                 s.is_minimized = IsIconic(hwnd) != FALSE;
                 s.is_maximized = IsZoomed(hwnd) != FALSE;
                 s.wp.length = sizeof(WINDOWPLACEMENT);
@@ -1704,6 +1700,38 @@ private:
                 if (!GetWindowRect(hwnd, &s.win_rect) && s.wp.length != 0) {
                     s.win_rect = s.wp.rcNormalPosition;
                 }
+
+                // For minimized windows, GetWindowRect is (-32000,-32000); inspect rcNormalPosition instead
+                RECT ref_rect = s.win_rect;
+                if (s.is_minimized && s.wp.length == sizeof(WINDOWPLACEMENT) &&
+                    (s.wp.rcNormalPosition.right - s.wp.rcNormalPosition.left) >= 100 &&
+                    (s.wp.rcNormalPosition.bottom - s.wp.rcNormalPosition.top) >= 80) {
+                    ref_rect = s.wp.rcNormalPosition;
+                }
+
+                HMONITOR hm = MonitorFromRect(&ref_rect, MONITOR_DEFAULTTONEAREST);
+                size_t ord = SIZE_MAX;
+                for (size_t i = 0; i < c->mons->size(); ++i) {
+                    if ((*c->mons)[i].hmon == hm) {
+                        ord = i;
+                        break;
+                    }
+                }
+                if (ord == SIZE_MAX) {
+                    LONG cx = (ref_rect.left + ref_rect.right) / 2;
+                    LONG cy = (ref_rect.top + ref_rect.bottom) / 2;
+                    for (size_t i = 0; i < c->mons->size(); ++i) {
+                        const RECT& mr = (*c->mons)[i].rc_monitor;
+                        if (cx >= mr.left && cx < mr.right && cy >= mr.top && cy < mr.bottom) {
+                            ord = i;
+                            break;
+                        }
+                    }
+                }
+                if (ord == SIZE_MAX) return TRUE;
+
+                s.src_ordinal = ord;
+                s.src_work = (*c->mons)[ord].rc_work;
                 c->snaps->push_back(s);
                 return TRUE;
             };
@@ -1735,7 +1763,7 @@ private:
                     continue;
                 }
 
-                size_t dst_idx = sonic::common::SelectTargetMonitorOrdinal(s.src_ordinal, dst_monitors.size());
+                size_t dst_idx = omni::common::SelectTargetMonitorOrdinal(s.src_ordinal, dst_monitors.size());
                 const AttachedMonitorArea& dst_mon = dst_monitors[dst_idx];
                 if (only_drifted) {
                     HMONITOR cur_hm = MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONEAREST);
@@ -1744,21 +1772,23 @@ private:
                     }
                 }
 
-                sonic::common::DisplayWorkRect sw{ s.src_work.left, s.src_work.top, s.src_work.right, s.src_work.bottom };
-                sonic::common::DisplayWorkRect dw{ dst_mon.rc_work.left, dst_mon.rc_work.top, dst_mon.rc_work.right, dst_mon.rc_work.bottom };
-                sonic::common::DisplayWorkRect wr{ s.win_rect.left, s.win_rect.top, s.win_rect.right, s.win_rect.bottom };
-                sonic::common::DisplayWorkRect nr{};
+                omni::common::DisplayWorkRect sw{ s.src_work.left, s.src_work.top, s.src_work.right, s.src_work.bottom };
+                omni::common::DisplayWorkRect dw{ dst_mon.rc_work.left, dst_mon.rc_work.top, dst_mon.rc_work.right, dst_mon.rc_work.bottom };
+                omni::common::DisplayWorkRect wr{ s.win_rect.left, s.win_rect.top, s.win_rect.right, s.win_rect.bottom };
+                omni::common::DisplayWorkRect nr{};
                 bool has_nr = (s.wp.length == sizeof(WINDOWPLACEMENT));
                 if (has_nr) {
                     nr = { s.wp.rcNormalPosition.left, s.wp.rcNormalPosition.top,
                            s.wp.rcNormalPosition.right, s.wp.rcNormalPosition.bottom };
                 }
 
-                auto m = sonic::common::ComputeMigratedWindowPlacement(
-                    sw, dw, wr, nr, s.is_maximized, has_nr);
+                auto m = omni::common::ComputeMigratedWindowPlacement(
+                    sw, dw, wr, nr, s.is_maximized, has_nr, s.is_minimized);
 
                 if (s.is_minimized && has_nr) {
                     WINDOWPLACEMENT wp = s.wp;
+                    wp.flags &= ~WPF_SETMINPOSITION;
+                    wp.ptMaxPosition = { -1, -1 };
                     wp.rcNormalPosition = { m.x, m.y, m.x + m.w, m.y + m.h };
                     SetWindowPlacement(s.hwnd, &wp);
                     ++moved_count;
@@ -1785,13 +1815,111 @@ private:
                 }
                 ++moved_count;
             }
-            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Migrated(%s) %zu/%zu open window(s) onto %zu target monitor(s).",
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Migrated(%s) %zu/%zu open window(s) onto %zu target monitor(s).",
                           only_drifted ? "reconcile" : "primary", moved_count, snaps.size(), dst_monitors.size());
             if (hDesk) CloseDesktop(hDesk);
         });
         if (worker.joinable()) worker.join();
     }
 
+public:
+    // Relocates any visible non-minimized window that lands outside all currently streamed displays
+    // (e.g., when clicking a taskbar item restores a window onto an un-detached physical monitor or
+    // off-screen multi-monitor coordinate) onto the primary streamed monitor's work area.
+    static void EnforceWindowsInsideStreamedMonitors(const std::vector<RECT>& streamed_rects) {
+        if (streamed_rects.empty()) return;
+        // Skip while primary mouse button is held down so interactive cross-edge dragging is never interrupted.
+        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
+
+        std::vector<omni::common::DisplayWorkRect> allowed;
+        allowed.reserve(streamed_rects.size());
+        for (const auto& r : streamed_rects) {
+            allowed.push_back({ r.left, r.top, r.right, r.bottom });
+        }
+
+        // Resolve work area of Stream 0 cleanly
+        POINT dst_pt = {
+            (streamed_rects[0].left + streamed_rects[0].right) / 2,
+            (streamed_rects[0].top + streamed_rects[0].bottom) / 2
+        };
+        HMONITOR dst_hm = MonitorFromPoint(dst_pt, MONITOR_DEFAULTTONEAREST);
+        RECT dst_work_rc = streamed_rects[0];
+        if (dst_hm) {
+            MONITORINFO mi = { sizeof(mi) };
+            if (GetMonitorInfoA(dst_hm, &mi)) {
+                dst_work_rc = mi.rcWork;
+            }
+        }
+        omni::common::DisplayWorkRect dst_work{
+            dst_work_rc.left, dst_work_rc.top, dst_work_rc.right, dst_work_rc.bottom
+        };
+
+        std::thread worker([&]() {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            HDESK hDesk = OpenDesktopA("Default", 0, FALSE,
+                                       DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE);
+            if (hDesk) {
+                SetThreadDesktop(hDesk);
+            }
+
+            struct Ctx {
+                const std::vector<omni::common::DisplayWorkRect>* allowed;
+                omni::common::DisplayWorkRect dst_work;
+                HMONITOR dst_hm;
+                size_t moved = 0;
+            } ctx{ &allowed, dst_work, dst_hm, 0 };
+
+            auto cb = [](HWND hwnd, LPARAM lp) -> BOOL {
+                auto* c = reinterpret_cast<Ctx*>(lp);
+                if (!ShouldMigrateWindow(hwnd)) return TRUE;
+                if (IsIconic(hwnd)) return TRUE;
+
+                RECT wr = {};
+                if (!GetWindowRect(hwnd, &wr)) return TRUE;
+                omni::common::DisplayWorkRect dwr{ wr.left, wr.top, wr.right, wr.bottom };
+                if (omni::common::IsWindowVisibleOnAnyStreamedMonitor(dwr, c->allowed->data(), c->allowed->size())) {
+                    return TRUE;
+                }
+
+                DWORD_PTR ping = 0;
+                if (!SendMessageTimeoutA(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 80, &ping)) {
+                    return TRUE;
+                }
+
+                bool was_max = IsZoomed(hwnd) != FALSE;
+                auto target = omni::common::SnapOffstreamWindowToWorkRect(dwr, c->dst_work);
+                if (was_max) {
+                    ShowWindow(hwnd, SW_SHOWNORMAL);
+                    SetWindowPos(hwnd, nullptr, static_cast<int>(target.x), static_cast<int>(target.y),
+                                 static_cast<int>(target.w), static_cast<int>(target.h),
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                    if (c->dst_hm && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != c->dst_hm) {
+                        Sleep(15);
+                        SetWindowPos(hwnd, nullptr, static_cast<int>(target.x), static_cast<int>(target.y),
+                                     static_cast<int>(target.w), static_cast<int>(target.h),
+                                     SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                    ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                } else {
+                    SetWindowPos(hwnd, nullptr, static_cast<int>(target.x), static_cast<int>(target.y),
+                                 static_cast<int>(target.w), static_cast<int>(target.h),
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                c->moved++;
+                return TRUE;
+            };
+
+            EnumWindows(cb, reinterpret_cast<LPARAM>(&ctx));
+            if (ctx.moved > 0) {
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Relocated %zu off-stream window(s) onto active streamed display (%ld,%ld-%ld,%ld).",
+                              ctx.moved, dst_work.left, dst_work.top, dst_work.right, dst_work.bottom);
+            }
+            if (hDesk) CloseDesktop(hDesk);
+        });
+        if (worker.joinable()) worker.join();
+    }
+
+private:
     bool DetachPhysicalDisplaysLocked(int width, int height, int hz, int target_parsec_count) {
         std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false, true);
         if (parsec_devs.empty()) {
@@ -1844,11 +1972,11 @@ private:
             off_dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
             LONG rc = ChangeDisplaySettingsExA(spd.device_name.c_str(), &off_dm, nullptr,
                                                CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
-            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Detach native display '%s' ChangeDisplaySettingsExA rc=%ld",
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Detach native display '%s' ChangeDisplaySettingsExA rc=%ld",
                           spd.device_name.c_str(), rc);
         }
         LONG commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
-        SONIC_LOG_VDD(LOG_LEVEL_INFO, "Commit detach native displays ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
+        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Commit detach native displays ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
         std::this_thread::sleep_for(250ms);
 
         auto all_parsec_devs = FindAllParsecDisplayNames(false, true);
@@ -1891,7 +2019,7 @@ private:
                     if (saw_parsec_path) {
                         LONG ccd_rc = SetDisplayConfig(num_paths, paths.data(), num_modes, modes.data(),
                                                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
-                        SONIC_LOG_VDD(LOG_LEVEL_INFO, "WDDM CCD QDC_ONLY_ACTIVE_PATHS(virtual-only) rc=%ld", ccd_rc);
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO, "WDDM CCD QDC_ONLY_ACTIVE_PATHS(virtual-only) rc=%ld", ccd_rc);
                         std::this_thread::sleep_for(250ms);
                     }
                 }
@@ -1938,7 +2066,7 @@ private:
                     if (saw_parsec_path) {
                         LONG ccd_rc = SetDisplayConfig(num_paths, paths.data(), num_modes, modes.data(),
                                                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
-                        SONIC_LOG_VDD(LOG_LEVEL_INFO, "WDDM CCD QDC_ALL_PATHS(virtual-only) rc=%ld", ccd_rc);
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO, "WDDM CCD QDC_ALL_PATHS(virtual-only) rc=%ld", ccd_rc);
                         std::this_thread::sleep_for(250ms);
                     }
                 }
@@ -1981,7 +2109,7 @@ private:
                 parsec_rects.push_back(pr);
             }
             if (layout_broken) {
-                SONIC_LOG_VDD(LOG_LEVEL_WARN, "Detected missing/overlapping Parsec display coordinates after detach attempt; repairing extended non-overlapping layout...");
+                OMNI_LOG_VDD(LOG_LEVEL_WARN, "Detected missing/overlapping Parsec display coordinates after detach attempt; repairing extended non-overlapping layout...");
                 EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_);
                 std::this_thread::sleep_for(200ms);
                 remaining_native = FindNativeAttachedDisplayRects();
@@ -2002,7 +2130,7 @@ private:
         if (remaining_native.empty()) {
             local_curtain_.Clear();
             physical_displays_detached_.store(true, std::memory_order_release);
-            SONIC_LOG_VDD(LOG_LEVEL_INFO, "Physical Host displays detached cleanly; running in pure Parsec Virtual-Only mode.");
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Physical Host displays detached cleanly; running in pure Parsec Virtual-Only mode.");
             return true;
         }
 
@@ -2011,7 +2139,7 @@ private:
         // while HostStreamPipeline streams exclusively from Parsec Virtual Displays to the Client.
         ApplyPrivacyCurtainForNativeRectsLocked(remaining_native);
         physical_displays_detached_.store(true, std::memory_order_release);
-        SONIC_LOG_VDD(LOG_LEVEL_WARN, "Host display adapter kept %zu native output(s) attached; activated local privacy curtain and streaming ONLY Parsec Virtual Displays.",
+        OMNI_LOG_VDD(LOG_LEVEL_WARN, "Host display adapter kept %zu native output(s) attached; activated local privacy curtain and streaming ONLY Parsec Virtual Displays.",
                       remaining_native.size());
         return true;
     }
@@ -2090,7 +2218,7 @@ private:
             if (DisplayConfigGetDeviceInfo(&get_dpi.header) != ERROR_SUCCESS) continue;
 
             uint32_t cur_dpi = QueryMonitorEffectiveDpi(match_hmon);
-            int32_t desired_rel = sonic::common::ComputeTargetDpiScaleRel(
+            int32_t desired_rel = omni::common::ComputeTargetDpiScaleRel(
                 target_dpi, cur_dpi, get_dpi.curScaleRel, get_dpi.minScaleRel, get_dpi.maxScaleRel);
             if (desired_rel != get_dpi.curScaleRel) {
                 DpiSetPkt set_dpi = {};
@@ -2100,7 +2228,7 @@ private:
                 set_dpi.header.id = p.sourceInfo.id;
                 set_dpi.scaleRel = desired_rel;
                 LONG rc = DisplayConfigSetDeviceInfo(&set_dpi.header);
-                SONIC_LOG_VDD(LOG_LEVEL_INFO,
+                OMNI_LOG_VDD(LOG_LEVEL_INFO,
                               "Synced Parsec display '%s' DPI=%u (target=%u, rel %ld->%ld) rc=%ld",
                               narrow, cur_dpi, target_dpi, get_dpi.curScaleRel, desired_rel, rc);
             }
@@ -2140,4 +2268,4 @@ private:
     LocalPrivacyCurtain local_curtain_;
 };
 
-} // namespace sonic::host
+} // namespace omni::host

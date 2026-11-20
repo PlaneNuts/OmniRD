@@ -17,7 +17,7 @@
 #include <string>
 #include <thread>
 
-namespace sonic {
+namespace omni {
 
 // ============================================================================
 // Toggleable Dark-Themed Debug Console (CMD) Window
@@ -33,7 +33,7 @@ public:
             return;
         }
 
-        s_title_ = window_title ? window_title : "Sonic_VD Debug Console";
+        s_title_ = window_title ? window_title : "Omni RD Debug Console";
         s_visible_.store(start_visible);
 
         SECURITY_ATTRIBUTES sa = {};
@@ -41,7 +41,7 @@ public:
         sa.bInheritHandle = TRUE;
 
         char pipe_name[128];
-        std::snprintf(pipe_name, sizeof(pipe_name), "\\\\.\\pipe\\SonicVD_DebugConsole_%lu_%llu",
+        std::snprintf(pipe_name, sizeof(pipe_name), "\\\\.\\pipe\\OmniRD_DebugConsole_%lu_%llu",
                       GetCurrentProcessId(), static_cast<unsigned long long>(GetTickCount64()));
 
         s_pipe_read_ = CreateNamedPipeA(
@@ -70,7 +70,7 @@ public:
             wc.hIcon = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(1));
             wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
             wc.hbrBackground = CreateSolidBrush(RGB(12, 12, 12));
-            wc.lpszClassName = "SonicVDDebugConsoleWnd";
+            wc.lpszClassName = "OmniRDDebugConsoleWnd";
             RegisterClassExA(&wc);
 
             // WS_EX_TOOLWINDOW prevents any icon from appearing in the Windows Taskbar
@@ -249,4 +249,4 @@ private:
     static inline std::function<void(bool)> s_on_visibility_changed_;
 };
 
-} // namespace sonic
+} // namespace omni

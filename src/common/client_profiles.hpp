@@ -25,7 +25,7 @@
 #include "protocol.h"
 #include "theme_manager.hpp"
 
-namespace sonic::common {
+namespace omni::common {
 
 // Resolution preset IDs aligned with Client Launcher display mode dropdown
 constexpr int kResPresetMatchNative = 0;
@@ -94,7 +94,7 @@ inline std::string DpapiEncryptSecretToHex(const std::string& plaintext) {
     in_blob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(plaintext.data()));
     in_blob.cbData = static_cast<DWORD>(plaintext.size());
     DATA_BLOB out_blob{};
-    if (!CryptProtectData(&in_blob, L"SonicVD_AD", nullptr, nullptr, nullptr,
+    if (!CryptProtectData(&in_blob, L"OmniRD_AD", nullptr, nullptr, nullptr,
                           CRYPTPROTECT_UI_FORBIDDEN, &out_blob) ||
         !out_blob.pbData || out_blob.cbData == 0) {
         return "";
@@ -273,7 +273,7 @@ inline bool DeleteHostProfile(std::vector<SavedHostProfile>& hosts, const std::s
 }
 
 inline std::string GetDefaultClientProfilesPath() {
-    return GetSonicUserConfigDir() + "\\client_profiles.ini";
+    return GetOmniUserConfigDir() + "\\client_profiles.ini";
 }
 
 inline ClientProfileStore LoadClientProfilesFromPath(const std::string& ini_path) {
@@ -465,4 +465,4 @@ inline bool SaveClientProfilesToPath(const ClientProfileStore& store, const std:
     return out.good();
 }
 
-} // namespace sonic::common
+} // namespace omni::common

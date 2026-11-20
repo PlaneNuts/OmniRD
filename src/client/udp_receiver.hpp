@@ -27,7 +27,7 @@
 
 #pragma comment(lib, "ws2_32.lib")
 
-namespace sonic::client {
+namespace omni::client {
 
 using CompleteFrameCallback = std::function<void(
     uint8_t stream_id,
@@ -148,10 +148,10 @@ public:
         clipboard_cb_ = std::move(cb);
     }
 
-    void SendClipboardPayload(const std::string& payload, uint8_t format = sonic::CLIPBOARD_FORMAT_TEXT) {
+    void SendClipboardPayload(const std::string& payload, uint8_t format = omni::CLIPBOARD_FORMAT_TEXT) {
         if (input_sock_ == INVALID_SOCKET || payload.empty()) return;
         uint32_t tid = clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
-        auto pkts = sonic::common::BuildClipboardFragments(payload, INPUT_MSG_CLIPBOARD, tid, format);
+        auto pkts = omni::common::BuildClipboardFragments(payload, INPUT_MSG_CLIPBOARD, tid, format);
         for (size_t i = 0; i < pkts.size(); ++i) {
             SendRawPeripheralPacket(pkts[i].data(), pkts[i].size());
             if ((i & 31) == 31 && i + 1 < pkts.size()) {
@@ -161,7 +161,7 @@ public:
     }
 
     void SendClipboardText(const std::string& utf8) {
-        SendClipboardPayload(utf8, sonic::CLIPBOARD_FORMAT_TEXT);
+        SendClipboardPayload(utf8, omni::CLIPBOARD_FORMAT_TEXT);
     }
 
     bool Initialize(const std::string& host_ip = "127.0.0.1",
@@ -400,7 +400,7 @@ private:
             // Handle Host -> Client Clipboard Text/File Sync Fragment
             if (hdr->stream_id == STREAM_ID_CLIPBOARD) {
                 std::string clip_payload;
-                uint8_t clip_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
+                uint8_t clip_fmt = omni::CLIPBOARD_FORMAT_TEXT;
                 if (clipboard_reassembler_.AcceptFragment(payload, payload_len, clip_payload, &clip_fmt) && clipboard_cb_) {
                     clipboard_cb_(clip_payload, clip_fmt);
                 }
@@ -641,7 +641,7 @@ private:
     WebcamControlCallback webcam_ctrl_cb_;
     ClipboardTextCallback clipboard_cb_;
     std::atomic<uint32_t> clipboard_tx_id_{1};
-    sonic::common::ClipboardReassembler clipboard_reassembler_;
+    omni::common::ClipboardReassembler clipboard_reassembler_;
 };
 
-} // namespace sonic::client
+} // namespace omni::client

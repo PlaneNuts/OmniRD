@@ -29,7 +29,7 @@
 
 #include "logger.hpp"
 
-namespace sonic::common {
+namespace omni::common {
 
 struct SystemMetricsSnapshot {
     double cpu_sys_pct = -1.0;
@@ -398,4 +398,4 @@ private:
     PfnPdhCloseQuery pfn_pdh_close_ = nullptr;
 };
 
-} // namespace sonic::common
+} // namespace omni::common

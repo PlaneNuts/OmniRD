@@ -7,7 +7,7 @@
 
 #include "protocol.h"
 
-namespace sonic::client {
+namespace omni::client {
 
 // ============================================================================
 // Phase 5: Multi-Monitor Input & Virtual Desktop Coordinate Mapper
@@ -18,7 +18,7 @@ class CrossMonitorInputMapper {
 public:
     CrossMonitorInputMapper() {
         // Default fallback topology (two 1920x1080 monitors side-by-side)
-        std::memcpy(topo_.magic, "SNVD", 4);
+        std::memcpy(topo_.magic, "OMRD", 4);
         topo_.num_monitors = 2;
         topo_.monitors[0] = { 0, 0, 0, 1920, 1080 };
         topo_.monitors[1] = { 1, 1920, 0, 1920, 1080 };
@@ -28,7 +28,7 @@ public:
 
     void UpdateTopology(const TopologyPacket& new_topo) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (std::memcmp(new_topo.magic, "SNVD", 4) == 0 && new_topo.num_monitors > 0) {
+        if (std::memcmp(new_topo.magic, "OMRD", 4) == 0 && new_topo.num_monitors > 0) {
             topo_ = new_topo;
         }
     }
@@ -144,5 +144,5 @@ private:
     int32_t virtual_y_ = 0;
 };
 
-} // namespace sonic::client
+} // namespace omni::client
 

@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace sonic::common {
+namespace omni::common {
 
 struct ToolbarRect {
     float x = 0.0f;
@@ -333,4 +333,4 @@ inline int64_t ComputeRandomConnectingAnimMs() {
     return ConnectingAnimStepToMs(dist(rng));
 }
 
-} // namespace sonic::common
+} // namespace omni::common

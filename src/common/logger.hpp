@@ -26,7 +26,7 @@
 
 #pragma comment(lib, "advapi32.lib")
 
-namespace sonic::common {
+namespace omni::common {
 
 enum class LogLevel {
     Debug,
@@ -94,7 +94,7 @@ inline std::string GetFallbackUserLogsDirectory() {
     char local_app[MAX_PATH] = {};
     DWORD len = GetEnvironmentVariableA("LOCALAPPDATA", local_app, MAX_PATH);
     std::string base = (len > 0) ? std::string(local_app) : ".";
-    std::string dir = base + "\\Sonic_VD\\logs";
+    std::string dir = base + "\\Omni_RD\\logs";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     return dir;
@@ -102,7 +102,7 @@ inline std::string GetFallbackUserLogsDirectory() {
 
 inline std::string GetLogsDirectory() {
     char override_dir[MAX_PATH] = {};
-    DWORD ov_len = GetEnvironmentVariableA("SONIC_VD_LOG_DIR", override_dir, MAX_PATH);
+    DWORD ov_len = GetEnvironmentVariableA("OMNI_RD_LOG_DIR", override_dir, MAX_PATH);
     if (ov_len > 0 && ov_len < MAX_PATH) {
         std::string custom_dir(override_dir);
         std::error_code ec;
@@ -113,7 +113,7 @@ inline std::string GetLogsDirectory() {
     char progdata[MAX_PATH] = {};
     DWORD len = GetEnvironmentVariableA("PROGRAMDATA", progdata, MAX_PATH);
     std::string base = (len > 0) ? std::string(progdata) : "C:\\ProgramData";
-    std::string dir = base + "\\Sonic_VD\\logs";
+    std::string dir = base + "\\Omni_RD\\logs";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     GrantUsersModifyAcl(dir, true);
@@ -123,7 +123,7 @@ inline std::string GetLogsDirectory() {
 inline void EnsureSharedLogsDirectoryAcl() {
     std::string dir = GetLogsDirectory();
     GrantUsersModifyAcl(dir, true);
-    GrantUsersModifyAcl(dir + "\\sonic_host.log", false);
+    GrantUsersModifyAcl(dir + "\\omni_host.log", false);
 }
 
 inline void OpenLogsFolderInExplorer() {
@@ -263,7 +263,7 @@ public:
                         }
                         const char* src_name = reinterpret_cast<const char*>(p + sizeof(EVENTLOGRECORD));
                         if (std::strstr(src_name, "Display") || std::strstr(src_name, "DWM") ||
-                            std::strstr(src_name, "Graphics") || std::strstr(src_name, "Sonic") ||
+                            std::strstr(src_name, "Graphics") || std::strstr(src_name, "Omni") ||
                             std::strstr(src_name, "Parsec") || std::strstr(src_name, "Application Error")) {
                             char time_str[64] = {};
                             std::tm tm_buf = {};
@@ -398,12 +398,12 @@ private:
             }
 
             // Open with _fsopen using _SH_DENYNO and append ("a") so all Host sessions/PIDs
-            // append cleanly to one unified sonic_host.log without sharing violations.
+            // append cleanly to one unified omni_host.log without sharing violations.
             file_ = _fsopen(current_log_path_.c_str(), "a", _SH_DENYNO);
             if (file_) {
                 GrantUsersModifyAcl(current_log_path_, false);
             } else {
-                // Fallback if an older SYSTEM/Admin service created sonic_host.log without Users write permission
+                // Fallback if an older SYSTEM/Admin service created omni_host.log without Users write permission
                 std::string user_path = dir + "\\" + app_name_ + "_user.log";
                 file_ = _fsopen(user_path.c_str(), "a", _SH_DENYNO);
                 if (file_) {
@@ -540,27 +540,27 @@ inline ClearLogsStats ClearAllLogs() {
     return Logger::Instance().ClearAllLogs();
 }
 
-} // namespace sonic::common
+} // namespace omni::common
 
-#define LOG_LEVEL_DEBUG ::sonic::common::LogLevel::Debug
-#define LOG_LEVEL_INFO  ::sonic::common::LogLevel::Info
-#define LOG_LEVEL_WARN  ::sonic::common::LogLevel::Warn
-#define LOG_LEVEL_ERROR ::sonic::common::LogLevel::Error
+#define LOG_LEVEL_DEBUG ::omni::common::LogLevel::Debug
+#define LOG_LEVEL_INFO  ::omni::common::LogLevel::Info
+#define LOG_LEVEL_WARN  ::omni::common::LogLevel::Warn
+#define LOG_LEVEL_ERROR ::omni::common::LogLevel::Error
 
 // Categorized logging macros (zero formatting/queue overhead for LOG_LEVEL_DEBUG when enhanced logging is off)
-#define SONIC_LOG_CORE(level, fmt, ...)   do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
-#define SONIC_LOG_NET(level, fmt, ...)    do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "NET  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
-#define SONIC_LOG_CAP(level, fmt, ...)    do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "CAP  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
-#define SONIC_LOG_ENC(level, fmt, ...)    do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "ENC  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
-#define SONIC_LOG_DEC(level, fmt, ...)    do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "DEC  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
-#define SONIC_LOG_INPUT(level, fmt, ...)  do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "INPUT", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
-#define SONIC_LOG_VDD(level, fmt, ...)    do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "VDD  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
-#define SONIC_LOG_SYS(level, fmt, ...)    do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "SYS  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
-#define SONIC_LOG_PERF(level, fmt, ...)   do { if (::sonic::common::Logger::Instance().ShouldLog(level)) ::sonic::common::Logger::Instance().Log(level, "PERF ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
-#define SONIC_LOG_ACT(fmt, ...)           ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Info, "ACTN ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define OMNI_LOG_CORE(level, fmt, ...)   do { if (::omni::common::Logger::Instance().ShouldLog(level)) ::omni::common::Logger::Instance().Log(level, "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define OMNI_LOG_NET(level, fmt, ...)    do { if (::omni::common::Logger::Instance().ShouldLog(level)) ::omni::common::Logger::Instance().Log(level, "NET  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define OMNI_LOG_CAP(level, fmt, ...)    do { if (::omni::common::Logger::Instance().ShouldLog(level)) ::omni::common::Logger::Instance().Log(level, "CAP  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define OMNI_LOG_ENC(level, fmt, ...)    do { if (::omni::common::Logger::Instance().ShouldLog(level)) ::omni::common::Logger::Instance().Log(level, "ENC  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define OMNI_LOG_DEC(level, fmt, ...)    do { if (::omni::common::Logger::Instance().ShouldLog(level)) ::omni::common::Logger::Instance().Log(level, "DEC  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define OMNI_LOG_INPUT(level, fmt, ...)  do { if (::omni::common::Logger::Instance().ShouldLog(level)) ::omni::common::Logger::Instance().Log(level, "INPUT", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define OMNI_LOG_VDD(level, fmt, ...)    do { if (::omni::common::Logger::Instance().ShouldLog(level)) ::omni::common::Logger::Instance().Log(level, "VDD  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define OMNI_LOG_SYS(level, fmt, ...)    do { if (::omni::common::Logger::Instance().ShouldLog(level)) ::omni::common::Logger::Instance().Log(level, "SYS  ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define OMNI_LOG_PERF(level, fmt, ...)   do { if (::omni::common::Logger::Instance().ShouldLog(level)) ::omni::common::Logger::Instance().Log(level, "PERF ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define OMNI_LOG_ACT(fmt, ...)           ::omni::common::Logger::Instance().Log(::omni::common::LogLevel::Info, "ACTN ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
 
 // General logging macros
-#define SONIC_LOG_INFO(fmt, ...)  ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Info,  "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define SONIC_LOG_WARN(fmt, ...)  ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Warn,  "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define SONIC_LOG_ERROR(fmt, ...) ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Error, "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
-#define SONIC_LOG_DEBUG(fmt, ...) do { if (::sonic::common::Logger::Instance().ShouldLog(::sonic::common::LogLevel::Debug)) ::sonic::common::Logger::Instance().Log(::sonic::common::LogLevel::Debug, "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#define OMNI_LOG_INFO(fmt, ...)  ::omni::common::Logger::Instance().Log(::omni::common::LogLevel::Info,  "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define OMNI_LOG_WARN(fmt, ...)  ::omni::common::Logger::Instance().Log(::omni::common::LogLevel::Warn,  "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define OMNI_LOG_ERROR(fmt, ...) ::omni::common::Logger::Instance().Log(::omni::common::LogLevel::Error, "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__)
+#define OMNI_LOG_DEBUG(fmt, ...) do { if (::omni::common::Logger::Instance().ShouldLog(::omni::common::LogLevel::Debug)) ::omni::common::Logger::Instance().Log(::omni::common::LogLevel::Debug, "CORE ", __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)

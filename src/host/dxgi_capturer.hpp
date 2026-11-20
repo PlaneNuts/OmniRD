@@ -43,7 +43,7 @@
 
 #pragma comment(lib, "windowsapp.lib")
 
-namespace sonic::host {
+namespace omni::host {
 
 using Microsoft::WRL::ComPtr;
 using namespace std::chrono_literals;
@@ -119,7 +119,7 @@ public:
         if (InitDxgiDuplication()) {
             use_wgc_ = false;
             use_gdi_ = false;
-            SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] Capture backend: DXGI Desktop Duplication (%ux%u @ %u Hz)",
+            OMNI_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] Capture backend: DXGI Desktop Duplication (%ux%u @ %u Hz)",
                           info_.stream_id, tex_desc_.Width, tex_desc_.Height, info_.refresh_hz);
             return true;
         }
@@ -133,7 +133,7 @@ public:
             if (InitWgcCapture()) {
                 use_wgc_ = true;
                 use_gdi_ = false;
-                SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] Capture backend: Zero-Copy WGC + GDI safety net (%ux%u)",
+                OMNI_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] Capture backend: Zero-Copy WGC + GDI safety net (%ux%u)",
                               info_.stream_id, tex_desc_.Width, tex_desc_.Height);
                 return true;
             }
@@ -143,7 +143,7 @@ public:
                     info_.stream_id);
         if (InitGdiFallback()) {
             use_gdi_ = true;
-            SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] Capture backend: Win32 Desktop GDI -> D3D11 Texture (%ux%u)",
+            OMNI_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] Capture backend: Win32 Desktop GDI -> D3D11 Texture (%ux%u)",
                           info_.stream_id, tex_desc_.Width, tex_desc_.Height);
             return true;
         }
@@ -260,7 +260,7 @@ private:
         }
 
         if (FAILED(hr) || !d3d_device_) {
-            SONIC_LOG_CAP(LOG_LEVEL_ERROR, "[Stream %u] D3D11CreateDevice failed across all driver types: 0x%08X", info_.stream_id, hr);
+            OMNI_LOG_CAP(LOG_LEVEL_ERROR, "[Stream %u] D3D11CreateDevice failed across all driver types: 0x%08X", info_.stream_id, hr);
             return false;
         }
 
@@ -290,7 +290,7 @@ private:
             if (!CreateD3D11Device()) return false;
             if (!AllocateTargetTexture(w, h)) return false;
         }
-        SONIC_LOG_CAP(LOG_LEVEL_WARN, "[Stream %u] Recreated D3D11 device after device reset/removal (%ux%u)",
+        OMNI_LOG_CAP(LOG_LEVEL_WARN, "[Stream %u] Recreated D3D11 device after device reset/removal (%ux%u)",
                       info_.stream_id, w, h);
         if (res_change_callback_) {
             res_change_callback_(info_.stream_id, w, h);
@@ -399,7 +399,7 @@ private:
         }
 
         if (res_changed) {
-            SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] DXGI display resolution changed from %ux%u to %ux%u. Adapting encoder...",
+            OMNI_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] DXGI display resolution changed from %ux%u to %ux%u. Adapting encoder...",
                           info_.stream_id, prev_w, prev_h, tex_desc_.Width, tex_desc_.Height);
             if (res_change_callback_) {
                 res_change_callback_(info_.stream_id, tex_desc_.Width, tex_desc_.Height);
@@ -496,7 +496,7 @@ private:
 
                         if (res_changed) {
                             RefreshDesktopCoords();
-                            SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] WGC resolution changed from %ux%u to %ux%u. Adapting encoder...",
+                            OMNI_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] WGC resolution changed from %ux%u to %ux%u. Adapting encoder...",
                                           info_.stream_id, prev_w, prev_h, src_desc.Width, src_desc.Height);
                             try {
                                 if (wgc_frame_pool_ && wgc_winrt_device_ &&
@@ -652,7 +652,7 @@ private:
                 }
 
                 if (dm.dmPelsWidth != tex_desc_.Width || dm.dmPelsHeight != tex_desc_.Height) {
-                    SONIC_LOG_INFO("[Stream %u] Host display resolution changed from %ux%u to %ux%u. Re-allocating capture & encoder...",
+                    OMNI_LOG_INFO("[Stream %u] Host display resolution changed from %ux%u to %ux%u. Re-allocating capture & encoder...",
                                    info_.stream_id, tex_desc_.Width, tex_desc_.Height, dm.dmPelsWidth, dm.dmPelsHeight);
                     {
                         std::lock_guard<std::mutex> lock(console_mutex_);
@@ -704,7 +704,7 @@ private:
         if (!hdc_screen) {
             if (now_us - last_gdi_err_log_us >= 5'000'000) {
                 last_gdi_err_log_us = now_us;
-                SONIC_LOG_CAP(LOG_LEVEL_WARN, "[Stream %u] GetDC(nullptr) failed (err=%lu)", info_.stream_id, GetLastError());
+                OMNI_LOG_CAP(LOG_LEVEL_WARN, "[Stream %u] GetDC(nullptr) failed (err=%lu)", info_.stream_id, GetLastError());
             }
             SwitchThreadToInputDesktop();
             last_gdi_desktop_switch_us = now_us;
@@ -740,7 +740,7 @@ private:
             if (!blt_ok) {
                 if (now_us - last_gdi_err_log_us >= 5'000'000) {
                     last_gdi_err_log_us = now_us;
-                    SONIC_LOG_CAP(LOG_LEVEL_WARN, "[Stream %u] BitBlt failed (err=%lu, src=%d,%d %ux%u) - switching input desktop & retrying",
+                    OMNI_LOG_CAP(LOG_LEVEL_WARN, "[Stream %u] BitBlt failed (err=%lu, src=%d,%d %ux%u) - switching input desktop & retrying",
                                   info_.stream_id, GetLastError(), src_x, src_y, w, h);
                 }
                 // Desktop switched (Winlogon/UAC/Lock): release stale desktop DC, re-attach input desktop, and retry once
@@ -822,9 +822,9 @@ private:
             }
 
             bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
-            int64_t activity_age_us = sonic::common::ComputeEffectiveActivityAgeUs(
+            int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
                 start_us, last_dirty_us_, GetLatestInputUs());
-            int64_t idle_floor_us = sonic::common::ComputeIdleFloorIntervalUs(activity_age_us);
+            int64_t idle_floor_us = omni::common::ComputeIdleFloorIntervalUs(activity_age_us);
             bool in_active_window = content_changed || is_first || (idle_floor_us <= 20'000);
             bool due_for_idle_heartbeat =
                 ((start_us - last_capture_us_) >= idle_floor_us) ||
@@ -935,9 +935,9 @@ private:
     void EmitIdleKeepaliveIfDue(int64_t now_us) {
         if (frame_counter_.load(std::memory_order_relaxed) == 0 || !frame_callback_) return;
         bool forced_wake = force_idr_wake_.exchange(false, std::memory_order_acq_rel);
-        int64_t activity_age_us = sonic::common::ComputeEffectiveActivityAgeUs(
+        int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
             now_us, last_dirty_us_, GetLatestInputUs());
-        int64_t floor_us = sonic::common::ComputeIdleFloorIntervalUs(activity_age_us);
+        int64_t floor_us = omni::common::ComputeIdleFloorIntervalUs(activity_age_us);
         if (!forced_wake && (now_us - last_capture_us_ < floor_us)) return;
         std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
         last_capture_us_ = now_us;
@@ -976,9 +976,9 @@ private:
                     CaptureDesktopViaGdiToTexture(&changed);
                     if (changed) last_dirty_us_ = now_us;
                     bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
-                    int64_t activity_age_us = sonic::common::ComputeEffectiveActivityAgeUs(
+                    int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
                         now_us, last_dirty_us_, GetLatestInputUs());
-                    int64_t floor_us = sonic::common::ComputeIdleFloorIntervalUs(activity_age_us);
+                    int64_t floor_us = omni::common::ComputeIdleFloorIntervalUs(activity_age_us);
                     if (changed || is_first || (now_us - last_capture_us_) >= floor_us) {
                         std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                         last_capture_us_ = now_us;
@@ -1039,9 +1039,9 @@ private:
                         last_dirty_us_ = now_us;
                     }
                     bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
-                    int64_t activity_age_us = sonic::common::ComputeEffectiveActivityAgeUs(
+                    int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
                         now_us, last_dirty_us_, GetLatestInputUs());
-                    int64_t idle_floor_us = sonic::common::ComputeIdleFloorIntervalUs(activity_age_us);
+                    int64_t idle_floor_us = omni::common::ComputeIdleFloorIntervalUs(activity_age_us);
                     bool in_active_window = content_changed || is_first || (idle_floor_us <= 20'000);
                     bool due_for_idle_heartbeat = ((now_us - last_capture_us_) >= idle_floor_us);
 
@@ -1109,7 +1109,7 @@ private:
                 int64_t now_us = QpcClock::NowMicroseconds();
                 if (now_us - last_dxgi_err_log_us >= 2'000'000) {
                     last_dxgi_err_log_us = now_us;
-                    SONIC_LOG_CAP(LOG_LEVEL_WARN,
+                    OMNI_LOG_CAP(LOG_LEVEL_WARN,
                                   "[Stream %u] DXGI AcquireNextFrame failed (hr=0x%08X, consec=%d); resetting duplication...",
                                   info_.stream_id, static_cast<uint32_t>(hr), consec_dxgi_errors);
                 }
@@ -1160,7 +1160,7 @@ private:
             if (has_desktop_image) {
                 if (desktop_pixels_updated) {
                     int64_t now_us = QpcClock::NowMicroseconds();
-                    int64_t min_interval_us = sonic::common::ComputeCaptureMinIntervalUs(info_.refresh_hz);
+                    int64_t min_interval_us = omni::common::ComputeCaptureMinIntervalUs(info_.refresh_hz);
                     int64_t elapsed_us = (last_dirty_dispatch_us > 0) ? (now_us - last_dirty_dispatch_us) : min_interval_us;
                     if (elapsed_us < min_interval_us) {
                         // Let initial 2 frames burst immediately from idle, then pace sustained bursts
@@ -1459,14 +1459,14 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
         bool p = is_parsec_target(t);
         if (p) ++parsec_count;
         else ++native_count;
-        SONIC_LOG_CAP(LOG_LEVEL_DEBUG, "[Display] Enumerated target '%S' coords=(%ld,%ld,%ld,%ld) pri=%d parsec=%d",
+        OMNI_LOG_CAP(LOG_LEVEL_DEBUG, "[Display] Enumerated target '%S' coords=(%ld,%ld,%ld,%ld) pri=%d parsec=%d",
                       t.device_name.c_str(),
                       t.desktop_coords.left, t.desktop_coords.top,
                       t.desktop_coords.right, t.desktop_coords.bottom,
                       is_primary_target(t) ? 1 : 0, p ? 1 : 0);
     }
 
-    SONIC_LOG_CAP(LOG_LEVEL_INFO, "[Display] Active outputs: %zu total (%zu native, %zu Parsec Virtual, virtual_only=%d)",
+    OMNI_LOG_CAP(LOG_LEVEL_INFO, "[Display] Active outputs: %zu total (%zu native, %zu Parsec Virtual, virtual_only=%d)",
                   targets.size(), native_count, parsec_count, virtual_only ? 1 : 0);
 
     // In Windows Account Logon (virtual-only) mode, stream ONLY Parsec Virtual Displays whenever at least 1
@@ -1505,4 +1505,4 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
     return targets;
 }
 
-} // namespace sonic::host
+} // namespace omni::host

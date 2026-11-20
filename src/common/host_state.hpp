@@ -26,14 +26,14 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
 
-namespace sonic::common {
+namespace omni::common {
 
-constexpr const char* kHostServiceName           = "SonicVDHostService";
-constexpr const char* kHostAgentMutexName        = "Global\\SonicVD_Host_Agent_Mutex";
-constexpr const char* kHostManualStopEventName   = "Global\\SonicVD_Host_ManualStop_Event";
-constexpr const char* kHostDisconnectEventName   = "Global\\SonicVD_Host_Disconnect_Event";
-constexpr const char* kHostRefreshOptsEventName  = "Global\\SonicVD_Host_RefreshOpts_Event";
-constexpr const char* kHostSharedRegPath         = "SOFTWARE\\Sonic_VD";
+constexpr const char* kHostServiceName           = "OmniRDHostService";
+constexpr const char* kHostAgentMutexName        = "Global\\OmniRD_Host_Agent_Mutex";
+constexpr const char* kHostManualStopEventName   = "Global\\OmniRD_Host_ManualStop_Event";
+constexpr const char* kHostDisconnectEventName   = "Global\\OmniRD_Host_Disconnect_Event";
+constexpr const char* kHostRefreshOptsEventName  = "Global\\OmniRD_Host_RefreshOpts_Event";
+constexpr const char* kHostSharedRegPath         = "SOFTWARE\\Omni_RD";
 
 struct HostClientHistoryEntry {
     std::string client_key;
@@ -146,7 +146,7 @@ inline std::string GetDefaultHostHistoryPath() {
     if (GetEnvironmentVariableA("ProgramData", prog_data, sizeof(prog_data)) > 0) {
         base = prog_data;
     }
-    std::string dir = base + "\\Sonic_VD";
+    std::string dir = base + "\\Omni_RD";
     CreateDirectoryA(dir.c_str(), nullptr);
     return dir + "\\host_client_history.ini";
 }
@@ -214,7 +214,7 @@ inline bool SaveHostClientHistory(const std::vector<HostClientHistoryEntry>& ent
 
     std::ofstream out(path, std::ios::trunc);
     if (!out.is_open()) return false;
-    out << "# Sonic_VD Host Unique Client Connection History\n";
+    out << "# Omni_RD Host Unique Client Connection History\n";
     for (const auto& e : entries) {
         std::string key = e.client_key.empty() ? NormalizeClientHistoryKey(e.client_name, e.client_ip) : e.client_key;
         out << "\n[Client." << SanitizeHistoryField(key) << "]\n";
@@ -389,7 +389,7 @@ inline HostRuntimeSnapshot ReadHostRuntimeSnapshot() {
         CloseHandle(hStop);
     }
 
-    // 3. Read shared runtime telemetry from HKLM\SOFTWARE\Sonic_VD
+    // 3. Read shared runtime telemetry from HKLM\SOFTWARE\Omni_RD
     HKEY hKey = OpenSharedHostRegKey(KEY_READ);
     if (hKey) {
         auto get_str = [&](const char* name) -> std::string {
@@ -474,8 +474,8 @@ inline void SignalHostDisconnectFromUi() {
     }
 }
 
-// Grants BUILTIN\Users START / STOP / QUERY rights on SonicVDHostService when created elevated,
-// so the unified Sonic_VD app can start/stop hosting without UAC prompts.
+// Grants BUILTIN\Users START / STOP / QUERY rights on OmniRDHostService when created elevated,
+// so the unified Omni_RD app can start/stop hosting without UAC prompts.
 inline void GrantUsersControlOnHostService(SC_HANDLE hSvc) {
     if (!hSvc) return;
     DWORD needed = 0;
@@ -550,11 +550,11 @@ inline bool StartHostEngineFromUi() {
         }
     }
 
-    // 2. Fallback: launch sonic_host.exe --agent --tray alongside this executable
+    // 2. Fallback: launch omni_host.exe --agent --tray alongside this executable
     char exe_dir[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exe_dir, MAX_PATH);
     if (char* sl = std::strrchr(exe_dir, '\\')) *sl = '\0';
-    std::string host_exe = std::string(exe_dir) + "\\sonic_host.exe";
+    std::string host_exe = std::string(exe_dir) + "\\omni_host.exe";
     if (GetFileAttributesA(host_exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
         return false;
     }
@@ -590,7 +590,7 @@ inline bool StopHostEngineFromUi() {
         }
     }
     // Also ask any standalone --agent process cleanly via GracefulExit event
-    if (HANDLE hExit = OpenOrCreateSharedEvent("Global\\SonicVD_Host_GracefulExit_Event", TRUE, FALSE)) {
+    if (HANDLE hExit = OpenOrCreateSharedEvent("Global\\OmniRD_Host_GracefulExit_Event", TRUE, FALSE)) {
         SetEvent(hExit);
         CloseHandle(hExit);
     }
@@ -618,4 +618,4 @@ inline bool IsSelfHostBeacon(const std::string& beacon_hostname,
     return false;
 }
 
-} // namespace sonic::common
+} // namespace omni::common

@@ -1,6 +1,6 @@
-# Sonic_VD: Ultra-Low-Latency Multi-Monitor & Peripheral Remote Desktop
+# Omni Remote Desktop (Omni RD): Ultra-Low-Latency Multi-Monitor & Peripheral Remote Desktop
 
-**Sonic_VD** is a high-performance, zero-copy multi-monitor remote desktop streaming and peripheral passthrough system written in C++20 for Windows.
+**Omni_RD** is a high-performance, zero-copy multi-monitor remote desktop streaming and peripheral passthrough system written in C++20 for Windows.
 
 > 📋 **[Feature & QA Verification Checklist](./QA_CHECKLIST.md)** — Full interactive checkbox list covering Installer, Host Service/Tray, LAN Discovery, Mirror & Windows/AD Logon, Multi-Monitor, Input, Audio, and Peripherals.
 
@@ -22,7 +22,7 @@
 6. **Phase 6 — Full Peripheral Passthrough (`src/client/peripheral_passthrough.hpp`, `src/host/peripheral_receiver.hpp`)**:
    - **Gamepads**: Captures up to 4 controllers on the Client via `SDL_Gamepad` and injects virtual Xbox 360 controllers on the Host via **ViGEmBus**, including bidirectional **Dual-Motor Rumble / Force-Feedback** back to the Client.
    - **Microphone Audio**: Captures 48 kHz 16-bit Mono PCM audio on the Client in 10 ms low-latency frames via `SDL_AudioStream` and routes directly into the Host's **VB-Audio Virtual Cable (`CABLE Input`)** or default communications WASAPI endpoint.
-   - **Webcam Video**: Captures local Client webcam frames via `SDL_Camera` (`F10` or `--webcam`) and streams them into the Host's Named Shared Memory sink (`Local\SonicVD_VirtualWebcam`).
+   - **Webcam Video**: Captures local Client webcam frames via `SDL_Camera` (`F10` or `--webcam`) and streams them into the Host's Named Shared Memory sink (`Local\OmniRD_VirtualWebcam`).
    - **Generic USB Devices (Smartcards, YubiKey, HOTAS, 3D Mice)**: Orchestrates raw USB/IP kernel bus attachment (`--usbip-bus <BusID>`) via `usbipd-win` / `usbip.exe`.
 
 ---
@@ -45,34 +45,34 @@ $cmake = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\I
 ```
 
 This produces:
-- `build\Release\sonic_host.exe`
-- `build\Release\sonic_client.exe` (alongside `SDL3.dll`)
+- `build\Release\omni_host.exe`
+- `build\Release\omni_client.exe` (alongside `SDL3.dll`)
 
 ---
 
-## One-Click All-In-One Installer (`dist\Sonic_VD_Setup.exe`)
+## One-Click All-In-One Installer (`dist\Omni_RD_Setup.exe`)
 
-Instead of manually copying files, installing virtual drivers, or opening firewall ports, **Sonic_VD** compiles a single-file, self-contained Windows Setup Wizard: **`dist\Sonic_VD_Setup.exe`**.
+Instead of manually copying files, installing virtual drivers, or opening firewall ports, **Omni_RD** compiles a single-file, self-contained Windows Setup Wizard: **`dist\Omni_RD_Setup.exe`**.
 
-### What `Sonic_VD_Setup.exe` Does Automatically:
-1. **Role Selection & Custom Installation Directory**: Choose **Full Suite (Host & Client)**, **Host PC Only**, or **Client PC Only**, and choose any custom installation folder via the editable path box or **Browse...** folder picker (or run unattended via `--silent-all [--install-dir "D:\Sonic_VD"]`).
-2. **Embedded Binary Extraction**: Extracts `sonic_host.exe` (with `ViGEmClient` and MSVC runtime statically linked inside), `sonic_client.exe`, `SDL3.dll`, and `sonic_vd.ico` directly into your chosen installation directory.
+### What `Omni_RD_Setup.exe` Does Automatically:
+1. **Role Selection & Custom Installation Directory**: Choose **Full Suite (Host & Client)**, **Host PC Only**, or **Client PC Only**, and choose any custom installation folder via the editable path box or **Browse...** folder picker (or run unattended via `--silent-all [--install-dir "D:\Omni_RD"]`).
+2. **Embedded Binary Extraction**: Extracts `omni_host.exe` (with `ViGEmClient` and MSVC runtime statically linked inside), `omni_client.exe`, `SDL3.dll`, and `omni_rd.ico` directly into your chosen installation directory.
 3. **Automated Driver Provisioning (Host)**: Downloads and silently installs **Parsec Virtual Display Driver v0.45**, **ViGEmBus v1.22.0**, and **VB-Audio Virtual Cable** in the background.
 4. **Automatic Firewall Configuration**: Adds inbound UDP rules for ports `48010`, `48011`, and `48012` (LAN Auto-Discovery).
-5. **Desktop Shortcuts**: Creates one-click **Sonic_VD Host Server** and **Sonic_VD Client** shortcuts with the custom high-speed Sonic icon on the Desktop.
+5. **Desktop Shortcuts**: Creates one-click **Omni RD Host Server** and **Omni RD Client** shortcuts with the custom high-speed Omni icon on the Desktop.
 6. **Toggleable Debug Console (No CMD Taskbar Icon)**: Both Host and Client run as pure Windows GUI applications with the CMD debug output hidden by default and no extra taskbar icon. Check **Show Debug Console Window (CMD Output)** in the Host Dashboard or Client Connection Dialog (or press `F12` in session) anytime you want to inspect live capture/encode/network logs.
 7. **RDP-Style Zero-Config Microphone Redirection**:
    - **You never have to touch Windows Sound Settings on either PC.**
    - On the **Client PC**, keep your normal headset/microphone selected as usual.
-   - On the **Host PC**, the moment the Client connects and streams mic audio, `sonic_host.exe` uses the Windows `IPolicyConfig` CoreAudio COM interface to **automatically switch the Host's active Default Recording Microphone** (`eConsole`, `eMultimedia`, and `eCommunications`) to the virtual microphone.
-   - The moment you disconnect, `sonic_host.exe` **automatically restores the Host PC's original physical microphone**.
+   - On the **Host PC**, the moment the Client connects and streams mic audio, `omni_host.exe` uses the Windows `IPolicyConfig` CoreAudio COM interface to **automatically switch the Host's active Default Recording Microphone** (`eConsole`, `eMultimedia`, and `eCommunications`) to the virtual microphone.
+   - The moment you disconnect, `omni_host.exe` **automatically restores the Host PC's original physical microphone**.
 
 ### Rebuilding the All-In-One Installer & Local Version Archive (`completed_builds/`)
-Run [`build_installer.ps1`](file:///c:/Users/Terrell/Projects/Sonic_VD/build_installer.ps1) in PowerShell:
+Run [`build_installer.ps1`](file:///c:/Users/Terrell/Projects/Omni_RD/build_installer.ps1) in PowerShell:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build_installer.ps1
 ```
-This reads the current semantic version from [`src/common/version.h`](file:///c:/Users/Terrell/Projects/Sonic_VD/src/common/version.h), compiles all targets, outputs **`dist\Sonic_VD_Setup.exe`**, and saves a versioned copy into **`completed_builds\Sonic_VD_Setup_v<version>.exe`** (which is excluded from GitHub via `.gitignore` so you can keep local historical builds).
+This reads the current semantic version from [`src/common/version.h`](file:///c:/Users/Terrell/Projects/Omni_RD/src/common/version.h), compiles all targets, outputs **`dist\Omni_RD_Setup.exe`**, and saves a versioned copy into **`completed_builds\Omni_RD_Setup_v<version>.exe`** (which is excluded from GitHub via `.gitignore` so you can keep local historical builds).
 
 ### 3. Client Top Control Bar, Full-Screen Borderless, RDP/AD Logon & Developer HUD
 Hovering near the top-center of any Client monitor window expands the **Floating Session Control Bar**:

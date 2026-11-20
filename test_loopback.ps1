@@ -6,17 +6,17 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$hostExe = Join-Path $BinDir "sonic_host.exe"
-$clientExe = Join-Path $BinDir "sonic_client.exe"
+$hostExe = Join-Path $BinDir "omni_host.exe"
+$clientExe = Join-Path $BinDir "omni_client.exe"
 
 if (-not (Test-Path $hostExe)) { throw "Missing $hostExe" }
 if (-not (Test-Path $clientExe)) { throw "Missing $clientExe" }
 
-$logDir = Join-Path $env:TEMP ("SonicVD_LoopbackLogs_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+$logDir = Join-Path $env:TEMP ("OmniRD_LoopbackLogs_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-$prevSonicLogDir = $env:SONIC_VD_LOG_DIR
-$env:SONIC_VD_LOG_DIR = $logDir
-$unifiedHostLog = Join-Path $logDir "sonic_host.log"
+$prevOmniLogDir = $env:OMNI_RD_LOG_DIR
+$env:OMNI_RD_LOG_DIR = $logDir
+$unifiedHostLog = Join-Path $logDir "omni_host.log"
 $hostLogOffset = if (Test-Path $unifiedHostLog) { (Get-Item $unifiedHostLog).Length } else { 0L }
 $testStart = Get-Date
 
@@ -78,7 +78,7 @@ if ($hostProc.ExitCode -ne 0) {
 Start-Sleep -Milliseconds 300
 
 $hostLog = Get-Item $unifiedHostLog -ErrorAction SilentlyContinue
-$clientLog = Get-ChildItem $logDir -Filter "sonic_client_*.log" | Where-Object { $_.LastWriteTime -ge $testStart.AddSeconds(-2) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$clientLog = Get-ChildItem $logDir -Filter "omni_client_*.log" | Where-Object { $_.LastWriteTime -ge $testStart.AddSeconds(-2) } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 
 if (-not $hostLog) { throw "[SmokeTest] FAIL: No host log file generated!" }
 if (-not $clientLog) { throw "[SmokeTest] FAIL: No client log file generated!" }

@@ -1,9 +1,9 @@
 #pragma once
 
-// Multiplexed TCP (port 48013) RDP Local Resources channel for Sonic_VD:
+// Multiplexed TCP (port 48013) RDP Local Resources channel for Omni_RD:
 //   - Channel 1 (Drives)   : Host WebDAV loopback (127.0.0.1:48085) <-> Client sandboxed filesystem
 //   - Channel 2 (Printers) : Host TCP/IP PDF spool (127.0.0.1:49100) <-> Client silent PDF print
-//   - Channel 3 (Ports)    : Host named pipe (\\.\pipe\SonicVD_COMx) <-> Client COM serial ports
+//   - Channel 3 (Ports)    : Host named pipe (\\.\pipe\OmniRD_COMx) <-> Client COM serial ports
 //   - Channel 4 (Location) : Client Geolocator coordinates pushed to Host on session connect
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -50,7 +50,7 @@
 #pragma comment(lib, "wtsapi32.lib")
 #pragma comment(lib, "setupapi.lib")
 
-namespace sonic::common {
+namespace omni::common {
 
 constexpr uint32_t kSrdpMagic             = 0x53524450u; // 'SRDP'
 constexpr uint16_t kDefaultWebDavPort     = 48085;
@@ -619,7 +619,7 @@ public:
     }
 
     // Configures WebDAV drive mapping in Console User Session when drives are enabled,
-    // and provisions "Sonic_VD (<ClientPrinter>)" pointing to 127.0.0.1:<spool_port_>
+    // and provisions "Omni_RD (<ClientPrinter>)" pointing to 127.0.0.1:<spool_port_>
     void OnClientResourceSessionActive(bool enable_drives, bool enable_printers,
                                        const std::string& client_printer_name,
                                        const std::vector<std::string>& client_com_ports) {
@@ -987,11 +987,11 @@ private:
                     "<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>"
                     "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope>"
                     "<D:depth>0</D:depth><D:timeout>Second-3600</D:timeout>"
-                    "<D:locktoken><D:href>urn:uuid:sonicvd-lock-1</D:href></D:locktoken>"
+                    "<D:locktoken><D:href>urn:uuid:omnird-lock-1</D:href></D:locktoken>"
                     "</D:activelock></D:lockdiscovery></D:prop>";
                 resp = "HTTP/1.1 200 OK\r\n"
                        "Content-Type: application/xml; charset=utf-8\r\n"
-                       "Lock-Token: <urn:uuid:sonicvd-lock-1>\r\n"
+                       "Lock-Token: <urn:uuid:omnird-lock-1>\r\n"
                        "Content-Length: " + std::to_string(xml.size()) + "\r\n\r\n" + xml;
             } else if (_stricmp(method.c_str(), "UNLOCK") == 0 ||
                        _stricmp(method.c_str(), "PROPPATCH") == 0) {
@@ -1179,7 +1179,7 @@ private:
             if (cs != INVALID_SOCKET && client_connected_.load()) {
                 if (!started) {
                     std::vector<uint8_t> jmeta;
-                    AppendStrU16(jmeta, "Sonic_VD Remote Print Job");
+                    AppendStrU16(jmeta, "Omni RD Remote Print Job");
                     SendSrdpFrame(cs, client_send_mtx_, SRDP_CH_PRINTERS, PRT_MSG_JOB_START,
                                   job_id, jmeta.data(), static_cast<uint32_t>(jmeta.size()));
                     started = true;
@@ -1265,7 +1265,7 @@ private:
     }
 
     void ProvisionVirtualPrinter(const std::string& client_printer_name) {
-        std::wstring wport = L"SonicVD_PDF_" + std::to_wstring(spool_port_);
+        std::wstring wport = L"OmniRD_PDF_" + std::to_wstring(spool_port_);
         // Add Standard TCP/IP Port via Print Spooler XcvMonitor
         PRINTER_DEFAULTSW xcv_def{ nullptr, nullptr, SERVER_ACCESS_ADMINISTER };
         HANDLE hXcv = nullptr;
@@ -1300,7 +1300,7 @@ private:
             ClosePrinter(hXcv);
         }
 
-        std::string pname_u8 = "Sonic_VD (" +
+        std::string pname_u8 = "Omni RD (" +
             (client_printer_name.empty() ? std::string("Default Printer") : client_printer_name) + ")";
         std::wstring wpname(pname_u8.size() + 1, L'\0');
         int nw = MultiByteToWideChar(CP_UTF8, 0, pname_u8.c_str(), -1, wpname.data(), static_cast<int>(wpname.size()));
@@ -1374,11 +1374,11 @@ private:
     }
 
     // -----------------------------------------------------------------------
-    // COM Port Named-Pipe Bridge (\\.\pipe\SonicVD_COMx)
+    // COM Port Named-Pipe Bridge (\\.\pipe\OmniRD_COMx)
     // -----------------------------------------------------------------------
     void StartComNamedPipeServer(const std::string& com_name) {
         if (com_name.empty()) return;
-        std::string pipe_path = "\\\\.\\pipe\\SonicVD_" + com_name;
+        std::string pipe_path = "\\\\.\\pipe\\OmniRD_" + com_name;
         HANDLE hp = CreateNamedPipeA(pipe_path.c_str(),
                                      PIPE_ACCESS_DUPLEX,
                                      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
@@ -1835,7 +1835,7 @@ private:
                     std::thread([printer = target_printer_, bytes = std::move(finished.bytes)]() {
                         char tmp_dir[MAX_PATH] = { 0 };
                         GetTempPathA(MAX_PATH, tmp_dir);
-                        std::string tmp_pdf = std::string(tmp_dir) + "SonicVD_Print_" +
+                        std::string tmp_pdf = std::string(tmp_dir) + "OmniRD_Print_" +
                                               std::to_string(GetTickCount64()) + ".pdf";
                         {
                             std::ofstream out(tmp_pdf, std::ios::binary | std::ios::trunc);
@@ -1967,4 +1967,4 @@ private:
     LogFn log_fn_;
 };
 
-} // namespace sonic::common
+} // namespace omni::common

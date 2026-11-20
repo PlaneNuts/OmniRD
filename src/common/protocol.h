@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace sonic {
+namespace omni {
 
 // Default network ports
 constexpr uint16_t DEFAULT_VIDEO_UDP_PORT     = 48010;
@@ -57,14 +57,14 @@ struct MonitorDescriptor {
 };
 
 struct TopologyPacket {
-    uint8_t           magic[4]; // "SNVD"
+    uint8_t           magic[4]; // "OMRD"
     uint8_t           num_monitors;
     MonitorDescriptor monitors[4];
 };
 
 // LAN Host Discovery Beacon Packet (Broadcast on UDP 48012 every 1s & in reply to Client Discovery Probes)
 struct HostDiscoveryBeacon {
-    uint8_t  magic[4];              // "SNDC" (Sonic Discovery)
+    uint8_t  magic[4];              // "OMDC" (Omni Discovery)
     uint8_t  is_probe;              // 1 = Client searching for Hosts, 0 = Host announcing itself
     uint8_t  active_monitors;       // Current physical/virtual monitors on Host
     uint16_t host_input_port;       // Default 48011
@@ -123,7 +123,7 @@ struct SessionAuthExtendedPacket {
     SessionAuthRequestPacket base;
     char client_hostname[64]; // Local computer name of connecting Client
     char client_user[64];     // Local Windows username on connecting Client
-    char client_version[16];  // Client Sonic_VD version string
+    char client_version[16];  // Client Omni RD version string
 };
 
 struct SessionAuthResponsePacket {
@@ -319,8 +319,8 @@ constexpr size_t CLIPBOARD_FRAGMENT_HEADER_SIZE = sizeof(ClipboardFragmentPacket
 
 #pragma pack(pop)
 
-// dwExtraInfo marker attached to Sonic_VD's remote-injected SendInput() events so
+// dwExtraInfo marker attached to Omni_RD's remote-injected SendInput() events so
 // local-privacy WH_MOUSE_LL / WH_KEYBOARD_LL hooks distinguish remote vs physical Host hardware input.
-constexpr uintptr_t SONIC_INJECTED_INPUT_TAG = 0x534E5644u; // 'SNVD'
+constexpr uintptr_t OMNI_INJECTED_INPUT_TAG = 0x4F4D5244u; // 'OMRD'
 
-} // namespace sonic
+} // namespace omni
