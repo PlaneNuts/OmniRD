@@ -376,8 +376,8 @@ static void ApplyLumaSharpenSse2(std::vector<uint8_t>& y_plane,
             __m128i u  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_u + x));
             __m128i d  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_d + x));
 
-            // Compute subtle 0.25x Laplacian sharpen in 16-bit signed arithmetic: out = c + (4*c - l - r - u - d)/16
-            // Using shift=3 (~0.375x boost via 3*(4*c-sum)/16 -> (diff*3)>>4) crisps fonts cleanly without halos
+            // Compute balanced ~0.094x Laplacian sharpen in 16-bit signed arithmetic: out = c + 3*(4*c - l - r - u - d)/32
+            // Halfway between off (0) and strong (3/16) to keep text crisp without oversharpening halos.
             __m128i c_lo = _mm_unpacklo_epi8(c, zero);
             __m128i c_hi = _mm_unpackhi_epi8(c, zero);
 
@@ -385,8 +385,8 @@ static void ApplyLumaSharpenSse2(std::vector<uint8_t>& y_plane,
                 __m128i c4 = _mm_slli_epi16(ch, 2);
                 __m128i nb = _mm_add_epi16(_mm_add_epi16(lh, rh), _mm_add_epi16(uh, dh));
                 __m128i diff = _mm_sub_epi16(c4, nb);
-                // boost = (diff * 3) / 16 = ((diff << 1) + diff) >> 4
-                __m128i boost = _mm_srai_epi16(_mm_add_epi16(_mm_slli_epi16(diff, 1), diff), 4);
+                // boost = (diff * 3) / 32 = ((diff << 1) + diff) >> 5
+                __m128i boost = _mm_srai_epi16(_mm_add_epi16(_mm_slli_epi16(diff, 1), diff), 5);
                 return _mm_add_epi16(ch, boost);
             };
 
@@ -401,7 +401,7 @@ static void ApplyLumaSharpenSse2(std::vector<uint8_t>& y_plane,
         for (; x + 1 < width; ++x) {
             int c = row_c[x];
             int diff = (c * 4) - (row_c[x - 1] + row_c[x + 1] + row_u[x] + row_d[x]);
-            int val = c + ((diff * 3) >> 4);
+            int val = c + ((diff * 3) >> 5);
             out_row[x] = static_cast<uint8_t>(val < 0 ? 0 : (val > 255 ? 255 : val));
         }
     }

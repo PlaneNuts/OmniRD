@@ -436,14 +436,18 @@ public:
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
             if (is_shutdown_) return MF_E_SHUTDOWN;
-            out_w_ = (out_w >= 160 && out_w <= 1280) ? out_w : 640;
-            out_h_ = (out_h >= 120 && out_h <= 720) ? out_h : 480;
+            out_w_ = (out_w >= 160 && out_w <= omni::common::kOmniVCamMaxWidth) ? out_w : 640;
+            out_h_ = (out_h >= 120 && out_h <= 1200) ? out_h : 480;
             out_subtype_ = (out_subtype == MFVideoFormat_RGB32) ? MFVideoFormat_RGB32 : MFVideoFormat_NV12;
             is_active_ = true;
             stop_worker_ = false;
             last_delivered_fid_ = 0;
+            logged_first_sample_ = false;
             token_queue_.clear();
             SetConsumerActiveLocked(true);
+            VCamLog("Stream::Start(req=%ux%u actual=%ux%u subtype=%s)",
+                    out_w, out_h, out_w_, out_h_,
+                    (out_subtype_ == MFVideoFormat_RGB32) ? "RGB32" : "NV12");
         }
         PROPVARIANT var;
         PropVariantInit(&var);
@@ -630,27 +634,31 @@ private:
             bool have_live = false;
             uint32_t src_w = 0, src_h = 0, src_stride = 0;
             if (shm_view_ && shm_view_->magic == omni::common::kOmniVCamShmMagic) {
-                uint64_t fid1 = shm_view_->frame_id;
-                uint32_t active = shm_view_->active;
-                uint64_t tick_ms = shm_view_->host_tick_ms;
-                uint64_t now_tick_ms = GetTickCount64();
-                bool recent = (active != 0) && (tick_ms > 0) && (now_tick_ms >= tick_ms) && ((now_tick_ms - tick_ms) <= 3000);
-                uint32_t sw = shm_view_->width;
-                uint32_t sh = shm_view_->height;
-                uint32_t ss = shm_view_->stride;
-                if (recent && fid1 > 0 && sw >= 64 && sh >= 64 &&
-                    sw <= omni::common::kOmniVCamMaxWidth && sh <= omni::common::kOmniVCamMaxHeight &&
-                    ss >= sw * 4 && static_cast<size_t>(ss) * sh <= sizeof(shm_view_->pixels)) {
-                    size_t copy_bytes = static_cast<size_t>(ss) * sh;
-                    scratch_src.resize(copy_bytes);
-                    std::memcpy(scratch_src.data(), shm_view_->pixels, copy_bytes);
-                    uint64_t fid2 = shm_view_->frame_id;
-                    if (fid1 == fid2 || fid2 > 0) {
-                        src_w = sw;
-                        src_h = sh;
-                        src_stride = ss;
-                        have_live = true;
-                        last_delivered_fid_ = fid2;
+                for (int attempt = 0; attempt < 2 && !have_live; ++attempt) {
+                    uint64_t fid1 = shm_view_->frame_id;
+                    uint32_t active = shm_view_->active;
+                    uint64_t tick_ms = shm_view_->host_tick_ms;
+                    uint64_t now_tick_ms = GetTickCount64();
+                    bool recent = (active != 0) && (tick_ms > 0) && (now_tick_ms >= tick_ms) && ((now_tick_ms - tick_ms) <= 3000);
+                    uint32_t sw = shm_view_->width;
+                    uint32_t sh = shm_view_->height;
+                    uint32_t ss = shm_view_->stride;
+                    if (recent && fid1 > 0 && sw >= 64 && sh >= 64 &&
+                        sw <= omni::common::kOmniVCamMaxWidth && sh <= omni::common::kOmniVCamMaxHeight &&
+                        ss >= sw * 4 && static_cast<size_t>(ss) * sh <= sizeof(shm_view_->pixels)) {
+                        size_t copy_bytes = static_cast<size_t>(ss) * sh;
+                        scratch_src.resize(copy_bytes);
+                        std::memcpy(scratch_src.data(), shm_view_->pixels, copy_bytes);
+                        uint64_t fid2 = shm_view_->frame_id;
+                        if (fid1 == fid2) {
+                            src_w = sw;
+                            src_h = sh;
+                            src_stride = ss;
+                            have_live = true;
+                            last_delivered_fid_ = fid2;
+                        }
+                    } else {
+                        break;
                     }
                 }
             }
@@ -692,7 +700,8 @@ private:
                     LONG pitch = 0;
                     BYTE* buf_start = nullptr;
                     DWORD buf_len = 0;
-                    if (SUCCEEDED(buf2d2->Lock2DSize(MF2DBuffer_LockFlags_Write, &scan0, &pitch, &buf_start, &buf_len)) && scan0 && pitch > 0) {
+                    if (SUCCEEDED(buf2d2->Lock2DSize(MF2DBuffer_LockFlags_Write, &scan0, &pitch, &buf_start, &buf_len)) &&
+                        scan0 && pitch >= static_cast<LONG>(w)) {
                         if (subtype == MFVideoFormat_NV12) {
                             BgraToNv12Scaled(src_ptr, src_w, src_h, src_stride, scan0, w, h, pitch);
                         } else {
@@ -700,11 +709,13 @@ private:
                         }
                         buf2d2->Unlock2D();
                         filled = true;
+                    } else if (scan0) {
+                        buf2d2->Unlock2D();
                     }
                 } else if (SUCCEEDED(buffer.As(&buf2d)) && buf2d) {
                     BYTE* scan0 = nullptr;
                     LONG pitch = 0;
-                    if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0 && pitch > 0) {
+                    if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0 && pitch >= static_cast<LONG>(w)) {
                         if (subtype == MFVideoFormat_NV12) {
                             BgraToNv12Scaled(src_ptr, src_w, src_h, src_stride, scan0, w, h, pitch);
                         } else {
@@ -712,6 +723,8 @@ private:
                         }
                         buf2d->Unlock2D();
                         filled = true;
+                    } else if (scan0) {
+                        buf2d->Unlock2D();
                     }
                 }
                 if (!filled) {

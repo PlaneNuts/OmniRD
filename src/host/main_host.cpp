@@ -761,6 +761,7 @@ static bool LaunchUnifiedAppOnHostTab() {
 
 // Restores the Host Dashboard window (or opens the unified Omni_RD app Host tab)
 static void RestoreHostFromTray(HWND hwnd) {
+    RemoveTrayIcon();
     if (LaunchUnifiedAppOnHostTab()) return;
     if (!hwnd) return;
     ApplyHostTheme(hwnd, omni::common::LoadThemePreference(), false);
@@ -862,8 +863,6 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                                                   WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                                   200, 496, 125, 28, hwnd, reinterpret_cast<HMENU>(1007), nullptr, nullptr);
             omni::common::SetCtrlFont(btn_clear_logs, g_host_fonts, omni::common::UiFontRole::Small);
-
-            AddOrUpdateTrayIcon(hwnd);
             return 0;
         }
 
@@ -1604,9 +1603,11 @@ int main(int argc, char* argv[]) {
             omni::common::ApplyControlThemeRecursive(g_host_hwnd, g_host_palette.is_dark);
             WTSRegisterSessionNotification(g_host_hwnd, NOTIFY_FOR_THIS_SESSION);
 
-            // If a remote client is already connected or `--tray` was requested, start minimized in the System Tray
+            // Background `--agent` stays hidden without adding a second tray icon alongside Omni RD Client.
             bool initially_connected = !net_engine.GetConnectedClientIp().empty();
-            if (start_minimized_in_tray || initially_connected) {
+            if (is_agent_mode) {
+                ShowWindow(g_host_hwnd, SW_HIDE);
+            } else if (start_minimized_in_tray || initially_connected) {
                 MinimizeHostToTray(g_host_hwnd);
             } else {
                 ShowWindow(g_host_hwnd, SW_SHOW);
@@ -1695,7 +1696,7 @@ int main(int argc, char* argv[]) {
                             st += " (RDP/Enhanced Session: Switch Host to Basic Session for Multi-Monitor)";
                         }
                         SetWindowTextA(g_lbl_status, st.c_str());
-                        if (!was_connected) {
+                        if (!was_connected && !is_agent_mode && IsWindowVisible(g_host_hwnd)) {
                             MinimizeHostToTray(g_host_hwnd);
                         }
                     } else if (was_connected || rdp_blocked) {

@@ -849,10 +849,11 @@ void TestVirtualWebcamAndProtocol() {
                             OMNI_CHECK(mt_cnt >= 14 && has_1080p && has_720p && has_480p && has_360p,
                                         "Omni RD Virtual Webcam must advertise 1080p, 720p, 480p, 360p and all standard modes");
 
+                            // pd defaults to raw_types[0] (1920x1080 NV12); verify Start delivers full 1080p NV12 sample
                             PROPVARIANT var;
                             PropVariantInit(&var);
                             HRESULT hst = src->Start(pd.Get(), nullptr, &var);
-                            OMNI_CHECK(SUCCEEDED(hst), "IMFMediaSourceEx::Start must succeed");
+                            OMNI_CHECK(SUCCEEDED(hst), "IMFMediaSourceEx::Start must succeed at 1080p");
                             OMNI_CHECK(mgr.IsWebcamConsumerActive(), "Virtual camera Start must signal active consumer demand");
                             // Pull MENewStream + MEStreamStarted / MEMediaSample
                             Microsoft::WRL::ComPtr<IMFMediaStream> stream;
@@ -876,6 +877,7 @@ void TestVirtualWebcamAndProtocol() {
                                 HRESULT hrs = stream->RequestSample(nullptr);
                                 OMNI_CHECK(SUCCEEDED(hrs), "IMFMediaStream::RequestSample must succeed");
                                 bool got_sample = false;
+                                DWORD got_sample_len = 0;
                                 for (int i = 0; i < 6 && !got_sample; ++i) {
                                     Microsoft::WRL::ComPtr<IMFMediaEvent> sev;
                                     if (SUCCEEDED(stream->GetEvent(0, &sev)) && sev) {
@@ -889,6 +891,7 @@ void TestVirtualWebcamAndProtocol() {
                                                 if (SUCCEEDED(sval.punkVal->QueryInterface(__uuidof(IMFSample), &smp)) && smp) {
                                                     DWORD total_len = 0;
                                                     smp->GetTotalLength(&total_len);
+                                                    got_sample_len = total_len;
                                                     got_sample = (total_len > 0);
                                                 }
                                             }
@@ -896,7 +899,8 @@ void TestVirtualWebcamAndProtocol() {
                                         }
                                     }
                                 }
-                                OMNI_CHECK(got_sample, "Virtual camera stream must deliver non-empty IMFSample");
+                                OMNI_CHECK(got_sample && got_sample_len == (1920u * 1080u * 3u / 2u),
+                                            "Virtual camera stream at 1080p must deliver full 1920x1080 NV12 IMFSample (not clamped to 640x480)");
                             }
                             src->Stop();
                             OMNI_CHECK(!mgr.IsWebcamConsumerActive(), "Virtual camera Stop must clear active consumer demand");
@@ -942,7 +946,7 @@ void TestVirtualWebcamAndProtocol() {
             if (mgr.HasActiveVirtualCamera()) {
                 OMNI_CHECK(found_omni_vcam, "Windows MFEnumDeviceSources must expose 'Omni RD Virtual Webcam' when Virtual Camera is started");
             }
-            if (omni_act) {
+            if (omni_act && mgr.HasActiveVirtualCamera()) {
                 Microsoft::WRL::ComPtr<IMFMediaSource> os_src;
                 HRESULT hact_os = omni_act->ActivateObject(__uuidof(IMFMediaSource), &os_src);
                 std::printf("[TestVCam] OS ActivateObject hr=0x%08lX\n", static_cast<unsigned long>(hact_os));
