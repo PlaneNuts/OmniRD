@@ -63,13 +63,19 @@ public:
 
     // Determines whether a local unlock / logon transition must disconnect the active remote session:
     // - Always disconnect if a different Windows user is now active at the local console.
-    // - Also disconnect if the same user unlocked locally without recent remote discrete Winlogon input.
+    // - Never treat UAC Winlogon->Default returns (where the session was NOT locked) or Sonic_VD
+    //   auto-unlock (AD credential provider) transitions as a local physical takeover.
+    // - Otherwise disconnect only if the same user unlocked locally without recent remote Winlogon input.
     static bool ShouldDisconnectOnLocalUnlock(
         bool is_rdp_active,
         bool same_user,
-        bool recent_remote_winlogon_input) {
+        bool recent_remote_winlogon_input,
+        bool was_session_locked = true,
+        bool auto_unlock_pending = false) {
         if (!is_rdp_active) return false;
         if (!same_user) return true;
+        if (auto_unlock_pending) return false;
+        if (!was_session_locked) return false;
         return !recent_remote_winlogon_input;
     }
 

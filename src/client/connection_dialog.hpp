@@ -19,9 +19,11 @@
 #include <string>
 #include <vector>
 
+#include "client_instance_tray.hpp"
 #include "client_profiles.hpp"
 #include "debug_console.hpp"
 #include "protocol.h"
+#include "tcp_resource_channel.hpp"
 #include "theme_manager.hpp"
 #include "themed_ui.hpp"
 #include "version.h"
@@ -49,6 +51,20 @@ struct ClientConnectionConfig {
     bool        borderless = false;
     bool        enable_mic = true;
     bool        enable_webcam = true;
+    bool        enable_host_audio = true;
+    int         win_key_mode = 0; // 0=Fullscreen only, 1=On remote PC, 2=On this PC
+    bool        enable_clipboard = true;
+    bool        enable_printers = true;
+    bool        enable_drives = false;
+    std::string shared_drives = "*";
+    std::string preferred_webcam;
+    std::vector<std::string> available_webcams;
+    bool        enable_gamepad = true;
+    bool        enable_ports = false;
+    bool        enable_smart_card_webauthn = false;
+    std::string usbip_bus_id;
+    bool        enable_location = false;
+    bool        minimize_to_tray = false;
     bool        show_debug_console = false;
     bool        show_fps_hud = false;
     bool        enhanced_logging = false;
@@ -60,9 +76,11 @@ struct ClientConnectionConfig {
 
 class ClientLauncherDialog {
 public:
-    static bool Show(ClientConnectionConfig& config) {
+    static bool Show(ClientConnectionConfig& config,
+                     sonic::common::ClientSingleInstanceGuard* single_instance = nullptr) {
         s_config_ = config;
         s_config_.accepted = false;
+        s_single_instance_ = single_instance;
         s_hosts_.clear();
         switch (config.initial_tab) {
             case 1:  s_active_tab_ = Tab::HostServer; break;
@@ -81,6 +99,7 @@ public:
         s_config_.show_fps_hud = s_store_.app_settings.show_fps_hud;
         s_config_.show_debug_console = s_store_.app_settings.show_debug_console;
         s_config_.enhanced_logging = s_store_.app_settings.enhanced_logging;
+        s_config_.minimize_to_tray = s_store_.app_settings.minimize_to_tray;
         DebugConsole::SetVisible(s_config_.show_debug_console);
         sonic::common::Logger::Instance().SetEnhancedLogging(s_config_.enhanced_logging);
 
@@ -190,6 +209,7 @@ public:
             closesocket(s_disc_sock_);
             s_disc_sock_ = INVALID_SOCKET;
         }
+        s_tray_.Destroy();
         s_hwnd_ = nullptr;
         config = s_config_;
         return s_config_.accepted;
@@ -321,6 +341,7 @@ private:
     static constexpr int IDC_CHK_WEBCAM      = 3120;
     static constexpr int IDC_BTN_CONNECT     = 3121;
     static constexpr int IDC_BTN_CANCEL      = 3122;
+    static constexpr int IDC_BTN_LOCAL_RES   = 3123;
 
     // Settings Tab IDs
     static constexpr int IDC_RAD_THEME_SYS   = 3201;
@@ -335,6 +356,7 @@ private:
     static constexpr int IDC_CHK_CONSOLE     = 3210;
     static constexpr int IDC_CHK_ENH_LOG     = 3211;
     static constexpr int IDC_BTN_SAVE_SET    = 3212;
+    static constexpr int IDC_CHK_MIN_TRAY    = 3213;
 
     // Logs Tab IDs
     static constexpr int IDC_EDIT_LOG_VIEW   = 3301;
@@ -356,22 +378,34 @@ private:
     static constexpr int IDC_BTN_HOST_CLOSE      = 3411;
 
     static void ApplyProfileToConfig(const sonic::common::SavedHostProfile& p, ClientConnectionConfig& cfg) {
-        cfg.host_custom_name = p.custom_name;
-        cfg.host_ip          = p.host_ip;
-        cfg.video_port       = p.video_port > 0 ? p.video_port : DEFAULT_VIDEO_UDP_PORT;
-        cfg.input_port       = p.input_port > 0 ? p.input_port : DEFAULT_INPUT_UDP_PORT;
-        cfg.access_code      = p.access_code;
-        cfg.rdp_user_logon   = p.rdp_user_logon;
-        cfg.win_username     = p.win_username;
+        cfg.host_custom_name         = p.custom_name;
+        cfg.host_ip                  = p.host_ip;
+        cfg.video_port               = p.video_port > 0 ? p.video_port : DEFAULT_VIDEO_UDP_PORT;
+        cfg.input_port               = p.input_port > 0 ? p.input_port : DEFAULT_INPUT_UDP_PORT;
+        cfg.access_code              = p.access_code;
+        cfg.rdp_user_logon           = p.rdp_user_logon;
+        cfg.win_username             = p.win_username;
         cfg.win_password.clear();
-        cfg.num_monitors     = std::clamp(p.num_monitors, 1, 4);
-        cfg.win_width        = p.win_width;
-        cfg.win_height       = p.win_height;
-        cfg.match_host_native = p.match_host_native;
-        cfg.start_fullscreen = p.start_fullscreen;
-        cfg.borderless       = p.borderless;
-        cfg.enable_mic       = p.enable_mic;
-        cfg.enable_webcam    = p.enable_webcam;
+        cfg.num_monitors             = std::clamp(p.num_monitors, 1, 4);
+        cfg.win_width                = p.win_width;
+        cfg.win_height               = p.win_height;
+        cfg.match_host_native        = p.match_host_native;
+        cfg.start_fullscreen         = p.start_fullscreen;
+        cfg.borderless               = p.borderless;
+        cfg.enable_mic               = p.enable_mic;
+        cfg.enable_webcam            = p.enable_webcam;
+        cfg.enable_host_audio        = p.enable_host_audio;
+        cfg.win_key_mode             = std::clamp(p.win_key_mode, 0, 2);
+        cfg.enable_clipboard         = p.enable_clipboard;
+        cfg.enable_printers          = p.enable_printers;
+        cfg.enable_drives            = p.enable_drives;
+        cfg.shared_drives            = p.shared_drives.empty() ? "*" : p.shared_drives;
+        cfg.preferred_webcam         = p.preferred_webcam;
+        cfg.enable_gamepad           = p.enable_gamepad;
+        cfg.enable_ports             = p.enable_ports;
+        cfg.enable_smart_card_webauthn = p.enable_smart_card_webauthn;
+        cfg.usbip_bus_id             = p.usbip_bus_ids;
+        cfg.enable_location          = p.enable_location;
     }
 
     static bool HandleHostsTabOrder(HWND msg_hwnd) {
@@ -514,6 +548,296 @@ private:
         return DefSubclassProc(hwnd, msg, wparam, lparam);
     }
 
+    static std::vector<std::string> EnumerateLocalCameraNames() {
+        return s_config_.available_webcams;
+    }
+
+    static void UpdateLocalResourcesSummary() {
+        if (!s_lbl_host_hint_) return;
+        std::string sum = "Active Resources: ";
+        if (s_cur_enable_host_audio_) sum += "Audio+";
+        if (s_chk_mic_ && SendMessageA(s_chk_mic_, BM_GETCHECK, 0, 0) == BST_CHECKED) sum += "Mic ";
+        if (s_chk_webcam_ && SendMessageA(s_chk_webcam_, BM_GETCHECK, 0, 0) == BST_CHECKED) sum += "Cam ";
+        if (s_cur_enable_gamepad_) sum += "Gamepad ";
+        if (s_cur_enable_clipboard_) sum += "Clip ";
+        if (s_cur_enable_printers_) sum += "Print ";
+        if (s_cur_enable_drives_) sum += ("Drives(" + s_cur_shared_drives_ + ") ");
+        if (s_cur_enable_ports_) sum += "COM ";
+        if (s_cur_enable_sc_webauthn_) sum += "SecKey ";
+        if (s_cur_enable_location_) sum += "Loc ";
+        static const char* kWinKeys[] = { "WinKeys:Fullscreen", "WinKeys:Remote", "WinKeys:Local" };
+        sum += "| ";
+        sum += kWinKeys[std::clamp(s_cur_win_key_mode_, 0, 2)];
+        SetWindowTextA(s_lbl_host_hint_, sum.c_str());
+    }
+
+    struct LocalResModalState {
+        bool accepted = false;
+        bool running = true;
+        HWND parent = nullptr;
+        HWND chk_audio = nullptr;
+        HWND chk_mic = nullptr;
+        HWND cmb_winkeys = nullptr;
+        HWND chk_clip = nullptr;
+        HWND chk_print = nullptr;
+        HWND chk_drives = nullptr;
+        HWND edit_drives = nullptr;
+        HWND chk_cam = nullptr;
+        HWND cmb_cam = nullptr;
+        HWND chk_pad = nullptr;
+        HWND chk_ports = nullptr;
+        HWND chk_sc = nullptr;
+        HWND edit_usbip = nullptr;
+        HWND chk_loc = nullptr;
+        std::vector<std::string> cam_names;
+    };
+    static inline LocalResModalState* s_res_modal_ = nullptr;
+
+    static LRESULT CALLBACK LocalResModalProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+        auto* st = s_res_modal_;
+        switch (msg) {
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_PAINT: {
+                PAINTSTRUCT ps;
+                HDC hdc = BeginPaint(hwnd, &ps);
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                sonic::common::FillSolidRectColor(hdc, rc, s_palette_.bg_window);
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            case WM_CTLCOLORSTATIC:
+            case WM_CTLCOLORBTN:
+            case WM_CTLCOLOREDIT: {
+                LRESULT r = 0;
+                if (sonic::common::HandleThemedCtlColor(msg, wparam, lparam, s_brushes_, s_palette_, r)) {
+                    return r;
+                }
+                break;
+            }
+            case WM_DRAWITEM: {
+                const DRAWITEMSTRUCT* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+                int id = static_cast<int>(wparam);
+                sonic::common::ThemedBtnKind kind = (id == IDOK)
+                    ? sonic::common::ThemedBtnKind::Primary
+                    : sonic::common::ThemedBtnKind::Secondary;
+                sonic::common::DrawOwnerButton(dis, s_palette_, kind, s_fonts_.body, s_dpi_);
+                return TRUE;
+            }
+            case WM_COMMAND: {
+                int id = LOWORD(wparam);
+                if (id == IDOK && st) {
+                    s_cur_enable_host_audio_ = (SendMessageA(st->chk_audio, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    bool mic_on = (SendMessageA(st->chk_mic, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    if (s_chk_mic_) SendMessageA(s_chk_mic_, BM_SETCHECK, mic_on ? BST_CHECKED : BST_UNCHECKED, 0);
+                    s_cur_win_key_mode_ = std::clamp(static_cast<int>(SendMessageA(st->cmb_winkeys, CB_GETCURSEL, 0, 0)), 0, 2);
+                    s_cur_enable_clipboard_ = (SendMessageA(st->chk_clip, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s_cur_enable_printers_  = (SendMessageA(st->chk_print, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s_cur_enable_drives_    = (SendMessageA(st->chk_drives, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    char dbuf[64] = {};
+                    GetWindowTextA(st->edit_drives, dbuf, sizeof(dbuf));
+                    s_cur_shared_drives_ = dbuf[0] ? std::string(dbuf) : "*";
+
+                    bool cam_on = (SendMessageA(st->chk_cam, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    if (s_chk_webcam_) SendMessageA(s_chk_webcam_, BM_SETCHECK, cam_on ? BST_CHECKED : BST_UNCHECKED, 0);
+                    int cam_sel = static_cast<int>(SendMessageA(st->cmb_cam, CB_GETCURSEL, 0, 0));
+                    if (cam_sel <= 0 || cam_sel > static_cast<int>(st->cam_names.size())) {
+                        s_cur_preferred_webcam_.clear();
+                    } else {
+                        s_cur_preferred_webcam_ = st->cam_names[static_cast<size_t>(cam_sel - 1)];
+                    }
+
+                    s_cur_enable_gamepad_     = (SendMessageA(st->chk_pad, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s_cur_enable_ports_       = (SendMessageA(st->chk_ports, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s_cur_enable_sc_webauthn_ = (SendMessageA(st->chk_sc, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    char ubuf[64] = {};
+                    GetWindowTextA(st->edit_usbip, ubuf, sizeof(ubuf));
+                    s_cur_usbip_bus_ids_ = ubuf;
+                    s_cur_enable_location_ = (SendMessageA(st->chk_loc, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+                    st->accepted = true;
+                    st->running = false;
+                    DestroyWindow(hwnd);
+                    return 0;
+                } else if (id == IDCANCEL && st) {
+                    st->accepted = false;
+                    st->running = false;
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+                break;
+            }
+            case WM_CLOSE:
+                if (st) {
+                    st->accepted = false;
+                    st->running = false;
+                }
+                DestroyWindow(hwnd);
+                return 0;
+        }
+        return DefWindowProcA(hwnd, msg, wparam, lparam);
+    }
+
+    static void ShowLocalResourcesModal(HWND parent) {
+        LocalResModalState st;
+        st.parent = parent;
+        st.cam_names = EnumerateLocalCameraNames();
+        s_res_modal_ = &st;
+
+        WNDCLASSEXA wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = LocalResModalProc;
+        wc.hInstance = GetModuleHandleA(nullptr);
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.lpszClassName = "SonicVDLocalResourcesModal";
+        RegisterClassExA(&wc);
+
+        auto sc = [](int v) { return sonic::common::ScaleDpi(v, s_dpi_ > 0 ? s_dpi_ : 96); };
+        int w = sc(560), h = sc(565);
+        RECT prc{};
+        GetWindowRect(parent, &prc);
+        int px = prc.left + ((prc.right - prc.left) - w) / 2;
+        int py = prc.top + ((prc.bottom - prc.top) - h) / 2;
+
+        HWND dlg = CreateWindowExA(WS_EX_DLGMODALFRAME, wc.lpszClassName,
+                                   "Local Resources & Devices (RDP Parity)",
+                                   WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                                   px, py, w, h, parent, nullptr, wc.hInstance, nullptr);
+        if (!dlg) {
+            s_res_modal_ = nullptr;
+            return;
+        }
+        sonic::common::ApplyModernWindowChrome(dlg, s_palette_, sc(8), true);
+
+        auto add_lbl = [&](const char* txt, int x, int y, int cw, int ch, sonic::common::UiFontRole role = sonic::common::UiFontRole::Body) {
+            HWND c = CreateWindowExA(0, "STATIC", txt, WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                                     sc(x), sc(y), sc(cw), sc(ch), dlg, nullptr, nullptr, nullptr);
+            sonic::common::SetCtrlFont(c, s_fonts_, role);
+            sonic::common::TagControlSurface(c, 0);
+            return c;
+        };
+        auto add_chk = [&](const char* txt, bool checked, int x, int y, int cw, int ch, int id = 0) {
+            HWND c = CreateWindowExA(0, "BUTTON", txt, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                                     sc(x), sc(y), sc(cw), sc(ch), dlg,
+                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
+            sonic::common::SetCtrlFont(c, s_fonts_, sonic::common::UiFontRole::Body);
+            sonic::common::TagControlSurface(c, 0);
+            SendMessageA(c, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+            return c;
+        };
+
+        int y = 14;
+        add_lbl("Remote Audio", 18, y, 220, 20, sonic::common::UiFontRole::Card);
+        y += 24;
+        st.chk_audio = add_chk("Play Host computer audio on this computer", s_cur_enable_host_audio_, 28, y, 480, 22);
+        y += 26;
+        bool cur_mic = s_chk_mic_ ? (SendMessageA(s_chk_mic_, BM_GETCHECK, 0, 0) == BST_CHECKED) : true;
+        st.chk_mic = add_chk("Record from this computer's microphone (Mic Passthrough)", cur_mic, 28, y, 480, 22);
+
+        y += 32;
+        add_lbl("Keyboard - Apply Windows key combinations:", 18, y, 360, 20, sonic::common::UiFontRole::Card);
+        y += 24;
+        st.cmb_winkeys = CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+                                         sc(28), sc(y), sc(480), sc(120), dlg, nullptr, nullptr, nullptr);
+        sonic::common::SetCtrlFont(st.cmb_winkeys, s_fonts_, sonic::common::UiFontRole::Body);
+        SendMessageA(st.cmb_winkeys, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Only when using the full screen"));
+        SendMessageA(st.cmb_winkeys, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("On the remote computer"));
+        SendMessageA(st.cmb_winkeys, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("On this computer"));
+        SendMessageA(st.cmb_winkeys, CB_SETCURSEL, std::clamp(s_cur_win_key_mode_, 0, 2), 0);
+
+        y += 36;
+        add_lbl("Local Devices and Resources", 18, y, 320, 20, sonic::common::UiFontRole::Card);
+        y += 24;
+        st.chk_clip = add_chk("Clipboard (Text, Images && Files)", s_cur_enable_clipboard_, 28, y, 250, 22);
+        st.chk_print = add_chk("Printers (Silent PDF Redirection)", s_cur_enable_printers_, 290, y, 240, 22);
+
+        y += 28;
+        st.chk_drives = add_chk("Drives (WebDAV): Filter:", 28 ? s_cur_enable_drives_ : false, 28, y, 185, 22);
+        st.edit_drives = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT",
+                                         s_cur_shared_drives_.empty() ? "*" : s_cur_shared_drives_.c_str(),
+                                         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+                                         sc(220), sc(y - 1), sc(90), sc(24), dlg, nullptr, nullptr, nullptr);
+        sonic::common::SetCtrlFont(st.edit_drives, s_fonts_, sonic::common::UiFontRole::Body);
+        auto fixed_drvs = sonic::common::EnumerateLocalFixedDrives();
+        std::string drv_hint = "(*=All fixed, or C,D | Detected:";
+        for (const auto& d : fixed_drvs) {
+            drv_hint += " ";
+            drv_hint.push_back(d.letter);
+            drv_hint.push_back(':');
+        }
+        drv_hint += ")";
+        add_lbl(drv_hint.c_str(), 316, y + 3, 224, 18, sonic::common::UiFontRole::Small);
+
+        y += 30;
+        bool cur_cam = s_chk_webcam_ ? (SendMessageA(s_chk_webcam_, BM_GETCHECK, 0, 0) == BST_CHECKED) : true;
+        st.chk_cam = add_chk("Video capture:", cur_cam, 28, y, 130, 22);
+        st.cmb_cam = CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
+                                     sc(164), sc(y - 1), sc(360), sc(160), dlg, nullptr, nullptr, nullptr);
+        sonic::common::SetCtrlFont(st.cmb_cam, s_fonts_, sonic::common::UiFontRole::Body);
+        SendMessageA(st.cmb_cam, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Auto (First Available Physical Camera)"));
+        int cam_sel_idx = 0;
+        for (size_t i = 0; i < st.cam_names.size(); ++i) {
+            SendMessageA(st.cmb_cam, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(st.cam_names[i].c_str()));
+            if (!s_cur_preferred_webcam_.empty() &&
+                _stricmp(st.cam_names[i].c_str(), s_cur_preferred_webcam_.c_str()) == 0) {
+                cam_sel_idx = static_cast<int>(i + 1);
+            }
+        }
+        SendMessageA(st.cmb_cam, CB_SETCURSEL, cam_sel_idx, 0);
+
+        y += 30;
+        st.chk_pad = add_chk("Gamepads && Controllers (ViGEmBus)", s_cur_enable_gamepad_, 28, y, 265, 22);
+        auto com_ports = sonic::common::EnumerateLocalComPorts();
+        std::string com_lbl = "Ports (COM" + (com_ports.empty() ? std::string(": None)") : (": " + com_ports[0] + ")"));
+        st.chk_ports = add_chk(com_lbl.c_str(), s_cur_enable_ports_, 300, y, 225, 22);
+
+        y += 28;
+        st.chk_sc = add_chk("Smart Cards / WebAuthn Security Keys", s_cur_enable_sc_webauthn_, 28, y, 480, 22);
+        y += 26;
+        auto sec_devs = sonic::common::EnumerateLocalSecurityAndPnpDevices();
+        std::string sec_hint = sec_devs.empty()
+            ? "Detected security devices: None (enter optional USB/IP BusID):"
+            : ("Detected: " + sec_devs[0] + " | USB/IP BusID:");
+        add_lbl(sec_hint.c_str(), 44, y + 2, 340, 20, sonic::common::UiFontRole::Small);
+        st.edit_usbip = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_cur_usbip_bus_ids_.c_str(),
+                                        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+                                        sc(392), sc(y), sc(132), sc(24), dlg, nullptr, nullptr, nullptr);
+        sonic::common::SetCtrlFont(st.edit_usbip, s_fonts_, sonic::common::UiFontRole::Body);
+
+        y += 30;
+        st.chk_loc = add_chk("Location (Share Client Geolocation / Timezone)", s_cur_enable_location_, 28, y, 480, 22);
+
+        HWND btn_ok = CreateWindowExA(0, "BUTTON", "Apply && Save", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                      sc(300), sc(480), sc(120), sc(36), dlg,
+                                      reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+        HWND btn_cancel = CreateWindowExA(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                          sc(430), sc(480), sc(100), sc(36), dlg,
+                                          reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+        sonic::common::SetCtrlFont(btn_ok, s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(btn_cancel, s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::ApplyControlThemeRecursive(dlg, s_palette_.is_dark);
+
+        EnableWindow(parent, FALSE);
+        ShowWindow(dlg, SW_SHOW);
+        UpdateWindow(dlg);
+
+        MSG msg;
+        while (st.running && GetMessageA(&msg, nullptr, 0, 0) > 0) {
+            if (!IsDialogMessageA(dlg, &msg)) {
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
+        }
+
+        EnableWindow(parent, TRUE);
+        SetForegroundWindow(parent);
+        s_res_modal_ = nullptr;
+        if (st.accepted) {
+            UpdateLocalResourcesSummary();
+        }
+    }
+
     static void LoadHostIntoForm(const sonic::common::SavedHostProfile& p) {
         SetWindowTextA(s_edit_name_, p.custom_name.c_str());
         SetWindowTextA(s_edit_ip_, p.host_ip.c_str());
@@ -536,6 +860,19 @@ private:
         SendMessageA(s_chk_border_, BM_SETCHECK, p.borderless ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageA(s_chk_mic_, BM_SETCHECK, p.enable_mic ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageA(s_chk_webcam_, BM_SETCHECK, p.enable_webcam ? BST_CHECKED : BST_UNCHECKED, 0);
+        s_cur_enable_host_audio_  = p.enable_host_audio;
+        s_cur_win_key_mode_       = std::clamp(p.win_key_mode, 0, 2);
+        s_cur_enable_clipboard_   = p.enable_clipboard;
+        s_cur_enable_printers_    = p.enable_printers;
+        s_cur_enable_drives_      = p.enable_drives;
+        s_cur_shared_drives_      = p.shared_drives.empty() ? "*" : p.shared_drives;
+        s_cur_preferred_webcam_   = p.preferred_webcam;
+        s_cur_enable_gamepad_     = p.enable_gamepad;
+        s_cur_enable_ports_       = p.enable_ports;
+        s_cur_enable_sc_webauthn_ = p.enable_smart_card_webauthn;
+        s_cur_usbip_bus_ids_      = p.usbip_bus_ids;
+        s_cur_enable_location_    = p.enable_location;
+        UpdateLocalResourcesSummary();
     }
 
     static sonic::common::SavedHostProfile ReadHostFromForm() {
@@ -579,8 +916,20 @@ private:
         if (!p.start_fullscreen) {
             p.borderless = (SendMessageA(s_chk_border_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         }
-        p.enable_mic    = (SendMessageA(s_chk_mic_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-        p.enable_webcam = (SendMessageA(s_chk_webcam_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        p.enable_mic                = (SendMessageA(s_chk_mic_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        p.enable_webcam             = (SendMessageA(s_chk_webcam_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        p.enable_host_audio         = s_cur_enable_host_audio_;
+        p.win_key_mode              = std::clamp(s_cur_win_key_mode_, 0, 2);
+        p.enable_clipboard          = s_cur_enable_clipboard_;
+        p.enable_printers           = s_cur_enable_printers_;
+        p.enable_drives             = s_cur_enable_drives_;
+        p.shared_drives             = s_cur_shared_drives_.empty() ? "*" : s_cur_shared_drives_;
+        p.preferred_webcam          = s_cur_preferred_webcam_;
+        p.enable_gamepad            = s_cur_enable_gamepad_;
+        p.enable_ports              = s_cur_enable_ports_;
+        p.enable_smart_card_webauthn = s_cur_enable_sc_webauthn_;
+        p.usbip_bus_ids             = s_cur_usbip_bus_ids_;
+        p.enable_location           = s_cur_enable_location_;
         return p;
     }
 
@@ -876,7 +1225,8 @@ private:
                                          412, 470, 320, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_MIC), nullptr, nullptr));
         s_chk_webcam_ = reg(CreateWindowExA(0, "BUTTON", "Pass Through Local Webcam + Gamepads",
                                             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                            206, 500, 340, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_WEBCAM), nullptr, nullptr));
+                                            206, 500, 290, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_WEBCAM), nullptr, nullptr));
+        s_btn_local_res_ = reg(AddOwnerBtn(hwnd, "Local Resources && Devices...", IDC_BTN_LOCAL_RES, 506, 496, 250, 28, sonic::common::UiFontRole::Small));
         sonic::common::SetCtrlFont(s_chk_border_, s_fonts_, sonic::common::UiFontRole::Body);
         sonic::common::SetCtrlFont(s_chk_mic_,    s_fonts_, sonic::common::UiFontRole::Body);
         sonic::common::SetCtrlFont(s_chk_webcam_, s_fonts_, sonic::common::UiFontRole::Body);
@@ -987,15 +1337,22 @@ private:
                                                   WS_CHILD | BS_AUTOCHECKBOX,
                                                   208, 522, 520, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_ENH_LOG), nullptr, nullptr),
                                         208, 522, 520, 22);
+        s_chk_min_tray_ = reg_fixed(CreateWindowExA(0, "BUTTON", "Minimize to System Tray when minimized (Restore/Disconnect from tray)",
+                                              WS_CHILD | BS_AUTOCHECKBOX,
+                                              208, 552, 560, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_MIN_TRAY), nullptr, nullptr),
+                                    208, 552, 560, 22);
         sonic::common::SetCtrlFont(s_chk_fps_,          s_fonts_, sonic::common::UiFontRole::Body);
         sonic::common::SetCtrlFont(s_chk_console_,      s_fonts_, sonic::common::UiFontRole::Body);
         sonic::common::SetCtrlFont(s_chk_enhanced_log_, s_fonts_, sonic::common::UiFontRole::Body);
+        sonic::common::SetCtrlFont(s_chk_min_tray_,     s_fonts_, sonic::common::UiFontRole::Body);
         SendMessageA(s_chk_fps_,          BM_SETCHECK, s_config_.show_fps_hud ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageA(s_chk_console_,      BM_SETCHECK, s_config_.show_debug_console ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageA(s_chk_enhanced_log_, BM_SETCHECK, s_config_.enhanced_logging ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageA(s_chk_min_tray_,     BM_SETCHECK, s_store_.app_settings.minimize_to_tray ? BST_CHECKED : BST_UNCHECKED, 0);
         sonic::common::TagControlSurface(s_chk_fps_, 1);
         sonic::common::TagControlSurface(s_chk_console_, 1);
         sonic::common::TagControlSurface(s_chk_enhanced_log_, 1);
+        sonic::common::TagControlSurface(s_chk_min_tray_, 1);
 
         s_lbl_set_status_ = reg(AddLabel(hwnd, "", 208, 616, 400, 22, 0, sonic::common::UiFontRole::Small));
         s_btn_save_set_   = reg(AddOwnerBtn(hwnd, "Save Settings", IDC_BTN_SAVE_SET, 654, 606, 188, 38, sonic::common::UiFontRole::Title));
@@ -1173,7 +1530,8 @@ private:
         mv(s_cmb_res_,   s(580), s(430 + dh), std::max(s(220), lay.main_r - s(16) - s(580)), s(160));
         mv(s_chk_border_, s(206),          s(470 + dh), s(190), s(22));
         mv(s_chk_mic_,    s(412 + dw / 4), s(470 + dh), s(320), s(22));
-        mv(s_chk_webcam_, s(206),          s(500 + dh), s(340), s(22));
+        mv(s_chk_webcam_, s(206),          s(500 + dh), s(290), s(22));
+        mv(s_btn_local_res_, s(506 + dw / 4), s(496 + dh), std::max(s(230), lay.main_r - s(16) - s(506 + dw / 4)), s(28));
         mv(s_lbl_host_hint_, s(206), s(540 + dh), lay.main_w - s(28), s(20));
         mv(s_btn_connect_, lay.main_r - s(278), lay.footer_y, s(170), s(40));
         mv(s_btn_cancel_,  lay.main_r - s(98),  lay.footer_y, s(98),  s(40));
@@ -1351,10 +1709,12 @@ private:
         s.show_fps_hud          = (SendMessageA(s_chk_fps_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         s.show_debug_console    = (SendMessageA(s_chk_console_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         s.enhanced_logging      = (SendMessageA(s_chk_enhanced_log_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        s.minimize_to_tray      = s_chk_min_tray_ ? (SendMessageA(s_chk_min_tray_, BM_GETCHECK, 0, 0) == BST_CHECKED) : s.minimize_to_tray;
 
         s_config_.show_fps_hud       = s.show_fps_hud;
         s_config_.show_debug_console = s.show_debug_console;
         s_config_.enhanced_logging   = s.enhanced_logging;
+        s_config_.minimize_to_tray   = s.minimize_to_tray;
         DebugConsole::SetVisible(s.show_debug_console);
         sonic::common::Logger::Instance().SetEnhancedLogging(s.enhanced_logging);
         sonic::common::SaveThemePreference(s.theme);
@@ -1532,7 +1892,12 @@ private:
                     s_config_.accepted = false;
                     DestroyWindow(hwnd);
                 } else if (hit == sonic::common::TopBarBtn::Minimize) {
-                    ShowWindow(hwnd, SW_MINIMIZE);
+                    if (s_store_.app_settings.minimize_to_tray) {
+                        ShowWindow(hwnd, SW_HIDE);
+                        s_tray_.EnsureCreated(false, "Sonic_VD Remote Desktop (In Tray)");
+                    } else {
+                        ShowWindow(hwnd, SW_MINIMIZE);
+                    }
                 } else if (hit == sonic::common::TopBarBtn::Theme) {
                     auto next = sonic::common::CycleThemePreference(s_theme_pref_);
                     ApplyThemeAndRedraw(hwnd, next);
@@ -1652,7 +2017,34 @@ private:
                 return TRUE;
             }
 
+            case WM_SYSCOMMAND:
+                if ((wparam & 0xFFF0) == SC_MINIMIZE && s_store_.app_settings.minimize_to_tray) {
+                    ShowWindow(hwnd, SW_HIDE);
+                    s_tray_.EnsureCreated(false, "Sonic_VD Remote Desktop (In Tray)");
+                    return 0;
+                }
+                break;
+
             case WM_TIMER:
+                if (s_single_instance_ && s_single_instance_->PollRestoreRequested()) {
+                    s_tray_.Destroy();
+                    ShowWindow(hwnd, SW_SHOW);
+                    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                }
+                {
+                    auto tray_act = s_tray_.ConsumeAction();
+                    if (tray_act == sonic::common::ClientTrayAction::Restore) {
+                        s_tray_.Destroy();
+                        ShowWindow(hwnd, SW_SHOW);
+                        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                        SetForegroundWindow(hwnd);
+                    } else if (tray_act == sonic::common::ClientTrayAction::Exit) {
+                        s_config_.accepted = false;
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
+                }
                 PollDiscoveryBeacons();
                 if (++s_host_poll_ticks_ >= 4) {
                     s_host_poll_ticks_ = 0;
@@ -1916,6 +2308,14 @@ private:
                     SONIC_LOG_ACT("LauncherCancel");
                     s_config_.accepted = false;
                     DestroyWindow(hwnd);
+                } else if (id == IDC_BTN_LOCAL_RES) {
+                    ShowLocalResourcesModal(hwnd);
+                } else if (id == IDC_CHK_MIC || id == IDC_CHK_WEBCAM) {
+                    UpdateLocalResourcesSummary();
+                } else if (id == IDC_CHK_MIN_TRAY) {
+                    bool min_tray = (SendMessageA(s_chk_min_tray_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s_store_.app_settings.minimize_to_tray = min_tray;
+                    s_config_.minimize_to_tray = min_tray;
                 } else if (id == IDC_BTN_CONNECT) {
                     auto p = ReadHostFromForm();
                     std::string resolved_password;
@@ -1977,6 +2377,7 @@ private:
                 return 0;
 
             case WM_DESTROY:
+                s_tray_.Destroy();
                 s_tab_hosts_ctrls_.clear();
                 s_tab_host_srv_ctrls_.clear();
                 s_tab_settings_ctrls_.clear();
@@ -2045,7 +2446,20 @@ private:
     static inline HWND s_chk_border_ = nullptr;
     static inline HWND s_chk_mic_ = nullptr;
     static inline HWND s_chk_webcam_ = nullptr;
+    static inline HWND s_btn_local_res_ = nullptr;
     static inline HWND s_lbl_host_hint_ = nullptr;
+    static inline bool s_cur_enable_host_audio_ = true;
+    static inline int  s_cur_win_key_mode_ = 0;
+    static inline bool s_cur_enable_clipboard_ = true;
+    static inline bool s_cur_enable_printers_ = true;
+    static inline bool s_cur_enable_drives_ = false;
+    static inline std::string s_cur_shared_drives_ = "*";
+    static inline std::string s_cur_preferred_webcam_;
+    static inline bool s_cur_enable_gamepad_ = true;
+    static inline bool s_cur_enable_ports_ = false;
+    static inline bool s_cur_enable_sc_webauthn_ = false;
+    static inline std::string s_cur_usbip_bus_ids_;
+    static inline bool s_cur_enable_location_ = false;
     static inline HWND s_btn_connect_ = nullptr;
     static inline HWND s_btn_cancel_ = nullptr;
 
@@ -2061,6 +2475,9 @@ private:
     static inline HWND s_chk_fps_ = nullptr;
     static inline HWND s_chk_console_ = nullptr;
     static inline HWND s_chk_enhanced_log_ = nullptr;
+    static inline HWND s_chk_min_tray_ = nullptr;
+    static inline sonic::common::ClientSingleInstanceGuard* s_single_instance_ = nullptr;
+    static inline sonic::common::ClientTrayController s_tray_{};
     static inline HWND s_lbl_set_status_ = nullptr;
     static inline HWND s_btn_save_set_ = nullptr;
 

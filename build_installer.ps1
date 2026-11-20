@@ -47,8 +47,8 @@ if (-not (Test-Path $cmake)) { $cmake = "cmake.exe" }
 Write-Host ("[1/3] Building Sonic_VD v{0} Host & Client Release binaries..." -f $version) -ForegroundColor Cyan
 & $cmake -B "$root\build" -S $root
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
-& $cmake --build "$root\build" --config Release --target sonic_host sonic_client sonic_vcam
-if ($LASTEXITCODE -ne 0) { throw "sonic_host / sonic_client / sonic_vcam build failed with exit code $LASTEXITCODE" }
+& $cmake --build "$root\build" --config Release --target sonic_host sonic_client sonic_vcam sonic_credprov
+if ($LASTEXITCODE -ne 0) { throw "sonic_host / sonic_client / sonic_vcam / sonic_credprov build failed with exit code $LASTEXITCODE" }
 
 if (-not $SkipSmokeTest) {
     Write-Host "[1.5/3] Running automated 127.0.0.1 loopback smoke test..." -ForegroundColor Cyan
@@ -85,6 +85,10 @@ try {
         $vcamDll = Join-Path $root "build\Release\sonic_vcam.dll"
         if (Test-Path $vcamDll) {
             Set-AuthenticodeSignature -FilePath $vcamDll -Certificate $cert | Out-Null
+        }
+        $cpDll = Join-Path $root "build\Release\sonic_credprov.dll"
+        if (Test-Path $cpDll) {
+            Set-AuthenticodeSignature -FilePath $cpDll -Certificate $cert | Out-Null
         }
     }
 } catch {

@@ -75,6 +75,25 @@ target_link_libraries(sonic_vcam PRIVATE
 )
 
 # ============================================================================
+# 1C. Windows Auto-Unlock Credential Provider COM DLL (sonic_credprov)
+# ============================================================================
+add_library(sonic_credprov SHARED
+    src/credprov/sonic_credprov.cpp
+    src/credprov/sonic_credprov.def
+)
+
+target_include_directories(sonic_credprov PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/common
+)
+
+target_link_libraries(sonic_credprov PRIVATE
+    ole32
+    advapi32
+    secur32
+    shlwapi
+)
+
+# ============================================================================
 # 2. Client Executable (sonic_client)
 # ============================================================================
 set(SDL3_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sdl3/cmake")
@@ -120,7 +139,7 @@ add_executable(Sonic_VD_Setup WIN32
     src/installer/installer_resources.rc
 )
 
-add_dependencies(Sonic_VD_Setup sonic_host sonic_client sonic_vcam)
+add_dependencies(Sonic_VD_Setup sonic_host sonic_client sonic_vcam sonic_credprov)
 
 set_source_files_properties(src/installer/installer_resources.rc PROPERTIES
     COMPILE_FLAGS "/I\"${CMAKE_CURRENT_BINARY_DIR}/Release\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/src/installer\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/assets\" /I\"${CMAKE_CURRENT_SOURCE_DIR}/third_party\""
@@ -183,6 +202,7 @@ target_link_libraries(sonic_vd_tests PRIVATE
 if(MSVC)
     target_compile_options(sonic_host PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
     target_compile_options(sonic_vcam PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
+    target_compile_options(sonic_credprov PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
     target_compile_options(sonic_client PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
     target_compile_options(Sonic_VD_Setup PRIVATE /W4 /MP /EHsc /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)
     target_compile_options(sonic_vd_tests PRIVATE /W4 /MP /EHsc /wd4459 /wd4312 $<$<CONFIG:Release>:/MT> $<$<CONFIG:Debug>:/MTd>)

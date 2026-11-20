@@ -8,6 +8,7 @@ namespace sonic {
 constexpr uint16_t DEFAULT_VIDEO_UDP_PORT     = 48010;
 constexpr uint16_t DEFAULT_INPUT_UDP_PORT     = 48011;
 constexpr uint16_t DEFAULT_DISCOVERY_UDP_PORT = 48012; // LAN Host Broadcast & Auto-Discovery Port
+constexpr uint16_t DEFAULT_TCP_RESOURCE_PORT  = 48013; // Reliable TCP RDP Resource Channel (Drives, Printers, COM, Location)
 
 // Maximum payload per UDP datagram (stays safely below 1500 Ethernet MTU & VPNs)
 constexpr size_t MAX_UDP_PAYLOAD_SIZE = 1360;
@@ -90,8 +91,9 @@ enum InputMessageType : uint8_t {
     INPUT_MSG_CLIENT_DISCONNECT = 13, // Clean Client Session Disconnect Notification
     INPUT_MSG_PING              = 14, // Client -> Host high-precision latency clock synchronization ping
     INPUT_MSG_PONG              = 15, // Host -> Client ping reply with host timestamp
-    INPUT_MSG_CLIPBOARD         = 16, // Client -> Host clipboard text fragment
+    INPUT_MSG_CLIPBOARD         = 16, // Client -> Host clipboard text/file/image fragment
     INPUT_MSG_WEBCAM_ENABLE     = 17, // Client -> Host toggle Virtual Webcam visibility in Device Manager & apps
+    INPUT_MSG_MIC_ENABLE        = 18, // Client -> Host toggle Microphone passthrough mute/restore
 };
 
 enum SessionMode : uint8_t {
@@ -265,6 +267,13 @@ struct WebcamEnablePacket {
     uint8_t reserved[2];
 };
 
+// Client -> Host Toggle Microphone Redirection
+struct MicEnablePacket {
+    uint8_t msg_type;    // INPUT_MSG_MIC_ENABLE
+    uint8_t enabled;
+    uint8_t reserved[2];
+};
+
 // 4. Generic USB/IP Device Passthrough Control Packet (Smartcards, YubiKey, 3DConnexion, HOTAS)
 struct UsbIpControlPacket {
     uint8_t  msg_type;        // INPUT_MSG_USBIP_ATTACH
@@ -288,9 +297,10 @@ struct HostAudioPacket {
     int16_t  pcm_samples[HOST_AUDIO_FRAMES_PER_PACKET * HOST_AUDIO_CHANNELS]; // Interleaved L, R int16
 };
 
-// 6. Bidirectional Clipboard Text & File Drop Fragment (Client <-> Host)
+// 6. Bidirectional Clipboard Text, File Drop & Image Sync (Client <-> Host)
 constexpr uint8_t CLIPBOARD_FORMAT_TEXT  = 0;
 constexpr uint8_t CLIPBOARD_FORMAT_FILES = 1;
+constexpr uint8_t CLIPBOARD_FORMAT_IMAGE = 2; // PNG-compressed CF_DIB image
 constexpr size_t CLIPBOARD_MAX_BYTES     = 16 * 1024 * 1024;
 constexpr size_t CLIPBOARD_CHUNK_BYTES   = 1200;
 

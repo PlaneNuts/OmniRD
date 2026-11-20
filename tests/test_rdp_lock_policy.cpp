@@ -8,6 +8,7 @@
 #include "client_profiles.hpp"
 #include "clipboard_sync.hpp"
 #include "connection_dialog.hpp"
+#include "credprov_shared.h"
 #include "display_migration.hpp"
 #include "host_state.hpp"
 #include "input_routing.hpp"
@@ -20,6 +21,7 @@
 #include "toolbar_and_metrics.hpp"
 #include "vcam_shared.h"
 #include "vdd_manager.hpp"
+#include <credentialprovider.h>
 #include <mfreadwrite.h>
 #pragma comment(lib, "mfreadwrite.lib")
 
@@ -1019,6 +1021,181 @@ void TestDisplayMigrationMapping() {
                 "WebcamEnablePacket must be exact 4-byte wire size");
 }
 
+void TestCredProvAndMicSink() {
+    using namespace sonic;
+    using namespace sonic::common;
+    using namespace sonic::host;
+
+    // 1. Account / Domain parsing (DOMAIN\user, user@domain.com UPN, .\user, plain user)
+    std::wstring dom, usr;
+    ParseCredAccountAndDomain("GAMELOFT\\terrell.eaton", "", dom, usr);
+    SONIC_CHECK(dom == L"GAMELOFT" && usr == L"terrell.eaton",
+                "DOMAIN\\user must split cleanly into domain='GAMELOFT' and user='terrell.eaton'");
+    ParseCredAccountAndDomain("terrell.eaton@gameloft.com", "FALLBACK", dom, usr);
+    SONIC_CHECK(dom.empty() && usr == L"terrell.eaton@gameloft.com",
+                "UPN user@domain.com must clear LogonDomainName for LSA Kerberos");
+
+    // 2. KERB_INTERACTIVE_UNLOCK_LOGON relative offset packing verification
+    BYTE* raw_pack = nullptr;
+    DWORD raw_sz = 0;
+    HRESULT hp = PackKerbInteractiveUnlockLogon(L"GAMELOFT", L"terrell.eaton", L"S3cr3t!Pass", true, &raw_pack, &raw_sz);
+    SONIC_CHECK(SUCCEEDED(hp) && raw_pack && raw_sz > sizeof(KERB_INTERACTIVE_UNLOCK_LOGON),
+                "PackKerbInteractiveUnlockLogon must allocate contiguous packed buffer");
+    if (SUCCEEDED(hp) && raw_pack) {
+        const auto* pUnlock = reinterpret_cast<const KERB_INTERACTIVE_UNLOCK_LOGON*>(raw_pack);
+        SONIC_CHECK(pUnlock->Logon.MessageType == KerbWorkstationUnlockLogon,
+                    "Unlock mode must serialize KerbWorkstationUnlockLogon MessageType");
+        const ULONG_PTR dom_off = reinterpret_cast<ULONG_PTR>(pUnlock->Logon.LogonDomainName.Buffer);
+        const ULONG_PTR usr_off = reinterpret_cast<ULONG_PTR>(pUnlock->Logon.UserName.Buffer);
+        const ULONG_PTR pwd_off = reinterpret_cast<ULONG_PTR>(pUnlock->Logon.Password.Buffer);
+        SONIC_CHECK(dom_off == sizeof(KERB_INTERACTIVE_UNLOCK_LOGON),
+                    "Domain string buffer must be encoded as relative offset immediately after struct");
+        SONIC_CHECK(std::memcmp(raw_pack + usr_off, L"terrell.eaton", pUnlock->Logon.UserName.Length) == 0 &&
+                    std::memcmp(raw_pack + pwd_off, L"S3cr3t!Pass", pUnlock->Logon.Password.Length) == 0,
+                    "Packed relative offsets must match serialized username & password bytes");
+        CoTaskMemFree(raw_pack);
+    }
+
+    // 3. Anti-false-kick-out unlock guard checks (UAC return & AD auto-unlock must NEVER kick same user!)
+    SONIC_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, false, false, false),
+                "UAC Winlogon->Default return (!was_session_locked) must NOT disconnect same user");
+    SONIC_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, false, true, true),
+                "Active AD Credential Provider auto-unlock must NOT disconnect same user");
+    SONIC_CHECK(HostSessionManager::ShouldDisconnectOnLocalUnlock(true, false, true, true, true),
+                "Different Windows user logging into Host console must ALWAYS disconnect");
+
+    // 4. Verify compiled sonic_credprov.dll exports COM Credential Provider and returns 0 when unarmed
+    HMODULE hCp = LoadLibraryA("sonic_credprov.dll");
+    if (!hCp) hCp = LoadLibraryA("Release\\sonic_credprov.dll");
+    if (!hCp) hCp = LoadLibraryA("build\\Release\\sonic_credprov.dll");
+    SONIC_CHECK(hCp != nullptr, "sonic_credprov.dll must load cleanly");
+    if (hCp) {
+        using PfnGetClass = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, void**);
+        auto pGetClass = reinterpret_cast<PfnGetClass>(GetProcAddress(hCp, "DllGetClassObject"));
+        SONIC_CHECK(pGetClass != nullptr, "sonic_credprov.dll must export DllGetClassObject");
+        if (pGetClass) {
+            CLSID cp_clsid = {};
+            CLSIDFromString(kSonicCredProvClsidStrW, &cp_clsid);
+            Microsoft::WRL::ComPtr<IClassFactory> cf;
+            HRESULT hcf = pGetClass(cp_clsid, IID_PPV_ARGS(&cf));
+            SONIC_CHECK(SUCCEEDED(hcf) && cf, "DllGetClassObject must return factory for SonicVDCredProvider CLSID");
+            if (SUCCEEDED(hcf) && cf) {
+                Microsoft::WRL::ComPtr<ICredentialProvider> prov;
+                HRESULT hpr = cf->CreateInstance(nullptr, IID_PPV_ARGS(&prov));
+                SONIC_CHECK(SUCCEEDED(hpr) && prov, "CreateInstance must return ICredentialProvider");
+                if (SUCCEEDED(hpr) && prov) {
+                    SONIC_CHECK(SUCCEEDED(prov->SetUsageScenario(CPUS_UNLOCK_WORKSTATION, 0)),
+                                "SonicCredProvider must accept CPUS_UNLOCK_WORKSTATION");
+                    SONIC_CHECK(prov->SetUsageScenario(CPUS_CREDUI, 0) == E_NOTIMPL,
+                                "SonicCredProvider must leave CPUS_CREDUI untouched");
+                    DWORD cnt = 99, def_idx = 99;
+                    BOOL auto_logon = TRUE;
+                    SONIC_CHECK(SUCCEEDED(prov->GetCredentialCount(&cnt, &def_idx, &auto_logon)) &&
+                                cnt == 0 && !auto_logon,
+                                "Unarmed SonicCredProvider must expose 0 tiles locally");
+                }
+            }
+        }
+        FreeLibrary(hCp);
+    }
+
+    // 5. Verify Host WASAPI Virtual Mic sink initializes cleanly and pumps real PCM frames through CABLE Input -> CABLE Output
+    HostPeripheralManager mic_mgr;
+    mic_mgr.Initialize();
+    MicrophoneAudioPacket tone = {};
+    tone.msg_type = INPUT_MSG_MIC_PCM;
+    tone.channels = 1;
+    tone.sample_rate = MIC_SAMPLE_RATE;
+    tone.sample_count = MIC_SAMPLES_PER_PACKET;
+    for (uint16_t i = 0; i < MIC_SAMPLES_PER_PACKET; ++i) {
+        double phase = 2.0 * 3.14159265358979323846 * 440.0 * static_cast<double>(i) / static_cast<double>(MIC_SAMPLE_RATE);
+        tone.pcm_samples[i] = static_cast<int16_t>(std::sin(phase) * 16000.0);
+    }
+
+    // Open WASAPI capture on "CABLE Output" if present on this machine to prove real end-to-end audio flow
+    HRESULT hr_mic_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> mic_enum;
+    Microsoft::WRL::ComPtr<IMMDeviceCollection> mic_caps;
+    Microsoft::WRL::ComPtr<IAudioClient> cap_client;
+    Microsoft::WRL::ComPtr<IAudioCaptureClient> cap_reader;
+    WAVEFORMATEX* cap_fmt = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&mic_enum))) &&
+        mic_enum &&
+        SUCCEEDED(mic_enum->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &mic_caps)) &&
+        mic_caps) {
+        UINT ccnt = 0;
+        mic_caps->GetCount(&ccnt);
+        for (UINT ci = 0; ci < ccnt; ++ci) {
+            Microsoft::WRL::ComPtr<IMMDevice> dev;
+            if (SUCCEEDED(mic_caps->Item(ci, &dev)) && dev) {
+                Microsoft::WRL::ComPtr<IPropertyStore> props;
+                PROPVARIANT pv{};
+                PropVariantInit(&pv);
+                if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props)) && props &&
+                    SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &pv)) &&
+                    pv.vt == VT_LPWSTR && pv.pwszVal &&
+                    wcsstr(pv.pwszVal, L"CABLE Output") != nullptr) {
+                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                                reinterpret_cast<void**>(cap_client.GetAddressOf()))) && cap_client &&
+                        SUCCEEDED(cap_client->GetMixFormat(&cap_fmt)) && cap_fmt &&
+                        SUCCEEDED(cap_client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 500000, 0, cap_fmt, nullptr)) &&
+                        SUCCEEDED(cap_client->GetService(IID_PPV_ARGS(&cap_reader))) && cap_reader) {
+                        cap_client->Start();
+                    }
+                }
+                PropVariantClear(&pv);
+            }
+            if (cap_reader) break;
+        }
+    }
+
+    for (int p = 0; p < 15; ++p) {
+        mic_mgr.OnMicrophonePacket(tone);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    SONIC_CHECK(mic_mgr.GetMicPackets() == 15, "HostPeripheralManager must ingest incoming 48kHz Mono PCM packets");
+
+    if (cap_reader && cap_fmt) {
+        double peak_abs = 0.0;
+        for (int wait_i = 0; wait_i < 20; ++wait_i) {
+            UINT32 pkt_len = 0;
+            while (SUCCEEDED(cap_reader->GetNextPacketSize(&pkt_len)) && pkt_len > 0) {
+                BYTE* data = nullptr;
+                UINT32 frames = 0;
+                DWORD flags = 0;
+                if (SUCCEEDED(cap_reader->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) {
+                    if (data && !(flags & AUDCLNT_BUFFERFLAGS_SILENT) && frames > 0) {
+                        if (cap_fmt->wBitsPerSample == 32) {
+                            const float* f = reinterpret_cast<const float*>(data);
+                            for (UINT32 k = 0; k < frames * cap_fmt->nChannels; ++k) {
+                                peak_abs = std::max(peak_abs, std::abs(static_cast<double>(f[k])));
+                            }
+                        } else if (cap_fmt->wBitsPerSample == 16) {
+                            const int16_t* s = reinterpret_cast<const int16_t*>(data);
+                            for (UINT32 k = 0; k < frames * cap_fmt->nChannels; ++k) {
+                                peak_abs = std::max(peak_abs, std::abs(static_cast<double>(s[k]) / 32768.0));
+                            }
+                        }
+                    }
+                    cap_reader->ReleaseBuffer(frames);
+                } else {
+                    break;
+                }
+            }
+            if (peak_abs > 0.05) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        std::cout << "[TestMic] Real CABLE Input -> CABLE Output loopback peak amplitude=" << peak_abs << std::endl;
+        SONIC_CHECK(peak_abs > 0.05, "WASAPI CABLE Output must capture non-silent 440Hz loopback audio fed into CABLE Input");
+        cap_client->Stop();
+        CoTaskMemFree(cap_fmt);
+    }
+    cap_reader.Reset();
+    cap_client.Reset();
+    if (SUCCEEDED(hr_mic_co)) CoUninitialize();
+    mic_mgr.Shutdown();
+}
+
 void TestDpapiAndWebcamDefaults() {
     using namespace sonic::common;
 
@@ -1067,6 +1244,278 @@ void TestDpapiAndWebcamDefaults() {
                 "Reloaded DPAPI blob must decrypt back to original password");
 }
 
+void TestRdpResourcesParityAndSingleInstance() {
+    using namespace sonic;
+    using namespace sonic::common;
+
+    // 1. Wire protocol constants & WinKeyRedirectMode rules
+    SONIC_CHECK(DEFAULT_TCP_RESOURCE_PORT == 48013, "TCP resource bridge must default to port 48013");
+    SONIC_CHECK(INPUT_MSG_MIC_ENABLE == 18, "INPUT_MSG_MIC_ENABLE enum ID must equal 18");
+    SONIC_CHECK(CLIPBOARD_FORMAT_IMAGE == 2, "CLIPBOARD_FORMAT_IMAGE enum ID must equal 2");
+
+    SONIC_CHECK(!ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::FullscreenOnly), true, false, false),
+                "FullscreenOnly must keep Win key local while windowed");
+    SONIC_CHECK(ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::FullscreenOnly), true, true, false),
+                "FullscreenOnly must forward Win key while fullscreen");
+    SONIC_CHECK(IsSystemKeyComboVk(VK_TAB, true, false) && IsSystemKeyComboVk(VK_ESCAPE, false, true) &&
+                !IsSystemKeyComboVk('A', false, false),
+                "IsSystemKeyComboVk must match Alt+Tab / Ctrl+Esc / Win and ignore regular keys");
+    SONIC_CHECK(ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::AlwaysRemote), true, false, false),
+                "AlwaysRemote must forward Win key when Sonic window focused (even windowed)");
+    SONIC_CHECK(!ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::AlwaysRemote), true, true, true),
+                "Locked input must never forward system keys");
+    SONIC_CHECK(!ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::AlwaysLocal), true, true, false),
+                "AlwaysLocal must keep Win key local even in fullscreen");
+    SONIC_CHECK(!ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::AlwaysRemote), false, true, false),
+                "Unfocused Sonic window must never intercept system keys");
+
+    // 2. Drive Path Sandboxing (anti-traversal & strict allowlist)
+    std::string mapped;
+    bool is_root = false;
+    SONIC_CHECK(SanitizeClientDrivePath("/DavWWWRoot", "*", mapped, &is_root) && is_root,
+                "/DavWWWRoot must map cleanly to root drive enumeration");
+    SONIC_CHECK(!SanitizeClientDrivePath("/DavWWWRoot/Drive_C/../../Windows/System32", "*", mapped, &is_root),
+                "Directory traversal '..' must be rejected");
+    SONIC_CHECK(!SanitizeClientDrivePath("/DavWWWRoot/Drive_C/test.txt:stream", "*", mapped, &is_root),
+                "Alternate data stream colon syntax must be rejected");
+    SONIC_CHECK(!SanitizeClientDrivePath("/Drive_Z/secret.txt", "C", mapped, &is_root),
+                "Drive outside user allowlist must be rejected");
+    auto fixed_drives = ParseAllowedDrivesSpec("*");
+    if (!fixed_drives.empty()) {
+        std::string sample_uri = std::string("/DavWWWRoot/Drive_") + fixed_drives[0] + "/SonicTestDir/file.txt";
+        std::string expected_win = std::string(1, fixed_drives[0]) + ":\\SonicTestDir\\file.txt";
+        SONIC_CHECK(SanitizeClientDrivePath(sample_uri, "*", mapped, &is_root) && !is_root && mapped == expected_win,
+                    "SanitizeClientDrivePath must resolve allowlisted fixed drive URI accurately");
+    }
+
+    // 3. Clipboard Image Fragmenter + PNG<->DIB Roundtrip
+    {
+        // Valid 1x1 RGBA PNG header + IHDR + IDAT + IEND
+        HRESULT hr_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        std::string png_out;
+        // Build a 4x4 32-bit DIB and test WIC encode via Win32 clipboard if clipboard is free
+        if (OpenClipboard(nullptr)) {
+            EmptyClipboard();
+            BITMAPINFO bi{};
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = 4;
+            bi.bmiHeader.biHeight = 4;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            size_t dib_sz = sizeof(BITMAPINFOHEADER) + 4 * 4 * 4;
+            HGLOBAL hDib = GlobalAlloc(GMEM_MOVEABLE, dib_sz);
+            if (hDib) {
+                uint8_t* ptr = static_cast<uint8_t*>(GlobalLock(hDib));
+                std::memset(ptr, 0, dib_sz);
+                std::memcpy(ptr, &bi.bmiHeader, sizeof(BITMAPINFOHEADER));
+                for (size_t i = sizeof(BITMAPINFOHEADER); i < dib_sz; i += 4) {
+                    ptr[i] = 0x10; ptr[i + 1] = 0xD0; ptr[i + 2] = 0x40; ptr[i + 3] = 0xFF;
+                }
+                GlobalUnlock(hDib);
+                SetClipboardData(CF_DIB, hDib);
+            }
+            CloseClipboard();
+
+            SONIC_CHECK(Win32GetClipboardImagePng(png_out) && png_out.size() > 24 &&
+                        static_cast<uint8_t>(png_out[0]) == 0x89 && png_out[1] == 'P' && png_out[2] == 'N' && png_out[3] == 'G',
+                        "Win32GetClipboardImagePng must encode CF_DIB to valid PNG bytes via WIC");
+            std::string png_str = png_out;
+            auto frags = BuildClipboardFragments(png_str, INPUT_MSG_CLIPBOARD, 42, CLIPBOARD_FORMAT_IMAGE);
+            ClipboardReassembler reasm;
+            std::string reasm_out;
+            uint8_t reasm_fmt = 0;
+            bool got_clip = false;
+            for (const auto& f : frags) {
+                if (reasm.AcceptFragment(f.data(), f.size(), reasm_out, &reasm_fmt)) got_clip = true;
+            }
+            SONIC_CHECK(got_clip && reasm_fmt == CLIPBOARD_FORMAT_IMAGE && reasm_out == png_str,
+                        "ClipboardReassembler must preserve CLIPBOARD_FORMAT_IMAGE PNG payload end-to-end");
+            SONIC_CHECK(Win32SetClipboardImagePng(png_str),
+                        "Win32SetClipboardImagePng must decode PNG bytes back into CF_DIB cleanly");
+        }
+        if (SUCCEEDED(hr_com)) CoUninitialize();
+    }
+
+    // 4. Live Loopback Multiplexed TCP Resource Channel (WebDAV Drives + Print Spool + Location)
+    {
+        WSADATA wsa{};
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+
+        TcpResourceHostBridge host_bridge;
+        host_bridge.SetAutoProvisionOsResources(false); // keep test strictly non-elevated & side-effect free
+        SONIC_CHECK(host_bridge.Start(48913, 48985, 48990),
+                    "TcpResourceHostBridge must bind loopback test ports cleanly");
+
+        std::mutex prt_mtx;
+        std::condition_variable prt_cv;
+        bool got_print = false;
+        std::vector<uint8_t> printed_pdf;
+
+        TcpResourceClientBridge client_bridge;
+        client_bridge.SetPrintJobCallback([&](const std::string& /*name*/, const std::vector<uint8_t>& bytes) {
+            std::lock_guard<std::mutex> lk(prt_mtx);
+            printed_pdf = bytes;
+            got_print = true;
+            prt_cv.notify_all();
+        });
+        SONIC_CHECK(client_bridge.Start("127.0.0.1", 48913, true, "*", true, "", false, true),
+                    "TcpResourceClientBridge must connect to loopback TcpResourceHostBridge");
+        SONIC_CHECK(host_bridge.WaitForClientConnection(3000),
+                    "Host bridge must accept authenticated Client TCP resource channel");
+
+        // Verify Print Spool TCP -> SRDP Ch 2 -> Client Callback
+        SOCKET psock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (psock != INVALID_SOCKET) {
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons(48990);
+            inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+            if (connect(psock, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0) {
+                const char* kFakePdf = "%PDF-1.4\n%SonicVDTestPrint\n%%EOF\n";
+                SendAllSocket(psock, kFakePdf, strlen(kFakePdf));
+            }
+            closesocket(psock);
+        }
+        {
+            std::unique_lock<std::mutex> lk(prt_mtx);
+            prt_cv.wait_for(lk, std::chrono::milliseconds(3000), [&]() { return got_print; });
+        }
+        SONIC_CHECK(got_print && printed_pdf.size() >= 10 &&
+                    std::memcmp(printed_pdf.data(), "%PDF-1.4", 8) == 0,
+                    "Spooled PDF print job must stream cleanly over TCP resource channel to Client");
+
+        // Verify WebDAV HTTP Loopback OPTIONS + PROPFIND + PUT + GET + DELETE against temp file
+        char tmp_dir[MAX_PATH] = {};
+        GetTempPathA(MAX_PATH, tmp_dir);
+        std::string tmp_file = std::string(tmp_dir) + "sonic_webdav_roundtrip_" + std::to_string(GetCurrentProcessId()) + ".txt";
+        if (tmp_file.size() >= 3 && tmp_file[1] == ':') {
+            std::string dav_rel = "/Drive_" + std::string(1, static_cast<char>(std::toupper(tmp_file[0]))) + "/";
+            for (size_t i = 3; i < tmp_file.size(); ++i) {
+                dav_rel.push_back(tmp_file[i] == '\\' ? '/' : tmp_file[i]);
+            }
+            auto send_http = [](const std::string& req) -> std::string {
+                SOCKET ws = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                if (ws == INVALID_SOCKET) return "";
+                sockaddr_in wa{};
+                wa.sin_family = AF_INET;
+                wa.sin_port = htons(48985);
+                inet_pton(AF_INET, "127.0.0.1", &wa.sin_addr);
+                std::string out;
+                if (connect(ws, reinterpret_cast<sockaddr*>(&wa), sizeof(wa)) == 0) {
+                    DWORD tv = 3000;
+                    setsockopt(ws, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+                    SendAllSocket(ws, req.data(), req.size());
+                    char buf[4096];
+                    int n = 0;
+                    while ((n = recv(ws, buf, sizeof(buf), 0)) > 0) {
+                        out.append(buf, static_cast<size_t>(n));
+                    }
+                }
+                closesocket(ws);
+                return out;
+            };
+
+            std::string put_body = "SonicVD_WebDAV_Test_OK";
+            std::string put_req = "PUT " + dav_rel + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+                                  std::to_string(put_body.size()) + "\r\nConnection: close\r\n\r\n" + put_body;
+            std::string put_resp = send_http(put_req);
+            SONIC_CHECK(put_resp.find("201 Created") != std::string::npos,
+                        "WebDAV PUT must write sandboxed client file via SRDP channel");
+
+            std::string pf_req = "PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\nConnection: close\r\n\r\n";
+            std::string pf_resp = send_http(pf_req);
+            SONIC_CHECK(pf_resp.find("207 Multi-Status") != std::string::npos && pf_resp.find("Drive_") != std::string::npos,
+                        "WebDAV PROPFIND / must return 207 Multi-Status listing client Drive_<X>");
+
+            std::string get_req = "GET " + dav_rel + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            std::string get_resp = send_http(get_req);
+            SONIC_CHECK(get_resp.find("200 OK") != std::string::npos && get_resp.find(put_body) != std::string::npos,
+                        "WebDAV GET must read exact written bytes back across TCP bridge");
+
+            std::string del_req = "DELETE " + dav_rel + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            std::string del_resp = send_http(del_req);
+            SONIC_CHECK(del_resp.find("204 No Content") != std::string::npos,
+                        "WebDAV DELETE must remove temp test file cleanly");
+            DeleteFileA(tmp_file.c_str());
+        }
+
+        // Wait briefly for Location async push
+        for (int i = 0; i < 20 && host_bridge.GetLastClientLocation().empty(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        SONIC_CHECK(host_bridge.GetLastClientLocation().find("ClientTZ=") != std::string::npos,
+                    "Client Location metadata must propagate cleanly over SRDP Ch 4");
+
+        client_bridge.Stop();
+        host_bridge.Stop();
+    }
+
+    // 5. INI v3 Full Local Resources & Minimize-to-Tray Roundtrip
+    {
+        char tmp_dir[MAX_PATH] = {};
+        GetTempPathA(MAX_PATH, tmp_dir);
+        std::string ini_path = std::string(tmp_dir) + "sonic_vd_v3_resources.ini";
+
+        ClientProfileStore st;
+        st.app_settings.minimize_to_tray = true;
+        st.app_settings.default_win_key_mode = 1;
+        SavedHostProfile p;
+        p.custom_name = "Workstation";
+        p.host_ip = "10.54.12.202";
+        p.enable_host_audio = false;
+        p.win_key_mode = 1;
+        p.enable_clipboard = true;
+        p.enable_printers = true;
+        p.enable_drives = true;
+        p.shared_drives = "C,D";
+        p.preferred_webcam = "Logi C615";
+        p.enable_gamepad = false;
+        p.enable_ports = true;
+        p.enable_smart_card_webauthn = true;
+        p.usbip_bus_ids = "1-3";
+        p.enable_location = true;
+        UpsertHostProfile(st.hosts, p);
+
+        SONIC_CHECK(SaveClientProfilesToPath(st, ini_path), "INI v3 save must succeed");
+        ClientProfileStore loaded = LoadClientProfilesFromPath(ini_path);
+        DeleteFileA(ini_path.c_str());
+
+        SONIC_CHECK(loaded.app_settings.ini_version == 3 &&
+                    loaded.app_settings.minimize_to_tray &&
+                    loaded.app_settings.default_win_key_mode == 1 &&
+                    loaded.hosts.size() == 1,
+                    "App settings minimize_to_tray & defaults must survive INI v3 save/load");
+        if (!loaded.hosts.empty()) {
+            const auto& lh = loaded.hosts[0];
+            SONIC_CHECK(!lh.enable_host_audio && lh.win_key_mode == 1 &&
+                        lh.enable_clipboard && lh.enable_printers &&
+                        lh.enable_drives && lh.shared_drives == "C,D" &&
+                        lh.preferred_webcam == "Logi C615" && !lh.enable_gamepad &&
+                        lh.enable_ports && lh.enable_smart_card_webauthn &&
+                        lh.usbip_bus_ids == "1-3" && lh.enable_location,
+                        "All RDP Local Resources fields must roundtrip cleanly through INI v3");
+        }
+    }
+
+    // 6. Single-Instance Mutex & Restore Event Signaling
+    {
+        std::string mtx_name = "Local\\SonicVDTestMtx_" + std::to_string(GetCurrentProcessId());
+        std::string ev_name  = "Local\\SonicVDTestEv_" + std::to_string(GetCurrentProcessId());
+        ClientSingleInstanceGuard primary;
+        ClientSingleInstanceGuard secondary;
+        SONIC_CHECK(primary.AcquireOrSignalExisting(mtx_name.c_str(), ev_name.c_str()),
+                    "First instance must acquire single-instance mutex");
+        SONIC_CHECK(!primary.PollRestoreRequested(),
+                    "Restore event must not be signaled before second instance launches");
+        SONIC_CHECK(!secondary.AcquireOrSignalExisting(mtx_name.c_str(), ev_name.c_str()),
+                    "Second interactive instance must detect existing instance and exit cleanly");
+        SONIC_CHECK(primary.PollRestoreRequested(),
+                    "Second launch attempt must signal primary instance to restore & focus");
+        primary.Release();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1092,6 +1541,8 @@ int main() {
     TestVirtualWebcamAndProtocol();
     TestDisplayMigrationMapping();
     TestDpapiAndWebcamDefaults();
+    TestCredProvAndMicSink();
+    TestRdpResourcesParityAndSingleInstance();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

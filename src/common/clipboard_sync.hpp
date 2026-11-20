@@ -3,8 +3,13 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+
+#pragma comment(lib, "windowscodecs.lib")
 
 #include <algorithm>
 #include <atomic>
@@ -557,7 +562,9 @@ public:
         ClipboardFragmentPacket hdr = {};
         std::memcpy(&hdr, raw, CLIPBOARD_FRAGMENT_HEADER_SIZE);
 
-        if ((hdr.format != CLIPBOARD_FORMAT_TEXT && hdr.format != CLIPBOARD_FORMAT_FILES) ||
+        if ((hdr.format != CLIPBOARD_FORMAT_TEXT &&
+             hdr.format != CLIPBOARD_FORMAT_FILES &&
+             hdr.format != CLIPBOARD_FORMAT_IMAGE) ||
             hdr.total_fragments == 0 ||
             hdr.fragment_idx >= hdr.total_fragments ||
             hdr.total_bytes == 0 || hdr.total_bytes > CLIPBOARD_MAX_BYTES ||
@@ -626,6 +633,180 @@ private:
     std::vector<uint8_t> received_frags_;
 };
 
+inline bool Win32GetClipboardImagePng(std::string& out_png) {
+    out_png.clear();
+    if (!IsClipboardFormatAvailable(CF_DIB)) {
+        return false;
+    }
+    bool opened = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (OpenClipboard(nullptr)) {
+            opened = true;
+            break;
+        }
+        Sleep(2);
+    }
+    if (!opened) return false;
+
+    std::vector<uint8_t> dib_bytes;
+    HANDLE hData = GetClipboardData(CF_DIB);
+    if (hData) {
+        SIZE_T sz = GlobalSize(hData);
+        const void* ptr = GlobalLock(hData);
+        if (ptr && sz >= sizeof(BITMAPINFOHEADER) && sz <= 64u * 1024u * 1024u) {
+            dib_bytes.resize(sz);
+            std::memcpy(dib_bytes.data(), ptr, sz);
+        }
+        if (ptr) GlobalUnlock(hData);
+    }
+    CloseClipboard();
+    if (dib_bytes.size() < sizeof(BITMAPINFOHEADER)) return false;
+
+    const auto* bih = reinterpret_cast<const BITMAPINFOHEADER*>(dib_bytes.data());
+    DWORD colors = bih->biClrUsed;
+    if (colors == 0 && bih->biBitCount <= 8) colors = 1u << bih->biBitCount;
+    DWORD mask_bytes = (bih->biCompression == BI_BITFIELDS && bih->biSize == sizeof(BITMAPINFOHEADER)) ? 12u : 0u;
+    DWORD pixel_offset = bih->biSize + colors * 4u + mask_bytes;
+    if (pixel_offset >= dib_bytes.size()) return false;
+
+    std::vector<uint8_t> bmp_bytes(sizeof(BITMAPFILEHEADER) + dib_bytes.size());
+    auto* bfh = reinterpret_cast<BITMAPFILEHEADER*>(bmp_bytes.data());
+    bfh->bfType = 0x4D42;
+    bfh->bfSize = static_cast<DWORD>(bmp_bytes.size());
+    bfh->bfReserved1 = 0;
+    bfh->bfReserved2 = 0;
+    bfh->bfOffBits = sizeof(BITMAPFILEHEADER) + pixel_offset;
+    std::memcpy(bmp_bytes.data() + sizeof(BITMAPFILEHEADER), dib_bytes.data(), dib_bytes.size());
+
+    HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool ok = false;
+    {
+        Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) && wic) {
+            Microsoft::WRL::ComPtr<IWICStream> in_st;
+            Microsoft::WRL::ComPtr<IWICBitmapDecoder> dec;
+            Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+            if (SUCCEEDED(wic->CreateStream(&in_st)) && in_st &&
+                SUCCEEDED(in_st->InitializeFromMemory(bmp_bytes.data(), static_cast<DWORD>(bmp_bytes.size()))) &&
+                SUCCEEDED(wic->CreateDecoderFromStream(in_st.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &dec)) && dec &&
+                SUCCEEDED(dec->GetFrame(0, &frame)) && frame) {
+                UINT w = 0, h = 0;
+                if (SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0 && w <= 8192 && h <= 8192) {
+                    Microsoft::WRL::ComPtr<IStream> out_st;
+                    Microsoft::WRL::ComPtr<IWICBitmapEncoder> enc;
+                    Microsoft::WRL::ComPtr<IWICBitmapFrameEncode> fenc;
+                    if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &out_st)) && out_st &&
+                        SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) && enc &&
+                        SUCCEEDED(enc->Initialize(out_st.Get(), WICBitmapEncoderNoCache)) &&
+                        SUCCEEDED(enc->CreateNewFrame(&fenc, nullptr)) && fenc &&
+                        SUCCEEDED(fenc->Initialize(nullptr)) &&
+                        SUCCEEDED(fenc->WriteSource(frame.Get(), nullptr)) &&
+                        SUCCEEDED(fenc->Commit()) &&
+                        SUCCEEDED(enc->Commit())) {
+                        STATSTG sg = {};
+                        if (SUCCEEDED(out_st->Stat(&sg, STATFLAG_NONAME)) &&
+                            sg.cbSize.QuadPart > 8 && sg.cbSize.QuadPart <= CLIPBOARD_MAX_BYTES) {
+                            LARGE_INTEGER zero = {};
+                            out_st->Seek(zero, STREAM_SEEK_SET, nullptr);
+                            out_png.resize(static_cast<size_t>(sg.cbSize.QuadPart));
+                            ULONG rd = 0;
+                            if (SUCCEEDED(out_st->Read(out_png.data(), static_cast<ULONG>(out_png.size()), &rd)) &&
+                                rd == out_png.size()) {
+                                ok = true;
+                            } else {
+                                out_png.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (SUCCEEDED(hr_co)) CoUninitialize();
+    return ok;
+}
+
+inline bool Win32SetClipboardImagePng(const std::string& png) {
+    if (png.size() < 8 || png.size() > CLIPBOARD_MAX_BYTES) return false;
+
+    HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    HGLOBAL hDib = nullptr;
+    {
+        Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) && wic) {
+            Microsoft::WRL::ComPtr<IWICStream> in_st;
+            Microsoft::WRL::ComPtr<IWICBitmapDecoder> dec;
+            Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+            if (SUCCEEDED(wic->CreateStream(&in_st)) && in_st &&
+                SUCCEEDED(in_st->InitializeFromMemory(reinterpret_cast<BYTE*>(const_cast<char*>(png.data())),
+                                                      static_cast<DWORD>(png.size()))) &&
+                SUCCEEDED(wic->CreateDecoderFromStream(in_st.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &dec)) && dec &&
+                SUCCEEDED(dec->GetFrame(0, &frame)) && frame) {
+                UINT w = 0, h = 0;
+                if (SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0 && w <= 8192 && h <= 8192) {
+                    Microsoft::WRL::ComPtr<IWICFormatConverter> conv;
+                    if (SUCCEEDED(wic->CreateFormatConverter(&conv)) && conv &&
+                        SUCCEEDED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA,
+                                                   WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+                        UINT stride = w * 4;
+                        size_t img_bytes = static_cast<size_t>(stride) * h;
+                        size_t total_dib = sizeof(BITMAPINFOHEADER) + img_bytes;
+                        hDib = GlobalAlloc(GMEM_MOVEABLE, total_dib);
+                        if (hDib) {
+                            auto* ptr = static_cast<BYTE*>(GlobalLock(hDib));
+                            if (ptr) {
+                                auto* bih = reinterpret_cast<BITMAPINFOHEADER*>(ptr);
+                                std::memset(bih, 0, sizeof(*bih));
+                                bih->biSize = sizeof(BITMAPINFOHEADER);
+                                bih->biWidth = static_cast<LONG>(w);
+                                bih->biHeight = -static_cast<LONG>(h);
+                                bih->biPlanes = 1;
+                                bih->biBitCount = 32;
+                                bih->biCompression = BI_RGB;
+                                bih->biSizeImage = static_cast<DWORD>(img_bytes);
+                                if (FAILED(conv->CopyPixels(nullptr, stride, static_cast<UINT>(img_bytes),
+                                                            ptr + sizeof(BITMAPINFOHEADER)))) {
+                                    GlobalUnlock(hDib);
+                                    GlobalFree(hDib);
+                                    hDib = nullptr;
+                                } else {
+                                    GlobalUnlock(hDib);
+                                }
+                            } else {
+                                GlobalFree(hDib);
+                                hDib = nullptr;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (SUCCEEDED(hr_co)) CoUninitialize();
+    if (!hDib) return false;
+
+    bool opened = false;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (OpenClipboard(nullptr)) {
+            opened = true;
+            break;
+        }
+        Sleep(4);
+    }
+    if (!opened) {
+        GlobalFree(hDib);
+        return false;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_DIB, hDib)) {
+        CloseClipboard();
+        GlobalFree(hDib);
+        return false;
+    }
+    CloseClipboard();
+    return true;
+}
+
 // Pure-state loop/echo suppression + Win32 sequence tracker for bidirectional clipboard sync.
 class ClipboardSyncState {
 public:
@@ -683,9 +864,14 @@ public:
         if (has_suppressed_remote_ && h == suppressed_remote_hash_ && now_ms <= suppressed_until_ms_) {
             return true; // Duplicate/retransmit already applied
         }
-        bool ok = (format == CLIPBOARD_FORMAT_FILES)
-            ? Win32SetClipboardFilesPayload(payload)
-            : Win32SetClipboardTextUtf8(payload);
+        bool ok = false;
+        if (format == CLIPBOARD_FORMAT_FILES) {
+            ok = Win32SetClipboardFilesPayload(payload);
+        } else if (format == CLIPBOARD_FORMAT_IMAGE) {
+            ok = Win32SetClipboardImagePng(payload);
+        } else {
+            ok = Win32SetClipboardTextUtf8(payload);
+        }
         if (!ok) {
             return false;
         }
@@ -709,6 +895,8 @@ public:
         uint8_t fmt = CLIPBOARD_FORMAT_TEXT;
         if (Win32GetClipboardFilesPayload(payload)) {
             fmt = CLIPBOARD_FORMAT_FILES;
+        } else if (Win32GetClipboardImagePng(payload)) {
+            fmt = CLIPBOARD_FORMAT_IMAGE;
         } else if (Win32GetClipboardTextUtf8(payload)) {
             fmt = CLIPBOARD_FORMAT_TEXT;
         } else {

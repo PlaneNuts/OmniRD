@@ -271,7 +271,7 @@ static void TerminateNamedProcesses(const std::vector<std::string>& proc_names) 
     CloseHandle(hSnap);
 }
 
-static bool AddFirewallRuleNative(INetFwRules* pRules, const wchar_t* name, const wchar_t* port_str, const wchar_t* desc) {
+static bool AddFirewallRuleNative(INetFwRules* pRules, const wchar_t* name, const wchar_t* port_str, const wchar_t* desc, long protocol = NET_FW_IP_PROTOCOL_UDP) {
     if (!pRules) return false;
 
     BSTR bstrName = SysAllocString(name);
@@ -287,7 +287,7 @@ static bool AddFirewallRuleNative(INetFwRules* pRules, const wchar_t* name, cons
 
         pRule->put_Name(bstrName);
         pRule->put_Description(bstrDesc);
-        pRule->put_Protocol(NET_FW_IP_PROTOCOL_UDP);
+        pRule->put_Protocol(protocol);
         pRule->put_LocalPorts(bstrPort);
         pRule->put_Direction(NET_FW_RULE_DIR_IN);
         pRule->put_Action(NET_FW_ACTION_ALLOW);
@@ -315,6 +315,7 @@ static void ConfigureFirewallNative(bool install_host, bool install_client) {
         if (SUCCEEDED(pNetFwPolicy2->get_Rules(&pRules)) && pRules) {
             if (install_host) {
                 AddFirewallRuleNative(pRules, L"Sonic_VD Host UDP 48011", L"48011", L"Allow Sonic_VD Host Video Streaming and Control");
+                AddFirewallRuleNative(pRules, L"Sonic_VD Host Resources TCP 48013", L"48013", L"Allow Sonic_VD Host Drives Printers and COM Redirection", NET_FW_IP_PROTOCOL_TCP);
             }
             if (install_client) {
                 AddFirewallRuleNative(pRules, L"Sonic_VD Client UDP 48010", L"48010", L"Allow Sonic_VD Client UDP Video Receiver");
@@ -336,6 +337,7 @@ static void RemoveFirewallRulesNative() {
         if (SUCCEEDED(pNetFwPolicy2->get_Rules(&pRules)) && pRules) {
             const wchar_t* rule_names[] = {
                 L"Sonic_VD Host UDP 48011",
+                L"Sonic_VD Host Resources TCP 48013",
                 L"Sonic_VD Client UDP 48010",
                 L"Sonic_VD LAN Discovery UDP 48012"
             };
@@ -422,6 +424,10 @@ static void PerformUninstallThread(std::string install_dir) {
         if (hSg) FreeLibrary(hSg);
         if (hMfPlat) FreeLibrary(hMfPlat);
         RunCommandHidden("regsvr32.exe /u /s \"" + vcam_dll + "\"");
+    }
+    std::string cp_dll = install_dir + "\\sonic_credprov.dll";
+    if (GetFileAttributesA(cp_dll.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        RunCommandHidden("regsvr32.exe /u /s \"" + cp_dll + "\"");
     }
 
     PostStatus(55, "Removing Parsec Virtual Display Driver node...");
@@ -555,6 +561,20 @@ static void PerformInstallationThread(InstallOptions opts) {
                 DeleteFileA(vcam_old.c_str());
             }
             RunCommandHidden("regsvr32.exe /s \"" + vcam_dest + "\"");
+        }
+        std::string cp_dest = install_dir + "\\sonic_credprov.dll";
+        if (ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_CREDPROV, src_dir + "\\sonic_credprov.dll", cp_dest)) {
+            RunCommandHidden("regsvr32.exe /s \"" + cp_dest + "\"");
+            // Allow SonicVDHostService (LocalSystem) to simulate SAS / unlock lockscreen cleanly on AD auth
+            HKEY hPol = nullptr;
+            if (RegCreateKeyExA(HKEY_LOCAL_MACHINE,
+                                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+                                0, nullptr, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hPol, nullptr) == ERROR_SUCCESS) {
+                DWORD sas_val = 1; // Services allowed to generate Software SAS
+                RegSetValueExA(hPol, "SoftwareSASGeneration", 0, REG_DWORD,
+                               reinterpret_cast<const BYTE*>(&sas_val), sizeof(sas_val));
+                CloseHandle(hPol);
+            }
         }
     }
 

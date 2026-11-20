@@ -54,6 +54,18 @@ struct SavedHostProfile {
     bool        borderless = false;
     bool        enable_mic = true;
     bool        enable_webcam = true;
+    bool        enable_host_audio = true;
+    int         win_key_mode = 0; // 0=Fullscreen only, 1=On remote PC, 2=On this PC
+    bool        enable_clipboard = true;
+    bool        enable_printers = true;
+    bool        enable_drives = false;
+    std::string shared_drives = "*"; // "*" = all fixed drives, or e.g. "C,D"
+    std::string preferred_webcam;    // empty = auto-select first available physical camera
+    bool        enable_gamepad = true;
+    bool        enable_ports = false;
+    bool        enable_smart_card_webauthn = false;
+    std::string usbip_bus_ids;       // comma-separated BusIDs, e.g. "1-2,1-4"
+    bool        enable_location = false;
     bool        is_default = false;
 };
 
@@ -62,12 +74,18 @@ struct ClientAppSettings {
     bool show_fps_hud = false;
     bool show_debug_console = false;
     bool enhanced_logging = false;
+    bool minimize_to_tray = false;
     int  default_monitors = 1;
     int  default_res_preset = kResPresetMatchNative;
     bool default_borderless = false;
     bool default_enable_mic = true;
     bool default_enable_webcam = true;
-    int  ini_version = 2;
+    bool default_enable_host_audio = true;
+    int  default_win_key_mode = 0;
+    bool default_enable_clipboard = true;
+    bool default_enable_printers = true;
+    bool default_enable_drives = false;
+    int  ini_version = 3;
 };
 
 inline std::string DpapiEncryptSecretToHex(const std::string& plaintext) {
@@ -153,6 +171,11 @@ inline SavedHostProfile MakeDefaultProfileFromSettings(const ClientAppSettings& 
     p.borderless = s.default_borderless;
     p.enable_mic = s.default_enable_mic;
     p.enable_webcam = s.default_enable_webcam;
+    p.enable_host_audio = s.default_enable_host_audio;
+    p.win_key_mode = std::clamp(s.default_win_key_mode, 0, 2);
+    p.enable_clipboard = s.default_enable_clipboard;
+    p.enable_printers = s.default_enable_printers;
+    p.enable_drives = s.default_enable_drives;
     ApplyResPresetToProfile(p, s.default_res_preset);
     if (s.default_res_preset != kResPresetFullscreen) {
         p.borderless = s.default_borderless;
@@ -312,11 +335,17 @@ inline ClientProfileStore LoadClientProfilesFromPath(const std::string& ini_path
             else if (k == "show_fps_hud")  store.app_settings.show_fps_hud = to_bool(v);
             else if (k == "show_console")  store.app_settings.show_debug_console = to_bool(v);
             else if (k == "enhanced_log")  store.app_settings.enhanced_logging = to_bool(v);
+            else if (k == "minimize_tray") store.app_settings.minimize_to_tray = to_bool(v);
             else if (k == "def_monitors")  store.app_settings.default_monitors = std::clamp(std::atoi(v.c_str()), 1, 4);
             else if (k == "def_preset")    store.app_settings.default_res_preset = std::clamp(std::atoi(v.c_str()), 0, 5);
             else if (k == "def_borderless") store.app_settings.default_borderless = to_bool(v);
             else if (k == "def_mic")       store.app_settings.default_enable_mic = to_bool(v);
             else if (k == "def_webcam")    store.app_settings.default_enable_webcam = to_bool(v);
+            else if (k == "def_host_audio") store.app_settings.default_enable_host_audio = to_bool(v);
+            else if (k == "def_win_keys")  store.app_settings.default_win_key_mode = std::clamp(std::atoi(v.c_str()), 0, 2);
+            else if (k == "def_clipboard") store.app_settings.default_enable_clipboard = to_bool(v);
+            else if (k == "def_printers")  store.app_settings.default_enable_printers = to_bool(v);
+            else if (k == "def_drives")    store.app_settings.default_enable_drives = to_bool(v);
         } else if (cur_sec == Sec::Host && has_host) {
             if (k == "custom_name")        cur_host.custom_name = v;
             else if (k == "host_ip")       cur_host.host_ip = v;
@@ -335,6 +364,18 @@ inline ClientProfileStore LoadClientProfilesFromPath(const std::string& ini_path
             else if (k == "borderless")    cur_host.borderless = to_bool(v);
             else if (k == "enable_mic")    cur_host.enable_mic = to_bool(v);
             else if (k == "enable_webcam") cur_host.enable_webcam = to_bool(v);
+            else if (k == "enable_host_audio") cur_host.enable_host_audio = to_bool(v);
+            else if (k == "win_key_mode")  cur_host.win_key_mode = std::clamp(std::atoi(v.c_str()), 0, 2);
+            else if (k == "enable_clipboard") cur_host.enable_clipboard = to_bool(v);
+            else if (k == "enable_printers") cur_host.enable_printers = to_bool(v);
+            else if (k == "enable_drives") cur_host.enable_drives = to_bool(v);
+            else if (k == "shared_drives") cur_host.shared_drives = v.empty() ? "*" : v;
+            else if (k == "preferred_webcam") cur_host.preferred_webcam = v;
+            else if (k == "enable_gamepad") cur_host.enable_gamepad = to_bool(v);
+            else if (k == "enable_ports")  cur_host.enable_ports = to_bool(v);
+            else if (k == "enable_sc_webauthn") cur_host.enable_smart_card_webauthn = to_bool(v);
+            else if (k == "usbip_bus_ids") cur_host.usbip_bus_ids = v;
+            else if (k == "enable_location") cur_host.enable_location = to_bool(v);
             else if (k == "is_default")    cur_host.is_default = to_bool(v);
         }
     }
@@ -345,7 +386,13 @@ inline ClientProfileStore LoadClientProfilesFromPath(const std::string& ini_path
         for (auto& h : store.hosts) {
             h.enable_webcam = true;
         }
-        store.app_settings.ini_version = 2;
+    }
+    if (loaded_ini_ver < 3) {
+        // Migrate pre-v2.0.21 configs: audio playback, clipboard & printers default ON cleanly
+        store.app_settings.default_enable_host_audio = true;
+        store.app_settings.default_enable_clipboard = true;
+        store.app_settings.default_enable_printers = true;
+        store.app_settings.ini_version = 3;
     } else {
         store.app_settings.ini_version = loaded_ini_ver;
     }
@@ -358,16 +405,22 @@ inline bool SaveClientProfilesToPath(const ClientProfileStore& store, const std:
 
     const auto& s = store.app_settings;
     out << "[app]\n";
-    out << "ini_ver=2\n";
+    out << "ini_ver=3\n";
     out << "theme=" << ThemePrefToString(s.theme) << "\n";
     out << "show_fps_hud=" << (s.show_fps_hud ? 1 : 0) << "\n";
     out << "show_console=" << (s.show_debug_console ? 1 : 0) << "\n";
     out << "enhanced_log=" << (s.enhanced_logging ? 1 : 0) << "\n";
+    out << "minimize_tray=" << (s.minimize_to_tray ? 1 : 0) << "\n";
     out << "def_monitors=" << std::clamp(s.default_monitors, 1, 4) << "\n";
     out << "def_preset=" << std::clamp(s.default_res_preset, 0, 5) << "\n";
     out << "def_borderless=" << (s.default_borderless ? 1 : 0) << "\n";
     out << "def_mic=" << (s.default_enable_mic ? 1 : 0) << "\n";
-    out << "def_webcam=" << (s.default_enable_webcam ? 1 : 0) << "\n\n";
+    out << "def_webcam=" << (s.default_enable_webcam ? 1 : 0) << "\n";
+    out << "def_host_audio=" << (s.default_enable_host_audio ? 1 : 0) << "\n";
+    out << "def_win_keys=" << std::clamp(s.default_win_key_mode, 0, 2) << "\n";
+    out << "def_clipboard=" << (s.default_enable_clipboard ? 1 : 0) << "\n";
+    out << "def_printers=" << (s.default_enable_printers ? 1 : 0) << "\n";
+    out << "def_drives=" << (s.default_enable_drives ? 1 : 0) << "\n\n";
 
     for (const auto& h : store.hosts) {
         std::string id = h.id.empty() ? "host" : SanitizeIniValue(h.id);
@@ -391,6 +444,22 @@ inline bool SaveClientProfilesToPath(const ClientProfileStore& store, const std:
         out << "borderless=" << (h.borderless ? 1 : 0) << "\n";
         out << "enable_mic=" << (h.enable_mic ? 1 : 0) << "\n";
         out << "enable_webcam=" << (h.enable_webcam ? 1 : 0) << "\n";
+        out << "enable_host_audio=" << (h.enable_host_audio ? 1 : 0) << "\n";
+        out << "win_key_mode=" << std::clamp(h.win_key_mode, 0, 2) << "\n";
+        out << "enable_clipboard=" << (h.enable_clipboard ? 1 : 0) << "\n";
+        out << "enable_printers=" << (h.enable_printers ? 1 : 0) << "\n";
+        out << "enable_drives=" << (h.enable_drives ? 1 : 0) << "\n";
+        out << "shared_drives=" << SanitizeIniValue(h.shared_drives.empty() ? "*" : h.shared_drives) << "\n";
+        if (!h.preferred_webcam.empty()) {
+            out << "preferred_webcam=" << SanitizeIniValue(h.preferred_webcam) << "\n";
+        }
+        out << "enable_gamepad=" << (h.enable_gamepad ? 1 : 0) << "\n";
+        out << "enable_ports=" << (h.enable_ports ? 1 : 0) << "\n";
+        out << "enable_sc_webauthn=" << (h.enable_smart_card_webauthn ? 1 : 0) << "\n";
+        if (!h.usbip_bus_ids.empty()) {
+            out << "usbip_bus_ids=" << SanitizeIniValue(h.usbip_bus_ids) << "\n";
+        }
+        out << "enable_location=" << (h.enable_location ? 1 : 0) << "\n";
         out << "is_default=" << (h.is_default ? 1 : 0) << "\n\n";
     }
     return out.good();

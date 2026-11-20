@@ -46,12 +46,19 @@ public:
     ~ClientPeripheralPassThrough() { Shutdown(); }
 
     void Initialize(bool enable_gamepad = true, bool enable_mic = true, bool enable_webcam = false,
-                    const std::string& usbip_bus_id = "") {
-        InitHostAudioPlayback();
+                    const std::string& usbip_bus_id = "",
+                    bool enable_host_audio = true,
+                    const std::string& preferred_webcam = "") {
+        host_audio_playback_enabled_.store(enable_host_audio, std::memory_order_release);
+        preferred_webcam_name_ = preferred_webcam;
+        if (enable_host_audio) {
+            InitHostAudioPlayback();
+        }
         gamepad_redirect_enabled_.store(enable_gamepad, std::memory_order_release);
         if (enable_gamepad) {
             InitGamepads();
         }
+        mic_redirect_enabled_.store(enable_mic, std::memory_order_release);
         if (enable_mic) {
             InitMicrophone();
         }
@@ -101,6 +108,7 @@ public:
 
     // Render low-latency Host System Audio PCM packets via SDL3 AudioStream
     void OnHostAudioPacket(const HostAudioPacket& pkt) {
+        if (!host_audio_playback_enabled_.load(std::memory_order_acquire)) return;
         if (pkt.sample_count == 0 || pkt.sample_count > HOST_AUDIO_FRAMES_PER_PACKET ||
             pkt.channels != HOST_AUDIO_CHANNELS) {
             return;
@@ -197,6 +205,22 @@ public:
 
     bool IsWebcamEnabled() const { return webcam_redirect_enabled_.load(std::memory_order_acquire); }
     bool IsGamepadEnabled() const { return gamepad_redirect_enabled_.load(std::memory_order_acquire); }
+    bool IsMicEnabled() const { return mic_redirect_enabled_.load(std::memory_order_acquire); }
+
+    void ToggleMic() {
+        bool now_en = !mic_redirect_enabled_.load(std::memory_order_acquire);
+        mic_redirect_enabled_.store(now_en, std::memory_order_release);
+        if (!now_en) {
+            if (mic_stream_) {
+                SDL_DestroyAudioStream(mic_stream_);
+                mic_stream_ = nullptr;
+            }
+            SONIC_LOG_INFO("[Audio] Client microphone passthrough muted/disabled");
+        } else {
+            InitMicrophone();
+            SONIC_LOG_INFO("[Audio] Client microphone passthrough enabled");
+        }
+    }
 
     void Shutdown() {
         if (!active_usbip_bus_.empty()) {
@@ -352,9 +376,19 @@ private:
         }
     }
 
+    static bool IsVirtualLoopbackMicName(const char* name) {
+        if (!name) return false;
+        return std::strstr(name, "CABLE Output") != nullptr ||
+               std::strstr(name, "VB-Audio") != nullptr ||
+               std::strstr(name, "VoiceMeeter") != nullptr ||
+               std::strstr(name, "Steam Streaming") != nullptr ||
+               std::strstr(name, "Sonic_VD") != nullptr;
+    }
+
     void InitMicrophone() {
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
             std::printf("[Peripherals] SDL_INIT_AUDIO warning: %s\n", SDL_GetError());
+            SONIC_LOG_WARN("[Audio] SDL_INIT_AUDIO failed for Microphone: %s", SDL_GetError());
             return;
         }
 
@@ -363,17 +397,46 @@ private:
         spec.channels = MIC_CHANNELS;
         spec.freq = MIC_SAMPLE_RATE;
 
-        mic_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, nullptr, nullptr);
+        SDL_AudioDeviceID chosen_dev = SDL_AUDIO_DEVICE_DEFAULT_RECORDING;
+        const char* default_name = SDL_GetAudioDeviceName(SDL_AUDIO_DEVICE_DEFAULT_RECORDING);
+        std::string chosen_label = default_name ? default_name : "System Default Microphone";
+
+        // If default recording was left on a virtual cable (e.g., VB-Cable Output), pick the first real physical mic.
+        if (IsVirtualLoopbackMicName(default_name)) {
+            int rcount = 0;
+            SDL_AudioDeviceID* rdevs = SDL_GetAudioRecordingDevices(&rcount);
+            if (rdevs) {
+                for (int i = 0; i < rcount; ++i) {
+                    const char* dn = SDL_GetAudioDeviceName(rdevs[i]);
+                    if (dn && !IsVirtualLoopbackMicName(dn)) {
+                        chosen_dev = rdevs[i];
+                        chosen_label = dn;
+                        break;
+                    }
+                }
+                SDL_free(rdevs);
+            }
+        }
+
+        mic_stream_ = SDL_OpenAudioDeviceStream(chosen_dev, &spec, nullptr, nullptr);
+        if (!mic_stream_ && chosen_dev != SDL_AUDIO_DEVICE_DEFAULT_RECORDING) {
+            mic_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, nullptr, nullptr);
+            chosen_label = default_name ? default_name : "System Default Microphone";
+        }
         if (mic_stream_) {
             SDL_ResumeAudioStreamDevice(mic_stream_);
-            std::printf("[Peripherals] Microphone Passthrough active (48kHz 16-bit Mono, 10ms low-latency frames).\n");
+            std::printf("[Peripherals] Microphone Passthrough active on '%s' (48kHz 16-bit Mono, 10ms frames).\n",
+                        chosen_label.c_str());
+            SONIC_LOG_INFO("[Audio] Client Microphone Passthrough active on '%s' (48kHz Mono 16-bit PCM)",
+                           chosen_label.c_str());
         } else {
             std::printf("[Peripherals] No active recording microphone detected (%s).\n", SDL_GetError());
+            SONIC_LOG_WARN("[Audio] No active Client recording microphone detected: %s", SDL_GetError());
         }
     }
 
     void PollMicrophone() {
-        if (!mic_stream_) return;
+        if (!mic_stream_ || !mic_redirect_enabled_.load(std::memory_order_acquire)) return;
 
         constexpr int kFrameBytes = static_cast<int>(MIC_SAMPLES_PER_PACKET * sizeof(int16_t));
         while (SDL_GetAudioStreamAvailable(mic_stream_) >= kFrameBytes) {
@@ -389,6 +452,9 @@ private:
             if (read == kFrameBytes) {
                 net_.SendRawPeripheralPacket(&pkt, sizeof(pkt));
                 mic_packets_sent_++;
+                if (mic_packets_sent_ == 1) {
+                    SONIC_LOG_INFO("[Audio] Streaming Client microphone audio packets to Host (10ms 48kHz Mono PCM)");
+                }
             } else {
                 break;
             }
@@ -577,7 +643,11 @@ private:
         for (int i = 0; i < dev_count; ++i) {
             const char* cname = SDL_GetCameraName(devs[i]);
             if (cname && std::strstr(cname, "Sonic_VD") == nullptr) {
-                candidates.push_back(devs[i]);
+                if (!preferred_webcam_name_.empty() && std::strstr(cname, preferred_webcam_name_.c_str()) != nullptr) {
+                    candidates.insert(candidates.begin(), devs[i]);
+                } else {
+                    candidates.push_back(devs[i]);
+                }
             }
         }
         if (candidates.empty()) {
@@ -822,14 +892,17 @@ private:
     GamepadStatePacket last_gamepad_state_[4] = {};
 
     SDL_AudioStream* mic_stream_ = nullptr;
+    std::atomic<bool> mic_redirect_enabled_{true};
     uint16_t mic_seq_ = 0;
 
     std::mutex playback_mutex_;
     SDL_AudioStream* playback_stream_ = nullptr;
+    std::atomic<bool> host_audio_playback_enabled_{true};
     std::atomic<uint64_t> host_audio_packets_received_{0};
     std::atomic<int> audio_latency_ms_x10_{-1};
 
     SDL_Camera* camera_ = nullptr;
+    std::string preferred_webcam_name_;
     std::atomic<bool> webcam_redirect_enabled_{false};
     std::atomic<bool> host_wants_webcam_{false};
     std::atomic<uint64_t> last_host_webcam_demand_ms_{0};

@@ -1221,10 +1221,28 @@ int main(int argc, char* argv[]) {
 
     HostNetworkEngine net_engine;
     g_net_engine_ptr = &net_engine;
+    sonic::common::HostCredUnlockServer cred_unlock_srv;
+    if (!is_agent_mode || HostStartupManager::IsRunningAsSystem()) {
+        cred_unlock_srv.Start();
+        net_engine.SetCredUnlockServer(&cred_unlock_srv);
+    }
     net_engine.SetPeripheralManager(&peripheral_mgr);
     if (!net_engine.Initialize(client_ip, video_port, input_port)) {
         std::printf("[Error] Failed to initialize UDP Network Engine.\n");
         return 1;
+    }
+
+    sonic::common::TcpResourceHostBridge tcp_res_bridge;
+    tcp_res_bridge.SetLogger([](const std::string& msg) {
+        SONIC_LOG_NET(LOG_LEVEL_INFO, "%s", msg.c_str());
+    });
+    if (!is_agent_mode || HostStartupManager::IsRunningAsSystem()) {
+        uint16_t res_port = (input_port == DEFAULT_INPUT_UDP_PORT)
+            ? DEFAULT_TCP_RESOURCE_PORT
+            : static_cast<uint16_t>(DEFAULT_TCP_RESOURCE_PORT + (input_port % 1000));
+        if (tcp_res_bridge.Start(res_port)) {
+            net_engine.SetTcpResourceBridge(&tcp_res_bridge);
+        }
     }
 
     bool start_virtual_only = false;
@@ -1328,16 +1346,20 @@ int main(int argc, char* argv[]) {
     auto last_ad_idr_pulse_tp = std::chrono::steady_clock::time_point{};
     int ad_idr_settle_pulses = 0;
     bool prev_desktop_was_winlogon = IsInputDesktopWinlogon();
+    bool prev_session_locked = HostStartupManager::IsSessionLocked(HostStartupManager::GetCurrentSessionId());
     bool prev_rdp_active = false;
     auto check_rdp_session_guard = [&]() {
         bool desktop_default = IsInputDesktopDefault();
         bool desktop_winlogon = IsInputDesktopWinlogon();
+        DWORD cur_sid = HostStartupManager::GetCurrentSessionId();
+        bool cur_locked = HostStartupManager::IsSessionLocked(cur_sid);
         bool wts_unlocked = g_local_unlock_event.exchange(false, std::memory_order_acq_rel);
         bool rdp_active = net_engine.IsRdpSessionActive();
         if (!rdp_active) {
             prev_rdp_active = false;
             ad_idr_settle_pulses = 0;
             prev_desktop_was_winlogon = desktop_winlogon;
+            prev_session_locked = cur_locked;
             return;
         }
         if (!prev_rdp_active) {
@@ -1345,6 +1367,7 @@ int main(int argc, char* argv[]) {
             ad_idr_settle_pulses = 6;
             last_ad_idr_pulse_tp = std::chrono::steady_clock::now();
             prev_desktop_was_winlogon = desktop_winlogon;
+            prev_session_locked = cur_locked;
             wts_unlocked = false;
         }
         if (ad_idr_settle_pulses > 0 && desktop_default && pipeline.IsVirtualOnlyActive()) {
@@ -1355,28 +1378,32 @@ int main(int argc, char* argv[]) {
                 pipeline.ForceIdrAll();
             }
         }
-        std::string actual_user = HostStartupManager::GetActiveConsoleUsername(
-            HostStartupManager::GetCurrentSessionId());
+        std::string actual_user = HostStartupManager::GetActiveConsoleUsername(cur_sid);
         std::string expected_user = net_engine.GetExpectedRdpUser();
         bool same_user = HostSessionManager::UsersMatch(actual_user, expected_user);
         if (!actual_user.empty() && !expected_user.empty() && !same_user) {
             prev_desktop_was_winlogon = desktop_winlogon;
+            prev_session_locked = cur_locked;
             net_engine.ForceDisconnectForOtherUser(actual_user, false);
             return;
         }
-        bool in_startup_grace = net_engine.IsInRdpStartupGraceWindow(4'000'000) ||
+        bool in_startup_grace = net_engine.IsInRdpStartupGraceWindow(6'000'000) ||
                                 pipeline.IsEnsureWorkerActive();
-        if (!in_startup_grace &&
-            ((prev_desktop_was_winlogon && desktop_default) || (wts_unlocked && desktop_default))) {
-            bool recent_remote = net_engine.WasRecentRemoteWinlogonActivity(5'000'000);
-            if (HostSessionManager::ShouldDisconnectOnLocalUnlock(true, same_user, recent_remote)) {
+        bool unlocked_transition = wts_unlocked || (prev_desktop_was_winlogon && desktop_default && prev_session_locked);
+        if (!in_startup_grace && unlocked_transition && desktop_default) {
+            bool recent_remote = net_engine.WasRecentRemoteWinlogonActivity(30'000'000);
+            bool auto_unlocked = net_engine.WasRecentAutoUnlock(25'000'000);
+            if (HostSessionManager::ShouldDisconnectOnLocalUnlock(
+                    true, same_user, recent_remote, prev_session_locked || wts_unlocked, auto_unlocked)) {
                 prev_desktop_was_winlogon = false;
+                prev_session_locked = false;
                 std::string takeover_user = !actual_user.empty() ? actual_user : expected_user;
                 net_engine.ForceDisconnectForOtherUser(takeover_user, true);
                 return;
             }
         }
         prev_desktop_was_winlogon = desktop_winlogon;
+        prev_session_locked = cur_locked;
         if (!pipeline.IsVirtualOnlyActive()) {
             auto now_tp = std::chrono::steady_clock::now();
             if (!pipeline.IsEnsureWorkerActive() &&
@@ -1697,6 +1724,8 @@ int main(int argc, char* argv[]) {
 
     g_running.store(false);
     audio_capturer.Shutdown();
+    tcp_res_bridge.Stop();
+    cred_unlock_srv.Stop();
     net_engine.Shutdown(g_handoff_exit.load(std::memory_order_acquire));
     pipeline.StopAll();
     if (hUiRefreshEv) {

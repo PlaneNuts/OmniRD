@@ -134,6 +134,7 @@ public:
     // 2. Push 10ms 48kHz 16-bit PCM Microphone Samples into WASAPI Endpoint
     void OnMicrophonePacket(const MicrophoneAudioPacket& pkt) {
         mic_packets_++;
+        if (!mic_enabled_.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lock(audio_mutex_);
         if (!audio_client_ || !render_client_) return;
 
@@ -144,6 +145,7 @@ public:
             SwitchHostDefaultMicrophone(virtual_mic_capture_id_);
             mic_redirected_ = true;
             std::printf("[Peripherals] RDP-Style Mic Redirection ACTIVE: Automatically switched Host Default Mic to Virtual Mic.\n");
+            SONIC_LOG_INFO("[Audio] Host Default Microphone switched to Virtual Mic ('CABLE Output')");
         }
 
         UINT32 padding = 0;
@@ -155,10 +157,9 @@ public:
 
         BYTE* data = nullptr;
         if (SUCCEEDED(render_client_->GetBuffer(frames_to_write, &data)) && data) {
-            if (mix_channels_ == 1 && mix_bits_ == 16) {
+            if (mix_channels_ == 1 && mix_bits_ == 16 && !mix_is_float_) {
                 std::memcpy(data, pkt.pcm_samples, frames_to_write * sizeof(int16_t));
-            } else if (mix_channels_ >= 2 && mix_bits_ == 32) {
-                // Up-mix 16-bit Mono to 32-bit Float Stereo/Multi-channel WASAPI mix format
+            } else if (mix_is_float_ && mix_bits_ == 32) {
                 float* dst = reinterpret_cast<float*>(data);
                 for (UINT32 f = 0; f < frames_to_write; ++f) {
                     float sample = static_cast<float>(pkt.pcm_samples[f]) / 32768.0f;
@@ -166,7 +167,15 @@ public:
                         dst[f * mix_channels_ + c] = sample;
                     }
                 }
-            } else if (mix_channels_ >= 2 && mix_bits_ == 16) {
+            } else if (!mix_is_float_ && mix_bits_ == 32) {
+                int32_t* dst = reinterpret_cast<int32_t*>(data);
+                for (UINT32 f = 0; f < frames_to_write; ++f) {
+                    int32_t sample = static_cast<int32_t>(pkt.pcm_samples[f]) << 16;
+                    for (UINT32 c = 0; c < mix_channels_; ++c) {
+                        dst[f * mix_channels_ + c] = sample;
+                    }
+                }
+            } else if (mix_bits_ == 16) {
                 int16_t* dst = reinterpret_cast<int16_t*>(data);
                 for (UINT32 f = 0; f < frames_to_write; ++f) {
                     for (UINT32 c = 0; c < mix_channels_; ++c) {
@@ -175,6 +184,18 @@ public:
                 }
             }
             render_client_->ReleaseBuffer(frames_to_write, 0);
+        }
+    }
+
+    void SetMicrophoneEnabled(bool enabled) {
+        bool prev = mic_enabled_.exchange(enabled, std::memory_order_acq_rel);
+        if (!enabled && prev) {
+            std::lock_guard<std::mutex> lock(audio_mutex_);
+            if (mic_redirected_ && !original_mic_capture_id_.empty()) {
+                SwitchHostDefaultMicrophone(original_mic_capture_id_);
+                mic_redirected_ = false;
+                SONIC_LOG_INFO("[Audio] Client muted microphone -> restored Host Default Microphone");
+            }
         }
     }
 
@@ -445,7 +466,7 @@ private:
         // otherwise fall back to default audio render endpoint.
         ComPtr<IMMDevice> selected_device;
         ComPtr<IMMDeviceCollection> collection;
-        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, collection.GetAddressOf()))) {
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATEMASK_ALL, collection.GetAddressOf()))) {
             UINT count = 0;
             collection->GetCount(&count);
             for (UINT i = 0; i < count; ++i) {
@@ -458,9 +479,19 @@ private:
                         if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &var_name)) && var_name.vt == VT_LPWSTR) {
                             if (std::wcsstr(var_name.pwszVal, L"CABLE Input") != nullptr ||
                                 std::wcsstr(var_name.pwszVal, L"VoiceMeeter") != nullptr) {
+                                LPWSTR render_id = nullptr;
+                                if (SUCCEEDED(dev->GetId(&render_id)) && render_id) {
+                                    ComPtr<IPolicyConfig> pc;
+                                    if (SUCCEEDED(CoCreateInstance(CLSID_CPolicyConfigClient, nullptr, CLSCTX_ALL,
+                                                                   __uuidof(IPolicyConfig), reinterpret_cast<void**>(pc.GetAddressOf()))) && pc) {
+                                        pc->SetEndpointVisibility(render_id, 1);
+                                    }
+                                    CoTaskMemFree(render_id);
+                                }
                                 selected_device = dev;
                                 std::wprintf(L"[Peripherals] Bound Client Microphone Passthrough to Virtual Audio Cable: %ls\n",
                                              var_name.pwszVal);
+                                SONIC_LOG_INFO("[Audio] Selected Host virtual mic render sink: '%ls'", var_name.pwszVal);
                             }
                         }
                         PropVariantClear(&var_name);
@@ -476,42 +507,73 @@ private:
 
         if (!selected_device) {
             if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eCommunications, selected_device.GetAddressOf()))) {
+                SONIC_LOG_WARN("[Audio] No virtual or default communications render endpoint found for Host Mic Sink");
                 return;
             }
             std::printf("[Peripherals] Initialized WASAPI Audio Sink on Default Communications Endpoint (install VB-Cable to expose as Virtual Mic).\n");
+            SONIC_LOG_WARN("[Audio] VB-Cable ('CABLE Input') not found; fell back to default communications render endpoint");
         }
 
         if (FAILED(selected_device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                              reinterpret_cast<void**>(audio_client_.GetAddressOf())))) {
+            SONIC_LOG_WARN("[Audio] IAudioClient::Activate failed for Host Mic Sink");
             return;
         }
 
-        WAVEFORMATEX* mix_fmt = nullptr;
-        if ( FAILED(audio_client_->GetMixFormat(&mix_fmt)) || !mix_fmt) return;
+        // Initialize with clean 48kHz 16-bit Mono PCM + AUTOCONVERTPCM first so VB-Audio Virtual Cable
+        // (which returns an 8ch/192k WAVEFORMATEXTENSIBLE mix format) does not reject with AUDCLNT_E_UNSUPPORTED_FORMAT.
+        DWORD ac_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        auto try_pcm_init = [&](WORD ch) -> HRESULT {
+            WAVEFORMATEX pcm = {};
+            pcm.wFormatTag = WAVE_FORMAT_PCM;
+            pcm.nChannels = ch;
+            pcm.nSamplesPerSec = MIC_SAMPLE_RATE;
+            pcm.wBitsPerSample = 16;
+            pcm.nBlockAlign = static_cast<WORD>(ch * 2);
+            pcm.nAvgBytesPerSec = pcm.nSamplesPerSec * pcm.nBlockAlign;
+            pcm.cbSize = 0;
+            HRESULT init_hr = audio_client_->Initialize(
+                AUDCLNT_SHAREMODE_SHARED, ac_flags, 400000, 0, &pcm, nullptr);
+            if (SUCCEEDED(init_hr)) {
+                mix_channels_ = ch;
+                mix_bits_ = 16;
+                mix_is_float_ = false;
+            }
+            return init_hr;
+        };
 
-        mix_channels_ = mix_fmt->nChannels;
-        mix_bits_ = mix_fmt->wBitsPerSample;
-
-        // Initialize low-latency shared mode with auto-resampling if Host rate != 48000 Hz
-        WAVEFORMATEX target_fmt = *mix_fmt;
-        target_fmt.nSamplesPerSec = MIC_SAMPLE_RATE;
-        target_fmt.nAvgBytesPerSec = target_fmt.nSamplesPerSec * target_fmt.nBlockAlign;
-
-        DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        hr = audio_client_->Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            flags,
-            400000, // 40ms buffer
-            0,
-            &target_fmt,
-            nullptr);
-
-        CoTaskMemFree(mix_fmt);
-        if (FAILED(hr)) return;
+        hr = try_pcm_init(1);
+        if (FAILED(hr)) {
+            hr = try_pcm_init(2);
+        }
+        if (FAILED(hr)) {
+            WAVEFORMATEX* mix_fmt = nullptr;
+            if (SUCCEEDED(audio_client_->GetMixFormat(&mix_fmt)) && mix_fmt) {
+                mix_channels_ = mix_fmt->nChannels;
+                mix_bits_ = mix_fmt->wBitsPerSample;
+                mix_is_float_ = (mix_fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
+                if (mix_fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix_fmt->cbSize >= 22) {
+                    const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix_fmt);
+                    mix_is_float_ = IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != FALSE;
+                }
+                mix_fmt->nSamplesPerSec = MIC_SAMPLE_RATE;
+                mix_fmt->nAvgBytesPerSec = mix_fmt->nSamplesPerSec * mix_fmt->nBlockAlign;
+                hr = audio_client_->Initialize(
+                    AUDCLNT_SHAREMODE_SHARED, ac_flags, 400000, 0, mix_fmt, nullptr);
+                CoTaskMemFree(mix_fmt);
+            }
+        }
+        if (FAILED(hr)) {
+            SONIC_LOG_WARN("[Audio] Host Virtual Mic WASAPI Initialize failed hr=0x%08lX", static_cast<unsigned long>(hr));
+            audio_client_.Reset();
+            return;
+        }
 
         audio_client_->GetBufferSize(&buffer_frame_count_);
         if (SUCCEEDED(audio_client_->GetService(IID_PPV_ARGS(render_client_.GetAddressOf())))) {
             audio_client_->Start();
+            SONIC_LOG_INFO("[Audio] Host Virtual Mic WASAPI sink started (%u Hz, %u ch, %u-bit %s, buf=%u frames)",
+                           MIC_SAMPLE_RATE, mix_channels_, mix_bits_, mix_is_float_ ? "float" : "pcm", buffer_frame_count_);
         }
     }
 
@@ -903,6 +965,8 @@ private:
     UINT32 buffer_frame_count_ = 0;
     UINT32 mix_channels_ = 2;
     UINT32 mix_bits_ = 32;
+    bool mix_is_float_ = true;
+    std::atomic<bool> mic_enabled_{true};
     bool mic_redirected_ = false;
     std::wstring original_mic_capture_id_;
     std::wstring virtual_mic_capture_id_;

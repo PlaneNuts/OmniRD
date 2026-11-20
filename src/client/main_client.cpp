@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "clipboard_sync.hpp"
+#include "client_instance_tray.hpp"
 #include "connection_dialog.hpp"
 #include "debug_console.hpp"
 #include "hw_decoder.hpp"
@@ -35,6 +36,7 @@
 #include "input_routing.hpp"
 #include "peripheral_passthrough.hpp"
 #include "protocol.h"
+#include "tcp_resource_channel.hpp"
 #include "theme_manager.hpp"
 #include "time_utils.h"
 #include "toolbar_and_metrics.hpp"
@@ -814,6 +816,66 @@ static uint32_t SdlKeyToWin32Vk(SDL_Scancode scancode, SDL_Keycode key, uint16_t
     return 0;
 }
 
+struct LowLevelWinKeyHookContext {
+    std::mutex mtx;
+    ClientNetworkEngine* net = nullptr;
+    sonic::common::WinKeyRedirectMode mode = sonic::common::WinKeyRedirectMode::FullscreenOnly;
+    bool input_locked = false;
+    bool is_fullscreen = false;
+    uint8_t focused_stream_id = 0;
+    std::vector<HWND> stream_hwnds;
+    HHOOK hook = nullptr;
+};
+static LowLevelWinKeyHookContext g_winkey_ctx;
+
+static LRESULT CALLBACK SonicLowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && lParam) {
+        const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        uint32_t vk = kb->vkCode;
+        bool is_win_combo = (vk == VK_LWIN || vk == VK_RWIN || vk == VK_TAB || vk == VK_ESCAPE);
+        if (is_win_combo) {
+            bool is_down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+            bool alt_down = (kb->flags & LLKHF_ALTDOWN) != 0 || (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+            bool ctrl_down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+
+            ClientNetworkEngine* net_ptr = nullptr;
+            uint8_t stream_id = 0;
+            bool forward = false;
+            {
+                std::lock_guard<std::mutex> lk(g_winkey_ctx.mtx);
+                HWND fg = GetForegroundWindow();
+                bool focused = false;
+                for (size_t i = 0; i < g_winkey_ctx.stream_hwnds.size(); ++i) {
+                    if (g_winkey_ctx.stream_hwnds[i] && g_winkey_ctx.stream_hwnds[i] == fg) {
+                        focused = true;
+                        stream_id = static_cast<uint8_t>(i);
+                        break;
+                    }
+                }
+                if (focused && g_winkey_ctx.net &&
+                    sonic::common::IsSystemKeyComboVk(vk, alt_down, ctrl_down)) {
+                    forward = sonic::common::ShouldForwardSystemKeyCombo(
+                        static_cast<int>(g_winkey_ctx.mode), true, g_winkey_ctx.is_fullscreen, g_winkey_ctx.input_locked);
+                    net_ptr = g_winkey_ctx.net;
+                }
+            }
+
+            if (forward && net_ptr) {
+                ClientInputPacket pkt{};
+                pkt.msg_type = INPUT_MSG_KEY;
+                pkt.stream_id = stream_id;
+                pkt.button_or_state = is_down ? 1 : 0;
+                pkt.vk_code = vk;
+                pkt.scan_code = kb->scanCode;
+                pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+                net_ptr->SendInputPacket(pkt);
+                return 1; // Intercept so local Windows Start / Alt+Tab doesn't steal focus
+            }
+        }
+    }
+    return CallNextHookEx(g_winkey_ctx.hook, nCode, wParam, lParam);
+}
+
 int main(int argc, char* argv[]) {
     // Enable 1ms High-Resolution System Timer and Per-Monitor V2 DPI Awareness for 60-240 FPS rendering
     timeBeginPeriod(1);
@@ -835,6 +897,19 @@ int main(int argc, char* argv[]) {
     bool borderless = false;
     bool enable_webcam = true;
     bool enable_mic = true;
+    bool enable_host_audio = true;
+    int  win_key_mode = 0;
+    bool enable_clipboard = true;
+    bool enable_printers = true;
+    bool enable_drives = false;
+    std::string shared_drives = "*";
+    std::string preferred_webcam;
+    bool enable_gamepad = true;
+    bool enable_ports = false;
+    bool enable_smart_card_webauthn = false;
+    bool enable_location = false;
+    bool minimize_to_tray = false;
+    bool allow_multiple = false;
     bool show_debug_console = false;
     bool show_fps_hud = false;
     bool rdp_user_logon = false;
@@ -866,8 +941,33 @@ int main(int argc, char* argv[]) {
             enable_webcam = true;
         } else if (arg == "--no-webcam") {
             enable_webcam = false;
+        } else if (arg == "--webcam-name" && i + 1 < argc) {
+            preferred_webcam = argv[++i];
         } else if (arg == "--no-mic") {
             enable_mic = false;
+        } else if (arg == "--no-audio") {
+            enable_host_audio = false;
+        } else if (arg == "--no-gamepad") {
+            enable_gamepad = false;
+        } else if (arg == "--no-clipboard") {
+            enable_clipboard = false;
+        } else if (arg == "--no-printers") {
+            enable_printers = false;
+        } else if (arg == "--drives" && i + 1 < argc) {
+            enable_drives = true;
+            shared_drives = argv[++i];
+        } else if (arg == "--ports") {
+            enable_ports = true;
+        } else if (arg == "--smartcard") {
+            enable_smart_card_webauthn = true;
+        } else if (arg == "--location") {
+            enable_location = true;
+        } else if (arg == "--win-keys" && i + 1 < argc) {
+            win_key_mode = std::clamp(std::stoi(argv[++i]), 0, 2);
+        } else if (arg == "--minimize-to-tray") {
+            minimize_to_tray = true;
+        } else if (arg == "--allow-multiple") {
+            allow_multiple = true;
         } else if (arg == "--show-console") {
             show_debug_console = true;
         } else if (arg == "--show-fps") {
@@ -894,6 +994,14 @@ int main(int argc, char* argv[]) {
             else if (_stricmp(tab.c_str(), "logs") == 0) initial_tab = 3;
             else initial_tab = 0;
         }
+    }
+
+    const bool is_interactive_gui = (duration_seconds == 0 && !allow_multiple);
+    sonic::common::ClientSingleInstanceGuard single_instance;
+    if (is_interactive_gui && !single_instance.AcquireOrSignalExisting()) {
+        SONIC_LOG_INFO("Another Sonic_VD Client GUI instance is already open; signaled restore and exiting.");
+        timeEndPeriod(1);
+        return 0;
     }
 
     if (duration_seconds > 0) {
@@ -927,6 +1035,31 @@ int main(int argc, char* argv[]) {
             cfg.borderless = borderless;
             cfg.enable_mic = enable_mic;
             cfg.enable_webcam = enable_webcam;
+            cfg.enable_host_audio = enable_host_audio;
+            cfg.win_key_mode = win_key_mode;
+            cfg.enable_clipboard = enable_clipboard;
+            cfg.enable_printers = enable_printers;
+            cfg.enable_drives = enable_drives;
+            cfg.shared_drives = shared_drives;
+            cfg.preferred_webcam = preferred_webcam;
+            cfg.available_webcams.clear();
+            if (SDL_InitSubSystem(SDL_INIT_CAMERA)) {
+                int cam_cnt = 0;
+                SDL_CameraID* cam_ids = SDL_GetCameras(&cam_cnt);
+                if (cam_ids) {
+                    for (int ci = 0; ci < cam_cnt; ++ci) {
+                        const char* cname = SDL_GetCameraName(cam_ids[ci]);
+                        if (cname && cname[0]) cfg.available_webcams.emplace_back(cname);
+                    }
+                    SDL_free(cam_ids);
+                }
+            }
+            cfg.enable_gamepad = enable_gamepad;
+            cfg.enable_ports = enable_ports;
+            cfg.enable_smart_card_webauthn = enable_smart_card_webauthn;
+            cfg.usbip_bus_id = usbip_bus_id;
+            cfg.enable_location = enable_location;
+            cfg.minimize_to_tray = minimize_to_tray;
             cfg.show_fps_hud = show_fps_hud;
             cfg.show_debug_console = DebugConsole::IsVisible();
             cfg.enhanced_logging = sonic::common::Logger::Instance().IsEnhancedLoggingEnabled();
@@ -936,7 +1069,7 @@ int main(int argc, char* argv[]) {
             cfg.initial_tab = initial_tab;
             initial_tab = 0; // subsequent disconnects return to Connect tab by default
 
-            if (!ClientLauncherDialog::Show(cfg)) {
+            if (!ClientLauncherDialog::Show(cfg, is_interactive_gui ? &single_instance : nullptr)) {
                 break; // User clicked Cancel or closed the Launcher Dialog
             }
 
@@ -952,6 +1085,19 @@ int main(int argc, char* argv[]) {
             borderless = cfg.borderless;
             enable_mic = cfg.enable_mic;
             enable_webcam = cfg.enable_webcam;
+            enable_host_audio = cfg.enable_host_audio;
+            win_key_mode = cfg.win_key_mode;
+            enable_clipboard = cfg.enable_clipboard;
+            enable_printers = cfg.enable_printers;
+            enable_drives = cfg.enable_drives;
+            shared_drives = cfg.shared_drives;
+            preferred_webcam = cfg.preferred_webcam;
+            enable_gamepad = cfg.enable_gamepad;
+            enable_ports = cfg.enable_ports;
+            enable_smart_card_webauthn = cfg.enable_smart_card_webauthn;
+            usbip_bus_id = cfg.usbip_bus_id;
+            enable_location = cfg.enable_location;
+            minimize_to_tray = cfg.minimize_to_tray;
             show_fps_hud = cfg.show_fps_hud;
             rdp_user_logon = cfg.rdp_user_logon;
             win_username = cfg.win_username;
@@ -1138,7 +1284,7 @@ int main(int argc, char* argv[]) {
 
             if (!got_resp) {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-        net_engine.Shutdown();
+                net_engine.Shutdown();
                 SONIC_LOG_NET(LOG_LEVEL_ERROR, "Timed out waiting for Host authentication response from %s", host_ip.c_str());
                 MessageBoxA(nullptr,
                             "Timed out waiting for Host authentication response.\nVerify the Host IP address and ensure Sonic_VD Host Server is running.",
@@ -1150,7 +1296,7 @@ int main(int argc, char* argv[]) {
 
             if (resp_copy.status != AUTH_STATUS_OK) {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-        net_engine.Shutdown();
+                net_engine.Shutdown();
                 SONIC_LOG_NET(LOG_LEVEL_ERROR, "Host authentication denied: %s", resp_copy.message);
                 MessageBoxA(nullptr,
                             resp_copy.message,
@@ -1284,9 +1430,10 @@ int main(int argc, char* argv[]) {
         // Request an immediate IDR keyframe now that decoders are ready, passing requested monitors
         net_engine.SendControlMessage(INPUT_MSG_REQUEST_IDR, static_cast<uint8_t>(num_windows));
 
-        // 4. Initialize Phase 6 Peripheral Passthrough (Gamepad, Microphone, Webcam, USB/IP)
+        // 4. Initialize Phase 6 Peripheral Passthrough (Gamepad, Microphone, Webcam, USB/IP, Audio)
         ClientPeripheralPassThrough peripherals(net_engine);
-        peripherals.Initialize(true, enable_mic, enable_webcam, usbip_bus_id);
+        peripherals.Initialize(enable_gamepad, enable_mic, enable_webcam, usbip_bus_id,
+                               enable_host_audio, preferred_webcam);
         for (auto& s : streams) {
             s->webcam_enabled = peripherals.IsWebcamEnabled();
             s->gamepad_enabled = peripherals.IsGamepadEnabled();
@@ -1300,6 +1447,39 @@ int main(int argc, char* argv[]) {
         net_engine.SetWebcamControlCallback([&peripherals](bool want_stream) {
             peripherals.OnWebcamControl(want_stream);
         });
+
+        // 4.5 Start Multiplexed TCP Local Resources Bridge (Drives, Printers, COM Ports, Location)
+        sonic::common::TcpResourceClientBridge tcp_res_client;
+        tcp_res_client.SetLogger([](const std::string& msg) {
+            SONIC_LOG_NET(LOG_LEVEL_INFO, "%s", msg.c_str());
+        });
+        if (enable_drives || enable_printers || enable_ports || enable_location) {
+            uint16_t res_port = (input_port == DEFAULT_INPUT_UDP_PORT)
+                ? DEFAULT_TCP_RESOURCE_PORT
+                : static_cast<uint16_t>(DEFAULT_TCP_RESOURCE_PORT + (input_port % 1000));
+            tcp_res_client.StartAsync(host_ip, res_port, enable_drives, shared_drives,
+                                      enable_printers, "", enable_ports, enable_location);
+        }
+
+        // 4.6 Install WH_KEYBOARD_LL hook when running interactive session so Win/Alt+Tab follow RDP rule
+        sonic::common::ClientTrayController session_tray;
+        {
+            std::lock_guard<std::mutex> lk(g_winkey_ctx.mtx);
+            g_winkey_ctx.net = &net_engine;
+            g_winkey_ctx.mode = static_cast<sonic::common::WinKeyRedirectMode>(std::clamp(win_key_mode, 0, 2));
+            g_winkey_ctx.stream_hwnds.clear();
+            for (const auto& s : streams) {
+                HWND h = static_cast<HWND>(SDL_GetPointerProperty(
+                    SDL_GetWindowProperties(s->window),
+                    SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+                g_winkey_ctx.stream_hwnds.push_back(h);
+            }
+            g_winkey_ctx.is_fullscreen = start_fullscreen;
+            g_winkey_ctx.input_locked = false;
+        }
+        if (duration_seconds == 0 && win_key_mode != 2) {
+            g_winkey_ctx.hook = SetWindowsHookExA(WH_KEYBOARD_LL, SonicLowLevelKeyboardProc, GetModuleHandleA(nullptr), 0);
+        }
 
         std::printf("[Client] Listening on UDP :%u | Connected to Host %s:%u\n", video_port, host_ip.c_str(), input_port);
         std::printf("[Client] Hotkeys: F6=FullScreen | F7=FPS/Latency HUD | F8=Mouse Lock | F9=Force Keyframe | F11=Borderless | F12=Debug Console\n\n");
@@ -1365,6 +1545,49 @@ int main(int argc, char* argv[]) {
         };
 
         while (running) {
+            if (is_interactive_gui && single_instance.PollRestoreRequested()) {
+                session_tray.Destroy();
+                for (const auto& s : streams) {
+                    if (s->window) {
+                        SDL_ShowWindow(s->window);
+                        SDL_RestoreWindow(s->window);
+                        SDL_RaiseWindow(s->window);
+                    }
+                }
+            }
+            {
+                auto tray_act = session_tray.ConsumeAction();
+                if (tray_act == sonic::common::ClientTrayAction::Restore) {
+                    session_tray.Destroy();
+                    for (const auto& s : streams) {
+                        if (s->window) {
+                            SDL_ShowWindow(s->window);
+                            SDL_RestoreWindow(s->window);
+                            SDL_RaiseWindow(s->window);
+                        }
+                    }
+                } else if (tray_act == sonic::common::ClientTrayAction::Disconnect) {
+                    net_engine.SendDisconnect();
+                    disconnect_to_launcher = show_launcher_gui;
+                    running = false;
+                    break;
+                } else if (tray_act == sonic::common::ClientTrayAction::Exit) {
+                    net_engine.SendDisconnect();
+                    disconnect_to_launcher = false;
+                    running = false;
+                    break;
+                }
+            }
+            {
+                bool any_fs = false, all_locked = !streams.empty();
+                for (const auto& s : streams) {
+                    if (s->is_fullscreen) any_fs = true;
+                    if (!s->input_locked) all_locked = false;
+                }
+                std::lock_guard<std::mutex> lk(g_winkey_ctx.mtx);
+                g_winkey_ctx.is_fullscreen = any_fs;
+                g_winkey_ctx.input_locked = all_locked;
+            }
             if (remote_disconnect_triggered.load(std::memory_order_acquire)) {
                 disconnect_to_launcher = show_launcher_gui;
                 running = false;
@@ -1442,6 +1665,17 @@ int main(int argc, char* argv[]) {
                         net_engine.SendDisconnect();
                         running = false;
                         disconnect_to_launcher = show_launcher_gui;
+                        break;
+
+                    case SDL_EVENT_WINDOW_MINIMIZED:
+                        if (minimize_to_tray) {
+                            for (const auto& s : streams) {
+                                if (s->window) SDL_HideWindow(s->window);
+                            }
+                            std::string tip = "Sonic_VD - Connected to " + host_ip;
+                            session_tray.EnsureCreated(true, tip.c_str());
+                            SONIC_LOG_ACT("SessionMinimizedToTray");
+                        }
                         break;
 
                     case SDL_EVENT_WINDOW_RESIZED:
@@ -1564,6 +1798,12 @@ int main(int argc, char* argv[]) {
 
                         if (!streams[win_idx]->input_locked) {
                             uint32_t vk = SdlKeyToWin32Vk(ev.key.scancode, ev.key.key, ev.key.raw);
+                            if (vk == VK_LWIN || vk == VK_RWIN) {
+                                if (!sonic::common::ShouldForwardSystemKeyCombo(
+                                        win_key_mode, true, streams[win_idx]->is_fullscreen, streams[win_idx]->input_locked)) {
+                                    break; // Keep Windows key strictly on local PC
+                                }
+                            }
                             if (vk != 0) {
                                 ClientInputPacket pkt = {};
                                 pkt.msg_type = INPUT_MSG_KEY;
@@ -1881,40 +2121,42 @@ int main(int argc, char* argv[]) {
             pump_sdl_events();
             if (!running) break;
 
-            // Bidirectional Client <-> Host Clipboard Sync (Text & Files) on UI thread
+            // Bidirectional Client <-> Host Clipboard Sync (Text, Images & Files) on UI thread
             auto clip_now_tp = std::chrono::steady_clock::now();
-            int64_t clip_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(clip_now_tp.time_since_epoch()).count();
-            {
-                std::string to_apply;
-                uint8_t apply_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
-                bool do_apply = false;
+            if (enable_clipboard) {
+                int64_t clip_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(clip_now_tp.time_since_epoch()).count();
                 {
-                    std::lock_guard<std::mutex> lock(remote_clip_mutex);
-                    if (has_pending_remote_clip) {
-                        to_apply.swap(pending_remote_clip);
-                        apply_fmt = pending_remote_clip_format;
-                        has_pending_remote_clip = false;
-                        do_apply = true;
+                    std::string to_apply;
+                    uint8_t apply_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
+                    bool do_apply = false;
+                    {
+                        std::lock_guard<std::mutex> lock(remote_clip_mutex);
+                        if (has_pending_remote_clip) {
+                            to_apply.swap(pending_remote_clip);
+                            apply_fmt = pending_remote_clip_format;
+                            has_pending_remote_clip = false;
+                            do_apply = true;
+                        }
+                    }
+                    if (do_apply && clipboard_sync.ApplyRemotePayload(to_apply, apply_fmt, clip_now_ms)) {
+                        SONIC_LOG_ACT("ClipboardAppliedClientFromHost: fmt=%u bytes=%zu",
+                                      static_cast<unsigned>(apply_fmt), to_apply.size());
                     }
                 }
-                if (do_apply && clipboard_sync.ApplyRemotePayload(to_apply, apply_fmt, clip_now_ms)) {
-                    SONIC_LOG_ACT("ClipboardAppliedClientFromHost: fmt=%u bytes=%zu",
-                                  static_cast<unsigned>(apply_fmt), to_apply.size());
-                }
-            }
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(clip_now_tp - last_clipboard_poll).count() >= 120) {
-                last_clipboard_poll = clip_now_tp;
-                bool any_unlocked = false;
-                for (const auto& s : streams) {
-                    if (!s->input_locked) { any_unlocked = true; break; }
-                }
-                if (any_unlocked) {
-                    std::string local_clip;
-                    uint8_t local_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
-                    if (clipboard_sync.PollLocalPayload(local_clip, local_fmt, clip_now_ms)) {
-                        net_engine.SendClipboardPayload(local_clip, local_fmt);
-                        SONIC_LOG_ACT("ClipboardSentClientToHost: fmt=%u bytes=%zu",
-                                      static_cast<unsigned>(local_fmt), local_clip.size());
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(clip_now_tp - last_clipboard_poll).count() >= 120) {
+                    last_clipboard_poll = clip_now_tp;
+                    bool any_unlocked = false;
+                    for (const auto& s : streams) {
+                        if (!s->input_locked) { any_unlocked = true; break; }
+                    }
+                    if (any_unlocked) {
+                        std::string local_clip;
+                        uint8_t local_fmt = sonic::CLIPBOARD_FORMAT_TEXT;
+                        if (clipboard_sync.PollLocalPayload(local_clip, local_fmt, clip_now_ms)) {
+                            net_engine.SendClipboardPayload(local_clip, local_fmt);
+                            SONIC_LOG_ACT("ClipboardSentClientToHost: fmt=%u bytes=%zu",
+                                          static_cast<unsigned>(local_fmt), local_clip.size());
+                        }
                     }
                 }
             }
@@ -2225,6 +2467,7 @@ int main(int argc, char* argv[]) {
         }
 
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        tcp_res_client.Stop();
         net_engine.Shutdown();
 
         std::printf("\n====================================================================\n");
@@ -2278,6 +2521,17 @@ int main(int argc, char* argv[]) {
                     static_cast<unsigned long long>(peripherals.GetWebcamFramesSent()));
         std::printf("====================================================================\n");
 
+        if (g_winkey_ctx.hook) {
+            UnhookWindowsHookEx(g_winkey_ctx.hook);
+            g_winkey_ctx.hook = nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_winkey_ctx.mtx);
+            g_winkey_ctx.net = nullptr;
+            g_winkey_ctx.stream_hwnds.clear();
+        }
+        session_tray.Destroy();
+        tcp_res_client.Stop();
         peripherals.Shutdown();
 
         if (remote_disconnect_triggered.load(std::memory_order_acquire)) {

@@ -136,4 +136,32 @@ inline int64_t ComputeIdleFloorIntervalUs(int64_t us_since_last_activity) {
     return (us_since_last_activity < 250'000) ? 16'000 : 250'000;
 }
 
+// Mirrors RDP "Apply Windows key combinations" setting:
+//   0 = Only when using the full screen
+//   1 = On the remote computer
+//   2 = On this computer
+enum class WinKeyRedirectMode : int {
+    FullscreenOnly = 0,
+    AlwaysRemote   = 1,
+    AlwaysLocal    = 2
+};
+
+inline bool IsSystemKeyComboVk(uint32_t vk, bool alt_down, bool ctrl_down) {
+    if (vk == VK_LWIN || vk == VK_RWIN) return true;
+    if (alt_down && (vk == VK_TAB || vk == VK_ESCAPE)) return true;
+    if (ctrl_down && vk == VK_ESCAPE) return true;
+    return false;
+}
+
+inline bool ShouldForwardSystemKeyCombo(
+    int win_key_mode,
+    bool has_foreground_stream,
+    bool stream_is_fullscreen,
+    bool input_locked) {
+    if (!has_foreground_stream || input_locked) return false;
+    if (win_key_mode == static_cast<int>(WinKeyRedirectMode::AlwaysLocal)) return false;
+    if (win_key_mode == static_cast<int>(WinKeyRedirectMode::AlwaysRemote)) return true;
+    return stream_is_fullscreen;
+}
+
 } // namespace sonic::common

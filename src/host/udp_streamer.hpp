@@ -23,10 +23,12 @@
 #include <vector>
 
 #include "clipboard_sync.hpp"
+#include "credprov_shared.h"
 #include "peripheral_receiver.hpp"
 #include "protocol.h"
 #include "session_auth.hpp"
 #include "startup_manager.hpp"
+#include "tcp_resource_channel.hpp"
 #include "time_utils.h"
 #include "desktop_utils.hpp"
 #include "vdd_manager.hpp"
@@ -196,11 +198,26 @@ public:
         return &stream_input_activity_us_[(stream_id < 4) ? stream_id : 0];
     }
 
-    bool WasRecentRemoteWinlogonActivity(int64_t window_us = 5'000'000) const {
+    bool WasRecentRemoteWinlogonActivity(int64_t window_us = 30'000'000) const {
         int64_t last_us = last_winlogon_remote_input_us_.load(std::memory_order_acquire);
         if (last_us <= 0) return false;
         int64_t now_us = QpcClock::NowMicroseconds();
         return (now_us >= last_us) && ((now_us - last_us) <= window_us);
+    }
+
+    bool WasRecentAutoUnlock(int64_t window_us = 25'000'000) const {
+        int64_t last_us = last_auto_unlock_armed_us_.load(std::memory_order_acquire);
+        if (last_us <= 0) return false;
+        int64_t now_us = QpcClock::NowMicroseconds();
+        return (now_us >= last_us) && ((now_us - last_us) <= window_us);
+    }
+
+    void SetCredUnlockServer(sonic::common::HostCredUnlockServer* srv) {
+        cred_unlock_srv_ = srv;
+    }
+
+    void SetTcpResourceBridge(sonic::common::TcpResourceHostBridge* bridge) {
+        tcp_res_bridge_ = bridge;
     }
 
     void SetPeripheralManager(HostPeripheralManager* mgr) {
@@ -805,6 +822,12 @@ private:
                 if (peripheral_mgr_) {
                     peripheral_mgr_->ClearWebcamStream();
                 }
+                if (cred_unlock_srv_) {
+                    cred_unlock_srv_->ClearArmedCredential();
+                }
+                if (tcp_res_bridge_) {
+                    tcp_res_bridge_->OnClientDisconnected();
+                }
                 if (is_rdp_session_active_.exchange(false)) {
                     rdp_session_started_us_.store(0, std::memory_order_release);
                     HostSessionManager::SetLocalLockScreenCurtain(false, "");
@@ -903,6 +926,9 @@ private:
                                 expected_rdp_user_ = req.username;
                             }
                             has_active_client_.store(true, std::memory_order_release);
+                            if (tcp_res_bridge_) {
+                                tcp_res_bridge_->SetAuthorizedClientIp(ip_buf);
+                            }
                             HostStartupManager::SaveActiveClientSession(
                                 ip_buf, vport, req_mons, SESSION_MODE_RDP_LOGON, req.username);
                             sonic::common::RecordClientConnectionToHistory(
@@ -912,8 +938,10 @@ private:
                             SONIC_LOG_NET(LOG_LEVEL_INFO, "Authentication succeeded for %s: %s (requested_monitors=%u)",
                                           req.username, auth_msg.c_str(), req_mons);
 
+                            int64_t auth_now_us = QpcClock::NowMicroseconds();
                             is_rdp_session_active_.store(true, std::memory_order_release);
-                            rdp_session_started_us_.store(QpcClock::NowMicroseconds(), std::memory_order_release);
+                            rdp_session_started_us_.store(auth_now_us, std::memory_order_release);
+                            last_winlogon_remote_input_us_.store(auth_now_us, std::memory_order_release);
                             HostSessionManager::SetLocalLockScreenCurtain(false, req.username);
                             ParsecVddManager::Instance().SetPrivacyInputBlocked(!IsLoopbackClientIp(ip_buf));
 
@@ -921,6 +949,36 @@ private:
                             // without locking the workstation or flashing LocalPrivacyCurtain first.
                             bool can_winlogon = HostStartupManager::CanAccessWinlogonDesktop();
                             bool is_default_desk = IsInputDesktopDefault();
+                            DWORD cur_sid = HostStartupManager::GetCurrentSessionId();
+                            bool session_locked = HostStartupManager::IsSessionLocked(cur_sid) || IsInputDesktopWinlogon();
+                            if (session_locked && cred_unlock_srv_) {
+                                cred_unlock_srv_->ArmUnlock(req.username, req.domain, req.password);
+                                last_auto_unlock_armed_us_.store(auth_now_us, std::memory_order_release);
+                                SONIC_LOG_ACT("CredProvAutoUnlockArmed: user='%s' session=%lu winlogon=%d",
+                                              req.username, static_cast<unsigned long>(cur_sid),
+                                              IsInputDesktopWinlogon() ? 1 : 0);
+                                std::thread([]() {
+                                    // Trigger SAS & dismiss Win11 LockApp curtain so SonicCredProvider unlocks seamlessly
+                                    HMODULE hSas = LoadLibraryA("sas.dll");
+                                    if (hSas) {
+                                        using PfnSendSAS = VOID(WINAPI*)(BOOL);
+                                        auto pSendSAS = reinterpret_cast<PfnSendSAS>(GetProcAddress(hSas, "SendSAS"));
+                                        if (pSendSAS) pSendSAS(FALSE);
+                                        FreeLibrary(hSas);
+                                    }
+                                    Sleep(220);
+                                    if (IsInputDesktopWinlogon()) {
+                                        SwitchThreadToInputDesktop();
+                                        INPUT space[2] = {};
+                                        space[0].type = INPUT_KEYBOARD;
+                                        space[0].ki.wVk = VK_SPACE;
+                                        space[0].ki.dwExtraInfo = SONIC_INJECTED_INPUT_TAG;
+                                        space[1] = space[0];
+                                        space[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                                        SendInput(2, space, sizeof(INPUT));
+                                    }
+                                }).detach();
+                            }
                             auto lock_policy = ParsecVddManager::ComputeRdpConnectPolicy(can_winlogon, is_default_desk);
                             if (lock_policy.enable_privacy_curtain) {
                                 ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
@@ -954,6 +1012,10 @@ private:
                             expected_rdp_user_.clear();
                         }
                         has_active_client_.store(true, std::memory_order_release);
+                        has_active_client_.store(true, std::memory_order_release);
+                        if (tcp_res_bridge_) {
+                            tcp_res_bridge_->SetAuthorizedClientIp(ip_buf);
+                        }
                         HostStartupManager::SaveActiveClientSession(
                             ip_buf, vport, req_mons, SESSION_MODE_MIRROR, "");
                         sonic::common::RecordClientConnectionToHistory(
@@ -1013,6 +1075,12 @@ private:
                 if (peripheral_mgr_) {
                     peripheral_mgr_->ClearWebcamStream();
                 }
+                if (cred_unlock_srv_) {
+                    cred_unlock_srv_->ClearArmedCredential();
+                }
+                if (tcp_res_bridge_) {
+                    tcp_res_bridge_->OnClientDisconnected();
+                }
                 if (is_rdp_session_active_.exchange(false)) {
                     rdp_session_started_us_.store(0, std::memory_order_release);
                     if (session_ended_cb_) {
@@ -1054,6 +1122,13 @@ private:
                 if (recvd >= static_cast<int>(sizeof(WebcamEnablePacket)) && peripheral_mgr_) {
                     const auto* pkt = reinterpret_cast<const WebcamEnablePacket*>(buf);
                     peripheral_mgr_->SetVirtualCameraEnabled(pkt->enabled != 0);
+                }
+                continue;
+            }
+            if (msg_type == INPUT_MSG_MIC_ENABLE) {
+                if (recvd >= static_cast<int>(sizeof(MicEnablePacket)) && peripheral_mgr_) {
+                    const auto* pkt = reinterpret_cast<const MicEnablePacket*>(buf);
+                    peripheral_mgr_->SetMicrophoneEnabled(pkt->enabled != 0);
                 }
                 continue;
             }
@@ -1116,6 +1191,9 @@ private:
                 }
                 // Arm active streaming, topology, cursor & IDR immediately (<1ms) so Monitor 0 starts rendering without waiting for VDD hot-plug!
                 has_active_client_.store(true, std::memory_order_release);
+                if (tcp_res_bridge_) {
+                    tcp_res_bridge_->SetAuthorizedClientIp(ip_buf);
+                }
                 if (req_monitors >= 1) {
                     HostStartupManager::SaveActiveClientSession(
                         ip_buf,
@@ -1444,9 +1522,12 @@ private:
     std::function<void(bool, uint8_t, bool)> session_mode_cb_;
     std::function<void(bool, bool)> session_ended_cb_;
     HostPeripheralManager* peripheral_mgr_ = nullptr;
+    sonic::common::HostCredUnlockServer* cred_unlock_srv_ = nullptr;
+    sonic::common::TcpResourceHostBridge* tcp_res_bridge_ = nullptr;
 
     std::atomic<bool> is_rdp_session_active_{false};
     std::atomic<int64_t> rdp_session_started_us_{0};
+    std::atomic<int64_t> last_auto_unlock_armed_us_{0};
     std::string expected_rdp_user_;
     HostCursorTracker cursor_tracker_;
     RemoteCursorType last_cursor_type_ = CURSOR_TYPE_ARROW;
