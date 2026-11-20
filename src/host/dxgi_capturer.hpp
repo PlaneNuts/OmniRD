@@ -152,6 +152,7 @@ public:
     }
 
     void SetActiveClientFlag(const std::atomic<bool>* flag) { active_client_flag_ = flag; }
+    void SetDisplayAwakeFlag(const std::atomic<bool>* flag) { display_awake_flag_ = flag; }
     void SetSharedInputActivityFlag(const std::atomic<int64_t>* flag) { shared_input_us_ = flag; }
     void NotifyUserInput() {
         last_input_us_.store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
@@ -163,6 +164,9 @@ public:
     }
     bool IsClientActive() const {
         return !active_client_flag_ || active_client_flag_->load(std::memory_order_relaxed);
+    }
+    bool IsDisplayAwake() const {
+        return !display_awake_flag_ || display_awake_flag_->load(std::memory_order_acquire);
     }
 
     void RunCaptureLoop(std::atomic<bool>& running_flag) {
@@ -470,7 +474,7 @@ private:
                 winrt::auto_revoke,
                 [this](auto&& sender, auto&&) {
                     auto frame = sender.TryGetNextFrame();
-                    if (!frame || !IsClientActive()) return;
+                    if (!frame || !IsClientActive() || !IsDisplayAwake()) return;
 
                     auto surface = frame.Surface();
                     auto access = surface.as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
@@ -809,7 +813,7 @@ private:
         int64_t next_tick_us = QpcClock::NowMicroseconds() + frame_interval_us;
 
         while (running_flag.load(std::memory_order_relaxed)) {
-            if (!IsClientActive()) {
+            if (!IsClientActive() || !IsDisplayAwake()) {
                 std::this_thread::sleep_for(50ms);
                 next_tick_us = QpcClock::NowMicroseconds() + frame_interval_us;
                 continue;
@@ -933,7 +937,7 @@ private:
     }
 
     void EmitIdleKeepaliveIfDue(int64_t now_us) {
-        if (frame_counter_.load(std::memory_order_relaxed) == 0 || !frame_callback_) return;
+        if (!IsDisplayAwake() || frame_counter_.load(std::memory_order_relaxed) == 0 || !frame_callback_) return;
         bool forced_wake = force_idr_wake_.exchange(false, std::memory_order_acq_rel);
         int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
             now_us, last_dirty_us_, GetLatestInputUs());
@@ -959,7 +963,7 @@ private:
         last_capture_us_ = QpcClock::NowMicroseconds();
         last_dirty_us_ = last_capture_us_;
         while (running_flag.load(std::memory_order_relaxed)) {
-            if (!IsClientActive()) {
+            if (!IsClientActive() || !IsDisplayAwake()) {
                 std::this_thread::sleep_for(50ms);
                 continue;
             }
@@ -1017,7 +1021,7 @@ private:
         int consec_rapid_dirty = 0;
 
         while (running_flag.load(std::memory_order_relaxed)) {
-            if (!IsClientActive()) {
+            if (!IsClientActive() || !IsDisplayAwake()) {
                 std::this_thread::sleep_for(50ms);
                 continue;
             }
@@ -1105,6 +1109,12 @@ private:
             }
 
             if (FAILED(hr)) {
+                if (!IsDisplayAwake()) {
+                    duplication_.Reset();
+                    consec_dxgi_errors = 0;
+                    std::this_thread::sleep_for(50ms);
+                    continue;
+                }
                 consec_dxgi_errors++;
                 int64_t now_us = QpcClock::NowMicroseconds();
                 if (now_us - last_dxgi_err_log_us >= 2'000'000) {
@@ -1117,6 +1127,11 @@ private:
                     hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
                     hr == DXGI_ERROR_SESSION_DISCONNECTED || consec_dxgi_errors >= 3) {
                     duplication_.Reset();
+                    std::this_thread::sleep_for(25ms);
+                    if (!IsDisplayAwake()) {
+                        consec_dxgi_errors = 0;
+                        continue;
+                    }
                     SwitchThreadToInputDesktop();
                     if (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason())) {
                         RecreateD3D11DeviceAndNotify();
@@ -1194,6 +1209,7 @@ private:
     ComPtr<ID3D11DeviceContext> d3d_context_;
     mutable std::mutex ctx_mutex_;
     const std::atomic<bool>* active_client_flag_ = nullptr;
+    const std::atomic<bool>* display_awake_flag_ = nullptr;
     ComPtr<IDXGIOutputDuplication> duplication_;
     ComPtr<ID3D11Texture2D> target_texture_;
     D3D11_TEXTURE2D_DESC tex_desc_{};

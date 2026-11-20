@@ -1097,11 +1097,14 @@ int main(int argc, char* argv[]) {
     // Ensure clicking an unfocused monitor window (especially switching between multi-monitor
     // Client windows or returning from local desktop) focuses AND delivers the click on press #1.
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+    // Never inhibit Windows idle screen-off / sleep timers while Client windows are open.
+    SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
 
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::printf("[Client] SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
+    SDL_EnableScreenSaver();
 
     // Outer session loop so clicking "DISCONNECT" cleanly returns to the Connection Dialog
     while (true) {

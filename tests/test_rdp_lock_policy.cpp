@@ -14,6 +14,7 @@
 #include "input_routing.hpp"
 #include "logger.hpp"
 #include "peripheral_receiver.hpp"
+#include "power_policy.hpp"
 #include "protocol.h"
 #include "session_auth.hpp"
 #include "startup_manager.hpp"
@@ -1583,6 +1584,51 @@ void TestRdpResourcesParityAndSingleInstance() {
     }
 }
 
+void TestHostPowerPolicyRespectsWindowsDisplayOff() {
+    using namespace omni::common;
+
+    HostPowerState st;
+    OMNI_CHECK(!st.ShouldSuppressDisplayWork(), "Initial HostPowerState must be awake");
+
+    auto make_pbs = [](const GUID& g, DWORD val, std::vector<uint8_t>& buf) -> LPARAM {
+        buf.resize(sizeof(POWERBROADCAST_SETTING) + sizeof(DWORD));
+        auto* pbs = reinterpret_cast<POWERBROADCAST_SETTING*>(buf.data());
+        pbs->PowerSetting = g;
+        pbs->DataLength = sizeof(DWORD);
+        std::memcpy(pbs->Data, &val, sizeof(DWORD));
+        return reinterpret_cast<LPARAM>(pbs);
+    };
+
+    std::vector<uint8_t> buf;
+    // Dimmed (2) stays awake briefly until OS turns off displays (0)
+    bool ch_dim = st.HandlePowerBroadcast(PBT_POWERSETTINGCHANGE, make_pbs(kGuidConsoleDisplayState, 2, buf));
+    OMNI_CHECK(!ch_dim && !st.ShouldSuppressDisplayWork() && st.dimmed,
+                "Display dimmed state must keep capture available without suppressing");
+
+    // Idle timeout -> Display Off (0) must suppress capture/display reconfiguration
+    bool ch_off = st.HandlePowerBroadcast(PBT_POWERSETTINGCHANGE, make_pbs(kGuidConsoleDisplayState, 0, buf));
+    OMNI_CHECK(ch_off && st.ShouldSuppressDisplayWork() && st.display_off,
+                "GUID_CONSOLE_DISPLAY_STATE=0 must suppress Host capture & display relayout");
+
+    // Display On (1) resumes cleanly
+    bool ch_on = st.HandlePowerBroadcast(PBT_POWERSETTINGCHANGE, make_pbs(kGuidConsoleDisplayState, 1, buf));
+    OMNI_CHECK(ch_on && !st.ShouldSuppressDisplayWork() && !st.display_off,
+                "GUID_CONSOLE_DISPLAY_STATE=1 must resume Host capture & display sync");
+
+    // Session display status off (0) -> suppress
+    bool ch_sess_off = st.HandlePowerBroadcast(PBT_POWERSETTINGCHANGE, make_pbs(kGuidSessionDisplayStatus, 0, buf));
+    OMNI_CHECK(ch_sess_off && st.ShouldSuppressDisplayWork(),
+                "GUID_SESSION_DISPLAY_STATUS=0 must also honor display power-off");
+    st.HandlePowerBroadcast(PBT_POWERSETTINGCHANGE, make_pbs(kGuidSessionDisplayStatus, 1, buf));
+    OMNI_CHECK(!st.ShouldSuppressDisplayWork(), "Session display status=1 resumes display work");
+
+    // System suspend -> suppress, resume -> wake
+    st.HandlePowerBroadcast(PBT_APMSUSPEND, 0);
+    OMNI_CHECK(st.ShouldSuppressDisplayWork() && st.suspended, "PBT_APMSUSPEND must suppress capture & timers");
+    st.HandlePowerBroadcast(PBT_APMRESUMESUSPEND, 0);
+    OMNI_CHECK(!st.ShouldSuppressDisplayWork() && !st.suspended, "PBT_APMRESUMESUSPEND restores awake state");
+}
+
 } // namespace
 
 int main() {
@@ -1611,6 +1657,7 @@ int main() {
     TestDpapiAndWebcamDefaults();
     TestCredProvAndMicSink();
     TestRdpResourcesParityAndSingleInstance();
+    TestHostPowerPolicyRespectsWindowsDisplayOff();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

@@ -42,6 +42,7 @@
 #include "version.h"
 #include "../common/host_state.hpp"
 #include "../common/logger.hpp"
+#include "../common/power_policy.hpp"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -171,6 +172,10 @@ static void ApplyHostTheme(HWND hwnd, omni::common::ThemePreference pref, bool p
 }
 
 static omni::host::HostNetworkEngine* g_net_engine_ptr = nullptr;
+static std::atomic<bool> g_host_displays_awake{true};
+static omni::common::HostPowerState g_host_power_state;
+static std::mutex g_host_power_mutex;
+static omni::common::HighResTimerController g_high_res_timer;
 
 struct HostStreamPipeline {
     std::mutex pipeline_mutex;
@@ -315,6 +320,11 @@ struct HostStreamPipeline {
     }
 
     void EnsureStreamsLocked(size_t requested_count, bool virtual_only, bool lock_after_virtual_ready = false) {
+        if (!g_host_displays_awake.load(std::memory_order_acquire) &&
+            !lock_after_virtual_ready &&
+            (!net_engine || !net_engine->HasActiveClient())) {
+            return; // Respect Windows idle display-off state when no client is active
+        }
         if (in_ensure_streams_.exchange(true)) return;
         struct Guard {
             std::atomic<bool>& f;
@@ -421,6 +431,7 @@ struct HostStreamPipeline {
             }
 
             auto cap = std::make_unique<DxgiDisplayCapturer>(outputs[i]);
+            cap->SetDisplayAwakeFlag(&g_host_displays_awake);
             if (net_engine) {
                 cap->SetActiveClientFlag(net_engine->ActiveClientFlag());
                 cap->SetSharedInputActivityFlag(net_engine->InputActivityTimestampPtr(sid));
@@ -996,6 +1007,10 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             OMNI_LOG_ACT("HostDisplayTopologyChanged: res=%ux%u",
                           static_cast<unsigned>(LOWORD(lparam)),
                           static_cast<unsigned>(HIWORD(lparam)));
+            if (!g_host_displays_awake.load(std::memory_order_acquire)) {
+                OMNI_LOG_INFO("[Power] Ignored WM_DISPLAYCHANGE while Windows displays are asleep/off.");
+                return 0;
+            }
             if (g_pipeline_ptr && g_running.load(std::memory_order_relaxed)) {
                 bool want_vonly = (g_net_engine_ptr && g_net_engine_ptr->IsRdpSessionActive());
                 if (want_vonly) {
@@ -1089,9 +1104,106 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
     return DefWindowProcA(hwnd, msg, wparam, lparam);
 }
 
+// Listens to Windows display-power & sleep broadcasts (`GUID_CONSOLE_DISPLAY_STATE`, `GUID_SESSION_DISPLAY_STATUS`,
+// `PBT_APMSUSPEND`) via a dedicated top-level hidden window so both Winlogon and Default desktop sessions
+// respect Windows idle display-off settings without forcing monitors back on.
+class HostPowerMonitor {
+public:
+    void Start() {
+        if (started_.exchange(true)) return;
+        worker_ = std::thread([this]() { ThreadMain(); });
+    }
+
+    void Stop() {
+        if (!started_.exchange(false)) return;
+        HWND hw = hwnd_.load(std::memory_order_acquire);
+        if (hw && IsWindow(hw)) {
+            PostMessageA(hw, WM_CLOSE, 0, 0);
+        }
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+    ~HostPowerMonitor() { Stop(); }
+
+private:
+    static LRESULT CALLBACK PowerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+        if (msg == WM_POWERBROADCAST) {
+            bool changed = false;
+            bool suppress = false;
+            {
+                std::lock_guard<std::mutex> lk(g_host_power_mutex);
+                changed = g_host_power_state.HandlePowerBroadcast(wparam, lparam);
+                suppress = g_host_power_state.ShouldSuppressDisplayWork();
+            }
+            if (changed) {
+                g_host_displays_awake.store(!suppress, std::memory_order_release);
+                if (suppress) {
+                    g_high_res_timer.SetActive(false);
+                    OMNI_LOG_INFO("[Power] Host display power -> OFF/SUSPENDED (pausing capture & respecting Windows idle display-off policy)");
+                } else {
+                    OMNI_LOG_INFO("[Power] Host display power -> ON (resuming capture & topology sync)");
+                    if (g_net_engine_ptr && g_net_engine_ptr->HasActiveClient()) {
+                        g_high_res_timer.SetActive(true);
+                        if (g_net_engine_ptr->IsRdpSessionActive()) {
+                            ParsecVddManager::Instance().RefreshPrivacyCurtain();
+                        }
+                        if (g_pipeline_ptr) {
+                            g_pipeline_ptr->ForceIdrAll();
+                        }
+                    }
+                }
+            }
+            return TRUE;
+        }
+        if (msg == WM_CLOSE) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (msg == WM_DESTROY) {
+            PostQuitMessage(0);
+            return 0;
+        }
+        return DefWindowProcA(hwnd, msg, wparam, lparam);
+    }
+
+    void ThreadMain() {
+        WNDCLASSEXA wc = { sizeof(wc) };
+        wc.lpfnWndProc = PowerWndProc;
+        wc.hInstance = GetModuleHandleA(nullptr);
+        wc.lpszClassName = "OmniRDPowerMonitorWnd";
+        RegisterClassExA(&wc);
+
+        HWND hw = CreateWindowExA(
+            0, wc.lpszClassName, "OmniRDPowerMonitor",
+            WS_POPUP, 0, 0, 0, 0,
+            nullptr, nullptr, wc.hInstance, nullptr);
+        if (!hw) return;
+
+        hwnd_.store(hw, std::memory_order_release);
+        HPOWERNOTIFY h1 = RegisterPowerSettingNotification(hw, &omni::common::kGuidConsoleDisplayState, DEVICE_NOTIFY_WINDOW_HANDLE);
+        HPOWERNOTIFY h2 = RegisterPowerSettingNotification(hw, &omni::common::kGuidSessionDisplayStatus, DEVICE_NOTIFY_WINDOW_HANDLE);
+        HPOWERNOTIFY h3 = RegisterPowerSettingNotification(hw, &omni::common::kGuidMonitorPowerOn, DEVICE_NOTIFY_WINDOW_HANDLE);
+
+        MSG msg;
+        while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+
+        if (h1) UnregisterPowerSettingNotification(h1);
+        if (h2) UnregisterPowerSettingNotification(h2);
+        if (h3) UnregisterPowerSettingNotification(h3);
+        hwnd_.store(nullptr, std::memory_order_release);
+    }
+
+    std::atomic<bool> started_{false};
+    std::atomic<HWND> hwnd_{nullptr};
+    std::thread worker_;
+};
+
 int main(int argc, char* argv[]) {
-    // 1. Enable 1ms High-Resolution System Timer for 60-240 FPS low-latency pacing
-    timeBeginPeriod(1);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // Above-Normal avoids starving foreground fullscreen games while keeping capture/UDP responsive
     SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
@@ -1197,6 +1309,10 @@ int main(int argc, char* argv[]) {
         HostStartupManager::kShowDashEventName, FALSE, FALSE);
     g_graceful_exit_event = HostStartupManager::CreateOrOpenGlobalEvent(
         HostStartupManager::kGracefulExitEventName, TRUE, FALSE);
+
+    // Start Host Windows display-power monitor before Winlogon/desktop loops so idle screen-off is honored in all modes.
+    HostPowerMonitor power_monitor;
+    power_monitor.Start();
 
     if (show_gui) {
         DebugConsole::Initialize("Omni RD Host Server - Debug Console (CMD)", start_console_visible);
@@ -1545,7 +1661,8 @@ int main(int argc, char* argv[]) {
             check_rdp_session_guard();
             log_periodic_perf();
             poll_ui_ipc_and_publish_state(false);
-            if (pipeline.GetActiveStreamsCount() == 0) {
+            g_high_res_timer.SetActive(net_engine.HasActiveClient() && g_host_displays_awake.load(std::memory_order_acquire));
+            if (pipeline.GetActiveStreamsCount() == 0 && g_host_displays_awake.load(std::memory_order_acquire)) {
                 pipeline.EnsureStreams(pipeline.GetDesiredMonitors(), net_engine.IsRdpSessionActive());
                 size_t cur_mon = pipeline.GetActiveStreamsCount();
                 if (cur_mon > 0) {
@@ -1633,8 +1750,8 @@ int main(int argc, char* argv[]) {
                         RestoreHostFromTray(g_host_hwnd);
                     }
 
-                    // 2. Re-check physical displays if 0 were active at early boot
-                    if (pipeline.GetActiveStreamsCount() == 0) {
+                    // 2. Re-check physical displays if 0 were active at early boot (only while displays are awake)
+                    if (pipeline.GetActiveStreamsCount() == 0 && g_host_displays_awake.load(std::memory_order_acquire)) {
                         bool want_vonly = net_engine.IsRdpSessionActive();
                         pipeline.EnsureStreams(pipeline.GetDesiredMonitors(), want_vonly);
                     }
@@ -1648,13 +1765,15 @@ int main(int argc, char* argv[]) {
                     }
 
                     // 4. Update monitor count label & LAN beacon if display count or IP changed
+                    const bool displays_awake = g_host_displays_awake.load(std::memory_order_acquire);
                     size_t active_mons = pipeline.GetActiveStreamsCount();
-                    if (active_mons > 0) {
+                    if (active_mons > 0 && displays_awake) {
                         pipeline.SyncTopologyFromDesktop(false);
                     }
                     std::string client_conn = net_engine.GetConnectedClientIp();
                     bool is_connected = !client_conn.empty();
-                    if (is_connected && active_mons > 0 && IsInputDesktopDefault()) {
+                    g_high_res_timer.SetActive(is_connected && displays_awake);
+                    if (is_connected && displays_awake && active_mons > 0 && IsInputDesktopDefault()) {
                         static auto s_last_win_guard = std::chrono::steady_clock::time_point{};
                         auto guard_now = std::chrono::steady_clock::now();
                         if (s_last_win_guard.time_since_epoch().count() == 0 ||
@@ -1733,6 +1852,7 @@ int main(int argc, char* argv[]) {
             check_rdp_session_guard();
             log_periodic_perf();
             poll_ui_ipc_and_publish_state(false);
+            g_high_res_timer.SetActive(net_engine.HasActiveClient() && g_host_displays_awake.load(std::memory_order_acquire));
             std::this_thread::sleep_for(100ms);
             if (duration_seconds > 0) {
                 auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
@@ -1746,6 +1866,7 @@ int main(int argc, char* argv[]) {
     }
 
     g_running.store(false);
+    power_monitor.Stop();
     audio_capturer.Shutdown();
     tcp_res_bridge.Stop();
     cred_unlock_srv.Stop();
@@ -1781,6 +1902,6 @@ int main(int argc, char* argv[]) {
                 static_cast<unsigned long long>(peripheral_mgr.GetWebcamFrames()));
     std::printf("====================================================================\n");
 
-    timeEndPeriod(1);
+    g_high_res_timer.SetActive(false);
     return 0;
 }
