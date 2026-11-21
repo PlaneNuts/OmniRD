@@ -45,6 +45,7 @@ struct SavedHostProfile {
     bool        rdp_user_logon = false;
     std::string win_username;
     std::string encrypted_password_hex;
+    std::string encrypted_trust_token_hex;
     int         num_monitors = 1;
     int         res_preset = kResPresetMatchNative;
     int         win_width = 1366;
@@ -355,6 +356,7 @@ inline ClientProfileStore LoadClientProfilesFromPath(const std::string& ini_path
             else if (k == "rdp_user_logon") cur_host.rdp_user_logon = to_bool(v);
             else if (k == "win_username")  cur_host.win_username = v;
             else if (k == "ad_pass_dpapi") cur_host.encrypted_password_hex = v;
+            else if (k == "trust_token_dpapi") cur_host.encrypted_trust_token_hex = v;
             else if (k == "num_monitors")  cur_host.num_monitors = std::clamp(std::atoi(v.c_str()), 1, 4);
             else if (k == "res_preset")    ApplyResPresetToProfile(cur_host, std::atoi(v.c_str()));
             else if (k == "win_width")     cur_host.win_width = std::max(640, std::atoi(v.c_str()));
@@ -434,6 +436,9 @@ inline bool SaveClientProfilesToPath(const ClientProfileStore& store, const std:
         out << "win_username=" << SanitizeIniValue(h.win_username) << "\n";
         if (!h.encrypted_password_hex.empty()) {
             out << "ad_pass_dpapi=" << SanitizeIniValue(h.encrypted_password_hex) << "\n";
+        }
+        if (!h.encrypted_trust_token_hex.empty()) {
+            out << "trust_token_dpapi=" << SanitizeIniValue(h.encrypted_trust_token_hex) << "\n";
         }
         out << "num_monitors=" << std::clamp(h.num_monitors, 1, 4) << "\n";
         out << "res_preset=" << std::clamp(h.res_preset, 0, 5) << "\n";

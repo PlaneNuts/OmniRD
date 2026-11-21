@@ -60,6 +60,7 @@ struct HostRuntimeSnapshot {
     std::string gpu_name;
     std::string access_pin;
     std::string connected_client;
+    std::string connected_client_id;
     std::string status_text;
     uint32_t monitor_count   = 0;
     uint32_t video_port      = 48010;
@@ -337,6 +338,7 @@ inline void WriteHostRuntimeSnapshot(const HostRuntimeSnapshot& s) {
     set_str("HostGpuName", s.gpu_name);
     if (!s.access_pin.empty()) set_str("AccessPin", s.access_pin);
     set_str("HostConnectedClient", s.connected_client);
+    set_str("HostConnectedClientId", s.connected_client_id);
     set_str("HostStatusText", s.status_text);
     set_dw("HostMonitorCount", s.monitor_count);
     set_dw("HostVideoPort", s.video_port);
@@ -417,12 +419,13 @@ inline HostRuntimeSnapshot ReadHostRuntimeSnapshot() {
             return 0;
         };
 
-        s.hostname         = get_str("HostName");
-        s.lan_ip           = get_str("HostLanIp");
-        s.gpu_name         = get_str("HostGpuName");
-        s.access_pin       = get_str("AccessPin");
-        s.connected_client = get_str("HostConnectedClient");
-        s.status_text      = get_str("HostStatusText");
+        s.hostname            = get_str("HostName");
+        s.lan_ip              = get_str("HostLanIp");
+        s.gpu_name            = get_str("HostGpuName");
+        s.access_pin          = get_str("AccessPin");
+        s.connected_client    = get_str("HostConnectedClient");
+        s.connected_client_id = get_str("HostConnectedClientId");
+        s.status_text         = get_str("HostStatusText");
         s.monitor_count    = get_dw("HostMonitorCount", 0);
         s.video_port       = get_dw("HostVideoPort", 48010);
         s.input_port       = get_dw("HostInputPort", 48011);
@@ -467,11 +470,44 @@ inline void WriteHostOptionFlags(bool show_console, bool verbose_log, int startu
     }
 }
 
-inline void SignalHostDisconnectFromUi() {
+inline void SignalHostDisconnectFromUi(const std::string& target_client_id = "*", bool reject_client = false) {
+    HKEY hKey = OpenSharedHostRegKey(KEY_READ | KEY_WRITE);
+    if (hKey) {
+        std::string tid = target_client_id.empty() ? "*" : target_client_id;
+        RegSetValueExA(hKey, "HostDisconnectTargetId", 0, REG_SZ,
+                       reinterpret_cast<const BYTE*>(tid.c_str()),
+                       static_cast<DWORD>(tid.size() + 1));
+        DWORD rej = reject_client ? 1 : 0;
+        RegSetValueExA(hKey, "HostDisconnectReject", 0, REG_DWORD,
+                       reinterpret_cast<const BYTE*>(&rej), sizeof(DWORD));
+        RegCloseKey(hKey);
+    }
     if (HANDLE hEv = OpenOrCreateSharedEvent(kHostDisconnectEventName, TRUE, FALSE)) {
         SetEvent(hEv);
         CloseHandle(hEv);
     }
+}
+
+inline void ConsumeUiDisconnectRequest(std::string& out_target_client_id, bool& out_reject_client) {
+    out_target_client_id = "*";
+    out_reject_client = false;
+    HKEY hKey = OpenSharedHostRegKey(KEY_READ | KEY_WRITE);
+    if (!hKey) return;
+    char buf[128] = {};
+    DWORD sz = sizeof(buf), type = 0;
+    if (RegQueryValueExA(hKey, "HostDisconnectTargetId", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS &&
+        type == REG_SZ && buf[0] != '\0') {
+        out_target_client_id = buf;
+    }
+    DWORD rej = 0;
+    sz = sizeof(DWORD); type = 0;
+    if (RegQueryValueExA(hKey, "HostDisconnectReject", nullptr, &type, reinterpret_cast<LPBYTE>(&rej), &sz) == ERROR_SUCCESS &&
+        type == REG_DWORD) {
+        out_reject_client = (rej != 0);
+    }
+    RegDeleteValueA(hKey, "HostDisconnectTargetId");
+    RegDeleteValueA(hKey, "HostDisconnectReject");
+    RegCloseKey(hKey);
 }
 
 // Grants BUILTIN\Users START / STOP / QUERY rights on OmniRDHostService when created elevated,

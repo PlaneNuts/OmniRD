@@ -38,7 +38,7 @@ using CompleteFrameCallback = std::function<void(
 
 using TopologyUpdateCallback = std::function<void(const TopologyPacket&)>;
 using RumbleUpdateCallback = std::function<void(const GamepadRumblePacket&)>;
-using AuthResultCallback = std::function<void(const SessionAuthResponsePacket&)>;
+using AuthResultCallback = std::function<void(const SessionAuthResponseExtendedPacket&)>;
 using SessionNoticeCallback = std::function<void(const SessionNoticePacket&)>;
 using HostAudioCallback = std::function<void(const HostAudioPacket&)>;
 using ClipboardTextCallback = std::function<void(const std::string&, uint8_t)>;
@@ -340,8 +340,9 @@ private:
             // Handle Host -> Client Auth Result Packet
             if (hdr->stream_id == STREAM_ID_AUTH_RESULT) {
                 if (payload_len >= sizeof(SessionAuthResponsePacket) && auth_cb_) {
-                    SessionAuthResponsePacket resp = {};
-                    std::memcpy(&resp, payload, sizeof(SessionAuthResponsePacket));
+                    SessionAuthResponseExtendedPacket resp = {};
+                    size_t copy_len = std::min(payload_len, sizeof(SessionAuthResponseExtendedPacket));
+                    std::memcpy(&resp, payload, copy_len);
                     auth_cb_(resp);
                 }
                 continue;

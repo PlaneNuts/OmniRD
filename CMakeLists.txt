@@ -42,6 +42,7 @@ target_link_libraries(omni_host PRIVATE
     ws2_32
     ole32
     crypt32
+    bcrypt
     mfplat
     mf
     mfuuid
@@ -124,6 +125,7 @@ target_link_libraries(omni_client PRIVATE
     comctl32
     ole32
     crypt32
+    bcrypt
     windowscodecs
     shell32
     advapi32
@@ -190,6 +192,7 @@ target_link_libraries(omni_rd_tests PRIVATE
     ws2_32
     ole32
     crypt32
+    bcrypt
     mfplat
     mf
     mfuuid

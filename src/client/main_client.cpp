@@ -29,6 +29,7 @@
 
 #include "clipboard_sync.hpp"
 #include "client_instance_tray.hpp"
+#include "../common/connection_trust.hpp"
 #include "connection_dialog.hpp"
 #include "debug_console.hpp"
 #include "hw_decoder.hpp"
@@ -1110,6 +1111,11 @@ int main(int argc, char* argv[]) {
     while (true) {
         std::string host_display_label = host_ip;
         std::string host_node_name = host_ip;
+        std::string client_id = omni::common::GetOrCreateClientId();
+        std::string saved_host_id;
+        std::string client_trust_token;
+        std::string invite_id;
+        std::string invite_secret;
         std::string client_node_name = "OMNI-CLIENT";
         {
             char cn[64] = {};
@@ -1170,6 +1176,12 @@ int main(int argc, char* argv[]) {
             }
 
             host_ip = cfg.host_ip;
+            video_port = cfg.video_port > 0 ? cfg.video_port : DEFAULT_VIDEO_UDP_PORT;
+            input_port = cfg.input_port > 0 ? cfg.input_port : DEFAULT_INPUT_UDP_PORT;
+            saved_host_id = cfg.saved_host_id;
+            client_trust_token = cfg.trust_token;
+            invite_id = cfg.invite_id;
+            invite_secret = cfg.invite_secret;
             host_display_label = cfg.host_custom_name.empty()
                                      ? cfg.host_ip
                                      : (cfg.host_custom_name + " (" + cfg.host_ip + ")");
@@ -1255,8 +1267,8 @@ int main(int argc, char* argv[]) {
 
         std::mutex auth_mutex;
         bool auth_received = false;
-        SessionAuthResponsePacket auth_resp = {};
-        net_engine.SetAuthResultCallback([&auth_mutex, &auth_received, &auth_resp](const SessionAuthResponsePacket& resp) {
+        SessionAuthResponseExtendedPacket auth_resp = {};
+        net_engine.SetAuthResultCallback([&auth_mutex, &auth_received, &auth_resp](const SessionAuthResponseExtendedPacket& resp) {
             std::lock_guard<std::mutex> lock(auth_mutex);
             auth_resp = resp;
             auth_received = true;
@@ -1265,14 +1277,21 @@ int main(int argc, char* argv[]) {
         std::mutex notice_mutex;
         std::string remote_disconnect_notice;
         std::atomic<bool> remote_disconnect_triggered{false};
+        std::atomic<bool> remote_disconnect_rejected{false};
         std::atomic<uint8_t> any_new_frame_ready{0};
         net_engine.SetSessionNoticeCallback([&notice_mutex, &remote_disconnect_notice,
-                                             &remote_disconnect_triggered, &any_new_frame_ready](
+                                             &remote_disconnect_triggered, &remote_disconnect_rejected,
+                                             &any_new_frame_ready](
                                                 const SessionNoticePacket& notice) {
-            if (notice.notice_type == SESSION_NOTICE_DISCONNECTED_OTHER_USER) {
+            if (notice.notice_type == SESSION_NOTICE_DISCONNECTED_OTHER_USER ||
+                notice.notice_type == SESSION_NOTICE_DISCONNECTED_BY_HOST ||
+                notice.notice_type == SESSION_NOTICE_CLIENT_REJECTED) {
                 {
                     std::lock_guard<std::mutex> lock(notice_mutex);
                     remote_disconnect_notice = notice.message;
+                }
+                if (notice.notice_type == SESSION_NOTICE_CLIENT_REJECTED) {
+                    remote_disconnect_rejected.store(true, std::memory_order_release);
                 }
                 remote_disconnect_triggered.store(true, std::memory_order_release);
                 any_new_frame_ready.store(1, std::memory_order_release);
@@ -1318,13 +1337,14 @@ int main(int argc, char* argv[]) {
         OMNI_LOG_NET(LOG_LEVEL_INFO, "Connecting to Host %s (Video Port: %u, Input Port: %u, Mode: %s)",
                       host_ip.c_str(), video_port, input_port, rdp_user_logon ? "RDP_LOGON" : "MIRROR");
 
-        if (!net_engine.Initialize(host_ip, video_port, input_port, static_cast<uint8_t>(num_windows), !rdp_user_logon)) {
+        const bool wait_for_host_auth = (rdp_user_logon || show_launcher_gui);
+        if (!net_engine.Initialize(host_ip, video_port, input_port, static_cast<uint8_t>(num_windows), !wait_for_host_auth)) {
             std::printf("[Client] Failed to initialize UDP Receiver on port %u\n", video_port);
             OMNI_LOG_NET(LOG_LEVEL_ERROR, "Failed to initialize UDP Receiver on port %u", video_port);
             break;
         }
 
-        // 2. Send Session Mode / Windows & Active Directory Logon Handshake + Client Identity
+        // 2. Send Session Mode / Windows & Active Directory Logon Handshake + Client Identity & Trust/Invite Credentials
         SessionAuthExtendedPacket auth_ext = {};
         SessionAuthRequestPacket& auth_req = auth_ext.base;
         auth_req.msg_type = INPUT_MSG_AUTH_LOGON;
@@ -1347,12 +1367,15 @@ int main(int argc, char* argv[]) {
         std::snprintf(auth_ext.client_hostname, sizeof(auth_ext.client_hostname), "%s", local_comp);
         std::snprintf(auth_ext.client_user, sizeof(auth_ext.client_user), "%s", local_user);
         std::snprintf(auth_ext.client_version, sizeof(auth_ext.client_version), "%s", OMNI_RD_VERSION_STR);
+        std::snprintf(auth_ext.client_id, sizeof(auth_ext.client_id), "%s", client_id.c_str());
+        std::snprintf(auth_ext.auth_token, sizeof(auth_ext.auth_token), "%s", client_trust_token.c_str());
+        std::snprintf(auth_ext.invite_id, sizeof(auth_ext.invite_id), "%s", invite_id.c_str());
+        std::snprintf(auth_ext.invite_secret, sizeof(auth_ext.invite_secret), "%s", invite_secret.c_str());
 
         net_engine.SendAuthRequest(auth_ext);
 
-        if (rdp_user_logon) {
-            std::printf("[Auth] Authenticating Windows/AD user '%s' with Host %s...\n",
-                        win_username.c_str(), host_ip.c_str());
+        if (wait_for_host_auth) {
+            std::printf("[Auth] Authenticating session with Host %s...\n", host_ip.c_str());
             auto auth_start = std::chrono::steady_clock::now();
             auto last_retry = auth_start;
             while (true) {
@@ -1372,12 +1395,29 @@ int main(int argc, char* argv[]) {
             }
 
             bool got_resp = false;
-            SessionAuthResponsePacket resp_copy = {};
+            SessionAuthResponseExtendedPacket resp_copy = {};
             {
                 std::lock_guard<std::mutex> lock(auth_mutex);
                 got_resp = auth_received;
                 resp_copy = auth_resp;
             }
+
+            auto clear_saved_host_trust_token = [&]() {
+                client_trust_token.clear();
+                std::string ppath = omni::common::GetDefaultClientProfilesPath();
+                auto store = omni::common::LoadClientProfilesFromPath(ppath);
+                bool dirty = false;
+                for (auto& h : store.hosts) {
+                    if ((!saved_host_id.empty() && _stricmp(h.id.c_str(), saved_host_id.c_str()) == 0) ||
+                        h.host_ip == host_ip) {
+                        if (!h.encrypted_trust_token_hex.empty()) {
+                            h.encrypted_trust_token_hex.clear();
+                            dirty = true;
+                        }
+                    }
+                }
+                if (dirty) omni::common::SaveClientProfilesToPath(store, ppath);
+            };
 
             if (!got_resp) {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
@@ -1391,19 +1431,58 @@ int main(int argc, char* argv[]) {
                 break;
             }
 
-            if (resp_copy.status != AUTH_STATUS_OK) {
+            if (resp_copy.base.status != AUTH_STATUS_OK) {
+                if (resp_copy.client_rejected != 0) {
+                    clear_saved_host_trust_token();
+                }
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
                 net_engine.Shutdown();
-                OMNI_LOG_NET(LOG_LEVEL_ERROR, "Host authentication denied: %s", resp_copy.message);
+                OMNI_LOG_NET(LOG_LEVEL_ERROR, "Host authentication denied: %s", resp_copy.base.message);
                 MessageBoxA(nullptr,
-                            resp_copy.message,
-                            "Omni RD - Windows / Active Directory Logon Denied",
+                            resp_copy.base.message,
+                            resp_copy.client_rejected ? "Omni RD - Client Removed / Access Denied" : "Omni RD - Host Access Denied",
                             MB_ICONERROR | MB_OK);
                 if (show_launcher_gui) continue;
                 break;
             }
-            std::printf("[Auth] %s\n", resp_copy.message);
-            OMNI_LOG_NET(LOG_LEVEL_INFO, "Host authentication accepted: %s", resp_copy.message);
+
+            if (resp_copy.trust_issued != 0 && resp_copy.issued_trust_token[0] != '\0') {
+                client_trust_token = resp_copy.issued_trust_token;
+                std::string enc_tok = omni::common::DpapiEncryptSecretToHex(client_trust_token);
+                if (!enc_tok.empty()) {
+                    std::string ppath = omni::common::GetDefaultClientProfilesPath();
+                    auto store = omni::common::LoadClientProfilesFromPath(ppath);
+                    int idx = omni::common::FindHostIndexById(store.hosts, saved_host_id);
+                    if (idx < 0) {
+                        for (size_t hi = 0; hi < store.hosts.size(); ++hi) {
+                            if (store.hosts[hi].host_ip == host_ip && store.hosts[hi].video_port == video_port) {
+                                idx = static_cast<int>(hi);
+                                break;
+                            }
+                        }
+                    }
+                    omni::common::SavedHostProfile prof = (idx >= 0)
+                        ? store.hosts[static_cast<size_t>(idx)]
+                        : omni::common::MakeDefaultProfileFromSettings(store.app_settings);
+                    if (prof.custom_name.empty()) {
+                        prof.custom_name = (host_node_name != host_ip && !host_node_name.empty()) ? host_node_name : host_ip;
+                    }
+                    prof.host_ip = host_ip;
+                    prof.video_port = video_port;
+                    prof.input_port = input_port;
+                    prof.num_monitors = std::clamp(num_windows, 1, 4);
+                    prof.rdp_user_logon = rdp_user_logon;
+                    prof.win_username = win_username;
+                    prof.encrypted_trust_token_hex = enc_tok;
+                    omni::common::UpsertHostProfile(store.hosts, prof);
+                    omni::common::SaveClientProfilesToPath(store, ppath);
+                }
+                invite_id.clear();
+                invite_secret.clear();
+            }
+
+            std::printf("[Auth] %s\n", resp_copy.base.message);
+            OMNI_LOG_NET(LOG_LEVEL_INFO, "Host authentication accepted: %s", resp_copy.base.message);
             net_engine.SendControlMessage(INPUT_MSG_CLIENT_HELLO, static_cast<uint8_t>(num_windows));
         }
 
@@ -2643,6 +2722,21 @@ int main(int argc, char* argv[]) {
         peripherals.Shutdown();
 
         if (remote_disconnect_triggered.load(std::memory_order_acquire)) {
+            if (remote_disconnect_rejected.load(std::memory_order_acquire)) {
+                std::string ppath = omni::common::GetDefaultClientProfilesPath();
+                auto store = omni::common::LoadClientProfilesFromPath(ppath);
+                bool dirty = false;
+                for (auto& h : store.hosts) {
+                    if ((!saved_host_id.empty() && _stricmp(h.id.c_str(), saved_host_id.c_str()) == 0) ||
+                        h.host_ip == host_ip) {
+                        if (!h.encrypted_trust_token_hex.empty()) {
+                            h.encrypted_trust_token_hex.clear();
+                            dirty = true;
+                        }
+                    }
+                }
+                if (dirty) omni::common::SaveClientProfilesToPath(store, ppath);
+            }
             std::string notice_copy;
             {
                 std::lock_guard<std::mutex> lock(notice_mutex);

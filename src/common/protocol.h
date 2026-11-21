@@ -71,7 +71,7 @@ struct HostDiscoveryBeacon {
     uint16_t default_video_port;    // Default 48010
     char     hostname[64];          // Computer Name (e.g. "GAMING-RIG" or "WIN11-VM")
     char     host_ip[32];           // Primary LAN IPv4 address
-    char     access_code[16];       // 6-Digit Session PIN / Connection Code
+    char     access_code[16];       // Reserved / empty in v3.0.0 (no secrets broadcast on LAN)
     char     gpu_name[64];          // Adapter description (e.g. "NVIDIA GeForce RTX 4070" or "VM Virtual Display")
 };
 
@@ -118,12 +118,16 @@ struct SessionAuthRequestPacket {
     uint8_t  requested_monitors;// Client requested monitor count (1..4)
 };
 
-// Optional extended authentication payload identifying the connecting Client PC
+// Optional extended authentication payload identifying the connecting Client PC & v3.0.0 Trust/Invite credentials
 struct SessionAuthExtendedPacket {
     SessionAuthRequestPacket base;
     char client_hostname[64]; // Local computer name of connecting Client
     char client_user[64];     // Local Windows username on connecting Client
     char client_version[16];  // Client Omni RD version string
+    char client_id[40];       // Persistent unique Client ID
+    char auth_token[80];      // Persistent per-client trust token (64 hex chars when paired)
+    char invite_id[20];       // Connection String invite ID (16 hex chars when pairing)
+    char invite_secret[48];   // Connection String invite secret (32 hex chars when pairing)
 };
 
 struct SessionAuthResponsePacket {
@@ -134,9 +138,20 @@ struct SessionAuthResponsePacket {
     char     message[160];      // Human-readable status or error message
 };
 
+struct SessionAuthResponseExtendedPacket {
+    SessionAuthResponsePacket base; // Preserves exact 164-byte base header
+    uint8_t trust_issued;           // 1 = Host issued a new persistent trust token
+    uint8_t client_rejected;        // 1 = Host rejected/removed client; clear cached trust token
+    uint8_t reserved2[2];
+    char    issued_client_id[40];
+    char    issued_trust_token[80]; // Persistent trust token for future reconnects
+};
+
 enum SessionNoticeType : uint8_t {
     SESSION_NOTICE_DISCONNECTED_OTHER_USER = 1,
     SESSION_NOTICE_INFO                    = 2,
+    SESSION_NOTICE_DISCONNECTED_BY_HOST    = 3,
+    SESSION_NOTICE_CLIENT_REJECTED         = 4,
 };
 
 struct SessionNoticePacket {

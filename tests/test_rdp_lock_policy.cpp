@@ -504,8 +504,9 @@ void TestHostClientHistoryAndProtocol() {
 
     OMNI_CHECK(sizeof(omni::SessionAuthRequestPacket) == 212,
                 "Base SessionAuthRequestPacket must stay 212 bytes for backward compatibility");
-    OMNI_CHECK(sizeof(omni::SessionAuthExtendedPacket) == sizeof(omni::SessionAuthRequestPacket) + 144,
-                "Extended auth packet must append hostname/user/version cleanly");
+    OMNI_CHECK(offsetof(omni::SessionAuthExtendedPacket, client_hostname) == sizeof(omni::SessionAuthRequestPacket) &&
+                sizeof(omni::SessionAuthExtendedPacket) == sizeof(omni::SessionAuthRequestPacket) + 144 + 188,
+                "Extended auth packet must preserve v2 offsets and append v3 trust/invite fields cleanly");
 
     std::vector<HostClientHistoryEntry> entries;
     HostClientHistoryEntry e1;
@@ -1650,6 +1651,155 @@ void TestHostPowerPolicyRespectsWindowsDisplayOff() {
     OMNI_CHECK(!st.ShouldSuppressDisplayWork() && !st.suspended, "PBT_APMRESUMESUSPEND restores awake state");
 }
 
+void TestConnectionStringAndHostTrustWorkflow() {
+    using namespace omni::common;
+
+    std::filesystem::path tmp_trust =
+        std::filesystem::temp_directory_path() / ("OmniRD_TrustTest_" + std::to_string(GetCurrentProcessId()) + ".ini");
+    std::filesystem::path tmp_id =
+        std::filesystem::temp_directory_path() / ("OmniRD_ClientIdTest_" + std::to_string(GetCurrentProcessId()) + ".ini");
+    std::filesystem::path tmp_prof =
+        std::filesystem::temp_directory_path() / ("OmniRD_ProfilesTrustTest_" + std::to_string(GetCurrentProcessId()) + ".ini");
+    std::error_code ec;
+    std::filesystem::remove(tmp_trust, ec);
+    std::filesystem::remove(tmp_id, ec);
+    std::filesystem::remove(tmp_prof, ec);
+
+    std::string trust_path = tmp_trust.string();
+    std::string cid1 = GetOrCreateClientId(tmp_id.string());
+    std::string cid2 = GetOrCreateClientId(tmp_id.string());
+    OMNI_CHECK(!cid1.empty() && cid1 == cid2, "Persistent ClientId must survive repeat reads cleanly");
+
+    // 1. Untrusted client with no token or invite must be rejected
+    const int64_t t0 = 1795300000LL;
+    {
+        auto r = AuthorizeClientAttempt(trust_path, cid1, "", "", "", t0);
+        OMNI_CHECK(!r.authorized, "Untrusted client with no invite or token must be rejected");
+    }
+
+    // 2. Unprotected one-time time-limited connection string
+    {
+        ConnectionStringOptions opts;
+        opts.host_name = "HOST-WORKSTATION";
+        opts.host_ip = "10.54.12.202";
+        opts.input_port = 48011;
+        opts.video_port = 48010;
+        opts.one_time = true;
+        opts.ttl_seconds = 600;
+
+        std::string cstr, sum, err;
+        OMNI_CHECK(CreateAndStoreHostInvite(opts, cstr, sum, err, trust_path, t0),
+                    "CreateAndStoreHostInvite (one-time) must succeed");
+
+        bool req_pass = true;
+        OMNI_CHECK(InspectConnectionString(cstr, req_pass, err) && !req_pass,
+                    "Unprotected Connection String must report passcode not required");
+
+        DecodedConnectionString dec;
+        OMNI_CHECK(!DecodeConnectionString(cstr, "", dec, err, t0 + 700),
+                    "Expired Connection String must fail decode");
+        OMNI_CHECK(DecodeConnectionString(cstr, "", dec, err, t0 + 100),
+                    "Valid unexpired Connection String must decode cleanly");
+        OMNI_CHECK(dec.host_name == "HOST-WORKSTATION" && dec.host_ip == "10.54.12.202" &&
+                    dec.input_port == 48011 && dec.video_port == 48010 && dec.one_time,
+                    "Decoded payload must preserve Host name, IP, ports & one-time flag");
+
+        auto expired_host_chk = AuthorizeClientAttempt(trust_path, cid1, "", dec.invite_id, dec.invite_secret, t0 + 700);
+        OMNI_CHECK(!expired_host_chk.authorized, "Host must reject expired Connection String");
+
+        auto ok_chk = AuthorizeClientAttempt(trust_path, cid1, "", dec.invite_id, dec.invite_secret, t0 + 100);
+        OMNI_CHECK(ok_chk.authorized && ok_chk.used_invite, "Host must accept valid unused Connection String");
+
+        std::string issued_tok;
+        OMNI_CHECK(CommitClientPairingAndSession(trust_path, cid1, "CLIENT-PC", "10.54.12.88",
+                                                "10.54.12.88 | User: alice | 2 Mon", "Mirror Session",
+                                                dec.invite_id, true, issued_tok, t0 + 100) &&
+                    !issued_tok.empty(),
+                    "CommitClientPairingAndSession must persist client entry and issue trust token");
+
+        // Reusing one-time invite must now fail
+        auto reuse_chk = AuthorizeClientAttempt(trust_path, cid1, "", dec.invite_id, dec.invite_secret, t0 + 105);
+        OMNI_CHECK(!reuse_chk.authorized, "One-time Connection String must fail on second use");
+
+        // Reconnecting with persistent trust token must succeed cleanly
+        auto tok_chk = AuthorizeClientAttempt(trust_path, cid1, issued_tok, "", "", t0 + 200);
+        OMNI_CHECK(tok_chk.authorized && !tok_chk.used_invite, "Paired client must reconnect using saved trust token");
+
+        // Verify saved client list contains the client, and DPAPI token survives client INI roundtrip
+        auto store_check = LoadHostTrustStore(trust_path);
+        OMNI_CHECK(store_check.clients.size() == 1 && store_check.clients[0].client_name == "CLIENT-PC",
+                    "Host trust store must persist paired client entry");
+
+        ClientProfileStore cp_store;
+        SavedHostProfile hp;
+        hp.custom_name = dec.host_name;
+        hp.host_ip = dec.host_ip;
+        hp.encrypted_trust_token_hex = DpapiEncryptSecretToHex(issued_tok);
+        UpsertHostProfile(cp_store.hosts, hp);
+        OMNI_CHECK(SaveClientProfilesToPath(cp_store, tmp_prof.string()), "Client profile with DPAPI token must save");
+        auto cp_loaded = LoadClientProfilesFromPath(tmp_prof.string());
+        std::string dec_tok;
+        OMNI_CHECK(cp_loaded.hosts.size() == 1 &&
+                    DpapiDecryptSecretFromHex(cp_loaded.hosts[0].encrypted_trust_token_hex, dec_tok) &&
+                    dec_tok == issued_tok,
+                    "Client DPAPI trust token must roundtrip cleanly");
+
+        // Pre-create a reusable Connection String BEFORE removing client
+        ConnectionStringOptions reuse_opts = opts;
+        reuse_opts.one_time = false;
+        reuse_opts.ttl_seconds = 3600;
+        reuse_opts.passcode = "Pass#2026!";
+        std::string pass_cstr, pass_sum;
+        OMNI_CHECK(CreateAndStoreHostInvite(reuse_opts, pass_cstr, pass_sum, err, trust_path, t0 + 250),
+                    "CreateAndStoreHostInvite with passcode must succeed");
+        bool pass_req = false;
+        OMNI_CHECK(InspectConnectionString(pass_cstr, pass_req, err) && pass_req,
+                    "Passcode-protected Connection String must signal passcode required");
+        DecodedConnectionString wrong_dec, right_dec;
+        OMNI_CHECK(!DecodeConnectionString(pass_cstr, "WrongPass", wrong_dec, err, t0 + 260),
+                    "Wrong passcode must fail AES-256-GCM decryption");
+        OMNI_CHECK(DecodeConnectionString(pass_cstr, "Pass#2026!", right_dec, err, t0 + 260),
+                    "Correct passcode must unlock Connection String");
+
+        // Now Host rejects / removes client
+        OMNI_CHECK(RejectAndRemoveTrustedClient(trust_path, cid1),
+                    "RejectAndRemoveTrustedClient must remove client and record revocation seq");
+        auto after_rm = LoadHostTrustStore(trust_path);
+        OMNI_CHECK(after_rm.clients.empty(), "Removed client must disappear from saved Host clients list");
+
+        // Old trust token must be rejected
+        auto rej_tok = AuthorizeClientAttempt(trust_path, cid1, issued_tok, "", "", t0 + 300);
+        OMNI_CHECK(!rej_tok.authorized && rej_tok.client_was_rejected,
+                    "Removed client's old trust token must be rejected altogether");
+
+        // Even pre-removal reusable Connection String must require generating a NEW string after removal
+        auto pre_inv = AuthorizeClientAttempt(trust_path, cid1, "", right_dec.invite_id, right_dec.invite_secret, t0 + 305);
+        OMNI_CHECK(!pre_inv.authorized && pre_inv.client_was_rejected,
+                    "Pre-removal Connection String must not bypass Host client removal");
+
+        // Brand-new Connection String generated AFTER removal must allow re-pairing
+        std::string fresh_cstr, fresh_sum;
+        OMNI_CHECK(CreateAndStoreHostInvite(reuse_opts, fresh_cstr, fresh_sum, err, trust_path, t0 + 310),
+                    "New post-removal Connection String must generate cleanly");
+        DecodedConnectionString fresh_dec;
+        OMNI_CHECK(DecodeConnectionString(fresh_cstr, "Pass#2026!", fresh_dec, err, t0 + 315),
+                    "New post-removal Connection String must decode cleanly");
+        auto re_pair = AuthorizeClientAttempt(trust_path, cid1, "", fresh_dec.invite_id, fresh_dec.invite_secret, t0 + 315);
+        OMNI_CHECK(re_pair.authorized && re_pair.used_invite,
+                    "New post-removal Connection String must re-authorize removed client cleanly");
+    }
+
+    // Wire size checks preserve existing SessionAuthRequestPacket (212) / SessionAuthResponsePacket (164) offsets
+    OMNI_CHECK(sizeof(omni::SessionAuthExtendedPacket) >= sizeof(omni::SessionAuthRequestPacket),
+                "SessionAuthExtendedPacket must start with full SessionAuthRequestPacket");
+    OMNI_CHECK(sizeof(omni::SessionAuthResponseExtendedPacket) > sizeof(omni::SessionAuthResponsePacket),
+                "SessionAuthResponseExtendedPacket must extend SessionAuthResponsePacket cleanly");
+
+    std::filesystem::remove(tmp_trust, ec);
+    std::filesystem::remove(tmp_id, ec);
+    std::filesystem::remove(tmp_prof, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1679,6 +1829,7 @@ int main() {
     TestCredProvAndMicSink();
     TestRdpResourcesParityAndSingleInstance();
     TestHostPowerPolicyRespectsWindowsDisplayOff();
+    TestConnectionStringAndHostTrustWorkflow();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

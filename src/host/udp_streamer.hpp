@@ -32,6 +32,7 @@
 #include "time_utils.h"
 #include "desktop_utils.hpp"
 #include "vdd_manager.hpp"
+#include "../common/connection_trust.hpp"
 #include "../common/host_state.hpp"
 #include "../common/logger.hpp"
 
@@ -118,6 +119,8 @@ public:
                 can_send = true;
             }
             connected_client_ip_.clear();
+            active_client_raw_ip_.clear();
+            connected_client_id_.clear();
             expected_rdp_user_.clear();
         }
         has_active_client_.store(false, std::memory_order_release);
@@ -125,6 +128,9 @@ public:
         ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
         HostStartupManager::ClearActiveClientSession();
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
+        if (tcp_res_bridge_) {
+            tcp_res_bridge_->OnClientDisconnected();
+        }
 
         if (can_send) {
             uint8_t packet[sizeof(VideoPacketHeader) + sizeof(SessionNoticePacket)] = {};
@@ -156,6 +162,72 @@ public:
         }
     }
 
+    void CloseActiveClientSession(const std::string& target_client_id,
+                                  bool client_rejected,
+                                  const std::string& reason) {
+        sockaddr_in dst = {};
+        bool can_send = false;
+        {
+            std::lock_guard<std::mutex> lock(send_mutex_);
+            if (!has_active_client_.load(std::memory_order_acquire) || connected_client_ip_.empty()) {
+                return;
+            }
+            if (!target_client_id.empty() && target_client_id != "*" &&
+                _stricmp(connected_client_id_.c_str(), target_client_id.c_str()) != 0) {
+                return;
+            }
+            if (video_sock_ != INVALID_SOCKET) {
+                dst = client_video_addr_;
+                can_send = true;
+            }
+            connected_client_ip_.clear();
+            active_client_raw_ip_.clear();
+            connected_client_id_.clear();
+            expected_rdp_user_.clear();
+        }
+        has_active_client_.store(false, std::memory_order_release);
+        bool was_rdp = is_rdp_session_active_.exchange(false);
+        rdp_session_started_us_.store(0, std::memory_order_release);
+        ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
+        HostStartupManager::ClearActiveClientSession();
+        HostSessionManager::SetLocalLockScreenCurtain(false, "");
+        if (peripheral_mgr_) {
+            peripheral_mgr_->ClearWebcamStream();
+        }
+        if (cred_unlock_srv_) {
+            cred_unlock_srv_->ClearArmedCredential();
+        }
+        if (tcp_res_bridge_) {
+            tcp_res_bridge_->OnClientDisconnected();
+        }
+
+        if (can_send) {
+            uint8_t packet[sizeof(VideoPacketHeader) + sizeof(SessionNoticePacket)] = {};
+            VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
+            hdr->stream_id = STREAM_ID_SESSION_NOTICE;
+            hdr->flags = FLAG_END_OF_FRAME;
+            hdr->total_fragments = 1;
+            hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+
+            SessionNoticePacket np = {};
+            np.notice_type = static_cast<uint8_t>(
+                client_rejected ? SESSION_NOTICE_CLIENT_REJECTED : SESSION_NOTICE_DISCONNECTED_BY_HOST);
+            strncpy_s(np.message, sizeof(np.message), reason.c_str(), _TRUNCATE);
+            std::memcpy(packet + sizeof(VideoPacketHeader), &np, sizeof(np));
+
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                sendto(video_sock_, reinterpret_cast<const char*>(packet), sizeof(packet), 0,
+                       reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+                if (attempt < 2) Sleep(5);
+            }
+        }
+        OMNI_LOG_ACT("HostSessionClosed: target=%s rejected=%d reason='%s'",
+                      target_client_id.c_str(), client_rejected ? 1 : 0, reason.c_str());
+        if (was_rdp && session_ended_cb_) {
+            session_ended_cb_(true, false);
+        }
+    }
+
     void DisconnectCurrentClient(const char* reason = "Session taken over by local host console",
                                  bool lock_on_rdp = false) {
         std::printf("[Host] Disconnecting client: %s\n", reason);
@@ -165,6 +237,8 @@ public:
         {
             std::lock_guard<std::mutex> lock(send_mutex_);
             connected_client_ip_.clear();
+            active_client_raw_ip_.clear();
+            connected_client_id_.clear();
             expected_rdp_user_.clear();
         }
         ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
@@ -172,6 +246,9 @@ public:
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
         if (peripheral_mgr_) {
             peripheral_mgr_->ClearWebcamStream();
+        }
+        if (tcp_res_bridge_) {
+            tcp_res_bridge_->OnClientDisconnected();
         }
         if (was_rdp && session_ended_cb_) {
             session_ended_cb_(true, lock_on_rdp);
@@ -319,7 +396,7 @@ public:
     }
 
     void SetBeaconDetails(const std::string& hostname, const std::string& host_ip,
-                          const std::string& access_code, const std::string& gpu_name,
+                          const std::string& /*access_code*/, const std::string& gpu_name,
                           uint8_t active_monitors, uint16_t input_port, uint16_t video_port) {
         std::lock_guard<std::mutex> lock(send_mutex_);
         std::memcpy(beacon_.magic, "OMDC", 4);
@@ -329,14 +406,24 @@ public:
         beacon_.default_video_port = video_port;
         strncpy_s(beacon_.hostname, sizeof(beacon_.hostname), hostname.c_str(), _TRUNCATE);
         strncpy_s(beacon_.host_ip, sizeof(beacon_.host_ip), host_ip.c_str(), _TRUNCATE);
-        strncpy_s(beacon_.access_code, sizeof(beacon_.access_code), access_code.c_str(), _TRUNCATE);
+        // Never broadcast any PIN or secret credential over LAN discovery
+        beacon_.access_code[0] = '\0';
         strncpy_s(beacon_.gpu_name, sizeof(beacon_.gpu_name), gpu_name.c_str(), _TRUNCATE);
         has_beacon_ = true;
+    }
+
+    void SetLoopbackTestMode(bool allow_loopback_unauthenticated) {
+        loopback_test_mode_.store(allow_loopback_unauthenticated, std::memory_order_release);
     }
 
     std::string GetConnectedClientIp() {
         std::lock_guard<std::mutex> lock(send_mutex_);
         return connected_client_ip_;
+    }
+
+    std::string GetConnectedClientId() {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        return connected_client_id_;
     }
 
     void RestoreActiveClient(const std::string& client_ip,
@@ -352,6 +439,7 @@ public:
         connected_client_ip_ = (session_mode == SESSION_MODE_RDP_LOGON && !session_user.empty())
             ? (client_ip + " (RDP User: " + session_user + ")")
             : client_ip;
+        active_client_raw_ip_ = client_ip;
         bool is_rdp = (session_mode == SESSION_MODE_RDP_LOGON);
         is_rdp_session_active_.store(is_rdp, std::memory_order_release);
         rdp_session_started_us_.store(is_rdp ? QpcClock::NowMicroseconds() : 0, std::memory_order_release);
@@ -572,11 +660,11 @@ public:
         }
     }
 
-    void SendAuthResult(const SessionAuthResponsePacket& resp) {
+    void SendAuthResultExtended(const SessionAuthResponseExtendedPacket& resp) {
         std::lock_guard<std::mutex> lock(send_mutex_);
         if (video_sock_ == INVALID_SOCKET) return;
 
-        uint8_t packet[sizeof(VideoPacketHeader) + sizeof(SessionAuthResponsePacket)];
+        uint8_t packet[sizeof(VideoPacketHeader) + sizeof(SessionAuthResponseExtendedPacket)];
         VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
         hdr->stream_id = STREAM_ID_AUTH_RESULT;
         hdr->flags = FLAG_END_OF_FRAME;
@@ -585,9 +673,15 @@ public:
         hdr->total_fragments = 1;
         hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
 
-        std::memcpy(packet + sizeof(VideoPacketHeader), &resp, sizeof(SessionAuthResponsePacket));
+        std::memcpy(packet + sizeof(VideoPacketHeader), &resp, sizeof(SessionAuthResponseExtendedPacket));
         sendto(video_sock_, reinterpret_cast<const char*>(packet), sizeof(packet), 0,
                reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
+    }
+
+    void SendAuthResult(const SessionAuthResponsePacket& resp) {
+        SessionAuthResponseExtendedPacket ext = {};
+        ext.base = resp;
+        SendAuthResultExtended(ext);
     }
 
     void SendPong(const PingPacket& pong) {
@@ -815,6 +909,8 @@ private:
                 {
                     std::lock_guard<std::mutex> lock(send_mutex_);
                     connected_client_ip_.clear();
+                    active_client_raw_ip_.clear();
+                    connected_client_id_.clear();
                     expected_rdp_user_.clear();
                 }
                 HostStartupManager::ClearActiveClientSession();
@@ -855,8 +951,11 @@ private:
 
             if (recvd < 1) continue;
 
-            last_client_activity = std::chrono::steady_clock::now();
             uint8_t msg_type = buf[0];
+            char sender_ip_str[INET_ADDRSTRLEN] = "127.0.0.1";
+            inet_ntop(AF_INET, &sender_addr.sin_addr, sender_ip_str, sizeof(sender_ip_str));
+            const bool is_loopback_test_pkt = loopback_test_mode_.load(std::memory_order_acquire) &&
+                                              IsLoopbackClientIp(sender_ip_str);
 
             // Dispatch Session Authentication & Mode Request (Mirror vs RDP-Style Windows User Logon)
             if (msg_type == INPUT_MSG_AUTH_LOGON) {
@@ -865,48 +964,102 @@ private:
                     std::string client_hostname;
                     std::string client_user;
                     std::string client_version;
+                    std::string client_id;
+                    std::string auth_token;
+                    std::string invite_id;
+                    std::string invite_secret;
                     if (recvd >= static_cast<int>(sizeof(SessionAuthExtendedPacket))) {
                         const auto& ext = *reinterpret_cast<const SessionAuthExtendedPacket*>(buf);
-                        char hbuf[65] = {}, ubuf[65] = {}, vbuf[17] = {};
-                        std::memcpy(hbuf, ext.client_hostname, 64);
-                        std::memcpy(ubuf, ext.client_user, 64);
-                        std::memcpy(vbuf, ext.client_version, 16);
-                        client_hostname = hbuf;
-                        client_user     = ubuf;
-                        client_version  = vbuf;
+                        auto copy_z = [](const char* src, size_t max_len) -> std::string {
+                            size_t n = 0;
+                            while (n < max_len && src[n] != '\0') ++n;
+                            return std::string(src, n);
+                        };
+                        client_hostname = copy_z(ext.client_hostname, 64);
+                        client_user     = copy_z(ext.client_user, 64);
+                        client_version  = copy_z(ext.client_version, 16);
+                        client_id       = omni::common::SanitizeClientId(copy_z(ext.client_id, 40));
+                        auth_token      = copy_z(ext.auth_token, 80);
+                        invite_id       = copy_z(ext.invite_id, 20);
+                        invite_secret   = copy_z(ext.invite_secret, 48);
                     }
-                    char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
-                    inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
-                    OMNI_LOG_NET(LOG_LEVEL_INFO, "Connection request from %s (%s, Mode: %s, User: '%s', Port: %u)",
-                                  ip_buf, client_hostname.empty() ? "unknown" : client_hostname.c_str(),
+                    OMNI_LOG_NET(LOG_LEVEL_INFO, "Connection request from %s (%s, Mode: %s, User: '%s', Port: %u, ClientId: '%s')",
+                                  sender_ip_str, client_hostname.empty() ? "unknown" : client_hostname.c_str(),
                                   (req.session_mode == SESSION_MODE_RDP_LOGON) ? "RDP_LOGON" : "MIRROR",
-                                  req.username, req.client_video_port);
+                                  req.username, req.client_video_port,
+                                  client_id.empty() ? "none" : client_id.c_str());
 
-                    {
+                    sockaddr_in reply_video_addr = {};
+                    reply_video_addr.sin_family = AF_INET;
+                    reply_video_addr.sin_addr = sender_addr.sin_addr;
+                    reply_video_addr.sin_port = (req.client_video_port > 0)
+                        ? htons(req.client_video_port)
+                        : default_video_port_;
+
+                    auto send_auth_reply_direct = [&](const SessionAuthResponseExtendedPacket& ext_resp) {
                         std::lock_guard<std::mutex> lock(send_mutex_);
-                        client_video_addr_.sin_addr = sender_addr.sin_addr;
-                        if (req.client_video_port > 0) {
-                            client_video_addr_.sin_port = htons(req.client_video_port);
+                        if (video_sock_ == INVALID_SOCKET) return;
+                        uint8_t pkt_out[sizeof(VideoPacketHeader) + sizeof(SessionAuthResponseExtendedPacket)];
+                        VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(pkt_out);
+                        hdr->stream_id = STREAM_ID_AUTH_RESULT;
+                        hdr->flags = FLAG_END_OF_FRAME;
+                        hdr->frame_id = 0;
+                        hdr->fragment_idx = 0;
+                        hdr->total_fragments = 1;
+                        hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+                        std::memcpy(pkt_out + sizeof(VideoPacketHeader), &ext_resp, sizeof(SessionAuthResponseExtendedPacket));
+                        sendto(video_sock_, reinterpret_cast<const char*>(pkt_out), sizeof(pkt_out), 0,
+                               reinterpret_cast<const sockaddr*>(&reply_video_addr), sizeof(reply_video_addr));
+                    };
+
+                    uint8_t req_mons = std::clamp<uint8_t>(req.requested_monitors >= 1 ? req.requested_monitors : 1, 1, 3);
+                    SessionAuthResponseExtendedPacket resp_ext = {};
+                    resp_ext.base.session_mode = req.session_mode;
+                    resp_ext.base.active_monitors = has_topology_ ? topology_.num_monitors : req_mons;
+
+                    // v3.0.0 Trust & Connection String Verification (skipped strictly for CLI local loopback benchmarks)
+                    bool is_retry_pair = false;
+                    bool used_invite = false;
+                    if (!is_loopback_test_pkt) {
+                        auto retry_age = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now() - last_paired_tp_).count();
+                        if (!invite_id.empty() && !client_id.empty() &&
+                            retry_age >= 0 && retry_age <= 10 &&
+                            _stricmp(invite_id.c_str(), last_paired_invite_id_.c_str()) == 0 &&
+                            _stricmp(client_id.c_str(), last_paired_client_id_.c_str()) == 0 &&
+                            !last_paired_trust_token_.empty()) {
+                            is_retry_pair = true;
+                            used_invite = true;
                         } else {
-                            client_video_addr_.sin_port = default_video_port_;
+                            auto trust_res = omni::common::AuthorizeClientAttempt(
+                                omni::common::GetDefaultHostTrustPath(),
+                                client_id, auth_token, invite_id, invite_secret);
+                            if (!trust_res.authorized) {
+                                resp_ext.base.status = AUTH_STATUS_ACCESS_DENIED_GROUP;
+                                resp_ext.client_rejected = trust_res.client_was_rejected ? 1 : 0;
+                                strncpy_s(resp_ext.base.message, sizeof(resp_ext.base.message),
+                                          trust_res.reason.c_str(), _TRUNCATE);
+                                send_auth_reply_direct(resp_ext);
+                                OMNI_LOG_NET(LOG_LEVEL_WARN, "[Security] Rejected untrusted connection from %s (%s): %s",
+                                              sender_ip_str, client_id.empty() ? "unknown" : client_id.c_str(),
+                                              trust_res.reason.c_str());
+                                continue;
+                            }
+                            used_invite = trust_res.used_invite;
                         }
                     }
 
-                    uint8_t req_mons = std::clamp<uint8_t>(req.requested_monitors >= 1 ? req.requested_monitors : 1, 1, 3);
-                    SessionAuthResponsePacket resp = {};
-                    resp.session_mode = req.session_mode;
-                    resp.active_monitors = has_topology_ ? topology_.num_monitors : req_mons;
-
+                    // Validate Windows / AD user credentials if RDP User Logon mode
+                    std::string auth_msg;
                     if (req.session_mode == SESSION_MODE_RDP_LOGON) {
-                        std::string auth_msg;
-                        resp.status = HostSessionManager::AuthenticateWindowsUser(
+                        resp_ext.base.status = HostSessionManager::AuthenticateWindowsUser(
                             req.username, req.domain, req.password, auth_msg);
 
-                        if (resp.status == AUTH_STATUS_OK) {
+                        if (resp_ext.base.status == AUTH_STATUS_OK) {
                             std::string console_user = HostStartupManager::GetActiveConsoleUsername(
                                 HostStartupManager::GetCurrentSessionId());
                             if (!console_user.empty() && !HostSessionManager::UsersMatch(console_user, req.username)) {
-                                resp.status = AUTH_STATUS_ACCESS_DENIED_GROUP;
+                                resp_ext.base.status = AUTH_STATUS_ACCESS_DENIED_GROUP;
                                 char conflict_buf[160];
                                 std::snprintf(conflict_buf, sizeof(conflict_buf),
                                               "Another user (%s) is currently logged in to the Host session.",
@@ -915,128 +1068,183 @@ private:
                             }
                         }
 
-                        strncpy_s(resp.message, sizeof(resp.message), auth_msg.c_str(), _TRUNCATE);
-                        SendAuthResult(resp);
-
-                        if (resp.status == AUTH_STATUS_OK) {
-                            uint16_t vport = req.client_video_port > 0 ? req.client_video_port : ntohs(default_video_port_);
-                            {
-                                std::lock_guard<std::mutex> lock(send_mutex_);
-                                connected_client_ip_ = std::string(ip_buf) + " (RDP User: " + req.username + ")";
-                                expected_rdp_user_ = req.username;
-                            }
-                            has_active_client_.store(true, std::memory_order_release);
-                            if (tcp_res_bridge_) {
-                                tcp_res_bridge_->SetAuthorizedClientIp(ip_buf);
-                            }
-                            HostStartupManager::SaveActiveClientSession(
-                                ip_buf, vport, req_mons, SESSION_MODE_RDP_LOGON, req.username);
-                            omni::common::RecordClientConnectionToHistory(
-                                client_hostname, ip_buf, client_user, client_version, req_mons,
-                                std::string("RDP User Logon (") + req.username + ")");
-                            std::printf("[Auth] %s\n", auth_msg.c_str());
-                            OMNI_LOG_NET(LOG_LEVEL_INFO, "Authentication succeeded for %s: %s (requested_monitors=%u)",
-                                          req.username, auth_msg.c_str(), req_mons);
-
-                            int64_t auth_now_us = QpcClock::NowMicroseconds();
-                            is_rdp_session_active_.store(true, std::memory_order_release);
-                            rdp_session_started_us_.store(auth_now_us, std::memory_order_release);
-                            last_winlogon_remote_input_us_.store(auth_now_us, std::memory_order_release);
-                            HostSessionManager::SetLocalLockScreenCurtain(false, req.username);
-                            ParsecVddManager::Instance().SetPrivacyInputBlocked(!IsLoopbackClientIp(ip_buf));
-
-                            // Attach Parsec Virtual Displays and detach local physical displays directly
-                            // without locking the workstation or flashing LocalPrivacyCurtain first.
-                            bool can_winlogon = HostStartupManager::CanAccessWinlogonDesktop();
-                            bool is_default_desk = IsInputDesktopDefault();
-                            DWORD cur_sid = HostStartupManager::GetCurrentSessionId();
-                            bool session_locked = HostStartupManager::IsSessionLocked(cur_sid) || IsInputDesktopWinlogon();
-                            if (session_locked && cred_unlock_srv_) {
-                                cred_unlock_srv_->ArmUnlock(req.username, req.domain, req.password);
-                                last_auto_unlock_armed_us_.store(auth_now_us, std::memory_order_release);
-                                OMNI_LOG_ACT("CredProvAutoUnlockArmed: user='%s' session=%lu winlogon=%d",
-                                              req.username, static_cast<unsigned long>(cur_sid),
-                                              IsInputDesktopWinlogon() ? 1 : 0);
-                                std::thread([]() {
-                                    // Trigger SAS & dismiss Win11 LockApp curtain so OmniCredProvider unlocks seamlessly
-                                    HMODULE hSas = LoadLibraryA("sas.dll");
-                                    if (hSas) {
-                                        using PfnSendSAS = VOID(WINAPI*)(BOOL);
-                                        auto pSendSAS = reinterpret_cast<PfnSendSAS>(GetProcAddress(hSas, "SendSAS"));
-                                        if (pSendSAS) pSendSAS(FALSE);
-                                        FreeLibrary(hSas);
-                                    }
-                                    Sleep(220);
-                                    if (IsInputDesktopWinlogon()) {
-                                        SwitchThreadToInputDesktop();
-                                        INPUT space[2] = {};
-                                        space[0].type = INPUT_KEYBOARD;
-                                        space[0].ki.wVk = VK_SPACE;
-                                        space[0].ki.dwExtraInfo = OMNI_INJECTED_INPUT_TAG;
-                                        space[1] = space[0];
-                                        space[1].ki.dwFlags = KEYEVENTF_KEYUP;
-                                        SendInput(2, space, sizeof(INPUT));
-                                    }
-                                }).detach();
-                            }
-                            auto lock_policy = ParsecVddManager::ComputeRdpConnectPolicy(can_winlogon, is_default_desk);
-                            if (lock_policy.enable_privacy_curtain) {
-                                ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
-                            }
-                            if (session_mode_cb_) {
-                                session_mode_cb_(lock_policy.allow_virtual_only_now,
-                                                 req_mons,
-                                                 lock_policy.should_lock_workstation);
-                            }
-                            OMNI_LOG_ACT("HostSessionConnectDisplayIsolation: user='%s' allow_vonly=%d lock_on_connect=%d can_winlogon=%d default_desk=%d",
-                                          req.username,
-                                          lock_policy.allow_virtual_only_now ? 1 : 0,
-                                          lock_policy.should_lock_workstation ? 1 : 0,
-                                          can_winlogon ? 1 : 0,
-                                          is_default_desk ? 1 : 0);
-
-                            BroadcastTopology();
-                            CheckAndSendCursorUpdate(true);
-                            if (force_idr_cb_) force_idr_cb_();
-                        } else {
+                        if (resp_ext.base.status != AUTH_STATUS_OK) {
+                            strncpy_s(resp_ext.base.message, sizeof(resp_ext.base.message), auth_msg.c_str(), _TRUNCATE);
+                            send_auth_reply_direct(resp_ext);
                             std::printf("[Auth] Rejected remote logon from %s: %s\n", req.username, auth_msg.c_str());
                             OMNI_LOG_NET(LOG_LEVEL_WARN, "Authentication failed for %s: %s", req.username, auth_msg.c_str());
+                            continue;
                         }
                     } else {
-                        uint16_t vport = req.client_video_port > 0 ? req.client_video_port : ntohs(default_video_port_);
-                        bool was_rdp = is_rdp_session_active_.exchange(false);
-                        rdp_session_started_us_.store(0, std::memory_order_release);
-                        {
-                            std::lock_guard<std::mutex> lock(send_mutex_);
-                            connected_client_ip_ = ip_buf;
+                        resp_ext.base.status = AUTH_STATUS_OK;
+                        auth_msg = "Direct Mirror Session Connected.";
+                    }
+
+                    // Persist & issue pairing trust token + record client in Host's Saved Clients list
+                    if (!is_loopback_test_pkt && !client_id.empty()) {
+                        std::string conn_label = (req.session_mode == SESSION_MODE_RDP_LOGON)
+                            ? (std::string("Windows/AD Logon (") + req.username + ")")
+                            : std::string("Mirror Session");
+                        std::string info_str = std::string(sender_ip_str);
+                        if (!client_user.empty()) info_str += " | User: " + client_user;
+                        info_str += " | " + std::to_string(std::max<uint8_t>(1, req_mons)) + " Mon";
+                        if (!client_version.empty()) info_str += " | v" + client_version;
+
+                        if (is_retry_pair) {
+                            resp_ext.trust_issued = 1;
+                            strncpy_s(resp_ext.issued_client_id, sizeof(resp_ext.issued_client_id),
+                                      last_paired_client_id_.c_str(), _TRUNCATE);
+                            strncpy_s(resp_ext.issued_trust_token, sizeof(resp_ext.issued_trust_token),
+                                      last_paired_trust_token_.c_str(), _TRUNCATE);
+                        } else {
+                            std::string issued_tok;
+                            omni::common::CommitClientPairingAndSession(
+                                omni::common::GetDefaultHostTrustPath(),
+                                client_id,
+                                client_hostname.empty() ? std::string(sender_ip_str) : client_hostname,
+                                sender_ip_str,
+                                info_str,
+                                conn_label,
+                                used_invite ? invite_id : "",
+                                used_invite,
+                                issued_tok);
+                            if (used_invite && !issued_tok.empty()) {
+                                last_paired_invite_id_ = invite_id;
+                                last_paired_client_id_ = client_id;
+                                last_paired_trust_token_ = issued_tok;
+                                last_paired_tp_ = std::chrono::steady_clock::now();
+                                resp_ext.trust_issued = 1;
+                                strncpy_s(resp_ext.issued_client_id, sizeof(resp_ext.issued_client_id),
+                                          client_id.c_str(), _TRUNCATE);
+                                strncpy_s(resp_ext.issued_trust_token, sizeof(resp_ext.issued_trust_token),
+                                          issued_tok.c_str(), _TRUNCATE);
+                            }
+                        }
+                    }
+
+                    uint16_t vport = req.client_video_port > 0 ? req.client_video_port : ntohs(default_video_port_);
+                    {
+                        std::lock_guard<std::mutex> lock(send_mutex_);
+                        client_video_addr_ = reply_video_addr;
+                        active_client_raw_ip_ = sender_ip_str;
+                        connected_client_id_ = client_id;
+                        if (req.session_mode == SESSION_MODE_RDP_LOGON) {
+                            connected_client_ip_ = std::string(sender_ip_str) + " (RDP User: " + req.username + ")";
+                            expected_rdp_user_ = req.username;
+                        } else {
+                            connected_client_ip_ = sender_ip_str;
                             expected_rdp_user_.clear();
                         }
-                        has_active_client_.store(true, std::memory_order_release);
-                        has_active_client_.store(true, std::memory_order_release);
-                        if (tcp_res_bridge_) {
-                            tcp_res_bridge_->SetAuthorizedClientIp(ip_buf);
+                    }
+                    last_client_activity = std::chrono::steady_clock::now();
+                    has_active_client_.store(true, std::memory_order_release);
+                    if (tcp_res_bridge_) {
+                        tcp_res_bridge_->SetAuthorizedClientIp(sender_ip_str);
+                    }
+                    HostStartupManager::SaveActiveClientSession(
+                        sender_ip_str, vport, req_mons, req.session_mode,
+                        (req.session_mode == SESSION_MODE_RDP_LOGON) ? req.username : "");
+                    omni::common::RecordClientConnectionToHistory(
+                        client_hostname, sender_ip_str, client_user, client_version, req_mons,
+                        (req.session_mode == SESSION_MODE_RDP_LOGON)
+                            ? (std::string("RDP User Logon (") + req.username + ")")
+                            : "Direct Mirror");
+
+                    strncpy_s(resp_ext.base.message, sizeof(resp_ext.base.message), auth_msg.c_str(), _TRUNCATE);
+                    send_auth_reply_direct(resp_ext);
+
+                    if (req.session_mode == SESSION_MODE_RDP_LOGON) {
+                        std::printf("[Auth] %s\n", auth_msg.c_str());
+                        OMNI_LOG_NET(LOG_LEVEL_INFO, "Authentication succeeded for %s: %s (requested_monitors=%u)",
+                                      req.username, auth_msg.c_str(), req_mons);
+
+                        int64_t auth_now_us = QpcClock::NowMicroseconds();
+                        is_rdp_session_active_.store(true, std::memory_order_release);
+                        rdp_session_started_us_.store(auth_now_us, std::memory_order_release);
+                        last_winlogon_remote_input_us_.store(auth_now_us, std::memory_order_release);
+                        HostSessionManager::SetLocalLockScreenCurtain(false, req.username);
+                        ParsecVddManager::Instance().SetPrivacyInputBlocked(!IsLoopbackClientIp(sender_ip_str));
+
+                        bool can_winlogon = HostStartupManager::CanAccessWinlogonDesktop();
+                        bool is_default_desk = IsInputDesktopDefault();
+                        DWORD cur_sid = HostStartupManager::GetCurrentSessionId();
+                        bool session_locked = HostStartupManager::IsSessionLocked(cur_sid) || IsInputDesktopWinlogon();
+                        if (session_locked && cred_unlock_srv_) {
+                            cred_unlock_srv_->ArmUnlock(req.username, req.domain, req.password);
+                            last_auto_unlock_armed_us_.store(auth_now_us, std::memory_order_release);
+                            OMNI_LOG_ACT("CredProvAutoUnlockArmed: user='%s' session=%lu winlogon=%d",
+                                          req.username, static_cast<unsigned long>(cur_sid),
+                                          IsInputDesktopWinlogon() ? 1 : 0);
+                            std::thread([]() {
+                                HMODULE hSas = LoadLibraryA("sas.dll");
+                                if (hSas) {
+                                    using PfnSendSAS = VOID(WINAPI*)(BOOL);
+                                    auto pSendSAS = reinterpret_cast<PfnSendSAS>(GetProcAddress(hSas, "SendSAS"));
+                                    if (pSendSAS) pSendSAS(FALSE);
+                                    FreeLibrary(hSas);
+                                }
+                                Sleep(220);
+                                if (IsInputDesktopWinlogon()) {
+                                    SwitchThreadToInputDesktop();
+                                    INPUT space[2] = {};
+                                    space[0].type = INPUT_KEYBOARD;
+                                    space[0].ki.wVk = VK_SPACE;
+                                    space[0].ki.dwExtraInfo = OMNI_INJECTED_INPUT_TAG;
+                                    space[1] = space[0];
+                                    space[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                                    SendInput(2, space, sizeof(INPUT));
+                                }
+                            }).detach();
                         }
-                        HostStartupManager::SaveActiveClientSession(
-                            ip_buf, vport, req_mons, SESSION_MODE_MIRROR, "");
-                        omni::common::RecordClientConnectionToHistory(
-                            client_hostname, ip_buf, client_user, client_version, req_mons,
-                            "Direct Mirror");
-                        resp.status = AUTH_STATUS_OK;
-                        strncpy_s(resp.message, sizeof(resp.message), "Direct Mirror Session Connected.", _TRUNCATE);
+                        auto lock_policy = ParsecVddManager::ComputeRdpConnectPolicy(can_winlogon, is_default_desk);
+                        if (lock_policy.enable_privacy_curtain) {
+                            ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
+                        }
+                        if (session_mode_cb_) {
+                            session_mode_cb_(lock_policy.allow_virtual_only_now,
+                                             req_mons,
+                                             lock_policy.should_lock_workstation);
+                        }
+                        OMNI_LOG_ACT("HostSessionConnectDisplayIsolation: user='%s' allow_vonly=%d lock_on_connect=%d can_winlogon=%d default_desk=%d",
+                                      req.username,
+                                      lock_policy.allow_virtual_only_now ? 1 : 0,
+                                      lock_policy.should_lock_workstation ? 1 : 0,
+                                      can_winlogon ? 1 : 0,
+                                      is_default_desk ? 1 : 0);
+
+                        BroadcastTopology();
+                        CheckAndSendCursorUpdate(true);
+                        if (force_idr_cb_) force_idr_cb_();
+                    } else {
+                        bool was_rdp = is_rdp_session_active_.exchange(false);
+                        rdp_session_started_us_.store(0, std::memory_order_release);
                         HostSessionManager::SetLocalLockScreenCurtain(false, "");
                         ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
                         if (was_rdp && session_mode_cb_) {
                             session_mode_cb_(false, req_mons, false);
                         }
-                        SendAuthResult(resp);
                         BroadcastTopology();
                         CheckAndSendCursorUpdate(true);
-                        OMNI_LOG_NET(LOG_LEVEL_INFO, "Mirror session connected from %s (Monitors: %u)", ip_buf, resp.active_monitors);
+                        OMNI_LOG_NET(LOG_LEVEL_INFO, "Mirror session connected from %s (Monitors: %u)", sender_ip_str, resp_ext.base.active_monitors);
                         if (force_idr_cb_) force_idr_cb_();
                     }
                 }
                 continue;
             }
+
+            // Gate all non-auth packets: must come from the currently authenticated session peer
+            if (!is_loopback_test_pkt) {
+                bool authorized_peer = has_active_client_.load(std::memory_order_acquire);
+                if (authorized_peer) {
+                    std::lock_guard<std::mutex> lock(send_mutex_);
+                    authorized_peer = !active_client_raw_ip_.empty() &&
+                                      (_stricmp(active_client_raw_ip_.c_str(), sender_ip_str) == 0);
+                }
+                if (!authorized_peer) {
+                    continue;
+                }
+            }
+            last_client_activity = std::chrono::steady_clock::now();
 
             // Dispatch Dynamic Host Native Resolution Matching Request
             if (msg_type == INPUT_MSG_SET_RESOLUTION) {
@@ -1068,6 +1276,8 @@ private:
                 {
                     std::lock_guard<std::mutex> lock(send_mutex_);
                     connected_client_ip_.clear();
+                    active_client_raw_ip_.clear();
+                    connected_client_id_.clear();
                     expected_rdp_user_.clear();
                 }
                 HostStartupManager::ClearActiveClientSession();
@@ -1221,15 +1431,14 @@ private:
                 continue;
             }
 
-            // If an already-connected Client sends mouse/keyboard input right after a session switch,
+            // If an already-connected Client (in loopback test mode) sends mouse/keyboard input right after a session switch,
             // immediately adopt its IP address so video frames flow without waiting for the next keepalive!
-            {
+            if (is_loopback_test_pkt) {
                 std::lock_guard<std::mutex> lock(send_mutex_);
                 if (connected_client_ip_.empty()) {
-                    char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
-                    inet_ntop(AF_INET, &sender_addr.sin_addr, ip_buf, sizeof(ip_buf));
                     client_video_addr_.sin_addr = sender_addr.sin_addr;
-                    connected_client_ip_ = ip_buf;
+                    connected_client_ip_ = sender_ip_str;
+                    active_client_raw_ip_ = sender_ip_str;
                     has_active_client_.store(true, std::memory_order_release);
                 }
             }
@@ -1510,7 +1719,14 @@ private:
     HostDiscoveryBeacon beacon_{};
     bool has_beacon_ = false;
     std::string connected_client_ip_;
+    std::string active_client_raw_ip_;
+    std::string connected_client_id_;
     std::atomic<bool> has_active_client_{false};
+    std::atomic<bool> loopback_test_mode_{false};
+    std::string last_paired_invite_id_;
+    std::string last_paired_client_id_;
+    std::string last_paired_trust_token_;
+    std::chrono::steady_clock::time_point last_paired_tp_{};
 
     std::atomic<bool> running_{false};
     std::thread input_thread_;

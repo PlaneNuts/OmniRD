@@ -114,15 +114,6 @@ static std::string GetHostComputerName() {
     return std::string(buf);
 }
 
-static std::string GenerateAccessCode() {
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<int> dist(100000, 999999);
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "%06d", dist(gen));
-    return HostStartupManager::LoadOrSavePersistentPin(std::string(buf));
-}
-
 static BOOL WINAPI ConsoleCtrlHandler(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) {
         g_running.store(false);
@@ -817,8 +808,8 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             add_lbl(line2.c_str(), 34, 114, 512, 20, omni::common::UiFontRole::Body);
             g_lbl_displays = add_lbl(line3.c_str(), 34, 138, 512, 22, omni::common::UiFontRole::Body);
 
-            add_lbl("Session Access PIN:", 34, 182, 155, 24, omni::common::UiFontRole::Body);
-            g_lbl_pin = add_lbl(g_dash_info.access_code.c_str(), 196, 174, 240, 36, omni::common::UiFontRole::Code);
+            add_lbl("Host Security:", 34, 182, 155, 24, omni::common::UiFontRole::Body);
+            g_lbl_pin = add_lbl("Connection String Trust Active", 196, 178, 340, 32, omni::common::UiFontRole::Body);
 
             // Live Telemetry Card labels (2-line tall status so long RDP/monitor hints never clip!)
             g_lbl_status = add_lbl("Status: Listening for Client on UDP :48011 (Broadcasting LAN Beacon on :48012)...",
@@ -1040,7 +1031,7 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
                 // Disconnect remote client locally from Host Server Dashboard without locking local user out
                 OMNI_LOG_ACT("HostDisconnectClient: trigger=%s", LOWORD(wparam) == ID_TRAY_DISCONNECT ? "tray_menu" : "dashboard_btn");
                 if (g_net_engine_ptr) {
-                    g_net_engine_ptr->DisconnectCurrentClient("Session disconnected locally from Host Server Dashboard");
+                    g_net_engine_ptr->CloseActiveClientSession("*", false, "Session closed from Host Server Dashboard");
                 }
                 HostSessionManager::SetLocalLockScreenCurtain(false, "");
                 SetWindowTextA(g_lbl_status, "Status: Remote client disconnected. Local console active.");
@@ -1356,6 +1347,9 @@ int main(int argc, char* argv[]) {
         std::printf("[Error] Failed to initialize UDP Network Engine.\n");
         return 1;
     }
+    if (duration_seconds > 0 && omni::host::HostNetworkEngine::IsLoopbackClientIp(client_ip)) {
+        net_engine.SetLoopbackTestMode(true);
+    }
 
     omni::common::TcpResourceHostBridge tcp_res_bridge;
     tcp_res_bridge.SetLogger([](const std::string& msg) {
@@ -1444,7 +1438,7 @@ int main(int argc, char* argv[]) {
 
     g_dash_info.hostname = GetHostComputerName();
     g_dash_info.lan_ip = GetLocalLanIp();
-    g_dash_info.access_code = GenerateAccessCode();
+    g_dash_info.access_code.clear();
     g_dash_info.gpu_name = pipeline.GetGpuName();
     g_dash_info.input_port = input_port;
     g_dash_info.video_port = video_port;
@@ -1453,17 +1447,17 @@ int main(int argc, char* argv[]) {
     net_engine.SetBeaconDetails(
         g_dash_info.hostname,
         g_dash_info.lan_ip,
-        g_dash_info.access_code,
+        "",
         g_dash_info.gpu_name,
         static_cast<uint8_t>(std::max<size_t>(1, g_dash_info.monitor_count)),
         input_port,
         video_port);
 
     std::printf("\n====================================================================\n");
-    std::printf("  HOST CONNECTION DETAILS (Ready for Client):\n");
+    std::printf("  HOST CONNECTION DETAILS (Ready for Connection Strings):\n");
     std::printf("  -> Host Name   : %s\n", g_dash_info.hostname.c_str());
     std::printf("  -> Host LAN IP : %s:%u\n", g_dash_info.lan_ip.c_str(), input_port);
-    std::printf("  -> Access PIN  : %s\n", g_dash_info.access_code.c_str());
+    std::printf("  -> Trust Mode  : Connection Strings & Paired Client Tokens\n");
     std::printf("  -> Monitors    : %zu active on %s\n", g_dash_info.monitor_count, g_dash_info.gpu_name.c_str());
     std::printf("====================================================================\n\n");
 
@@ -1585,8 +1579,15 @@ int main(int argc, char* argv[]) {
     auto poll_ui_ipc_and_publish_state = [&](bool force_publish) {
         if (hUiDisconnectEv && WaitForSingleObject(hUiDisconnectEv, 0) == WAIT_OBJECT_0) {
             ResetEvent(hUiDisconnectEv);
-            OMNI_LOG_ACT("HostDisconnectClient: trigger=unified_ui");
-            net_engine.DisconnectCurrentClient("Session disconnected from Omni RD Host Tab");
+            std::string target_id = "*";
+            bool reject_cli = false;
+            omni::common::ConsumeUiDisconnectRequest(target_id, reject_cli);
+            OMNI_LOG_ACT("HostDisconnectClient: trigger=unified_ui target=%s reject=%d",
+                          target_id.c_str(), reject_cli ? 1 : 0);
+            std::string notice = reject_cli
+                ? "This client was removed/rejected by the Host. A new Connection String is required to reconnect."
+                : "Session closed by Host.";
+            net_engine.CloseActiveClientSession(target_id, reject_cli, notice);
             HostSessionManager::SetLocalLockScreenCurtain(false, "");
             if (g_lbl_status) {
                 SetWindowTextA(g_lbl_status, "Status: Remote client disconnected. Local console active.");
@@ -1624,11 +1625,12 @@ int main(int argc, char* argv[]) {
         last_snap_tp = now_tp;
 
         omni::common::HostRuntimeSnapshot snap;
-        snap.hostname         = g_dash_info.hostname;
-        snap.lan_ip           = g_dash_info.lan_ip;
-        snap.gpu_name         = g_dash_info.gpu_name;
-        snap.access_pin       = g_dash_info.access_code;
-        snap.connected_client = net_engine.GetConnectedClientIp();
+        snap.hostname            = g_dash_info.hostname;
+        snap.lan_ip              = g_dash_info.lan_ip;
+        snap.gpu_name            = g_dash_info.gpu_name;
+        snap.access_pin.clear();
+        snap.connected_client    = net_engine.GetConnectedClientIp();
+        snap.connected_client_id = net_engine.GetConnectedClientId();
         snap.monitor_count    = static_cast<uint32_t>(pipeline.GetActiveStreamsCount());
         snap.video_port       = video_port;
         snap.input_port       = input_port;

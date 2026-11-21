@@ -446,21 +446,28 @@ static void PerformUninstallThread(std::string install_dir) {
         RegDeleteValueA(hRun, "Omni_RD_Host");
         RegCloseKey(hRun);
     }
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Omni_RD");
     RegDeleteKeyA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Omni_RD");
+    RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\Omni_RD");
+    RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\Omni_RD");
     RegDeleteKeyA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Omni_RD");
 
-    PostStatus(85, "Removing Desktop shortcuts, logs & installation directory...");
+    PostStatus(85, "Removing Desktop shortcuts, saved connection lists, logs & installation directory...");
     CleanOldDesktopShortcuts();
     RemoveDirectoryRecursive(install_dir);
 
     char prog_data[MAX_PATH] = {};
-    if (GetEnvironmentVariableA("ProgramData", prog_data, sizeof(prog_data)) > 0) {
-        std::string omni_data_dir = std::string(prog_data) + "\\Omni_RD";
-        RemoveDirectoryRecursive(omni_data_dir + "\\logs");
-        RemoveDirectoryA(omni_data_dir.c_str());
+    if (GetEnvironmentVariableA("ProgramData", prog_data, sizeof(prog_data)) > 0 && prog_data[0] != '\0') {
+        RemoveDirectoryRecursive(std::string(prog_data) + "\\Omni_RD");
+    } else {
+        RemoveDirectoryRecursive("C:\\ProgramData\\Omni_RD");
+    }
+    char local_app[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, local_app)) && local_app[0] != '\0') {
+        RemoveDirectoryRecursive(std::string(local_app) + "\\Omni_RD");
     }
 
-    PostStatus(100, "Full Uninstall Complete! Omni_RD has been completely removed.");
+    PostStatus(100, "Full Uninstall Complete! All Omni_RD components and saved connection lists removed.");
     if (g_hwnd) {
         PostMessageA(g_hwnd, WM_UNINSTALL_DONE, 0, 0);
     }
@@ -913,7 +920,8 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                 std::string target_dir = dir_buf;
                 std::string prompt = "Are you sure you want to perform a Full Uninstall of Omni_RD?\n\n"
                                      "This will stop and delete the Omni_RD Host SYSTEM Service, terminate active processes, "
-                                     "remove virtual display nodes, delete firewall rules & shortcuts, and remove:\n" + target_dir;
+                                     "remove virtual display nodes, delete firewall rules & shortcuts, clear saved host/client "
+                                     "connection lists & trust keys, and remove:\n" + target_dir;
                 if (MessageBoxA(hwnd, prompt.c_str(), "Confirm Omni Remote Desktop Uninstall", MB_YESNO | MB_ICONWARNING) == IDYES) {
                     EnableWindow(g_btn_uninstall, FALSE);
                     EnableWindow(g_btn_install, FALSE);
