@@ -30,17 +30,20 @@ public:
 
     // Returns true if this process is the primary interactive GUI instance.
     // Returns false if another interactive GUI instance already holds the mutex
-    // (after signaling it via restore_event_name to restore/focus its window).
+    // (after optionally signaling it via restore_event_name to restore/focus its window).
     bool AcquireOrSignalExisting(const char* mutex_name = kClientGuiMutexName,
-                                 const char* restore_event_name = kClientGuiRestoreEv) {
+                                 const char* restore_event_name = kClientGuiRestoreEv,
+                                 bool signal_existing = true) {
         Release();
         mutex_ = CreateMutexA(nullptr, FALSE, mutex_name);
         if (!mutex_) return true; // Fail open cleanly if OS refuses handle creation
         if (GetLastError() == ERROR_ALREADY_EXISTS) {
-            HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, restore_event_name);
-            if (ev) {
-                SetEvent(ev);
-                CloseHandle(ev);
+            if (signal_existing) {
+                HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, restore_event_name);
+                if (ev) {
+                    SetEvent(ev);
+                    CloseHandle(ev);
+                }
             }
             CloseHandle(mutex_);
             mutex_ = nullptr;
@@ -83,6 +86,11 @@ public:
     ClientTrayController() = default;
     ~ClientTrayController() { Destroy(); }
 
+    void SetNotifyTarget(HWND notify_hwnd, UINT notify_msg) {
+        notify_hwnd_ = notify_hwnd;
+        notify_msg_ = notify_msg;
+    }
+
     bool EnsureCreated(bool show_disconnect_item, const char* tooltip = "Omni Remote Desktop") {
         show_disconnect_ = show_disconnect_item;
         if (!hwnd_) {
@@ -105,7 +113,11 @@ public:
             nid.uID = 101;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = kTrayCallbackMsg;
-            nid.hIcon = LoadIconA(GetModuleHandleA(nullptr), MAKEINTRESOURCEA(1));
+            HINSTANCE hinst = GetModuleHandleA(nullptr);
+            nid.hIcon = static_cast<HICON>(LoadImageA(
+                hinst, MAKEINTRESOURCEA(1), IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+            if (!nid.hIcon) nid.hIcon = LoadIconA(hinst, MAKEINTRESOURCEA(1));
             if (!nid.hIcon) nid.hIcon = LoadIconA(nullptr, IDI_APPLICATION);
             strncpy_s(nid.szTip, sizeof(nid.szTip), tooltip ? tooltip : "Omni Remote Desktop", _TRUNCATE);
             icon_added_ = (Shell_NotifyIconA(NIM_ADD, &nid) != FALSE);
@@ -149,6 +161,13 @@ private:
     static constexpr UINT kCmdDisconnect   = 1002;
     static constexpr UINT kCmdExit         = 1003;
 
+    void QueueAction(ClientTrayAction act) {
+        pending_action_.store(static_cast<int>(act), std::memory_order_release);
+        if (notify_hwnd_ && notify_msg_ != 0 && IsWindow(notify_hwnd_)) {
+            PostMessageA(notify_hwnd_, notify_msg_, 0, 0);
+        }
+    }
+
     static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTA*>(lparam);
@@ -158,13 +177,13 @@ private:
         auto* self = reinterpret_cast<ClientTrayController*>(GetWindowLongPtrA(hwnd, GWLP_USERDATA));
         if (self && msg == kTrayCallbackMsg) {
             if (lparam == WM_LBUTTONDBLCLK || lparam == WM_LBUTTONUP) {
-                self->pending_action_.store(static_cast<int>(ClientTrayAction::Restore), std::memory_order_release);
+                self->QueueAction(ClientTrayAction::Restore);
             } else if (lparam == WM_RBUTTONUP || lparam == WM_CONTEXTMENU) {
                 POINT pt{};
                 GetCursorPos(&pt);
                 HMENU menu = CreatePopupMenu();
                 if (menu) {
-                    AppendMenuA(menu, MF_STRING, kCmdRestore, "Restore Omni RD Window");
+                    AppendMenuA(menu, MF_STRING, kCmdRestore, "Open / Restore Omni RD Window");
                     if (self->show_disconnect_) {
                         AppendMenuA(menu, MF_STRING, kCmdDisconnect, "Disconnect Session");
                     }
@@ -174,11 +193,11 @@ private:
                     UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
                     DestroyMenu(menu);
                     if (cmd == kCmdRestore) {
-                        self->pending_action_.store(static_cast<int>(ClientTrayAction::Restore), std::memory_order_release);
+                        self->QueueAction(ClientTrayAction::Restore);
                     } else if (cmd == kCmdDisconnect) {
-                        self->pending_action_.store(static_cast<int>(ClientTrayAction::Disconnect), std::memory_order_release);
+                        self->QueueAction(ClientTrayAction::Disconnect);
                     } else if (cmd == kCmdExit) {
-                        self->pending_action_.store(static_cast<int>(ClientTrayAction::Exit), std::memory_order_release);
+                        self->QueueAction(ClientTrayAction::Exit);
                     }
                 }
             }
@@ -188,6 +207,8 @@ private:
     }
 
     HWND hwnd_ = nullptr;
+    HWND notify_hwnd_ = nullptr;
+    UINT notify_msg_ = 0;
     bool icon_added_ = false;
     bool show_disconnect_ = false;
     std::atomic<int> pending_action_{ 0 };

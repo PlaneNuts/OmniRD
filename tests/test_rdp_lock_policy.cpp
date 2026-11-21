@@ -1082,6 +1082,49 @@ void TestDisplayMigrationMapping() {
                 snapped.y >= 0 && (snapped.y + snapped.h) <= 1032 &&
                 snapped.w == 1000 && snapped.h == 700,
                 "Snapped off-stream window must preserve size and land centered inside Stream 0 work area");
+
+    // 7) Per-monitor Taskbar Edge & Dimension Preservation (multi-row primary + 1-row secondary)
+    {
+        DisplayWorkRect mon0{ 0, 0, 1920, 1080 };
+        DisplayWorkRect work0{ 0, 0, 1920, 960 };
+        DisplayWorkRect tray0{ 0, 960, 1920, 1080 };
+        uint32_t edge0 = 0;
+        long thick0 = 0;
+        DetectTaskbarEdgeAndThickness(mon0, work0, &tray0, edge0, thick0);
+        OMNI_CHECK(edge0 == kTaskbarEdgeBottom && thick0 == 120,
+                    "Unlocked 3-row bottom taskbar (120px) must detect Bottom edge + 120px thickness");
+
+        DisplayWorkRect vmon0{ 0, 0, 1920, 1080 };
+        auto t0_same = ComputeTargetTaskbarRect(vmon0, edge0, thick0, 1920, 1080);
+        OMNI_CHECK(t0_same.left == 0 && t0_same.top == 960 && t0_same.right == 1920 && t0_same.bottom == 1080,
+                    "Matching 1920x1080 virtual monitor must preserve 120px taskbar rect 1:1");
+
+        DisplayWorkRect mon1{ 1920, 0, 4480, 1440 };
+        DisplayWorkRect work1{ 1920, 0, 4480, 1400 };
+        uint32_t edge1 = 0;
+        long thick1 = 0;
+        DetectTaskbarEdgeAndThickness(mon1, work1, nullptr, edge1, thick1);
+        OMNI_CHECK(edge1 == kTaskbarEdgeBottom && thick1 == 40,
+                    "Work-area inset fallback must detect 1-row secondary taskbar (40px)");
+
+        DisplayWorkRect vmon1_scaled{ 1920, 0, 3840, 1080 };
+        auto t1_scaled = ComputeTargetTaskbarRect(vmon1_scaled, edge1, thick1, 2560, 1440);
+        OMNI_CHECK(t1_scaled.left == 1920 && t1_scaled.right == 3840 &&
+                    (t1_scaled.bottom - t1_scaled.top) == 30,
+                    "Scaled secondary monitor taskbar must scale thickness proportionally cleanly");
+
+        DisplayWorkRect left_mon{ 0, 0, 1920, 1080 };
+        DisplayWorkRect left_work{ 72, 0, 1920, 1080 };
+        DisplayWorkRect left_tray{ 0, 0, 72, 1080 };
+        uint32_t edge_l = 99;
+        long thick_l = 0;
+        DetectTaskbarEdgeAndThickness(left_mon, left_work, &left_tray, edge_l, thick_l);
+        OMNI_CHECK(edge_l == kTaskbarEdgeLeft && thick_l == 72,
+                    "Vertical left taskbar must detect Left edge + 72px width");
+        auto tl = ComputeTargetTaskbarRect(vmon0, edge_l, thick_l, 1920, 1080);
+        OMNI_CHECK(tl.left == 0 && tl.top == 0 && tl.right == 72 && tl.bottom == 1080,
+                    "Vertical left taskbar rect must carry over cleanly");
+    }
 }
 
 void TestCredProvAndMicSink() {
@@ -1581,6 +1624,10 @@ void TestRdpResourcesParityAndSingleInstance() {
                     "Second interactive instance must detect existing instance and exit cleanly");
         OMNI_CHECK(primary.PollRestoreRequested(),
                     "Second launch attempt must signal primary instance to restore & focus");
+        OMNI_CHECK(!secondary.AcquireOrSignalExisting(mtx_name.c_str(), ev_name.c_str(), false),
+                    "Quiet tray launch must detect existing instance without stealing focus");
+        OMNI_CHECK(!primary.PollRestoreRequested(),
+                    "Quiet tray launch with signal_existing=false must not set restore event");
         primary.Release();
     }
 

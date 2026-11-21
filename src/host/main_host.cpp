@@ -1775,7 +1775,10 @@ int main(int argc, char* argv[]) {
                     std::string client_conn = net_engine.GetConnectedClientIp();
                     bool is_connected = !client_conn.empty();
                     g_high_res_timer.SetActive(is_connected && displays_awake);
-                    if (is_connected && displays_awake && active_mons > 0 && IsInputDesktopDefault()) {
+                    if (is_connected && displays_awake && active_mons > 0 &&
+                        !pipeline.IsEnsureWorkerActive() &&
+                        active_mons >= pipeline.GetDesiredMonitors() &&
+                        IsInputDesktopDefault()) {
                         static auto s_last_win_guard = std::chrono::steady_clock::time_point{};
                         auto guard_now = std::chrono::steady_clock::now();
                         if (s_last_win_guard.time_since_epoch().count() == 0 ||

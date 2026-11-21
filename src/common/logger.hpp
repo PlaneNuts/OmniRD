@@ -156,6 +156,46 @@ public:
         if (!writer_running_.exchange(true)) {
             writer_thread_ = std::thread([this]() { WriterLoop(); });
         }
+        InstallCrashHandler();
+    }
+
+    static LONG WINAPI UnhandledExceptionLogFilter(EXCEPTION_POINTERS* ep) {
+        DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+        void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+        char mod_name[MAX_PATH] = "unknown";
+        HMODULE hMod = nullptr;
+        uintptr_t offset = 0;
+        if (addr && GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCSTR>(addr), &hMod) && hMod) {
+            GetModuleFileNameA(hMod, mod_name, MAX_PATH);
+            offset = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(hMod);
+        }
+        Instance().WriteCrashLineSync(code, addr, mod_name, offset);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    static void InstallCrashHandler() {
+        static std::atomic<bool> s_installed{false};
+        if (!s_installed.exchange(true, std::memory_order_acq_rel)) {
+            SetUnhandledExceptionFilter(UnhandledExceptionLogFilter);
+        }
+    }
+
+    void WriteCrashLineSync(DWORD code, void* addr, const char* mod_path, uintptr_t offset) {
+        const char* base = mod_path ? std::strrchr(mod_path, '\\') : nullptr;
+        const char* mod_short = base ? (base + 1) : (mod_path ? mod_path : "unknown");
+        char line_buf[512] = {};
+        int written = snprintf(
+            line_buf, sizeof(line_buf),
+            "[FATAL] UnhandledException code=0x%08lX addr=%p module=%s+0x%llX pid=%lu tid=%lu\n",
+            code, addr, mod_short, static_cast<unsigned long long>(offset),
+            GetCurrentProcessId(), GetCurrentThreadId());
+        if (written > 0 && mutex_.try_lock()) {
+            WriteLineLocked(line_buf, static_cast<size_t>(written));
+            if (file_) std::fflush(file_);
+            mutex_.unlock();
+        }
     }
 
     void Shutdown() {

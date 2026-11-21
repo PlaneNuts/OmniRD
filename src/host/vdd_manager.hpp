@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -139,6 +140,9 @@ public:
         RECT rect{};
         DWORD hz = 60;
         bool is_primary = false;
+        uint32_t dpi = 96;
+        uint32_t taskbar_edge = omni::common::kTaskbarEdgeBottom;
+        long taskbar_thickness = 0;
     };
 
     struct RdpLockPolicyDecision {
@@ -413,11 +417,16 @@ public:
             }
         }
 
-        // Wait briefly until all expected physical monitors report as attached before migrating open windows
+        // Wait briefly until all expected physical monitors report as attached before restoring taskbars & migrating windows
         const size_t expected_native = std::max<size_t>(1, saved_physical_displays_.size());
         auto restored_native_monitors = GetAttachedMonitorAreas(false, true);
         for (int wait_attempt = 0; wait_attempt < 6 && restored_native_monitors.size() < expected_native; ++wait_attempt) {
             std::this_thread::sleep_for(150ms);
+            restored_native_monitors = GetAttachedMonitorAreas(false, true);
+        }
+
+        if (!restored_native_monitors.empty() && !saved_physical_displays_.empty()) {
+            ApplyMonitorTaskbarDimensions(restored_native_monitors, saved_physical_displays_);
             restored_native_monitors = GetAttachedMonitorAreas(false, true);
         }
 
@@ -572,10 +581,17 @@ public:
             if (need_detach) {
                 DetachPhysicalDisplaysLocked(width, height, hz, needed_parsec);
             } else {
-                EnsureExtendedDesktopLayout(width, height, hz, needed_parsec, virtual_only);
+                const auto* spec_ptr = (virtual_only && !saved_physical_displays_.empty()) ? &saved_physical_displays_ : nullptr;
+                EnsureExtendedDesktopLayout(width, height, hz, needed_parsec, virtual_only, saved_primary_dpi_, spec_ptr);
                 if (virtual_only && already_detached) {
                     auto cur_nat = FindNativeAttachedDisplayRects();
                     ApplyPrivacyCurtainForNativeRectsLocked(cur_nat);
+                }
+                if (virtual_only && !saved_physical_displays_.empty()) {
+                    auto dst_virtual = GetAttachedMonitorAreas(true, false);
+                    if (!dst_virtual.empty()) {
+                        ApplyMonitorTaskbarDimensions(dst_virtual, saved_physical_displays_);
+                    }
                 }
             }
             // Poll briefly for DWM/CCD mode switch to finish attaching displays
@@ -907,7 +923,8 @@ public:
     // (or using Parsec Monitor 0 as Primary when the Host is headless or virtual_only == true).
     static void EnsureExtendedDesktopLayout(int width = 1920, int height = 1080, int hz = 60,
                                             int target_parsec_count = 3, bool virtual_only = false,
-                                            uint32_t target_virtual_dpi = 0) {
+                                            uint32_t target_virtual_dpi = 0,
+                                            const std::vector<NativeDisplayRect>* target_specs = nullptr) {
         auto native_rects = FindNativeAttachedDisplayRects();
         std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false, true);
         if (parsec_devs.empty()) {
@@ -916,6 +933,24 @@ public:
         if (target_parsec_count >= 0 && static_cast<int>(parsec_devs.size()) > target_parsec_count) {
             parsec_devs.resize(static_cast<size_t>(target_parsec_count));
         }
+
+        auto resolve_spec_mode = [&](size_t idx, int& out_w, int& out_h, int& out_hz) {
+            out_w = width;
+            out_h = height;
+            out_hz = hz;
+            if (target_specs && idx < target_specs->size()) {
+                const auto& sp = (*target_specs)[idx];
+                long sw = sp.rect.right - sp.rect.left;
+                long sh = sp.rect.bottom - sp.rect.top;
+                if (sw >= 640 && sh >= 480) {
+                    out_w = static_cast<int>(sw);
+                    out_h = static_cast<int>(sh);
+                }
+                if (sp.hz >= 30) {
+                    out_hz = static_cast<int>(sp.hz);
+                }
+            }
+        };
 
         std::vector<std::string> attached_devs = FindAllParsecDisplayNames(true);
         OMNI_LOG_VDD(LOG_LEVEL_INFO, "EnsureExtendedDesktopLayout: native=%zu, parsec=%zu (%zu attached, first='%s'), target_parsec=%d, virtual_only=%d",
@@ -981,18 +1016,27 @@ public:
                 }
                 return rc;
             };
-            auto apply_mode = [&](const char* dev_name, LONG pos_x, LONG pos_y, bool is_primary) -> LONG {
-                return apply_mode_size(dev_name, width, height, hz, pos_x, pos_y, is_primary);
+            auto apply_mode_for_index = [&](size_t idx, const char* dev_name, LONG pos_x, LONG pos_y, bool is_primary, LONG& out_applied_w) -> LONG {
+                int pw = width, ph = height, phz = hz;
+                resolve_spec_mode(idx, pw, ph, phz);
+                out_applied_w = static_cast<LONG>(pw);
+                return apply_mode_size(dev_name, pw, ph, phz, pos_x, pos_y, is_primary);
             };
 
             if (native_rects.empty() || virtual_only) {
-                // Headless or RDP Virtual-Only mode: Parsec Display 0 becomes Primary at (0,0), extras extend right;
+                // Headless or RDP Virtual-Only mode: Parsec Display 0 becomes Primary at (0,0), extras extend right
+                // matching each physical monitor's resolution & vertical alignment when available;
                 // park any attached native displays cleanly to the right in the same batch so (0,0) vacates atomically.
-                apply_mode(parsec_devs[0].c_str(), 0, 0, true);
-                LONG next_x = static_cast<LONG>(width);
+                LONG p0_w = static_cast<LONG>(width);
+                apply_mode_for_index(0, parsec_devs[0].c_str(), 0, 0, true, p0_w);
+                LONG pri_top = (target_specs && !target_specs->empty()) ? (*target_specs)[0].rect.top : 0;
+                LONG next_x = p0_w;
                 for (size_t p = 1; p < parsec_devs.size(); ++p) {
-                    apply_mode(parsec_devs[p].c_str(), next_x, 0, false);
-                    next_x += static_cast<LONG>(width);
+                    LONG py = (target_specs && p < target_specs->size())
+                        ? ((*target_specs)[p].rect.top - pri_top) : 0;
+                    LONG pw_applied = static_cast<LONG>(width);
+                    apply_mode_for_index(p, parsec_devs[p].c_str(), next_x, py, false, pw_applied);
+                    next_x += pw_applied;
                 }
                 for (const auto& nr : native_rects) {
                     LONG nw = std::max<LONG>(640, nr.rect.right - nr.rect.left);
@@ -1010,8 +1054,9 @@ public:
                     if (nr.is_primary) base_y = nr.rect.top;
                 }
                 for (size_t p = 0; p < parsec_devs.size(); ++p) {
-                    apply_mode(parsec_devs[p].c_str(), next_x, base_y, false);
-                    next_x += static_cast<LONG>(width);
+                    LONG pw_applied = static_cast<LONG>(width);
+                    apply_mode_for_index(p, parsec_devs[p].c_str(), next_x, base_y, false, pw_applied);
+                    next_x += pw_applied;
                 }
             }
 
@@ -1043,8 +1088,9 @@ public:
                     OMNI_LOG_VDD(LOG_LEVEL_WARN, "Adapter kept native display at (%ld,%ld); parking %zu Parsec display(s) non-overlapping at x=%ld...",
                                   p0_dm.dmPosition.x, p0_dm.dmPosition.y, parsec_devs.size(), fallback_x);
                     for (size_t p = 0; p < parsec_devs.size(); ++p) {
-                        apply_mode(parsec_devs[p].c_str(), fallback_x, 0, false);
-                        fallback_x += static_cast<LONG>(width);
+                        LONG pw_applied = static_cast<LONG>(width);
+                        apply_mode_for_index(p, parsec_devs[p].c_str(), fallback_x, 0, false, pw_applied);
+                        fallback_x += pw_applied;
                     }
                     ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
                 }
@@ -1063,7 +1109,9 @@ public:
                 OMNI_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied cleanly with %zu attached Parsec Virtual Display(s)",
                               post_attached.size());
             }
-            if (target_virtual_dpi >= 96) {
+            if (target_specs && !target_specs->empty()) {
+                SyncVirtualDisplaysDpiScalesLocked(*target_specs, target_virtual_dpi);
+            } else if (target_virtual_dpi >= 96) {
                 SyncVirtualDisplaysDpiScaleLocked(target_virtual_dpi);
             }
             return;
@@ -1107,14 +1155,17 @@ private:
         std::string serialized;
         for (const auto& nd : saved_physical_displays_) {
             char rec[256];
-            std::snprintf(rec, sizeof(rec), "%s,%ld,%ld,%lu,%ld,%ld,%d;",
+            std::snprintf(rec, sizeof(rec), "%s,%ld,%ld,%lu,%ld,%ld,%d,%lu,%lu,%ld;",
                           nd.device_name.c_str(),
                           nd.rect.right - nd.rect.left,
                           nd.rect.bottom - nd.rect.top,
                           static_cast<unsigned long>(nd.hz),
                           nd.rect.left,
                           nd.rect.top,
-                          nd.is_primary ? 1 : 0);
+                          nd.is_primary ? 1 : 0,
+                          static_cast<unsigned long>(nd.dpi),
+                          static_cast<unsigned long>(nd.taskbar_edge),
+                          nd.taskbar_thickness);
             serialized += rec;
         }
         DWORD det_dw = 1;
@@ -1153,12 +1204,12 @@ private:
                 if (token.empty()) continue;
 
                 char dev[64] = {};
-                long w = 0, h = 0, x = 0, y = 0;
-                unsigned long hz = 60;
+                long w = 0, h = 0, x = 0, y = 0, tb_thick = 0;
+                unsigned long hz = 60, dpi = 96, tb_edge = omni::common::kTaskbarEdgeBottom;
                 int pri = 0;
-                if (std::sscanf(token.c_str(), "%63[^,],%ld,%ld,%lu,%ld,%ld,%d",
-                                dev, &w, &h, &hz, &x, &y, &pri) == 7 &&
-                    w >= 640 && h >= 480) {
+                int parsed = std::sscanf(token.c_str(), "%63[^,],%ld,%ld,%lu,%ld,%ld,%d,%lu,%lu,%ld",
+                                         dev, &w, &h, &hz, &x, &y, &pri, &dpi, &tb_edge, &tb_thick);
+                if (parsed >= 7 && w >= 640 && h >= 480) {
                     NativeDisplayRect nd;
                     nd.device_name = dev;
                     nd.rect.left = x;
@@ -1167,6 +1218,9 @@ private:
                     nd.rect.bottom = y + h;
                     nd.hz = static_cast<DWORD>(hz > 0 ? hz : 60);
                     nd.is_primary = (pri != 0);
+                    nd.dpi = (parsed >= 8 && dpi >= 96) ? static_cast<uint32_t>(dpi) : 96;
+                    nd.taskbar_edge = (parsed >= 9) ? static_cast<uint32_t>(tb_edge) : omni::common::kTaskbarEdgeBottom;
+                    nd.taskbar_thickness = (parsed >= 10) ? tb_thick : 0;
                     saved_physical_displays_.push_back(nd);
                 }
             }
@@ -1759,7 +1813,7 @@ private:
             for (const auto& s : snaps) {
                 if (!IsWindow(s.hwnd) || IsHungAppWindow(s.hwnd)) continue;
                 DWORD_PTR ping_res = 0;
-                if (!SendMessageTimeoutA(s.hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 120, &ping_res)) {
+                if (!SendMessageTimeoutA(s.hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 400, &ping_res)) {
                     continue;
                 }
 
@@ -1932,34 +1986,40 @@ private:
             return false;
         }
 
-        // Capture open windows & actual physical primary desktop DPI before detaching physical displays
+        // Capture open windows, per-monitor geometry, DPI & taskbar dimensions BEFORE detaching physical displays
         auto pre_native_monitors = GetAttachedMonitorAreas(false, true);
+        std::vector<NativeDisplayRect> captured_specs;
         if (!pre_native_monitors.empty()) {
-            uint32_t nat_dpi = QueryMonitorEffectiveDpi(pre_native_monitors[0].hmon);
-            if (nat_dpi >= 96) {
-                saved_primary_dpi_ = nat_dpi;
+            CaptureMonitorTaskbarGeometry(pre_native_monitors, captured_specs);
+            if (!captured_specs.empty() && captured_specs[0].dpi >= 96) {
+                saved_primary_dpi_ = captured_specs[0].dpi;
             }
         }
         auto pre_snaps = CaptureOpenWindowsOnMonitors(pre_native_monitors);
 
         auto native_rects = FindNativeAttachedDisplayRects();
         if (native_rects.empty()) {
-            EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_);
-            if (!pre_snaps.empty()) {
-                auto dst_virtual = GetAttachedMonitorAreas(true, false);
-                if (!dst_virtual.empty()) MigrateSnapshotsToMonitors(pre_snaps, dst_virtual);
+            const auto* spec_ptr = !saved_physical_displays_.empty() ? &saved_physical_displays_ : nullptr;
+            EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_, spec_ptr);
+            auto dst_virtual = GetAttachedMonitorAreas(true, false);
+            if (!dst_virtual.empty() && spec_ptr) {
+                ApplyMonitorTaskbarDimensions(dst_virtual, *spec_ptr);
+                dst_virtual = GetAttachedMonitorAreas(true, false);
+            }
+            if (!pre_snaps.empty() && !dst_virtual.empty()) {
+                MigrateSnapshotsToMonitors(pre_snaps, dst_virtual, false);
             }
             local_curtain_.Clear();
             return true;
         }
 
         if (saved_physical_displays_.empty()) {
-            saved_physical_displays_ = native_rects;
+            saved_physical_displays_ = !captured_specs.empty() ? captured_specs : native_rects;
         }
         SavePhysicalSnapshotToRegistryLocked();
 
-        // Attach Parsec displays first and promote Parsec 0 to Primary at (0,0) before detaching native displays
-        EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true);
+        // Attach Parsec displays first (matching physical monitor resolutions & DPI) and promote Parsec 0 to Primary at (0,0) before detaching native displays
+        EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_, &saved_physical_displays_);
         std::this_thread::sleep_for(250ms);
 
         for (const auto& spd : saved_physical_displays_) {
@@ -2110,21 +2170,48 @@ private:
             }
             if (layout_broken) {
                 OMNI_LOG_VDD(LOG_LEVEL_WARN, "Detected missing/overlapping Parsec display coordinates after detach attempt; repairing extended non-overlapping layout...");
-                EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_);
+                EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_, &saved_physical_displays_);
                 std::this_thread::sleep_for(200ms);
                 remaining_native = FindNativeAttachedDisplayRects();
             }
         }
 
-        // Move open Host windows to matching Virtual Monitor(s) (or Virtual Monitor 0 if single Host monitor)
-        if (!pre_snaps.empty()) {
-            auto dst_virtual = GetAttachedMonitorAreas(true, false);
-            if (dst_virtual.empty()) {
-                dst_virtual = GetAttachedMonitorAreas(false, false);
+        // Wait until all requested Parsec Virtual Displays appear in EnumDisplayMonitors before restoring taskbars or moving windows
+        // so Monitor 1 apps are never collapsed onto Monitor 0 while Monitor 1 is still PnP-attaching.
+        const size_t expected_virtual = std::max<size_t>(1, parsec_devs.size());
+        auto dst_virtual = GetAttachedMonitorAreas(true, false);
+        for (int wait_i = 0; wait_i < 12 && dst_virtual.size() < expected_virtual; ++wait_i) {
+            std::this_thread::sleep_for(150ms);
+            dst_virtual = GetAttachedMonitorAreas(true, false);
+        }
+        if (dst_virtual.empty()) {
+            dst_virtual = GetAttachedMonitorAreas(false, false);
+        }
+
+        // Re-sync per-monitor DPI & carry over captured taskbar dimensions before migrating open windows
+        if (!dst_virtual.empty() && !saved_physical_displays_.empty()) {
+            SyncVirtualDisplaysDpiScalesLocked(saved_physical_displays_, saved_primary_dpi_);
+            ApplyMonitorTaskbarDimensions(dst_virtual, saved_physical_displays_);
+            std::this_thread::sleep_for(120ms);
+            auto refreshed_virtual = GetAttachedMonitorAreas(true, false);
+            if (!refreshed_virtual.empty()) {
+                dst_virtual = std::move(refreshed_virtual);
             }
-            if (!dst_virtual.empty()) {
-                MigrateSnapshotsToMonitors(pre_snaps, dst_virtual);
+        }
+
+        // Move open Host windows to matching Virtual Monitor(s), then run a settle reconcile pass
+        // after Explorer finishes processing WM_DISPLAYCHANGE so secondary-monitor apps stay pinned.
+        if (!pre_snaps.empty() && !dst_virtual.empty()) {
+            MigrateSnapshotsToMonitors(pre_snaps, dst_virtual, false);
+            std::this_thread::sleep_for(650ms);
+            if (!saved_physical_displays_.empty()) {
+                ApplyMonitorTaskbarDimensions(dst_virtual, saved_physical_displays_);
+                auto final_virtual = GetAttachedMonitorAreas(true, false);
+                if (!final_virtual.empty()) {
+                    dst_virtual = std::move(final_virtual);
+                }
             }
+            MigrateSnapshotsToMonitors(pre_snaps, dst_virtual, true);
         }
 
         if (remaining_native.empty()) {
@@ -2163,8 +2250,187 @@ private:
         return (sys_dpi >= 96) ? sys_dpi : 96;
     }
 
+    static void CaptureMonitorTaskbarGeometry(const std::vector<AttachedMonitorArea>& monitors,
+                                            std::vector<NativeDisplayRect>& specs) {
+        specs.clear();
+        if (monitors.empty()) return;
+        specs.reserve(monitors.size());
+
+        struct TrayMatch {
+            bool found = false;
+            omni::common::DisplayWorkRect rect{};
+        };
+        std::vector<TrayMatch> trays(monitors.size());
+
+        std::thread worker([&]() {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            HDESK hDesk = OpenDesktopA("Default", 0, FALSE,
+                                       DESKTOP_READOBJECTS | DESKTOP_ENUMERATE);
+            if (hDesk) SetThreadDesktop(hDesk);
+
+            struct Ctx {
+                const std::vector<AttachedMonitorArea>* mons;
+                std::vector<TrayMatch>* trays;
+            } ctx{ &monitors, &trays };
+
+            auto cb = [](HWND hwnd, LPARAM lp) -> BOOL {
+                auto* c = reinterpret_cast<Ctx*>(lp);
+                char cls[64] = {};
+                if (!GetClassNameA(hwnd, cls, sizeof(cls))) return TRUE;
+                if (_stricmp(cls, "Shell_TrayWnd") != 0 && _stricmp(cls, "Shell_SecondaryTrayWnd") != 0) {
+                    return TRUE;
+                }
+                RECT tr = {};
+                if (!GetWindowRect(hwnd, &tr) || tr.right <= tr.left || tr.bottom <= tr.top) {
+                    return TRUE;
+                }
+                HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                for (size_t i = 0; i < c->mons->size(); ++i) {
+                    if ((*c->mons)[i].hmon == hm) {
+                        (*c->trays)[i].found = true;
+                        (*c->trays)[i].rect = { tr.left, tr.top, tr.right, tr.bottom };
+                        break;
+                    }
+                }
+                return TRUE;
+            };
+            EnumWindows(cb, reinterpret_cast<LPARAM>(&ctx));
+            if (hDesk) CloseDesktop(hDesk);
+        });
+        if (worker.joinable()) worker.join();
+
+        for (size_t i = 0; i < monitors.size(); ++i) {
+            const auto& m = monitors[i];
+            NativeDisplayRect nd;
+            nd.device_name = m.device_name;
+            nd.rect = m.rc_monitor;
+            nd.is_primary = m.is_primary;
+            DEVMODEA dm = {};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsA(m.device_name.c_str(), ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 0) {
+                nd.hz = dm.dmDisplayFrequency;
+            }
+            nd.dpi = QueryMonitorEffectiveDpi(m.hmon);
+            omni::common::DisplayWorkRect mon_r{ m.rc_monitor.left, m.rc_monitor.top, m.rc_monitor.right, m.rc_monitor.bottom };
+            omni::common::DisplayWorkRect wrk_r{ m.rc_work.left, m.rc_work.top, m.rc_work.right, m.rc_work.bottom };
+            omni::common::DetectTaskbarEdgeAndThickness(
+                mon_r, wrk_r, trays[i].found ? &trays[i].rect : nullptr,
+                nd.taskbar_edge, nd.taskbar_thickness);
+            specs.push_back(nd);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                          "Captured Host Monitor[%zu] '%s': %ldx%ld@%lu dpi=%u taskbar=(edge=%u, thick=%ldpx)",
+                          i, nd.device_name.c_str(),
+                          nd.rect.right - nd.rect.left, nd.rect.bottom - nd.rect.top,
+                          nd.hz, nd.dpi, nd.taskbar_edge, nd.taskbar_thickness);
+        }
+    }
+
+    static void ApplyMonitorTaskbarDimensions(const std::vector<AttachedMonitorArea>& dst_monitors,
+                                            const std::vector<NativeDisplayRect>& src_specs) {
+        if (dst_monitors.empty() || src_specs.empty()) return;
+        bool any_tb = false;
+        for (const auto& sp : src_specs) {
+            if (sp.taskbar_thickness > 0) { any_tb = true; break; }
+        }
+        if (!any_tb) return;
+
+        std::thread worker([&]() {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            HDESK hDesk = OpenDesktopA("Default", 0, FALSE,
+                                       DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE);
+            if (hDesk) SetThreadDesktop(hDesk);
+
+            struct FoundTray {
+                HWND hwnd = nullptr;
+                size_t mon_idx = 0;
+            };
+            std::vector<FoundTray> found_trays;
+            auto scan_trays = [&]() {
+                found_trays.clear();
+                struct Ctx {
+                    const std::vector<AttachedMonitorArea>* mons;
+                    std::vector<FoundTray>* out;
+                } ctx{ &dst_monitors, &found_trays };
+                auto cb = [](HWND hwnd, LPARAM lp) -> BOOL {
+                    auto* c = reinterpret_cast<Ctx*>(lp);
+                    char cls[64] = {};
+                    if (!GetClassNameA(hwnd, cls, sizeof(cls))) return TRUE;
+                    bool is_pri = (_stricmp(cls, "Shell_TrayWnd") == 0);
+                    bool is_sec = (_stricmp(cls, "Shell_SecondaryTrayWnd") == 0);
+                    if (!is_pri && !is_sec) return TRUE;
+                    if (is_pri) {
+                        c->out->push_back({ hwnd, 0 });
+                        return TRUE;
+                    }
+                    HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    for (size_t i = 0; i < c->mons->size(); ++i) {
+                        if ((*c->mons)[i].hmon == hm) {
+                            c->out->push_back({ hwnd, i });
+                            break;
+                        }
+                    }
+                    return TRUE;
+                };
+                EnumWindows(cb, reinterpret_cast<LPARAM>(&ctx));
+            };
+
+            for (int attempt = 0; attempt < 6; ++attempt) {
+                scan_trays();
+                if (found_trays.size() >= dst_monitors.size()) break;
+                std::this_thread::sleep_for(150ms);
+            }
+
+            size_t updated = 0;
+            for (const auto& ft : found_trays) {
+                if (!IsWindow(ft.hwnd)) continue;
+                size_t sp_idx = std::min(ft.mon_idx, src_specs.size() - 1);
+                const auto& sp = src_specs[sp_idx];
+                if (sp.taskbar_thickness <= 0) continue;
+
+                const auto& dm = dst_monitors[ft.mon_idx];
+                omni::common::DisplayWorkRect dst_r{ dm.rc_monitor.left, dm.rc_monitor.top, dm.rc_monitor.right, dm.rc_monitor.bottom };
+                auto target = omni::common::ComputeTargetTaskbarRect(
+                    dst_r,
+                    sp.taskbar_edge,
+                    sp.taskbar_thickness,
+                    sp.rect.right - sp.rect.left,
+                    sp.rect.bottom - sp.rect.top);
+                if (target.right <= target.left || target.bottom <= target.top) continue;
+
+                RECT cur = {};
+                if (GetWindowRect(ft.hwnd, &cur) &&
+                    std::abs(cur.left - target.left) <= 2 &&
+                    std::abs(cur.top - target.top) <= 2 &&
+                    std::abs(cur.right - target.right) <= 2 &&
+                    std::abs(cur.bottom - target.bottom) <= 2) {
+                    continue;
+                }
+
+                DWORD_PTR msg_res = 0;
+                SendMessageTimeoutA(ft.hwnd, WM_ENTERSIZEMOVE, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 150, &msg_res);
+                SetWindowPos(ft.hwnd, nullptr,
+                             static_cast<int>(target.left), static_cast<int>(target.top),
+                             static_cast<int>(target.right - target.left),
+                             static_cast<int>(target.bottom - target.top),
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                SendMessageTimeoutA(ft.hwnd, WM_EXITSIZEMOVE, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 150, &msg_res);
+                ++updated;
+            }
+            if (updated > 0) {
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Synced taskbar dimensions on %zu monitor(s) to match Host layout.", updated);
+            }
+            if (hDesk) CloseDesktop(hDesk);
+        });
+        if (worker.joinable()) worker.join();
+    }
+
     static void SyncVirtualDisplaysDpiScaleLocked(uint32_t target_dpi) {
-        if (target_dpi < 96) return;
+        std::vector<NativeDisplayRect> empty_specs;
+        SyncVirtualDisplaysDpiScalesLocked(empty_specs, target_dpi);
+    }
+
+    static void SyncVirtualDisplaysDpiScalesLocked(const std::vector<NativeDisplayRect>& target_specs,
+                                                   uint32_t fallback_dpi) {
         auto virtual_areas = GetAttachedMonitorAreas(true, false);
         if (virtual_areas.empty()) return;
 
@@ -2202,13 +2468,24 @@ private:
             WideCharToMultiByte(CP_ACP, 0, src_name.viewGdiDeviceName, -1, narrow, sizeof(narrow), nullptr, nullptr);
 
             HMONITOR match_hmon = nullptr;
-            for (const auto& va : virtual_areas) {
-                if (_stricmp(narrow, va.device_name.c_str()) == 0) {
-                    match_hmon = va.hmon;
+            size_t match_ord = 0;
+            for (size_t i = 0; i < virtual_areas.size(); ++i) {
+                if (_stricmp(narrow, virtual_areas[i].device_name.c_str()) == 0) {
+                    match_hmon = virtual_areas[i].hmon;
+                    match_ord = i;
                     break;
                 }
             }
             if (!match_hmon) continue;
+
+            uint32_t target_dpi = fallback_dpi;
+            if (!target_specs.empty()) {
+                size_t sp_idx = std::min(match_ord, target_specs.size() - 1);
+                if (target_specs[sp_idx].dpi >= 96) {
+                    target_dpi = target_specs[sp_idx].dpi;
+                }
+            }
+            if (target_dpi < 96) continue;
 
             DpiGetPkt get_dpi = {};
             get_dpi.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3); // GET_DPI_SCALE
@@ -2229,8 +2506,8 @@ private:
                 set_dpi.scaleRel = desired_rel;
                 LONG rc = DisplayConfigSetDeviceInfo(&set_dpi.header);
                 OMNI_LOG_VDD(LOG_LEVEL_INFO,
-                              "Synced Parsec display '%s' DPI=%u (target=%u, rel %ld->%ld) rc=%ld",
-                              narrow, cur_dpi, target_dpi, get_dpi.curScaleRel, desired_rel, rc);
+                              "Synced Parsec display[%zu] '%s' DPI=%u (target=%u, rel %ld->%ld) rc=%ld",
+                              match_ord, narrow, cur_dpi, target_dpi, get_dpi.curScaleRel, desired_rel, rc);
             }
         }
     }

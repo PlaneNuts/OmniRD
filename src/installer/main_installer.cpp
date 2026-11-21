@@ -5,6 +5,7 @@
 #include <urlmon.h>
 #include <tlhelp32.h>
 #include <netfw.h>
+#include <userenv.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfvirtualcamera.h>
@@ -30,6 +31,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "userenv.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 // Control IDs
@@ -501,6 +503,83 @@ static void RegisterWindowsUninstaller(const std::string& install_dir) {
     }
 }
 
+static std::wstring AcpToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int needed = MultiByteToWideChar(CP_ACP, 0, s.c_str(), -1, nullptr, 0);
+    if (needed <= 1) return {};
+    std::wstring out(static_cast<size_t>(needed - 1), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s.c_str(), -1, out.data(), needed);
+    return out;
+}
+
+// Launch omni_client.exe --tray under the interactive Explorer user's non-elevated token
+// so UIPI and per-user %LOCALAPPDATA% match normal desktop launches.
+static void LaunchClientInTrayAsDesktopUser(const std::string& install_dir) {
+    HWND shell_wnd = GetShellWindow();
+    if (!shell_wnd) return; // Headless / non-interactive session has no taskbar tray
+
+    std::string exe_path = install_dir + "\\omni_client.exe";
+    if (GetFileAttributesA(exe_path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+
+    bool launched = false;
+    DWORD shell_pid = 0;
+    GetWindowThreadProcessId(shell_wnd, &shell_pid);
+    if (shell_pid != 0) {
+        HANDLE shell_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shell_pid);
+        if (shell_proc) {
+            HANDLE shell_tok = nullptr;
+            if (OpenProcessToken(shell_proc, TOKEN_DUPLICATE, &shell_tok)) {
+                HANDLE primary_tok = nullptr;
+                if (DuplicateTokenEx(
+                        shell_tok,
+                        TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
+                        nullptr,
+                        SecurityImpersonation,
+                        TokenPrimary,
+                        &primary_tok)) {
+                    LPVOID env_block = nullptr;
+                    DWORD create_flags = 0;
+                    if (CreateEnvironmentBlock(&env_block, primary_tok, FALSE)) {
+                        create_flags |= CREATE_UNICODE_ENVIRONMENT;
+                    }
+                    std::wstring exe_w = AcpToWide(exe_path);
+                    std::wstring dir_w = AcpToWide(install_dir);
+                    std::wstring cmd_w = L"\"" + exe_w + L"\" --tray";
+                    std::vector<wchar_t> cmd_buf(cmd_w.begin(), cmd_w.end());
+                    cmd_buf.push_back(L'\0');
+
+                    STARTUPINFOW si{};
+                    si.cb = sizeof(si);
+                    si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+                    PROCESS_INFORMATION pi{};
+                    if (CreateProcessWithTokenW(
+                            primary_tok,
+                            LOGON_WITH_PROFILE,
+                            exe_w.c_str(),
+                            cmd_buf.data(),
+                            create_flags,
+                            env_block,
+                            dir_w.c_str(),
+                            &si,
+                            &pi)) {
+                        launched = true;
+                        CloseHandle(pi.hThread);
+                        CloseHandle(pi.hProcess);
+                    }
+                    if (env_block) DestroyEnvironmentBlock(env_block);
+                    CloseHandle(primary_tok);
+                }
+                CloseHandle(shell_tok);
+            }
+            CloseHandle(shell_proc);
+        }
+    }
+
+    if (!launched) {
+        ShellExecuteA(nullptr, "open", exe_path.c_str(), "--tray", install_dir.c_str(), SW_HIDE);
+    }
+}
+
 static void PerformInstallationThread(InstallOptions opts) {
     std::string src_dir = GetPayloadDir();
     std::string install_dir = opts.install_dir;
@@ -698,9 +777,17 @@ static void PerformInstallationThread(InstallOptions opts) {
     // 8. Register Windows Add/Remove Programs uninstaller
     RegisterWindowsUninstaller(install_dir);
 
+    // 9. Start Omni RD Client minimized in the System Tray so it is ready to open immediately
+    if (opts.install_client) {
+        PostStatus(98, "Starting Omni Remote Desktop in the System Tray...");
+        LaunchClientInTrayAsDesktopUser(install_dir);
+    }
+
     std::string done_msg = "Installation Complete! Omni Remote Desktop is ready in " + install_dir + ".";
     PostStatus(100, done_msg.c_str());
-    PostMessageA(g_hwnd, WM_INSTALL_DONE, 0, 0);
+    if (g_hwnd) {
+        PostMessageA(g_hwnd, WM_INSTALL_DONE, 0, 0);
+    }
 }
 
 static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -967,7 +1054,7 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
 
         case WM_INSTALL_DONE: {
             std::string msg_text = "Omni Remote Desktop has been installed to " + g_installed_dir + "!\n\n"
-                                   "Firewall rules and Desktop shortcuts have been configured automatically.";
+                                   "Omni RD is now running in your system tray (click the tray icon or Desktop shortcut anytime to open it).";
             MessageBoxA(hwnd,
                         msg_text.c_str(),
                         "Omni Remote Desktop Setup Complete",

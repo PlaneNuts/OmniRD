@@ -70,6 +70,7 @@ struct ClientConnectionConfig {
     std::string usbip_bus_id;
     bool        enable_location = false;
     bool        minimize_to_tray = false;
+    bool        start_in_tray = false;
     bool        show_debug_console = false;
     bool        show_fps_hud = false;
     bool        enhanced_logging = false;
@@ -193,8 +194,13 @@ public:
         omni::common::ApplyModernWindowChrome(hwnd, s_palette_, omni::common::ScaleDpi(14, s_dpi_), true);
         omni::common::ApplyControlThemeRecursive(hwnd, s_palette_.is_dark);
 
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
+        s_tray_.SetNotifyTarget(hwnd, WM_TRAY_NOTIFY);
+        if (s_config_.start_in_tray) {
+            s_tray_.EnsureCreated(false, "Omni Remote Desktop (Click to Open)");
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd);
+        }
 
         SendDiscoveryProbe();
         SetTimer(hwnd, 1, 250, nullptr);
@@ -393,6 +399,24 @@ private:
     static constexpr int IDC_BTN_HOST_GEN_STR      = 3417;
     static constexpr int IDC_EDIT_HOST_CONN_STR    = 3418;
     static constexpr int IDC_BTN_HOST_COPY_STR     = 3419;
+    static constexpr UINT WM_TRAY_NOTIFY           = WM_APP + 78;
+
+    static bool HandleTrayAction(HWND hwnd) {
+        auto tray_act = s_tray_.ConsumeAction();
+        if (tray_act == omni::common::ClientTrayAction::Restore) {
+            s_tray_.Destroy();
+            ShowWindow(hwnd, SW_SHOW);
+            if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            return false;
+        }
+        if (tray_act == omni::common::ClientTrayAction::Exit) {
+            s_config_.accepted = false;
+            DestroyWindow(hwnd);
+            return true;
+        }
+        return false;
+    }
 
     static void ApplyProfileToConfig(const omni::common::SavedHostProfile& p, ClientConnectionConfig& cfg) {
         cfg.host_custom_name         = p.custom_name;
@@ -467,37 +491,112 @@ private:
         return false;
     }
 
+    static constexpr int kModalTopBarH = 38;
+
+    static bool HandleModalTopBarMessage(HWND hwnd,
+                                           UINT msg,
+                                           WPARAM wparam,
+                                           LPARAM lparam,
+                                           const char* title,
+                                           omni::common::TopBarBtn& hovered_btn,
+                                           LRESULT& out_res) {
+        int dpi = (s_dpi_ > 0) ? s_dpi_ : 96;
+        int top_h = omni::common::ScaleDpi(kModalTopBarH, dpi);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        int cw = std::max(1, static_cast<int>(rc.right));
+        int ch = std::max(1, static_cast<int>(rc.bottom));
+        auto top_lay = omni::common::ComputeTopBarLayout(cw, top_h, false, dpi, false);
+
+        switch (msg) {
+            case WM_NCHITTEST: {
+                POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+                ScreenToClient(hwnd, &pt);
+                if (pt.y >= 0 && pt.y < top_h &&
+                    omni::common::HitTestTopBarButtons(top_lay, pt) == omni::common::TopBarBtn::None) {
+                    out_res = HTCAPTION;
+                    return true;
+                }
+                out_res = HTCLIENT;
+                return true;
+            }
+            case WM_NCMOUSEMOVE:
+                if (hovered_btn != omni::common::TopBarBtn::None) {
+                    hovered_btn = omni::common::TopBarBtn::None;
+                    RECT bar_rc = { 0, 0, cw, top_h };
+                    InvalidateRect(hwnd, &bar_rc, FALSE);
+                }
+                out_res = 0;
+                return true;
+            case WM_MOUSEMOVE: {
+                POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+                auto h = omni::common::HitTestTopBarButtons(top_lay, pt);
+                if (h != hovered_btn) {
+                    hovered_btn = h;
+                    RECT bar_rc = { 0, 0, cw, top_h };
+                    InvalidateRect(hwnd, &bar_rc, FALSE);
+                }
+                out_res = 0;
+                return true;
+            }
+            case WM_LBUTTONUP: {
+                POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+                if (omni::common::HitTestTopBarButtons(top_lay, pt) == omni::common::TopBarBtn::Close) {
+                    PostMessageA(hwnd, WM_CLOSE, 0, 0);
+                }
+                out_res = 0;
+                return true;
+            }
+            case WM_ERASEBKGND:
+                out_res = 1;
+                return true;
+            case WM_PAINT: {
+                PAINTSTRUCT ps;
+                HDC hdc = BeginPaint(hwnd, &ps);
+                HDC mem = CreateCompatibleDC(hdc);
+                HBITMAP bmp = CreateCompatibleBitmap(hdc, cw, ch);
+                HGDIOBJ old_bmp = SelectObject(mem, bmp);
+                omni::common::DrawWindowChromeAndTopBar(
+                    mem, cw, ch, 0, top_lay, s_palette_, s_theme_pref_,
+                    title ? title : "OMNI RD", hovered_btn, s_fonts_.title, s_fonts_.hint, dpi);
+                BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old_bmp);
+                DeleteObject(bmp);
+                DeleteDC(mem);
+                EndPaint(hwnd, &ps);
+                out_res = 0;
+                return true;
+            }
+            case WM_CTLCOLORSTATIC:
+            case WM_CTLCOLORBTN:
+            case WM_CTLCOLOREDIT:
+                if (omni::common::HandleThemedCtlColor(msg, wparam, lparam, s_brushes_, s_palette_, out_res)) {
+                    return true;
+                }
+                break;
+        }
+        return false;
+    }
+
     struct PasscodeModalState {
         bool accepted = false;
         bool running = true;
         HWND edit_pass = nullptr;
+        omni::common::TopBarBtn hovered_top = omni::common::TopBarBtn::None;
         std::string passcode;
     };
     static inline PasscodeModalState* s_pass_modal_ = nullptr;
 
     static LRESULT CALLBACK PasscodeModalProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         PasscodeModalState* st = s_pass_modal_;
+        omni::common::TopBarBtn dummy_hov = omni::common::TopBarBtn::None;
+        LRESULT top_res = 0;
+        if (HandleModalTopBarMessage(hwnd, msg, wparam, lparam,
+                                     "CONNECTION STRING PASSCODE",
+                                     st ? st->hovered_top : dummy_hov, top_res)) {
+            return top_res;
+        }
         switch (msg) {
-            case WM_CTLCOLORSTATIC:
-            case WM_CTLCOLORBTN:
-            case WM_CTLCOLOREDIT: {
-                LRESULT r = 0;
-                if (omni::common::HandleThemedCtlColor(msg, wparam, lparam, s_brushes_, s_palette_, r)) {
-                    return r;
-                }
-                break;
-            }
-            case WM_ERASEBKGND:
-                return 1;
-            case WM_PAINT: {
-                PAINTSTRUCT ps;
-                HDC hdc = BeginPaint(hwnd, &ps);
-                RECT rc{};
-                GetClientRect(hwnd, &rc);
-                omni::common::FillSolidRectColor(hdc, rc, s_palette_.bg_window);
-                EndPaint(hwnd, &ps);
-                return 0;
-            }
             case WM_DRAWITEM: {
                 const DRAWITEMSTRUCT* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
                 int id = static_cast<int>(wparam);
@@ -551,42 +650,42 @@ private:
         RegisterClassExA(&wc);
 
         auto sc = [](int v) { return omni::common::ScaleDpi(v, s_dpi_ > 0 ? s_dpi_ : 96); };
-        const DWORD modal_style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-        const DWORD modal_ex = WS_EX_DLGMODALFRAME;
-        RECT wrc = { 0, 0, sc(420), sc(168) };
-        AdjustWindowRectEx(&wrc, modal_style, FALSE, modal_ex);
-        int w = wrc.right - wrc.left;
-        int h = wrc.bottom - wrc.top;
+        const DWORD modal_style = WS_POPUP | WS_SYSMENU;
+        int w = sc(428);
+        int h = sc(168 + kModalTopBarH);
         RECT prc{};
         GetWindowRect(parent, &prc);
         int px = prc.left + ((prc.right - prc.left) - w) / 2;
         int py = prc.top + ((prc.bottom - prc.top) - h) / 2;
 
-        HWND dlg = CreateWindowExA(modal_ex, wc.lpszClassName, "Connection String Passcode",
+        HWND dlg = CreateWindowExA(0, wc.lpszClassName, "Connection String Passcode",
                                    modal_style, px, py, w, h, parent, nullptr, wc.hInstance, nullptr);
         if (!dlg) {
             s_pass_modal_ = nullptr;
             return false;
         }
-        omni::common::ApplyModernWindowChrome(dlg, s_palette_, sc(8), true);
+        omni::common::ApplyModernWindowChrome(dlg, s_palette_, sc(12), true);
+        int rr = sc(24);
+        SetWindowRgn(dlg, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr, rr), TRUE);
 
+        int y0 = kModalTopBarH;
         HWND lbl = CreateWindowExA(0, "STATIC",
                                  "This Connection String requires a passcode.\r\nEnter the passcode set on the Host:",
                                  WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
-                                 sc(18), sc(16), sc(384), sc(38), dlg, nullptr, nullptr, nullptr);
+                                 sc(18), sc(y0 + 14), sc(392), sc(38), dlg, nullptr, nullptr, nullptr);
         omni::common::SetCtrlFont(lbl, s_fonts_, omni::common::UiFontRole::Body);
         omni::common::TagControlSurface(lbl, 0);
 
         st.edit_pass = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
                                        WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP,
-                                       sc(18), sc(64), sc(384), sc(26), dlg, nullptr, nullptr, nullptr);
+                                       sc(18), sc(y0 + 62), sc(392), sc(26), dlg, nullptr, nullptr, nullptr);
         omni::common::SetCtrlFont(st.edit_pass, s_fonts_, omni::common::UiFontRole::Body);
 
         HWND btn_ok = CreateWindowExA(0, "BUTTON", "Unlock", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                      sc(182), sc(112), sc(110), sc(34), dlg,
+                                      sc(190), sc(y0 + 110), sc(110), sc(34), dlg,
                                       reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
         HWND btn_cancel = CreateWindowExA(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                          sc(302), sc(112), sc(100), sc(34), dlg,
+                                          sc(310), sc(y0 + 110), sc(100), sc(34), dlg,
                                           reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
         omni::common::SetCtrlFont(btn_ok, s_fonts_, omni::common::UiFontRole::Body);
         omni::common::SetCtrlFont(btn_cancel, s_fonts_, omni::common::UiFontRole::Body);
@@ -599,6 +698,10 @@ private:
 
         MSG msg;
         while (st.running && GetMessageA(&msg, nullptr, 0, 0) > 0) {
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+                PostMessageA(dlg, WM_CLOSE, 0, 0);
+                continue;
+            }
             if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN &&
                 (msg.hwnd == st.edit_pass || GetFocus() == st.edit_pass)) {
                 PostMessageA(dlg, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), reinterpret_cast<LPARAM>(btn_ok));
@@ -852,6 +955,7 @@ private:
         bool accepted = false;
         bool running = true;
         HWND parent = nullptr;
+        omni::common::TopBarBtn hovered_top = omni::common::TopBarBtn::None;
         HWND chk_audio = nullptr;
         HWND chk_mic = nullptr;
         HWND cmb_winkeys = nullptr;
@@ -868,27 +972,14 @@ private:
 
     static LRESULT CALLBACK LocalResModalProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         auto* st = s_res_modal_;
+        omni::common::TopBarBtn dummy_hov = omni::common::TopBarBtn::None;
+        LRESULT top_res = 0;
+        if (HandleModalTopBarMessage(hwnd, msg, wparam, lparam,
+                                     "PASSTHROUGH SETTINGS",
+                                     st ? st->hovered_top : dummy_hov, top_res)) {
+            return top_res;
+        }
         switch (msg) {
-            case WM_ERASEBKGND:
-                return 1;
-            case WM_PAINT: {
-                PAINTSTRUCT ps;
-                HDC hdc = BeginPaint(hwnd, &ps);
-                RECT rc{};
-                GetClientRect(hwnd, &rc);
-                omni::common::FillSolidRectColor(hdc, rc, s_palette_.bg_window);
-                EndPaint(hwnd, &ps);
-                return 0;
-            }
-            case WM_CTLCOLORSTATIC:
-            case WM_CTLCOLORBTN:
-            case WM_CTLCOLOREDIT: {
-                LRESULT r = 0;
-                if (omni::common::HandleThemedCtlColor(msg, wparam, lparam, s_brushes_, s_palette_, r)) {
-                    return r;
-                }
-                break;
-            }
             case WM_DRAWITEM: {
                 const DRAWITEMSTRUCT* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
                 int id = static_cast<int>(wparam);
@@ -959,18 +1050,15 @@ private:
         RegisterClassExA(&wc);
 
         auto sc = [](int v) { return omni::common::ScaleDpi(v, s_dpi_ > 0 ? s_dpi_ : 96); };
-        const DWORD modal_style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-        const DWORD modal_ex = WS_EX_DLGMODALFRAME;
-        RECT wrc = { 0, 0, sc(552), sc(368) };
-        AdjustWindowRectEx(&wrc, modal_style, FALSE, modal_ex);
-        int w = wrc.right - wrc.left;
-        int h = wrc.bottom - wrc.top;
+        const DWORD modal_style = WS_POPUP | WS_SYSMENU;
+        int w = sc(552);
+        int h = sc(368 + kModalTopBarH);
         RECT prc{};
         GetWindowRect(parent, &prc);
         int px = prc.left + ((prc.right - prc.left) - w) / 2;
         int py = prc.top + ((prc.bottom - prc.top) - h) / 2;
 
-        HWND dlg = CreateWindowExA(modal_ex, wc.lpszClassName,
+        HWND dlg = CreateWindowExA(0, wc.lpszClassName,
                                    "Passthrough Settings",
                                    modal_style,
                                    px, py, w, h, parent, nullptr, wc.hInstance, nullptr);
@@ -978,7 +1066,9 @@ private:
             s_res_modal_ = nullptr;
             return;
         }
-        omni::common::ApplyModernWindowChrome(dlg, s_palette_, sc(8), true);
+        omni::common::ApplyModernWindowChrome(dlg, s_palette_, sc(12), true);
+        int rr = sc(24);
+        SetWindowRgn(dlg, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr, rr), TRUE);
 
         auto add_lbl = [&](const char* txt, int x, int y, int cw, int ch, omni::common::UiFontRole role = omni::common::UiFontRole::Body) {
             HWND c = CreateWindowExA(0, "STATIC", txt, WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
@@ -997,7 +1087,7 @@ private:
             return c;
         };
 
-        int y = 14;
+        int y = kModalTopBarH + 14;
         add_lbl("Remote Audio", 18, y, 220, 20, omni::common::UiFontRole::Card);
         y += 24;
         st.chk_audio = add_chk("Play Host computer audio on this computer", s_cur_enable_host_audio_, 28, y, 480, 22);
@@ -1058,10 +1148,10 @@ private:
         st.chk_pad = add_chk("Gamepads && Controllers (ViGEmBus)", s_cur_enable_gamepad_, 28, y, 320, 22);
 
         HWND btn_ok = CreateWindowExA(0, "BUTTON", "Apply & Save", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                      sc(306), sc(316), sc(120), sc(36), dlg,
+                                      sc(306), sc(kModalTopBarH + 316), sc(120), sc(36), dlg,
                                       reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
         HWND btn_cancel = CreateWindowExA(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                          sc(436), sc(316), sc(100), sc(36), dlg,
+                                          sc(436), sc(kModalTopBarH + 316), sc(100), sc(36), dlg,
                                           reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
         omni::common::SetCtrlFont(btn_ok, s_fonts_, omni::common::UiFontRole::Body);
         omni::common::SetCtrlFont(btn_cancel, s_fonts_, omni::common::UiFontRole::Body);
@@ -1073,6 +1163,10 @@ private:
 
         MSG msg;
         while (st.running && GetMessageA(&msg, nullptr, 0, 0) > 0) {
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+                PostMessageA(dlg, WM_CLOSE, 0, 0);
+                continue;
+            }
             if (!IsDialogMessageA(dlg, &msg)) {
                 TranslateMessage(&msg);
                 DispatchMessageA(&msg);
@@ -1338,6 +1432,9 @@ private:
                              0, reinterpret_cast<sockaddr*>(&sender), &sender_len);
             if (r < static_cast<int>(sizeof(HostDiscoveryBeacon))) break;
             if (std::memcmp(beacon.magic, "OMDC", 4) != 0 || beacon.is_probe != 0) continue;
+            beacon.hostname[sizeof(beacon.hostname) - 1] = '\0';
+            beacon.host_ip[sizeof(beacon.host_ip) - 1] = '\0';
+            beacon.gpu_name[sizeof(beacon.gpu_name) - 1] = '\0';
 
             char sender_ip[INET_ADDRSTRLEN] = {};
             if (inet_ntop(AF_INET, &sender.sin_addr, sender_ip, sizeof(sender_ip))) {
@@ -2248,7 +2345,7 @@ private:
                 } else if (hit == omni::common::TopBarBtn::Minimize) {
                     if (s_store_.app_settings.minimize_to_tray) {
                         ShowWindow(hwnd, SW_HIDE);
-                        s_tray_.EnsureCreated(false, "Omni Remote Desktop (In Tray)");
+                        s_tray_.EnsureCreated(false, "Omni Remote Desktop (Click to Open)");
                     } else {
                         ShowWindow(hwnd, SW_MINIMIZE);
                     }
@@ -2382,10 +2479,14 @@ private:
             case WM_SYSCOMMAND:
                 if ((wparam & 0xFFF0) == SC_MINIMIZE && s_store_.app_settings.minimize_to_tray) {
                     ShowWindow(hwnd, SW_HIDE);
-                    s_tray_.EnsureCreated(false, "Omni Remote Desktop (In Tray)");
+                    s_tray_.EnsureCreated(false, "Omni Remote Desktop (Click to Open)");
                     return 0;
                 }
                 break;
+
+            case WM_TRAY_NOTIFY:
+                HandleTrayAction(hwnd);
+                return 0;
 
             case WM_TIMER:
                 if (s_single_instance_ && s_single_instance_->PollRestoreRequested()) {
@@ -2394,18 +2495,8 @@ private:
                     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
                     SetForegroundWindow(hwnd);
                 }
-                {
-                    auto tray_act = s_tray_.ConsumeAction();
-                    if (tray_act == omni::common::ClientTrayAction::Restore) {
-                        s_tray_.Destroy();
-                        ShowWindow(hwnd, SW_SHOW);
-                        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-                        SetForegroundWindow(hwnd);
-                    } else if (tray_act == omni::common::ClientTrayAction::Exit) {
-                        s_config_.accepted = false;
-                        DestroyWindow(hwnd);
-                        return 0;
-                    }
+                if (HandleTrayAction(hwnd)) {
+                    return 0;
                 }
                 PollDiscoveryBeacons();
                 if (++s_host_poll_ticks_ >= 4) {

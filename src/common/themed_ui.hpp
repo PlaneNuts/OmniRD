@@ -226,15 +226,21 @@ struct ThemedBrushSet {
     }
 };
 
-inline TopBarLayout ComputeTopBarLayout(int client_w, int bar_h = 42, bool show_theme_pill = true, int dpi = 96) {
+inline TopBarLayout ComputeTopBarLayout(int client_w, int bar_h = 42, bool show_theme_pill = true, int dpi = 96, bool show_minimize = true) {
     TopBarLayout lay;
     lay.height = bar_h;
     int m6 = ScaleDpi(6, dpi);
     int m8 = ScaleDpi(8, dpi);
     lay.close_rc = { client_w - ScaleDpi(42, dpi), m6, client_w - ScaleDpi(10, dpi), bar_h - m6 };
-    lay.min_rc   = { client_w - ScaleDpi(78, dpi), m6, client_w - ScaleDpi(46, dpi), bar_h - m6 };
+    if (show_minimize) {
+        lay.min_rc = { client_w - ScaleDpi(78, dpi), m6, client_w - ScaleDpi(46, dpi), bar_h - m6 };
+    } else {
+        lay.min_rc = { 0, 0, 0, 0 };
+    }
     if (show_theme_pill) {
-        lay.theme_rc = { client_w - ScaleDpi(196, dpi), m8, client_w - ScaleDpi(86, dpi), bar_h - m8 };
+        int theme_r = show_minimize ? (client_w - ScaleDpi(86, dpi)) : (client_w - ScaleDpi(50, dpi));
+        int theme_l = theme_r - ScaleDpi(110, dpi);
+        lay.theme_rc = { theme_l, m8, theme_r, bar_h - m8 };
     } else {
         lay.theme_rc = { 0, 0, 0, 0 };
     }
@@ -243,7 +249,7 @@ inline TopBarLayout ComputeTopBarLayout(int client_w, int bar_h = 42, bool show_
 
 inline TopBarBtn HitTestTopBarButtons(const TopBarLayout& lay, POINT pt) {
     if (PtInRect(&lay.close_rc, pt)) return TopBarBtn::Close;
-    if (PtInRect(&lay.min_rc, pt))   return TopBarBtn::Minimize;
+    if (lay.min_rc.right > lay.min_rc.left && PtInRect(&lay.min_rc, pt)) return TopBarBtn::Minimize;
     if (lay.theme_rc.right > lay.theme_rc.left && PtInRect(&lay.theme_rc, pt)) return TopBarBtn::Theme;
     return TopBarBtn::None;
 }
@@ -371,7 +377,8 @@ inline void DrawWindowChromeAndTopBar(HDC hdc,
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, pal.text_primary);
     HGDIOBJ old_f = SelectObject(hdc, font_title);
-    int right_limit = (top_lay.theme_rc.left > 0) ? (top_lay.theme_rc.left - ScaleDpi(8, dpi)) : (top_lay.min_rc.left - ScaleDpi(8, dpi));
+    int btn_left = (top_lay.min_rc.right > top_lay.min_rc.left) ? top_lay.min_rc.left : top_lay.close_rc.left;
+    int right_limit = (top_lay.theme_rc.left > 0) ? (top_lay.theme_rc.left - ScaleDpi(8, dpi)) : (btn_left - ScaleDpi(8, dpi));
     RECT title_rc = { ScaleDpi(44, dpi), 0, right_limit, top_lay.height };
     DrawTextA(hdc, title, -1, &title_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     SelectObject(hdc, old_f);
@@ -393,7 +400,7 @@ inline void DrawWindowChromeAndTopBar(HDC hdc,
     int glyph_pen_w = (std::max)(1, ScaleDpi(2, dpi));
     int r8 = ScaleDpi(8, dpi);
     // Minimize button
-    {
+    if (top_lay.min_rc.right > top_lay.min_rc.left) {
         bool hov = (hovered_btn == TopBarBtn::Minimize);
         DrawRoundRectFilled(hdc, top_lay.min_rc, r8,
                             hov ? pal.bg_btn_hover : pal.bg_nav,

@@ -140,4 +140,84 @@ inline int32_t ComputeTargetDpiScaleRel(
     return next_rel;
 }
 
+enum TaskbarEdge : uint32_t {
+    kTaskbarEdgeLeft   = 0,
+    kTaskbarEdgeTop    = 1,
+    kTaskbarEdgeRight  = 2,
+    kTaskbarEdgeBottom = 3,
+};
+
+inline void DetectTaskbarEdgeAndThickness(
+    const DisplayWorkRect& mon_rect,
+    const DisplayWorkRect& work_rect,
+    const DisplayWorkRect* raw_tray_rect,
+    uint32_t& out_edge,
+    long& out_thickness) {
+    long mon_w = std::max<long>(1, mon_rect.right - mon_rect.left);
+    long mon_h = std::max<long>(1, mon_rect.bottom - mon_rect.top);
+
+    if (raw_tray_rect &&
+        (raw_tray_rect->right > raw_tray_rect->left) &&
+        (raw_tray_rect->bottom > raw_tray_rect->top)) {
+        long tw = raw_tray_rect->right - raw_tray_rect->left;
+        long th = raw_tray_rect->bottom - raw_tray_rect->top;
+        // Bottom/top taskbars span most of monitor width while left/right span most of height.
+        if (tw >= th) {
+            long dist_top = std::abs(raw_tray_rect->top - mon_rect.top);
+            long dist_bot = std::abs(mon_rect.bottom - raw_tray_rect->bottom);
+            out_edge = (dist_top < dist_bot) ? kTaskbarEdgeTop : kTaskbarEdgeBottom;
+            out_thickness = std::clamp<long>(th, 24, mon_h / 2);
+            return;
+        }
+        long dist_left  = std::abs(raw_tray_rect->left - mon_rect.left);
+        long dist_right = std::abs(mon_rect.right - raw_tray_rect->right);
+        out_edge = (dist_left < dist_right) ? kTaskbarEdgeLeft : kTaskbarEdgeRight;
+        out_thickness = std::clamp<long>(tw, 24, mon_w / 2);
+        return;
+    }
+
+    long d_left   = std::max<long>(0, work_rect.left - mon_rect.left);
+    long d_top    = std::max<long>(0, work_rect.top - mon_rect.top);
+    long d_right  = std::max<long>(0, mon_rect.right - work_rect.right);
+    long d_bottom = std::max<long>(0, mon_rect.bottom - work_rect.bottom);
+
+    out_edge = kTaskbarEdgeBottom;
+    out_thickness = d_bottom;
+    if (d_top > out_thickness) { out_edge = kTaskbarEdgeTop; out_thickness = d_top; }
+    if (d_left > out_thickness) { out_edge = kTaskbarEdgeLeft; out_thickness = d_left; }
+    if (d_right > out_thickness) { out_edge = kTaskbarEdgeRight; out_thickness = d_right; }
+}
+
+inline DisplayWorkRect ComputeTargetTaskbarRect(
+    const DisplayWorkRect& dst_mon_rect,
+    uint32_t edge,
+    long src_thickness,
+    long src_mon_w,
+    long src_mon_h) {
+    long dst_w = std::max<long>(320, dst_mon_rect.right - dst_mon_rect.left);
+    long dst_h = std::max<long>(240, dst_mon_rect.bottom - dst_mon_rect.top);
+    if (src_thickness <= 0) {
+        return DisplayWorkRect{ 0, 0, 0, 0 };
+    }
+    bool vertical_bar = (edge == kTaskbarEdgeLeft || edge == kTaskbarEdgeRight);
+    long src_axis = vertical_bar ? std::max<long>(320, src_mon_w) : std::max<long>(240, src_mon_h);
+    long dst_axis = vertical_bar ? dst_w : dst_h;
+    long thick = (src_axis == dst_axis)
+        ? src_thickness
+        : static_cast<long>((static_cast<int64_t>(src_thickness) * dst_axis) / src_axis);
+    thick = std::clamp<long>(thick, 24, dst_axis / 2);
+
+    switch (edge) {
+        case kTaskbarEdgeLeft:
+            return DisplayWorkRect{ dst_mon_rect.left, dst_mon_rect.top, dst_mon_rect.left + thick, dst_mon_rect.bottom };
+        case kTaskbarEdgeRight:
+            return DisplayWorkRect{ dst_mon_rect.right - thick, dst_mon_rect.top, dst_mon_rect.right, dst_mon_rect.bottom };
+        case kTaskbarEdgeTop:
+            return DisplayWorkRect{ dst_mon_rect.left, dst_mon_rect.top, dst_mon_rect.right, dst_mon_rect.top + thick };
+        case kTaskbarEdgeBottom:
+        default:
+            return DisplayWorkRect{ dst_mon_rect.left, dst_mon_rect.bottom - thick, dst_mon_rect.right, dst_mon_rect.bottom };
+    }
+}
+
 } // namespace omni::common

@@ -994,6 +994,7 @@ int main(int argc, char* argv[]) {
     bool enable_smart_card_webauthn = false;
     bool enable_location = false;
     bool minimize_to_tray = false;
+    bool start_in_tray = false;
     bool allow_multiple = false;
     bool show_debug_console = false;
     bool show_fps_hud = false;
@@ -1051,6 +1052,8 @@ int main(int argc, char* argv[]) {
             win_key_mode = std::clamp(std::stoi(argv[++i]), 0, 2);
         } else if (arg == "--minimize-to-tray") {
             minimize_to_tray = true;
+        } else if (arg == "--tray") {
+            start_in_tray = true;
         } else if (arg == "--allow-multiple") {
             allow_multiple = true;
         } else if (arg == "--show-console") {
@@ -1083,8 +1086,13 @@ int main(int argc, char* argv[]) {
 
     const bool is_interactive_gui = (duration_seconds == 0 && !allow_multiple);
     omni::common::ClientSingleInstanceGuard single_instance;
-    if (is_interactive_gui && !single_instance.AcquireOrSignalExisting()) {
-        OMNI_LOG_INFO("Another Omni RD Client GUI instance is already open; signaled restore and exiting.");
+    if (is_interactive_gui &&
+        !single_instance.AcquireOrSignalExisting(
+            omni::common::kClientGuiMutexName,
+            omni::common::kClientGuiRestoreEv,
+            !start_in_tray)) {
+        OMNI_LOG_INFO("Another Omni RD Client GUI instance is already open; %s and exiting.",
+                      start_in_tray ? "skipping tray duplicate" : "signaled restore");
         timeEndPeriod(1);
         return 0;
     }
@@ -1162,6 +1170,8 @@ int main(int argc, char* argv[]) {
             cfg.usbip_bus_id = usbip_bus_id;
             cfg.enable_location = enable_location;
             cfg.minimize_to_tray = minimize_to_tray;
+            cfg.start_in_tray = start_in_tray;
+            start_in_tray = false; // only start hidden on initial --tray launch
             cfg.show_fps_hud = show_fps_hud;
             cfg.show_debug_console = DebugConsole::IsVisible();
             cfg.enhanced_logging = omni::common::Logger::Instance().IsEnhancedLoggingEnabled();
