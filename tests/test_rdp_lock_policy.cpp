@@ -1901,13 +1901,30 @@ void TestActiveSessionConflictAndAccessRequest() {
         0xFFFFFFFF, "");
     OMNI_CHECK(!c3.has_conflict, "Locked console session allows switching user without waiting 30s");
 
-    // 4. Same user already in active Windows RDP session -> hands over RDP session to Console seamlessly
+    // 4. Same user already in active Windows RDP session -> triggers warning + 30s approval before tscon handover
     auto c4 = EvaluateActiveSessionConflict(
         SESSION_MODE_RDP_LOGON, "terrell.eaton@gameloft.com",
         1, "", true,
         2, "terrell.eaton");
-    OMNI_CHECK(!c4.has_conflict && c4.same_user_rdp_active && c4.target_session_id == 2,
-                "Same user with active Windows RDP session must hand over RDP to Console without conflict");
+    OMNI_CHECK(c4.has_conflict && c4.is_rdp_session && c4.same_user_rdp_active && c4.target_session_id == 2,
+                "Same user with active Windows RDP session must warn + request access before disconnecting RDP");
+
+    // 4b. Mirror mode with active Windows RDP session -> also triggers warning + 30s approval before disconnecting RDP
+    auto c4b = EvaluateActiveSessionConflict(
+        SESSION_MODE_MIRROR, "",
+        1, "", true,
+        2, "terrell.eaton");
+    OMNI_CHECK(c4b.has_conflict && c4b.is_rdp_session && !c4b.same_user_rdp_active && c4b.target_session_id == 2,
+                "Mirror connect with active Windows RDP session must warn + request access");
+
+    // 4c. Tray monitor rect matching fallback preserves Monitor 1 secondary taskbar association
+    omni::common::DisplayWorkRect mons[2] = {
+        { 0, 0, 1920, 1080 },
+        { 1920, 0, 3840, 1080 }
+    };
+    omni::common::DisplayWorkRect tray_mon1{ 1920, 1000, 3840, 1080 };
+    OMNI_CHECK(omni::common::FindBestMonitorIndexForTrayRect(tray_mon1, mons, 2) == 1,
+                "Secondary tray rect must match Monitor 1 by coordinates");
 
     // 5. Coordinator: 30s auto-approve, manual Approve, and manual Deny
     HostAccessRequestCoordinator coord;

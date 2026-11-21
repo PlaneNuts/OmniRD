@@ -1057,144 +1057,158 @@ private:
                     std::string auth_msg;
                     ActiveSessionConflict sess_conflict;
                     bool takeover_approved = false;
+
+                    // Returns true if auth should proceed immediately; false if a response was already sent and caller must continue.
+                    auto resolve_session_conflict = [&](const std::string& req_user_label) -> bool {
+                        auto sess_snap = HostStartupManager::InspectActiveHostSessions();
+                        sess_conflict = EvaluateActiveSessionConflict(
+                            req.session_mode, req_user_label,
+                            sess_snap.console_sid, sess_snap.console_user, sess_snap.console_locked,
+                            sess_snap.active_rdp_sid, sess_snap.active_rdp_user);
+                        if (!sess_conflict.has_conflict) {
+                            return true;
+                        }
+                        if (request_access == 0) {
+                            resp_ext.base.status = AUTH_STATUS_OTHER_USER_ACTIVE;
+                            resp_ext.base.conflict_flags = sess_conflict.is_rdp_session ? 0x01 : 0x00;
+                            resp_ext.conflict_flags = resp_ext.base.conflict_flags;
+                            char conflict_buf[160];
+                            if (sess_conflict.is_rdp_session) {
+                                std::snprintf(conflict_buf, sizeof(conflict_buf),
+                                              "User (%s) is currently signed in via Windows RDP.",
+                                              sess_conflict.active_username.c_str());
+                            } else {
+                                std::snprintf(conflict_buf, sizeof(conflict_buf),
+                                              "Another user (%s) is currently signed in on this Host.",
+                                              sess_conflict.active_username.c_str());
+                            }
+                            strncpy_s(resp_ext.base.message, sizeof(resp_ext.base.message), conflict_buf, _TRUNCATE);
+                            send_auth_reply_direct(resp_ext);
+                            OMNI_LOG_ACT("ActiveSessionConflict: incoming='%s' active='%s' is_rdp=%d same_user=%d (prompted client to request access)",
+                                          req_user_label.c_str(), sess_conflict.active_username.c_str(),
+                                          sess_conflict.is_rdp_session ? 1 : 0,
+                                          sess_conflict.same_user_rdp_active ? 1 : 0);
+                            return false;
+                        }
+
+                        int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                        std::string req_key = std::string(sender_ip_str) + "|" + client_id + "|" + req_user_label;
+                        auto poll = access_coordinator_.BeginOrPollRequest(req_key, now_ms);
+                        if (poll.spawned_new_prompt) {
+                            DWORD prompt_sid = sess_conflict.target_session_id;
+                            uint64_t seq = poll.request_seq;
+                            std::string cli_lbl = client_hostname.empty()
+                                ? std::string(sender_ip_str)
+                                : (client_hostname + " (" + sender_ip_str + ")");
+                            std::string ruser = req_user_label.empty() ? std::string("Mirror Session") : req_user_label;
+                            OMNI_LOG_ACT("AccessRequestStarted: client='%s' req_user='%s' active_user='%s' sid=%lu (30s auto-approve)",
+                                          cli_lbl.c_str(), ruser.c_str(), sess_conflict.active_username.c_str(),
+                                          static_cast<unsigned long>(prompt_sid));
+
+                            std::thread([this, prompt_sid, seq, cli_lbl, ruser]() {
+                                std::string pipe_name = "\\\\.\\pipe\\OmniRD_AccessReq_" + std::to_string(seq) +
+                                                        "_" + std::to_string(GetCurrentProcessId());
+                                SECURITY_ATTRIBUTES sa = {};
+                                SECURITY_DESCRIPTOR sd = {};
+                                HostStartupManager::InitPermissiveSecurityAttributes(sa, sd);
+                                HANDLE hPipe = CreateNamedPipeA(
+                                    pipe_name.c_str(),
+                                    PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+                                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                    1, 256, 256, 0, &sa);
+
+                                HANDLE hProc = HostStartupManager::LaunchAccessPromptInSession(
+                                    prompt_sid, pipe_name, cli_lbl, ruser, 30);
+
+                                bool decided = false;
+                                bool approved = true;
+                                if (hPipe != INVALID_HANDLE_VALUE) {
+                                    OVERLAPPED ov{};
+                                    ov.hEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+                                    BOOL conn = ConnectNamedPipe(hPipe, &ov);
+                                    if (!conn && GetLastError() == ERROR_IO_PENDING) {
+                                        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(32);
+                                        while (std::chrono::steady_clock::now() < deadline) {
+                                            int64_t tnow = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now().time_since_epoch()).count();
+                                            if (!access_coordinator_.IsPromptStillPending(seq, tnow)) break;
+                                            DWORD w = WaitForSingleObject(ov.hEvent, 200);
+                                            if (w == WAIT_OBJECT_0) { conn = TRUE; break; }
+                                            if (hProc && WaitForSingleObject(hProc, 0) == WAIT_OBJECT_0) break;
+                                        }
+                                    } else if (!conn && GetLastError() == ERROR_PIPE_CONNECTED) {
+                                        conn = TRUE;
+                                    }
+                                    if (conn) {
+                                        char rbuf[64] = {};
+                                        DWORD read_bytes = 0;
+                                        OVERLAPPED rov{};
+                                        rov.hEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+                                        if (ReadFile(hPipe, rbuf, sizeof(rbuf) - 1, &read_bytes, &rov) ||
+                                            (GetLastError() == ERROR_IO_PENDING &&
+                                             WaitForSingleObject(rov.hEvent, 2000) == WAIT_OBJECT_0 &&
+                                             GetOverlappedResult(hPipe, &rov, &read_bytes, FALSE))) {
+                                            if (_strnicmp(rbuf, "DENY", 4) == 0) {
+                                                approved = false;
+                                                decided = true;
+                                            } else if (_strnicmp(rbuf, "APPROVE", 7) == 0) {
+                                                approved = true;
+                                                decided = true;
+                                            }
+                                        }
+                                        if (rov.hEvent) CloseHandle(rov.hEvent);
+                                    }
+                                    if (ov.hEvent) CloseHandle(ov.hEvent);
+                                    DisconnectNamedPipe(hPipe);
+                                    CloseHandle(hPipe);
+                                }
+                                if (hProc) CloseHandle(hProc);
+                                if (decided) {
+                                    access_coordinator_.SubmitDecision(seq, approved);
+                                    OMNI_LOG_ACT("AccessRequestDecision: seq=%llu verdict=%s",
+                                                  static_cast<unsigned long long>(seq),
+                                                  approved ? "APPROVED" : "DENIED");
+                                }
+                            }).detach();
+                        }
+
+                        if (poll.outcome == HostAccessRequestCoordinator::PollOutcome::Pending) {
+                            resp_ext.base.status = AUTH_STATUS_ACCESS_PENDING;
+                            resp_ext.base.conflict_flags = sess_conflict.is_rdp_session ? 0x01 : 0x00;
+                            resp_ext.conflict_flags = resp_ext.base.conflict_flags;
+                            resp_ext.retry_after_sec = poll.remaining_sec;
+                            std::snprintf(resp_ext.base.message, sizeof(resp_ext.base.message),
+                                          "Waiting for %s to approve access (auto-approves in %us)...",
+                                          sess_conflict.active_username.c_str(),
+                                          static_cast<unsigned>(poll.remaining_sec));
+                            send_auth_reply_direct(resp_ext);
+                            return false;
+                        }
+                        if (poll.outcome == HostAccessRequestCoordinator::PollOutcome::Denied) {
+                            resp_ext.base.status = AUTH_STATUS_REQUEST_DENIED;
+                            std::snprintf(resp_ext.base.message, sizeof(resp_ext.base.message),
+                                          "Access request was denied by %s on the Host.",
+                                          sess_conflict.active_username.c_str());
+                            send_auth_reply_direct(resp_ext);
+                            OMNI_LOG_ACT("AccessRequestDeniedReply: incoming='%s' active='%s'",
+                                          req_user_label.c_str(), sess_conflict.active_username.c_str());
+                            return false;
+                        }
+                        takeover_approved = true;
+                        OMNI_LOG_ACT("AccessRequestApproved: incoming='%s' taking over session %lu (user='%s', same_user=%d)",
+                                      req_user_label.c_str(), static_cast<unsigned long>(sess_conflict.target_session_id),
+                                      sess_conflict.active_username.c_str(),
+                                      sess_conflict.same_user_rdp_active ? 1 : 0);
+                        return true;
+                    };
+
                     if (req.session_mode == SESSION_MODE_RDP_LOGON) {
                         resp_ext.base.status = HostSessionManager::AuthenticateWindowsUser(
                             req.username, req.domain, req.password, auth_msg);
 
-                        if (resp_ext.base.status == AUTH_STATUS_OK) {
-                            auto sess_snap = HostStartupManager::InspectActiveHostSessions();
-                            sess_conflict = EvaluateActiveSessionConflict(
-                                req.session_mode, req.username,
-                                sess_snap.console_sid, sess_snap.console_user, sess_snap.console_locked,
-                                sess_snap.active_rdp_sid, sess_snap.active_rdp_user);
-
-                            if (sess_conflict.has_conflict) {
-                                if (request_access == 0) {
-                                    resp_ext.base.status = AUTH_STATUS_OTHER_USER_ACTIVE;
-                                    resp_ext.base.conflict_flags = sess_conflict.is_rdp_session ? 0x01 : 0x00;
-                                    resp_ext.conflict_flags = resp_ext.base.conflict_flags;
-                                    char conflict_buf[160];
-                                    std::snprintf(conflict_buf, sizeof(conflict_buf),
-                                                  "Another user (%s) is currently signed in%s.",
-                                                  sess_conflict.active_username.c_str(),
-                                                  sess_conflict.is_rdp_session ? " via Windows RDP" : " on this Host");
-                                    strncpy_s(resp_ext.base.message, sizeof(resp_ext.base.message), conflict_buf, _TRUNCATE);
-                                    send_auth_reply_direct(resp_ext);
-                                    OMNI_LOG_ACT("ActiveSessionConflict: incoming='%s' active='%s' is_rdp=%d (prompted client to request access)",
-                                                  req.username, sess_conflict.active_username.c_str(),
-                                                  sess_conflict.is_rdp_session ? 1 : 0);
-                                    continue;
-                                }
-
-                                int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    std::chrono::steady_clock::now().time_since_epoch()).count();
-                                std::string req_key = std::string(sender_ip_str) + "|" + client_id + "|" + req.username;
-                                auto poll = access_coordinator_.BeginOrPollRequest(req_key, now_ms);
-                                if (poll.spawned_new_prompt) {
-                                    DWORD prompt_sid = sess_conflict.target_session_id;
-                                    uint64_t seq = poll.request_seq;
-                                    std::string cli_lbl = client_hostname.empty()
-                                        ? std::string(sender_ip_str)
-                                        : (client_hostname + " (" + sender_ip_str + ")");
-                                    std::string ruser = req.username;
-                                    OMNI_LOG_ACT("AccessRequestStarted: client='%s' req_user='%s' active_user='%s' sid=%lu (30s auto-approve)",
-                                                  cli_lbl.c_str(), ruser.c_str(), sess_conflict.active_username.c_str(),
-                                                  static_cast<unsigned long>(prompt_sid));
-
-                                    std::thread([this, prompt_sid, seq, cli_lbl, ruser]() {
-                                        std::string pipe_name = "\\\\.\\pipe\\OmniRD_AccessReq_" + std::to_string(seq) +
-                                                                "_" + std::to_string(GetCurrentProcessId());
-                                        SECURITY_ATTRIBUTES sa = {};
-                                        SECURITY_DESCRIPTOR sd = {};
-                                        HostStartupManager::InitPermissiveSecurityAttributes(sa, sd);
-                                        HANDLE hPipe = CreateNamedPipeA(
-                                            pipe_name.c_str(),
-                                            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
-                                            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                                            1, 256, 256, 0, &sa);
-
-                                        HANDLE hProc = HostStartupManager::LaunchAccessPromptInSession(
-                                            prompt_sid, pipe_name, cli_lbl, ruser, 30);
-
-                                        bool decided = false;
-                                        bool approved = true;
-                                        if (hPipe != INVALID_HANDLE_VALUE) {
-                                            OVERLAPPED ov{};
-                                            ov.hEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-                                            BOOL conn = ConnectNamedPipe(hPipe, &ov);
-                                            if (!conn && GetLastError() == ERROR_IO_PENDING) {
-                                                auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(32);
-                                                while (std::chrono::steady_clock::now() < deadline) {
-                                                    int64_t tnow = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                        std::chrono::steady_clock::now().time_since_epoch()).count();
-                                                    if (!access_coordinator_.IsPromptStillPending(seq, tnow)) break;
-                                                    DWORD w = WaitForSingleObject(ov.hEvent, 200);
-                                                    if (w == WAIT_OBJECT_0) { conn = TRUE; break; }
-                                                    if (hProc && WaitForSingleObject(hProc, 0) == WAIT_OBJECT_0) break;
-                                                }
-                                            } else if (!conn && GetLastError() == ERROR_PIPE_CONNECTED) {
-                                                conn = TRUE;
-                                            }
-                                            if (conn) {
-                                                char rbuf[64] = {};
-                                                DWORD read_bytes = 0;
-                                                OVERLAPPED rov{};
-                                                rov.hEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-                                                if (ReadFile(hPipe, rbuf, sizeof(rbuf) - 1, &read_bytes, &rov) ||
-                                                    (GetLastError() == ERROR_IO_PENDING &&
-                                                     WaitForSingleObject(rov.hEvent, 2000) == WAIT_OBJECT_0 &&
-                                                     GetOverlappedResult(hPipe, &rov, &read_bytes, FALSE))) {
-                                                    if (_strnicmp(rbuf, "DENY", 4) == 0) {
-                                                        approved = false;
-                                                        decided = true;
-                                                    } else if (_strnicmp(rbuf, "APPROVE", 7) == 0) {
-                                                        approved = true;
-                                                        decided = true;
-                                                    }
-                                                }
-                                                if (rov.hEvent) CloseHandle(rov.hEvent);
-                                            }
-                                            if (ov.hEvent) CloseHandle(ov.hEvent);
-                                            DisconnectNamedPipe(hPipe);
-                                            CloseHandle(hPipe);
-                                        }
-                                        if (hProc) CloseHandle(hProc);
-                                        if (decided) {
-                                            access_coordinator_.SubmitDecision(seq, approved);
-                                            OMNI_LOG_ACT("AccessRequestDecision: seq=%llu verdict=%s",
-                                                          static_cast<unsigned long long>(seq),
-                                                          approved ? "APPROVED" : "DENIED");
-                                        }
-                                    }).detach();
-                                }
-
-                                if (poll.outcome == HostAccessRequestCoordinator::PollOutcome::Pending) {
-                                    resp_ext.base.status = AUTH_STATUS_ACCESS_PENDING;
-                                    resp_ext.base.conflict_flags = sess_conflict.is_rdp_session ? 0x01 : 0x00;
-                                    resp_ext.conflict_flags = resp_ext.base.conflict_flags;
-                                    resp_ext.retry_after_sec = poll.remaining_sec;
-                                    std::snprintf(resp_ext.base.message, sizeof(resp_ext.base.message),
-                                                  "Waiting for %s to approve access (auto-approves in %us)...",
-                                                  sess_conflict.active_username.c_str(),
-                                                  static_cast<unsigned>(poll.remaining_sec));
-                                    send_auth_reply_direct(resp_ext);
-                                    continue;
-                                }
-                                if (poll.outcome == HostAccessRequestCoordinator::PollOutcome::Denied) {
-                                    resp_ext.base.status = AUTH_STATUS_REQUEST_DENIED;
-                                    std::snprintf(resp_ext.base.message, sizeof(resp_ext.base.message),
-                                                  "Access request was denied by %s on the Host.",
-                                                  sess_conflict.active_username.c_str());
-                                    send_auth_reply_direct(resp_ext);
-                                    OMNI_LOG_ACT("AccessRequestDeniedReply: incoming='%s' active='%s'",
-                                                  req.username, sess_conflict.active_username.c_str());
-                                    continue;
-                                }
-                                takeover_approved = true;
-                                OMNI_LOG_ACT("AccessRequestApproved: incoming='%s' taking over session %lu (user='%s')",
-                                              req.username, static_cast<unsigned long>(sess_conflict.target_session_id),
-                                              sess_conflict.active_username.c_str());
-                            }
+                        if (resp_ext.base.status == AUTH_STATUS_OK && !resolve_session_conflict(req.username)) {
+                            continue;
                         }
 
                         if (resp_ext.base.status != AUTH_STATUS_OK) {
@@ -1205,11 +1219,9 @@ private:
                             continue;
                         }
                     } else {
-                        auto sess_snap = HostStartupManager::InspectActiveHostSessions();
-                        sess_conflict = EvaluateActiveSessionConflict(
-                            req.session_mode, "",
-                            sess_snap.console_sid, sess_snap.console_user, sess_snap.console_locked,
-                            sess_snap.active_rdp_sid, sess_snap.active_rdp_user);
+                        if (!resolve_session_conflict("Mirror")) {
+                            continue;
+                        }
                         resp_ext.base.status = AUTH_STATUS_OK;
                         auth_msg = "Direct Mirror Session Connected.";
                     }
@@ -1303,31 +1315,34 @@ private:
                         bool is_default_desk = IsInputDesktopDefault();
                         DWORD cur_sid = HostStartupManager::GetCurrentSessionId();
                         bool session_locked = HostStartupManager::IsSessionLocked(cur_sid) || IsInputDesktopWinlogon();
-                        bool need_rdp_handover = (sess_conflict.same_user_rdp_active || (takeover_approved && sess_conflict.is_rdp_session));
-                        bool need_unlock_arm = ((session_locked || takeover_approved) && cred_unlock_srv_);
+                        bool need_rdp_handover = (sess_conflict.is_rdp_session && sess_conflict.target_session_id != 0xFFFFFFFF);
+                        bool need_user_switch_lock = (takeover_approved && !sess_conflict.same_user_rdp_active);
+                        bool need_unlock_arm = ((session_locked || need_user_switch_lock) && cred_unlock_srv_);
 
                         if (need_unlock_arm) {
                             cred_unlock_srv_->ArmUnlock(req.username, req.domain, req.password);
                             last_auto_unlock_armed_us_.store(auth_now_us, std::memory_order_release);
-                            OMNI_LOG_ACT("CredProvAutoUnlockArmed: user='%s' session=%lu winlogon=%d takeover=%d",
+                            OMNI_LOG_ACT("CredProvAutoUnlockArmed: user='%s' session=%lu winlogon=%d user_switch=%d",
                                           req.username, static_cast<unsigned long>(cur_sid),
-                                          IsInputDesktopWinlogon() ? 1 : 0, takeover_approved ? 1 : 0);
+                                          IsInputDesktopWinlogon() ? 1 : 0, need_user_switch_lock ? 1 : 0);
                         }
 
                         if (need_rdp_handover || takeover_approved) {
                             DWORD target_sid = sess_conflict.target_session_id;
                             bool was_rdp = sess_conflict.is_rdp_session;
-                            bool do_takeover = takeover_approved;
+                            bool do_lock_switch = need_user_switch_lock;
                             auto mode_cb = session_mode_cb_;
                             auto idr_cb = force_idr_cb_;
-                            std::thread([this, target_sid, was_rdp, do_takeover, req_mons, mode_cb, idr_cb]() {
+                            std::thread([this, target_sid, was_rdp, do_lock_switch, req_mons, mode_cb, idr_cb]() {
                                 if (was_rdp && target_sid != 0xFFFFFFFF) {
+                                    // Snapshot open apps & taskbar heights BEFORE tscon disconnects the RDP monitors
+                                    ParsecVddManager::Instance().CapturePreHandoverSnapshot();
                                     bool ok_tscon = HostStartupManager::HandoverRdpSessionToConsole(target_sid);
-                                    OMNI_LOG_ACT("RdpSessionHandoverToConsole: sid=%lu ok=%d takeover=%d",
-                                                  static_cast<unsigned long>(target_sid), ok_tscon ? 1 : 0, do_takeover ? 1 : 0);
-                                    Sleep(400);
+                                    OMNI_LOG_ACT("RdpSessionHandoverToConsole: sid=%lu ok=%d lock_switch=%d",
+                                                  static_cast<unsigned long>(target_sid), ok_tscon ? 1 : 0, do_lock_switch ? 1 : 0);
+                                    Sleep(650);
                                 }
-                                if (do_takeover) {
+                                if (do_lock_switch) {
                                     HostStartupManager::LockConsoleWorkStation(target_sid);
                                     Sleep(220);
                                     HMODULE hSas = LoadLibraryA("sas.dll");
@@ -1395,9 +1410,10 @@ private:
                         rdp_session_started_us_.store(0, std::memory_order_release);
                         HostSessionManager::SetLocalLockScreenCurtain(false, "");
                         ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
-                        if (sess_conflict.same_user_rdp_active && sess_conflict.target_session_id != 0xFFFFFFFF) {
+                        if (sess_conflict.is_rdp_session && sess_conflict.target_session_id != 0xFFFFFFFF) {
                             DWORD rdp_sid = sess_conflict.target_session_id;
                             std::thread([rdp_sid]() {
+                                ParsecVddManager::Instance().CapturePreHandoverSnapshot();
                                 HostStartupManager::HandoverRdpSessionToConsole(rdp_sid);
                             }).detach();
                         }

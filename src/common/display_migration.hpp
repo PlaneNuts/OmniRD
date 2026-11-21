@@ -221,6 +221,39 @@ inline DisplayWorkRect ComputeTargetTaskbarRect(
     }
 }
 
+// Matches a taskbar window rectangle to its owning monitor ordinal even if HMONITOR handles refreshed after DPI change.
+inline size_t FindBestMonitorIndexForTrayRect(
+    const DisplayWorkRect& tray_rect,
+    const DisplayWorkRect* mon_rects,
+    size_t mon_count) {
+    if (!mon_rects || mon_count == 0) return SIZE_MAX;
+    long cx = (tray_rect.left + tray_rect.right) / 2;
+    long cy = (tray_rect.top + tray_rect.bottom) / 2;
+    for (size_t i = 0; i < mon_count; ++i) {
+        const auto& m = mon_rects[i];
+        if (cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom) {
+            return i;
+        }
+    }
+    size_t best_idx = SIZE_MAX;
+    int64_t best_area = 0;
+    for (size_t i = 0; i < mon_count; ++i) {
+        const auto& m = mon_rects[i];
+        long ix = std::max(tray_rect.left, m.left);
+        long iy = std::max(tray_rect.top, m.top);
+        long rx = std::min(tray_rect.right, m.right);
+        long ry = std::min(tray_rect.bottom, m.bottom);
+        if (rx > ix && ry > iy) {
+            int64_t area = static_cast<int64_t>(rx - ix) * static_cast<int64_t>(ry - iy);
+            if (area > best_area) {
+                best_area = area;
+                best_idx = i;
+            }
+        }
+    }
+    return best_idx;
+}
+
 // Per-window backoff tracker preventing repeated off-stream relocation loops on stubborn/hidden app windows.
 class OffstreamWindowRetryTracker {
 public:

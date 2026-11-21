@@ -328,6 +328,30 @@ public:
         return physical_displays_detached_.load(std::memory_order_acquire);
     }
 
+    // Snapshots active monitors, taskbar heights/edges, DPI, and open window placements
+    // right BEFORE tscon/session handover so collapsing RDP displays does not erase Monitor 1+ state.
+    void CapturePreHandoverSnapshot() {
+        std::lock_guard<std::mutex> lock(vdd_mutex_);
+        auto active_mons = GetAttachedMonitorAreas(false, false);
+        if (active_mons.empty()) return;
+        std::vector<NativeDisplayRect> specs;
+        CaptureMonitorTaskbarGeometry(active_mons, specs);
+        auto snaps = CaptureOpenWindowsOnMonitors(active_mons);
+        if (!specs.empty()) {
+            pre_handover_specs_ = std::move(specs);
+            if (pre_handover_specs_[0].dpi >= 96) {
+                saved_primary_dpi_ = pre_handover_specs_[0].dpi;
+            }
+        }
+        if (!snaps.empty()) {
+            pre_handover_snaps_ = std::move(snaps);
+        }
+        pre_handover_tp_ = std::chrono::steady_clock::now();
+        OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                      "Captured pre-handover desktop state: %zu monitor(s), %zu window(s).",
+                      pre_handover_specs_.size(), pre_handover_snaps_.size());
+    }
+
     void RefreshPrivacyCurtain() {
         std::lock_guard<std::mutex> lock(vdd_mutex_);
         if (!physical_displays_detached_.load(std::memory_order_acquire)) return;
@@ -453,8 +477,13 @@ public:
             }
         }
 
+        ++settle_generation_;
         physical_displays_detached_.store(false, std::memory_order_release);
         saved_physical_displays_.clear();
+        saved_virtual_specs_.clear();
+        saved_pre_detach_snaps_.clear();
+        pre_handover_specs_.clear();
+        pre_handover_snaps_.clear();
         ClearPhysicalSnapshotRegistryLocked();
         return !FindNativeAttachedDisplayRects().empty();
     }
@@ -581,16 +610,25 @@ public:
             if (need_detach) {
                 DetachPhysicalDisplaysLocked(width, height, hz, needed_parsec);
             } else {
-                const auto* spec_ptr = (virtual_only && !saved_physical_displays_.empty()) ? &saved_physical_displays_ : nullptr;
+                ConsumeFreshPreHandoverIfNeededLocked();
+                const auto& tb_specs = !saved_virtual_specs_.empty() ? saved_virtual_specs_ : saved_physical_displays_;
+                const auto* spec_ptr = (virtual_only && !tb_specs.empty()) ? &tb_specs : nullptr;
                 EnsureExtendedDesktopLayout(width, height, hz, needed_parsec, virtual_only, saved_primary_dpi_, spec_ptr);
                 if (virtual_only && already_detached) {
                     auto cur_nat = FindNativeAttachedDisplayRects();
                     ApplyPrivacyCurtainForNativeRectsLocked(cur_nat);
                 }
-                if (virtual_only && !saved_physical_displays_.empty()) {
+                if (virtual_only && (!tb_specs.empty() || !saved_pre_detach_snaps_.empty())) {
                     auto dst_virtual = GetAttachedMonitorAreas(true, false);
                     if (!dst_virtual.empty()) {
-                        ApplyMonitorTaskbarDimensions(dst_virtual, saved_physical_displays_);
+                        if (!tb_specs.empty()) {
+                            ApplyMonitorTaskbarDimensions(dst_virtual, tb_specs);
+                            dst_virtual = GetAttachedMonitorAreas(true, false);
+                        }
+                        if (!saved_pre_detach_snaps_.empty()) {
+                            MigrateSnapshotsToMonitors(saved_pre_detach_snaps_, dst_virtual, true);
+                        }
+                        ScheduleDelayedVirtualSettleLocked(tb_specs, saved_pre_detach_snaps_);
                     }
                 }
             }
@@ -2020,6 +2058,61 @@ public:
     }
 
 private:
+    void ConsumeFreshPreHandoverIfNeededLocked() {
+        auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - pre_handover_tp_).count();
+        if (age_ms < 0 || age_ms > 30000) {
+            pre_handover_specs_.clear();
+            pre_handover_snaps_.clear();
+            return;
+        }
+        if (!pre_handover_specs_.empty()) {
+            saved_virtual_specs_ = pre_handover_specs_;
+            if (saved_virtual_specs_[0].dpi >= 96) {
+                saved_primary_dpi_ = saved_virtual_specs_[0].dpi;
+            }
+            pre_handover_specs_.clear();
+        }
+        if (!pre_handover_snaps_.empty()) {
+            saved_pre_detach_snaps_ = pre_handover_snaps_;
+            pre_handover_snaps_.clear();
+        }
+    }
+
+    void ScheduleDelayedVirtualSettleLocked(const std::vector<NativeDisplayRect>& specs,
+                                            const std::vector<OpenWindowSnapshot>& snaps) {
+        if (specs.empty() && snaps.empty()) return;
+        uint64_t gen = ++settle_generation_;
+        auto specs_copy = specs;
+        auto snaps_copy = snaps;
+        std::thread([this, gen, specs_copy, snaps_copy]() {
+            for (int i = 0; i < 12; ++i) {
+                if (settle_generation_.load(std::memory_order_acquire) != gen ||
+                    !physical_displays_detached_.load(std::memory_order_acquire)) {
+                    return;
+                }
+                std::this_thread::sleep_for(150ms);
+            }
+            if (settle_generation_.load(std::memory_order_acquire) != gen ||
+                !physical_displays_detached_.load(std::memory_order_acquire)) {
+                return;
+            }
+            auto cur_virtual = GetAttachedMonitorAreas(true, false);
+            if (cur_virtual.empty()) {
+                cur_virtual = GetAttachedMonitorAreas(false, false);
+            }
+            if (cur_virtual.empty()) return;
+            if (!specs_copy.empty()) {
+                ApplyMonitorTaskbarDimensions(cur_virtual, specs_copy);
+                cur_virtual = GetAttachedMonitorAreas(true, false);
+                if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
+            }
+            if (!snaps_copy.empty() && !cur_virtual.empty()) {
+                MigrateSnapshotsToMonitors(snaps_copy, cur_virtual, true);
+            }
+        }).detach();
+    }
+
     bool DetachPhysicalDisplaysLocked(int width, int height, int hz, int target_parsec_count) {
         std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false, true);
         if (parsec_devs.empty()) {
@@ -2032,40 +2125,61 @@ private:
             return false;
         }
 
+        // Consume any fresh pre-handover RDP/session snapshot captured before tscon tore down RDP monitors
+        ConsumeFreshPreHandoverIfNeededLocked();
+
         // Capture open windows, per-monitor geometry, DPI & taskbar dimensions BEFORE detaching physical displays
         auto pre_native_monitors = GetAttachedMonitorAreas(false, true);
         std::vector<NativeDisplayRect> captured_specs;
         if (!pre_native_monitors.empty()) {
             CaptureMonitorTaskbarGeometry(pre_native_monitors, captured_specs);
-            if (!captured_specs.empty() && captured_specs[0].dpi >= 96) {
+            if (!captured_specs.empty() && captured_specs[0].dpi >= 96 && saved_virtual_specs_.empty()) {
                 saved_primary_dpi_ = captured_specs[0].dpi;
             }
         }
-        auto pre_snaps = CaptureOpenWindowsOnMonitors(pre_native_monitors);
+        auto pre_snaps = !saved_pre_detach_snaps_.empty()
+            ? saved_pre_detach_snaps_
+            : CaptureOpenWindowsOnMonitors(pre_native_monitors);
+        if (!pre_snaps.empty()) {
+            saved_pre_detach_snaps_ = pre_snaps;
+        }
 
         auto native_rects = FindNativeAttachedDisplayRects();
         if (native_rects.empty()) {
-            const auto* spec_ptr = !saved_physical_displays_.empty() ? &saved_physical_displays_ : nullptr;
+            if (saved_virtual_specs_.empty() && !saved_physical_displays_.empty()) {
+                saved_virtual_specs_ = saved_physical_displays_;
+            }
+            const auto* spec_ptr = !saved_virtual_specs_.empty() ? &saved_virtual_specs_ : nullptr;
             EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_, spec_ptr);
             auto dst_virtual = GetAttachedMonitorAreas(true, false);
+            if (dst_virtual.empty()) dst_virtual = GetAttachedMonitorAreas(false, false);
             if (!dst_virtual.empty() && spec_ptr) {
                 ApplyMonitorTaskbarDimensions(dst_virtual, *spec_ptr);
+                std::this_thread::sleep_for(120ms);
                 dst_virtual = GetAttachedMonitorAreas(true, false);
+                if (dst_virtual.empty()) dst_virtual = GetAttachedMonitorAreas(false, false);
             }
             if (!pre_snaps.empty() && !dst_virtual.empty()) {
                 MigrateSnapshotsToMonitors(pre_snaps, dst_virtual, false);
             }
             local_curtain_.Clear();
+            physical_displays_detached_.store(true, std::memory_order_release);
+            if (spec_ptr) {
+                ScheduleDelayedVirtualSettleLocked(*spec_ptr, pre_snaps);
+            }
             return true;
         }
 
         if (saved_physical_displays_.empty()) {
             saved_physical_displays_ = !captured_specs.empty() ? captured_specs : native_rects;
         }
+        if (saved_virtual_specs_.empty()) {
+            saved_virtual_specs_ = !captured_specs.empty() ? captured_specs : saved_physical_displays_;
+        }
         SavePhysicalSnapshotToRegistryLocked();
 
-        // Attach Parsec displays first (matching physical monitor resolutions & DPI) and promote Parsec 0 to Primary at (0,0) before detaching native displays
-        EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_, &saved_physical_displays_);
+        // Attach Parsec displays first (matching monitor resolutions, taskbar sizes & DPI) and promote Parsec 0 to Primary at (0,0) before detaching native displays
+        EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_, &saved_virtual_specs_);
         std::this_thread::sleep_for(250ms);
 
         for (const auto& spd : saved_physical_displays_) {
@@ -2216,7 +2330,7 @@ private:
             }
             if (layout_broken) {
                 OMNI_LOG_VDD(LOG_LEVEL_WARN, "Detected missing/overlapping Parsec display coordinates after detach attempt; repairing extended non-overlapping layout...");
-                EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_, &saved_physical_displays_);
+                EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_, &saved_virtual_specs_);
                 std::this_thread::sleep_for(200ms);
                 remaining_native = FindNativeAttachedDisplayRects();
             }
@@ -2234,10 +2348,14 @@ private:
             dst_virtual = GetAttachedMonitorAreas(false, false);
         }
 
+        const auto& tb_specs = !saved_virtual_specs_.empty() ? saved_virtual_specs_ : saved_physical_displays_;
+
         // Re-sync per-monitor DPI & carry over captured taskbar dimensions before migrating open windows
-        if (!dst_virtual.empty() && !saved_physical_displays_.empty()) {
-            SyncVirtualDisplaysDpiScalesLocked(saved_physical_displays_, saved_primary_dpi_);
-            ApplyMonitorTaskbarDimensions(dst_virtual, saved_physical_displays_);
+        if (!dst_virtual.empty() && !tb_specs.empty()) {
+            SyncVirtualDisplaysDpiScalesLocked(tb_specs, saved_primary_dpi_);
+            dst_virtual = GetAttachedMonitorAreas(true, false);
+            if (dst_virtual.empty()) dst_virtual = GetAttachedMonitorAreas(false, false);
+            ApplyMonitorTaskbarDimensions(dst_virtual, tb_specs);
             std::this_thread::sleep_for(120ms);
             auto refreshed_virtual = GetAttachedMonitorAreas(true, false);
             if (!refreshed_virtual.empty()) {
@@ -2250,9 +2368,13 @@ private:
         if (!pre_snaps.empty() && !dst_virtual.empty()) {
             MigrateSnapshotsToMonitors(pre_snaps, dst_virtual, false);
             std::this_thread::sleep_for(650ms);
-            if (!saved_physical_displays_.empty()) {
-                ApplyMonitorTaskbarDimensions(dst_virtual, saved_physical_displays_);
+            if (!tb_specs.empty()) {
                 auto final_virtual = GetAttachedMonitorAreas(true, false);
+                if (!final_virtual.empty()) {
+                    dst_virtual = std::move(final_virtual);
+                }
+                ApplyMonitorTaskbarDimensions(dst_virtual, tb_specs);
+                final_virtual = GetAttachedMonitorAreas(true, false);
                 if (!final_virtual.empty()) {
                     dst_virtual = std::move(final_virtual);
                 }
@@ -2263,6 +2385,7 @@ private:
         if (remaining_native.empty()) {
             local_curtain_.Clear();
             physical_displays_detached_.store(true, std::memory_order_release);
+            ScheduleDelayedVirtualSettleLocked(tb_specs, pre_snaps);
             OMNI_LOG_VDD(LOG_LEVEL_INFO, "Physical Host displays detached cleanly; running in pure Parsec Virtual-Only mode.");
             return true;
         }
@@ -2272,6 +2395,7 @@ private:
         // while HostStreamPipeline streams exclusively from Parsec Virtual Displays to the Client.
         ApplyPrivacyCurtainForNativeRectsLocked(remaining_native);
         physical_displays_detached_.store(true, std::memory_order_release);
+        ScheduleDelayedVirtualSettleLocked(tb_specs, pre_snaps);
         OMNI_LOG_VDD(LOG_LEVEL_WARN, "Host display adapter kept %zu native output(s) attached; activated local privacy curtain and streaming ONLY Parsec Virtual Displays.",
                       remaining_native.size());
         return true;
@@ -2331,12 +2455,25 @@ private:
                     return TRUE;
                 }
                 HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                size_t matched_idx = SIZE_MAX;
                 for (size_t i = 0; i < c->mons->size(); ++i) {
                     if ((*c->mons)[i].hmon == hm) {
-                        (*c->trays)[i].found = true;
-                        (*c->trays)[i].rect = { tr.left, tr.top, tr.right, tr.bottom };
+                        matched_idx = i;
                         break;
                     }
+                }
+                if (matched_idx == SIZE_MAX) {
+                    std::vector<omni::common::DisplayWorkRect> mrects;
+                    mrects.reserve(c->mons->size());
+                    for (const auto& m : *c->mons) {
+                        mrects.push_back({ m.rc_monitor.left, m.rc_monitor.top, m.rc_monitor.right, m.rc_monitor.bottom });
+                    }
+                    omni::common::DisplayWorkRect tr_d{ tr.left, tr.top, tr.right, tr.bottom };
+                    matched_idx = omni::common::FindBestMonitorIndexForTrayRect(tr_d, mrects.data(), mrects.size());
+                }
+                if (matched_idx != SIZE_MAX && matched_idx < c->trays->size()) {
+                    (*c->trays)[matched_idx].found = true;
+                    (*c->trays)[matched_idx].rect = { tr.left, tr.top, tr.right, tr.bottom };
                 }
                 return TRUE;
             };
@@ -2409,24 +2546,69 @@ private:
                         return TRUE;
                     }
                     HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    size_t matched_idx = SIZE_MAX;
                     for (size_t i = 0; i < c->mons->size(); ++i) {
                         if ((*c->mons)[i].hmon == hm) {
-                            c->out->push_back({ hwnd, i });
+                            matched_idx = i;
                             break;
                         }
+                    }
+                    if (matched_idx == SIZE_MAX) {
+                        RECT tr = {};
+                        if (GetWindowRect(hwnd, &tr) && tr.right > tr.left && tr.bottom > tr.top) {
+                            std::vector<omni::common::DisplayWorkRect> mrects;
+                            mrects.reserve(c->mons->size());
+                            for (const auto& m : *c->mons) {
+                                mrects.push_back({ m.rc_monitor.left, m.rc_monitor.top, m.rc_monitor.right, m.rc_monitor.bottom });
+                            }
+                            omni::common::DisplayWorkRect tr_d{ tr.left, tr.top, tr.right, tr.bottom };
+                            matched_idx = omni::common::FindBestMonitorIndexForTrayRect(tr_d, mrects.data(), mrects.size());
+                        }
+                    }
+                    if (matched_idx != SIZE_MAX) {
+                        c->out->push_back({ hwnd, matched_idx });
                     }
                     return TRUE;
                 };
                 EnumWindows(cb, reinterpret_cast<LPARAM>(&ctx));
             };
 
-            for (int attempt = 0; attempt < 6; ++attempt) {
+            for (int attempt = 0; attempt < 16; ++attempt) {
                 scan_trays();
                 if (found_trays.size() >= dst_monitors.size()) break;
                 std::this_thread::sleep_for(150ms);
             }
 
             size_t updated = 0;
+            auto apply_tray_rect = [&](HWND tray_hwnd, const omni::common::DisplayWorkRect& target) -> bool {
+                auto matches_target = [&](const RECT& r) -> bool {
+                    return std::abs(r.left - target.left) <= 2 &&
+                           std::abs(r.top - target.top) <= 2 &&
+                           std::abs(r.right - target.right) <= 2 &&
+                           std::abs(r.bottom - target.bottom) <= 2;
+                };
+                RECT cur = {};
+                if (GetWindowRect(tray_hwnd, &cur) && matches_target(cur)) {
+                    return false;
+                }
+                for (int pass = 0; pass < 2; ++pass) {
+                    DWORD_PTR msg_res = 0;
+                    SendMessageTimeoutA(tray_hwnd, WM_ENTERSIZEMOVE, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 150, &msg_res);
+                    SetWindowPos(tray_hwnd, nullptr,
+                                 static_cast<int>(target.left), static_cast<int>(target.top),
+                                 static_cast<int>(target.right - target.left),
+                                 static_cast<int>(target.bottom - target.top),
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                    SendMessageTimeoutA(tray_hwnd, WM_EXITSIZEMOVE, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 150, &msg_res);
+                    std::this_thread::sleep_for(90ms);
+                    RECT after = {};
+                    if (GetWindowRect(tray_hwnd, &after) && matches_target(after)) {
+                        return true;
+                    }
+                }
+                return true;
+            };
+
             for (const auto& ft : found_trays) {
                 if (!IsWindow(ft.hwnd)) continue;
                 size_t sp_idx = std::min(ft.mon_idx, src_specs.size() - 1);
@@ -2443,24 +2625,16 @@ private:
                     sp.rect.bottom - sp.rect.top);
                 if (target.right <= target.left || target.bottom <= target.top) continue;
 
-                RECT cur = {};
-                if (GetWindowRect(ft.hwnd, &cur) &&
-                    std::abs(cur.left - target.left) <= 2 &&
-                    std::abs(cur.top - target.top) <= 2 &&
-                    std::abs(cur.right - target.right) <= 2 &&
-                    std::abs(cur.bottom - target.bottom) <= 2) {
-                    continue;
+                if (apply_tray_rect(ft.hwnd, target)) {
+                    ++updated;
+                    RECT final_rc = {};
+                    if (GetWindowRect(ft.hwnd, &final_rc)) {
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                                      "Taskbar[%zu] synced: target=(%ld,%ld-%ld,%ld) actual=(%ld,%ld-%ld,%ld)",
+                                      ft.mon_idx, target.left, target.top, target.right, target.bottom,
+                                      final_rc.left, final_rc.top, final_rc.right, final_rc.bottom);
+                    }
                 }
-
-                DWORD_PTR msg_res = 0;
-                SendMessageTimeoutA(ft.hwnd, WM_ENTERSIZEMOVE, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 150, &msg_res);
-                SetWindowPos(ft.hwnd, nullptr,
-                             static_cast<int>(target.left), static_cast<int>(target.top),
-                             static_cast<int>(target.right - target.left),
-                             static_cast<int>(target.bottom - target.top),
-                             SWP_NOZORDER | SWP_NOACTIVATE);
-                SendMessageTimeoutA(ft.hwnd, WM_EXITSIZEMOVE, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 150, &msg_res);
-                ++updated;
             }
             if (updated > 0) {
                 OMNI_LOG_VDD(LOG_LEVEL_INFO, "Synced taskbar dimensions on %zu monitor(s) to match Host layout.", updated);
@@ -2587,6 +2761,12 @@ private:
     std::thread heartbeat_thread_;
     std::vector<int> added_displays_;
     std::vector<NativeDisplayRect> saved_physical_displays_;
+    std::vector<NativeDisplayRect> saved_virtual_specs_;
+    std::vector<OpenWindowSnapshot> saved_pre_detach_snaps_;
+    std::vector<NativeDisplayRect> pre_handover_specs_;
+    std::vector<OpenWindowSnapshot> pre_handover_snaps_;
+    std::chrono::steady_clock::time_point pre_handover_tp_{};
+    std::atomic<uint64_t> settle_generation_{0};
     uint32_t saved_primary_dpi_ = 96;
     LocalPrivacyCurtain local_curtain_;
 };

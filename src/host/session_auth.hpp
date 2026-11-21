@@ -370,29 +370,22 @@ inline ActiveSessionConflict EvaluateActiveSessionConflict(
     DWORD active_rdp_sid,
     const std::string& active_rdp_user) {
     ActiveSessionConflict out;
-    if (session_mode != SESSION_MODE_RDP_LOGON) {
-        // In Mirror mode, still detect an active Windows RDP session so it can be handed over cleanly to Console.
-        if (active_rdp_sid != 0xFFFFFFFF && active_rdp_sid != 0) {
-            out.same_user_rdp_active = true;
-            out.is_rdp_session = true;
-            out.target_session_id = active_rdp_sid;
-            out.active_username = active_rdp_user;
-        }
+    // Any active Windows RDP session (mstsc) will be disconnected on handover to Console,
+    // so ALWAYS trigger the warning + Request Access + 30s approval prompt (even for the same user!).
+    if (active_rdp_sid != 0xFFFFFFFF && active_rdp_sid != 0) {
+        out.has_conflict = true;
+        out.is_rdp_session = true;
+        out.same_user_rdp_active =
+            (session_mode == SESSION_MODE_RDP_LOGON &&
+             !incoming_user.empty() &&
+             !active_rdp_user.empty() &&
+             HostSessionManager::UsersMatch(active_rdp_user, incoming_user));
+        out.target_session_id = active_rdp_sid;
+        out.active_username = !active_rdp_user.empty() ? active_rdp_user : "Windows RDP User";
         return out;
     }
 
-    if (active_rdp_sid != 0xFFFFFFFF && active_rdp_sid != 0 && !active_rdp_user.empty()) {
-        if (!HostSessionManager::UsersMatch(active_rdp_user, incoming_user)) {
-            out.has_conflict = true;
-            out.is_rdp_session = true;
-            out.target_session_id = active_rdp_sid;
-            out.active_username = active_rdp_user;
-        } else {
-            out.same_user_rdp_active = true;
-            out.is_rdp_session = true;
-            out.target_session_id = active_rdp_sid;
-            out.active_username = active_rdp_user;
-        }
+    if (session_mode != SESSION_MODE_RDP_LOGON) {
         return out;
     }
 

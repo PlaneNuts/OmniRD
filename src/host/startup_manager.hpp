@@ -293,11 +293,21 @@ public:
                     }
                     WTSFreeMemory(proto_buf);
                 }
-                if (proto == 2) {
+                bool is_rdp_winstation = (pSessions[i].pWinStationName &&
+                                          _strnicmp(pSessions[i].pWinStationName, "RDP-", 4) == 0);
+                if (proto == 2 || is_rdp_winstation) {
                     std::string u = GetActiveConsoleUsername(sid);
                     snap.active_rdp_sid = sid;
                     snap.active_rdp_user = u;
                     break;
+                }
+                if (snap.console_user.empty()) {
+                    std::string u = GetActiveConsoleUsername(sid);
+                    if (!u.empty()) {
+                        snap.console_sid = sid;
+                        snap.console_user = u;
+                        snap.console_locked = IsSessionLocked(sid);
+                    }
                 }
             }
             WTSFreeMemory(pSessions);
