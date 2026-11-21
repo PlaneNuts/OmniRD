@@ -213,9 +213,9 @@ public:
         return false;
     }
 
-    // Locks the active console user's workstation reliably even when the Host Agent runs as SYSTEM in Session 1.
-    static bool LockConsoleWorkStation() {
-        DWORD sid = GetCurrentSessionId();
+    // Locks the target interactive user's workstation reliably even when the Host Agent runs as SYSTEM.
+    static bool LockConsoleWorkStation(DWORD target_sid = 0xFFFFFFFF) {
+        DWORD sid = (target_sid != 0xFFFFFFFF) ? target_sid : GetCurrentSessionId();
         if (sid != 0xFFFFFFFF && sid != 0) {
             HANDLE hProcToken = nullptr;
             if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hProcToken)) {
@@ -258,6 +258,172 @@ public:
             }
         }
         return (::LockWorkStation() != FALSE);
+    }
+
+    struct HostSessionsSnapshot {
+        DWORD console_sid = 0xFFFFFFFF;
+        std::string console_user;
+        bool console_locked = true;
+        DWORD active_rdp_sid = 0xFFFFFFFF;
+        std::string active_rdp_user;
+    };
+
+    static HostSessionsSnapshot InspectActiveHostSessions() {
+        HostSessionsSnapshot snap;
+        DWORD con_sid = WTSGetActiveConsoleSessionId();
+        snap.console_sid = con_sid;
+        if (con_sid != 0xFFFFFFFF && con_sid != 0) {
+            snap.console_user = GetActiveConsoleUsername(con_sid);
+            snap.console_locked = snap.console_user.empty() ? true : IsSessionLocked(con_sid);
+        }
+
+        WTS_SESSION_INFOA* pSessions = nullptr;
+        DWORD count = 0;
+        if (WTSEnumerateSessionsA(WTS_CURRENT_SERVER_HANDLE, 0, 1, &pSessions, &count) && pSessions) {
+            for (DWORD i = 0; i < count; ++i) {
+                DWORD sid = pSessions[i].SessionId;
+                if (sid == 0 || pSessions[i].State != WTSActive) continue;
+                LPSTR proto_buf = nullptr;
+                DWORD proto_bytes = 0;
+                USHORT proto = 0;
+                if (WTSQuerySessionInformationA(WTS_CURRENT_SERVER_HANDLE, sid, WTSClientProtocolType,
+                                                &proto_buf, &proto_bytes) && proto_buf) {
+                    if (proto_bytes >= sizeof(USHORT)) {
+                        proto = *reinterpret_cast<const USHORT*>(proto_buf);
+                    }
+                    WTSFreeMemory(proto_buf);
+                }
+                if (proto == 2) {
+                    std::string u = GetActiveConsoleUsername(sid);
+                    snap.active_rdp_sid = sid;
+                    snap.active_rdp_user = u;
+                    break;
+                }
+            }
+            WTSFreeMemory(pSessions);
+        }
+        return snap;
+    }
+
+    // Moves an active Windows RDP session cleanly onto the physical Console so Parsec VDD
+    // replaces Microsoft Remote Display Adapter and multi-monitor DWM capture succeeds immediately.
+    static bool HandoverRdpSessionToConsole(DWORD rdp_sid) {
+        if (rdp_sid == 0xFFFFFFFF || rdp_sid == 0) return false;
+        if (IsRunningAsSystem()) {
+            HANDLE hProcToken = nullptr;
+            if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hProcToken)) {
+                EnableTokenPrivilege(hProcToken, SE_TCB_NAME);
+                CloseHandle(hProcToken);
+            }
+            char sys_dir[MAX_PATH] = "C:\\Windows\\System32";
+            GetSystemDirectoryA(sys_dir, MAX_PATH);
+            std::string cmd = std::string(sys_dir) + "\\tscon.exe " + std::to_string(rdp_sid) + " /dest:console";
+            std::vector<char> mcmd(cmd.begin(), cmd.end());
+            mcmd.push_back('\0');
+            STARTUPINFOA si = { sizeof(si) };
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi = {};
+            if (CreateProcessA(nullptr, mcmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                               nullptr, sys_dir, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, 4000);
+                DWORD exit_code = 1;
+                GetExitCodeProcess(pi.hProcess, &exit_code);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                if (exit_code == 0) {
+                    return true;
+                }
+            }
+        }
+        return (WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, rdp_sid, FALSE) != FALSE);
+    }
+
+    // Spawns `omni_host.exe --access-prompt ...` inside target_sid's interactive Default desktop.
+    static HANDLE LaunchAccessPromptInSession(DWORD target_sid,
+                                              const std::string& pipe_name,
+                                              const std::string& client_label,
+                                              const std::string& req_user,
+                                              int timeout_sec) {
+        char exe_path[MAX_PATH] = {};
+        GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
+        std::string work_dir = exe_path;
+        size_t slash = work_dir.find_last_of("\\/");
+        if (slash != std::string::npos) work_dir = work_dir.substr(0, slash);
+
+        auto quote = [](const std::string& s) -> std::string {
+            std::string q = "\"";
+            for (char c : s) {
+                if (c != '"') q.push_back(c);
+            }
+            q.push_back('"');
+            return q;
+        };
+
+        std::string cmd = quote(exe_path) + " --access-prompt " +
+                          quote(pipe_name) + " " +
+                          quote(client_label) + " " +
+                          quote(req_user) + " " +
+                          std::to_string(std::clamp(timeout_sec, 5, 60));
+
+        if (target_sid != 0xFFFFFFFF && target_sid != 0) {
+            HANDLE hProcToken = nullptr;
+            if (OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &hProcToken)) {
+                EnableTokenPrivilege(hProcToken, SE_TCB_NAME);
+                EnableTokenPrivilege(hProcToken, SE_ASSIGNPRIMARYTOKEN_NAME);
+                EnableTokenPrivilege(hProcToken, SE_INCREASE_QUOTA_NAME);
+
+                HANDLE hUserTok = nullptr;
+                HANDLE hPrimary = nullptr;
+                if (WTSQueryUserToken(target_sid, &hUserTok) && hUserTok) {
+                    if (!DuplicateTokenEx(hUserTok, MAXIMUM_ALLOWED, nullptr,
+                                          SecurityImpersonation, TokenPrimary, &hPrimary)) {
+                        hPrimary = nullptr;
+                    }
+                    CloseHandle(hUserTok);
+                } else {
+                    if (DuplicateTokenEx(hProcToken, MAXIMUM_ALLOWED, nullptr,
+                                         SecurityImpersonation, TokenPrimary, &hPrimary)) {
+                        SetTokenInformation(hPrimary, TokenSessionId, &target_sid, sizeof(DWORD));
+                    } else {
+                        hPrimary = nullptr;
+                    }
+                }
+                CloseHandle(hProcToken);
+
+                if (hPrimary) {
+                    LPVOID env_block = nullptr;
+                    CreateEnvironmentBlock(&env_block, hPrimary, FALSE);
+                    DWORD cflags = CREATE_NO_WINDOW;
+                    if (env_block) cflags |= CREATE_UNICODE_ENVIRONMENT;
+                    STARTUPINFOA si = { sizeof(si) };
+                    si.lpDesktop = const_cast<LPSTR>("winsta0\\default");
+                    PROCESS_INFORMATION pi = {};
+                    std::vector<char> mcmd(cmd.begin(), cmd.end());
+                    mcmd.push_back('\0');
+                    BOOL ok = CreateProcessAsUserA(hPrimary, nullptr, mcmd.data(), nullptr, nullptr, FALSE,
+                                                 cflags, env_block, work_dir.c_str(), &si, &pi);
+                    if (env_block) DestroyEnvironmentBlock(env_block);
+                    CloseHandle(hPrimary);
+                    if (ok) {
+                        CloseHandle(pi.hThread);
+                        return pi.hProcess;
+                    }
+                }
+            }
+        }
+
+        // Fallback in current session (interactive standalone mode)
+        STARTUPINFOA si = { sizeof(si) };
+        PROCESS_INFORMATION pi = {};
+        std::vector<char> mcmd(cmd.begin(), cmd.end());
+        mcmd.push_back('\0');
+        if (CreateProcessA(nullptr, mcmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                           work_dir.c_str(), &si, &pi)) {
+            CloseHandle(pi.hThread);
+            return pi.hProcess;
+        }
+        return nullptr;
     }
 
     // Saves active Client connection state so if an AD/Windows user logs in or out and the agent

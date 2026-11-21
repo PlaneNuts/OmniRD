@@ -1429,6 +1429,7 @@ int main(int argc, char* argv[]) {
         std::snprintf(auth_ext.auth_token, sizeof(auth_ext.auth_token), "%s", client_trust_token.c_str());
         std::snprintf(auth_ext.invite_id, sizeof(auth_ext.invite_id), "%s", invite_id.c_str());
         std::snprintf(auth_ext.invite_secret, sizeof(auth_ext.invite_secret), "%s", invite_secret.c_str());
+        auth_ext.request_access = 0;
 
         net_engine.SendAuthRequest(auth_ext);
 
@@ -1487,6 +1488,409 @@ int main(int argc, char* argv[]) {
                             MB_ICONERROR | MB_OK);
                 if (show_launcher_gui) continue;
                 break;
+            }
+
+            if (resp_copy.base.status == AUTH_STATUS_OTHER_USER_ACTIVE) {
+                // Show themed Warning dialog offering "Request Access" or "Cancel"
+                auto show_conflict_warning = [&](const std::string& conflict_msg) -> bool {
+                    struct WarnState {
+                        std::string text;
+                        bool request_access = false;
+                        bool running = true;
+                        omni::common::ThemePreference pref = omni::common::ThemePreference::System;
+                        omni::common::ThemePalette pal{};
+                        omni::common::ThemedBrushSet brushes{};
+                        omni::common::UiFontSet fonts{};
+                        omni::common::TopBarBtn hovered = omni::common::TopBarBtn::None;
+                        int dpi = 96;
+                    } ws;
+                    ws.text = conflict_msg +
+                              "\n\nConnecting now will lock/take over their active session.\n"
+                              "Request access to connect? (Host can Approve or Deny; auto-approves in 30s if unattended.)";
+                    ws.pref = omni::common::LoadThemePreference();
+                    ws.pal = omni::common::ResolveThemePalette(ws.pref, omni::common::DetectOsLightTheme());
+                    ws.brushes.Rebuild(ws.pal);
+                    ws.dpi = omni::common::GetWindowDpiSafe(nullptr);
+                    ws.fonts.Rebuild(ws.pal.is_dark, ws.dpi);
+
+                    static WarnState* s_ws = nullptr;
+                    s_ws = &ws;
+
+                    WNDCLASSEXA wc = { sizeof(wc) };
+                    wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) -> LRESULT {
+                        auto* s = s_ws;
+                        if (!s) return DefWindowProcA(hwnd, msg, wparam, lparam);
+                        const int top_h = omni::common::ScaleDpi(38, s->dpi);
+                        RECT rc{};
+                        GetClientRect(hwnd, &rc);
+                        auto top_lay = omni::common::ComputeTopBarLayout(rc.right - rc.left, top_h, false, s->dpi, false);
+                        switch (msg) {
+                            case WM_NCHITTEST: {
+                                POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+                                ScreenToClient(hwnd, &pt);
+                                if (pt.y >= 0 && pt.y < top_h &&
+                                    omni::common::HitTestTopBarButtons(top_lay, pt) == omni::common::TopBarBtn::None) {
+                                    return HTCAPTION;
+                                }
+                                return HTCLIENT;
+                            }
+                            case WM_MOUSEMOVE: {
+                                POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+                                auto hit = omni::common::HitTestTopBarButtons(top_lay, pt);
+                                if (hit != s->hovered) {
+                                    s->hovered = hit;
+                                    RECT tr = { 0, 0, rc.right, top_h };
+                                    InvalidateRect(hwnd, &tr, FALSE);
+                                }
+                                return 0;
+                            }
+                            case WM_LBUTTONUP: {
+                                POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+                                if (omni::common::HitTestTopBarButtons(top_lay, pt) == omni::common::TopBarBtn::Close) {
+                                    PostMessageA(hwnd, WM_COMMAND, IDCANCEL, 0);
+                                }
+                                return 0;
+                            }
+                            case WM_ERASEBKGND:
+                                return 1;
+                            case WM_PAINT: {
+                                PAINTSTRUCT ps;
+                                HDC hdc = BeginPaint(hwnd, &ps);
+                                RECT c{};
+                                GetClientRect(hwnd, &c);
+                                omni::common::DrawWindowChromeAndTopBar(
+                                    hdc, c.right - c.left, c.bottom - c.top, 0, top_lay, s->pal, s->pref,
+                                    "OMNI RD // ACTIVE SESSION WARNING", s->hovered, s->fonts.title, s->fonts.hint, s->dpi);
+                                EndPaint(hwnd, &ps);
+                                return 0;
+                            }
+                            case WM_CTLCOLORSTATIC: {
+                                LRESULT lr = 0;
+                                if (omni::common::HandleThemedCtlColor(msg, wparam, lparam, s->brushes, s->pal, lr)) {
+                                    return lr;
+                                }
+                                break;
+                            }
+                            case WM_DRAWITEM: {
+                                const DRAWITEMSTRUCT* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+                                int id = static_cast<int>(wparam);
+                                auto kind = (id == IDOK) ? omni::common::ThemedBtnKind::Primary
+                                                         : omni::common::ThemedBtnKind::Secondary;
+                                omni::common::DrawOwnerButton(dis, s->pal, kind, s->fonts.body, s->dpi);
+                                return TRUE;
+                            }
+                            case WM_COMMAND: {
+                                int id = LOWORD(wparam);
+                                if (id == IDOK) {
+                                    s->request_access = true;
+                                    s->running = false;
+                                    DestroyWindow(hwnd);
+                                    return 0;
+                                } else if (id == IDCANCEL) {
+                                    s->request_access = false;
+                                    s->running = false;
+                                    DestroyWindow(hwnd);
+                                    return 0;
+                                }
+                                break;
+                            }
+                            case WM_CLOSE:
+                                s->request_access = false;
+                                s->running = false;
+                                DestroyWindow(hwnd);
+                                return 0;
+                            case WM_DESTROY:
+                                PostQuitMessage(0);
+                                return 0;
+                        }
+                        return DefWindowProcA(hwnd, msg, wparam, lparam);
+                    };
+                    wc.hInstance = GetModuleHandleA(nullptr);
+                    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+                    wc.lpszClassName = "OmniRDConflictWarnWnd";
+                    RegisterClassExA(&wc);
+
+                    auto sc = [&](int v) { return omni::common::ScaleDpi(v, ws.dpi); };
+                    const int w = sc(500);
+                    const int h = sc(226);
+                    RECT wa{};
+                    SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
+                    HWND hwnd = CreateWindowExA(
+                        WS_EX_TOPMOST, wc.lpszClassName, "Omni RD - Active Session Warning",
+                        WS_POPUP | WS_SYSMENU,
+                        wa.left + ((wa.right - wa.left) - w) / 2,
+                        wa.top + ((wa.bottom - wa.top) - h) / 2,
+                        w, h, nullptr, nullptr, wc.hInstance, nullptr);
+                    if (!hwnd) {
+                        ws.brushes.Release();
+                        ws.fonts.Release();
+                        return false;
+                    }
+                    omni::common::ApplyModernWindowChrome(hwnd, ws.pal, sc(12), true);
+                    int rr = sc(22);
+                    SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr, rr), TRUE);
+                    HWND lbl = CreateWindowExA(0, "STATIC", ws.text.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                                               sc(24), sc(56), sc(452), sc(106), hwnd, nullptr, nullptr, nullptr);
+                    omni::common::SetCtrlFont(lbl, ws.fonts, omni::common::UiFontRole::Body);
+                    omni::common::TagControlSurface(lbl, 0);
+                    HWND btn_req = CreateWindowExA(0, "BUTTON", "Request Access", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                                   sc(218), sc(172), sc(142), sc(36), hwnd,
+                                                   reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+                    HWND btn_can = CreateWindowExA(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                                   sc(370), sc(172), sc(106), sc(36), hwnd,
+                                                   reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+                    omni::common::SetCtrlFont(btn_req, ws.fonts, omni::common::UiFontRole::Body);
+                    omni::common::SetCtrlFont(btn_can, ws.fonts, omni::common::UiFontRole::Body);
+                    omni::common::ApplyControlThemeRecursive(hwnd, ws.pal.is_dark);
+                    ShowWindow(hwnd, SW_SHOW);
+                    SetForegroundWindow(hwnd);
+                    UpdateWindow(hwnd);
+
+                    MSG msg;
+                    while (ws.running && GetMessageA(&msg, nullptr, 0, 0) > 0) {
+                        if (!IsDialogMessageA(hwnd, &msg)) {
+                            TranslateMessage(&msg);
+                            DispatchMessageA(&msg);
+                        }
+                    }
+                    ws.brushes.Release();
+                    ws.fonts.Release();
+                    s_ws = nullptr;
+                    return ws.request_access;
+                };
+
+                if (!show_conflict_warning(resp_copy.base.message)) {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                    net_engine.Shutdown();
+                    if (show_launcher_gui) continue;
+                    break;
+                }
+
+                // User confirmed Request Access: send request_access=1 & wait for Approve / Deny / 30s auto-approve
+                OMNI_LOG_ACT("AccessRequestSubmittedByClient: host=%s user=%s", host_ip.c_str(), win_username.c_str());
+                {
+                    std::lock_guard<std::mutex> lock(auth_mutex);
+                    auth_received = false;
+                }
+                auth_ext.request_access = 1;
+                net_engine.SendAuthRequest(auth_ext);
+
+                bool canceled_by_user = false;
+                bool timed_out_wait = false;
+                {
+                    struct WaitState {
+                        std::string status_text = "Sending access request to Host (auto-approves in 30s)...";
+                        HWND lbl_status = nullptr;
+                        bool running = true;
+                        bool canceled = false;
+                        bool timed_out = false;
+                        std::chrono::steady_clock::time_point start_tp = std::chrono::steady_clock::now();
+                        std::function<int()> poll_fn;
+                        omni::common::ThemePreference pref = omni::common::ThemePreference::System;
+                        omni::common::ThemePalette pal{};
+                        omni::common::ThemedBrushSet brushes{};
+                        omni::common::UiFontSet fonts{};
+                        omni::common::TopBarBtn hovered = omni::common::TopBarBtn::None;
+                        int dpi = 96;
+                    } wait_st;
+
+                    wait_st.poll_fn = [&]() -> int {
+                        bool got = false;
+                        SessionAuthResponseExtendedPacket latest{};
+                        {
+                            std::lock_guard<std::mutex> lk(auth_mutex);
+                            if (auth_received) {
+                                got = true;
+                                latest = auth_resp;
+                                if (latest.base.status == AUTH_STATUS_ACCESS_PENDING) {
+                                    auth_received = false;
+                                }
+                            }
+                        }
+                        if (got) {
+                            resp_copy = latest;
+                            if (latest.base.status == AUTH_STATUS_ACCESS_PENDING) {
+                                wait_st.status_text = latest.base.message;
+                                if (wait_st.lbl_status) SetWindowTextA(wait_st.lbl_status, wait_st.status_text.c_str());
+                                net_engine.SendAuthRequest(auth_ext);
+                                return 0; // still pending
+                            }
+                            got_resp = true;
+                            return 1; // terminal verdict received
+                        }
+                        if (std::chrono::duration_cast<std::chrono::seconds>(
+                                std::chrono::steady_clock::now() - wait_st.start_tp).count() >= 38) {
+                            return -1; // timeout
+                        }
+                        net_engine.SendAuthRequest(auth_ext);
+                        return 0;
+                    };
+
+                    wait_st.pref = omni::common::LoadThemePreference();
+                    wait_st.pal = omni::common::ResolveThemePalette(wait_st.pref, omni::common::DetectOsLightTheme());
+                    wait_st.brushes.Rebuild(wait_st.pal);
+                    wait_st.dpi = omni::common::GetWindowDpiSafe(nullptr);
+                    wait_st.fonts.Rebuild(wait_st.pal.is_dark, wait_st.dpi);
+
+                    static WaitState* s_wt = nullptr;
+                    s_wt = &wait_st;
+
+                    WNDCLASSEXA wc = { sizeof(wc) };
+                    wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) -> LRESULT {
+                        auto* s = s_wt;
+                        if (!s) return DefWindowProcA(hwnd, msg, wparam, lparam);
+                        const int top_h = omni::common::ScaleDpi(38, s->dpi);
+                        RECT rc{};
+                        GetClientRect(hwnd, &rc);
+                        auto top_lay = omni::common::ComputeTopBarLayout(rc.right - rc.left, top_h, false, s->dpi, false);
+                        switch (msg) {
+                            case WM_NCHITTEST: {
+                                POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+                                ScreenToClient(hwnd, &pt);
+                                if (pt.y >= 0 && pt.y < top_h &&
+                                    omni::common::HitTestTopBarButtons(top_lay, pt) == omni::common::TopBarBtn::None) {
+                                    return HTCAPTION;
+                                }
+                                return HTCLIENT;
+                            }
+                            case WM_MOUSEMOVE: {
+                                POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+                                auto hit = omni::common::HitTestTopBarButtons(top_lay, pt);
+                                if (hit != s->hovered) {
+                                    s->hovered = hit;
+                                    RECT tr = { 0, 0, rc.right, top_h };
+                                    InvalidateRect(hwnd, &tr, FALSE);
+                                }
+                                return 0;
+                            }
+                            case WM_LBUTTONUP: {
+                                POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+                                if (omni::common::HitTestTopBarButtons(top_lay, pt) == omni::common::TopBarBtn::Close) {
+                                    PostMessageA(hwnd, WM_COMMAND, IDCANCEL, 0);
+                                }
+                                return 0;
+                            }
+                            case WM_ERASEBKGND:
+                                return 1;
+                            case WM_PAINT: {
+                                PAINTSTRUCT ps;
+                                HDC hdc = BeginPaint(hwnd, &ps);
+                                RECT c{};
+                                GetClientRect(hwnd, &c);
+                                omni::common::DrawWindowChromeAndTopBar(
+                                    hdc, c.right - c.left, c.bottom - c.top, 0, top_lay, s->pal, s->pref,
+                                    "OMNI RD // REQUESTING ACCESS", s->hovered, s->fonts.title, s->fonts.hint, s->dpi);
+                                EndPaint(hwnd, &ps);
+                                return 0;
+                            }
+                            case WM_CTLCOLORSTATIC: {
+                                LRESULT lr = 0;
+                                if (omni::common::HandleThemedCtlColor(msg, wparam, lparam, s->brushes, s->pal, lr)) {
+                                    return lr;
+                                }
+                                break;
+                            }
+                            case WM_DRAWITEM: {
+                                const DRAWITEMSTRUCT* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+                                omni::common::DrawOwnerButton(dis, s->pal, omni::common::ThemedBtnKind::Secondary, s->fonts.body, s->dpi);
+                                return TRUE;
+                            }
+                            case WM_TIMER: {
+                                int pr = s->poll_fn ? s->poll_fn() : -1;
+                                if (pr != 0) {
+                                    KillTimer(hwnd, 1);
+                                    if (pr < 0) s->timed_out = true;
+                                    s->running = false;
+                                    DestroyWindow(hwnd);
+                                }
+                                return 0;
+                            }
+                            case WM_COMMAND:
+                                if (LOWORD(wparam) == IDCANCEL) {
+                                    KillTimer(hwnd, 1);
+                                    s->canceled = true;
+                                    s->running = false;
+                                    DestroyWindow(hwnd);
+                                    return 0;
+                                }
+                                break;
+                            case WM_CLOSE:
+                                KillTimer(hwnd, 1);
+                                s->canceled = true;
+                                s->running = false;
+                                DestroyWindow(hwnd);
+                                return 0;
+                            case WM_DESTROY:
+                                PostQuitMessage(0);
+                                return 0;
+                        }
+                        return DefWindowProcA(hwnd, msg, wparam, lparam);
+                    };
+                    wc.hInstance = GetModuleHandleA(nullptr);
+                    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+                    wc.lpszClassName = "OmniRDWaitAccessWnd";
+                    RegisterClassExA(&wc);
+
+                    auto sc = [&](int v) { return omni::common::ScaleDpi(v, wait_st.dpi); };
+                    const int w = sc(460);
+                    const int h = sc(168);
+                    RECT wa{};
+                    SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
+                    HWND hwnd = CreateWindowExA(
+                        WS_EX_TOPMOST, wc.lpszClassName, "Omni RD - Requesting Access",
+                        WS_POPUP | WS_SYSMENU,
+                        wa.left + ((wa.right - wa.left) - w) / 2,
+                        wa.top + ((wa.bottom - wa.top) - h) / 2,
+                        w, h, nullptr, nullptr, wc.hInstance, nullptr);
+                    if (hwnd) {
+                        omni::common::ApplyModernWindowChrome(hwnd, wait_st.pal, sc(12), true);
+                        int rr = sc(22);
+                        SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr, rr), TRUE);
+                        wait_st.lbl_status = CreateWindowExA(0, "STATIC", wait_st.status_text.c_str(), WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                                                             sc(24), sc(58), sc(412), sc(48), hwnd, nullptr, nullptr, nullptr);
+                        omni::common::SetCtrlFont(wait_st.lbl_status, wait_st.fonts, omni::common::UiFontRole::Body);
+                        omni::common::TagControlSurface(wait_st.lbl_status, 0);
+                        HWND btn_can = CreateWindowExA(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                                       sc(330), sc(114), sc(106), sc(36), hwnd,
+                                                       reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+                        omni::common::SetCtrlFont(btn_can, wait_st.fonts, omni::common::UiFontRole::Body);
+                        omni::common::ApplyControlThemeRecursive(hwnd, wait_st.pal.is_dark);
+                        ShowWindow(hwnd, SW_SHOW);
+                        SetForegroundWindow(hwnd);
+                        UpdateWindow(hwnd);
+                        SetTimer(hwnd, 1, 450, nullptr);
+
+                        MSG msg;
+                        while (wait_st.running && GetMessageA(&msg, nullptr, 0, 0) > 0) {
+                            if (!IsDialogMessageA(hwnd, &msg)) {
+                                TranslateMessage(&msg);
+                                DispatchMessageA(&msg);
+                            }
+                        }
+                    }
+                    canceled_by_user = wait_st.canceled;
+                    timed_out_wait = wait_st.timed_out;
+                    wait_st.brushes.Release();
+                    wait_st.fonts.Release();
+                    s_wt = nullptr;
+                }
+
+                if (canceled_by_user) {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                    net_engine.Shutdown();
+                    if (show_launcher_gui) continue;
+                    break;
+                }
+                if (timed_out_wait) {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                    net_engine.Shutdown();
+                    MessageBoxA(nullptr,
+                                "Timed out waiting for Host approval response.",
+                                "Omni RD - Access Request Timeout",
+                                MB_ICONWARNING | MB_OK);
+                    if (show_launcher_gui) continue;
+                    break;
+                }
             }
 
             if (resp_copy.base.status != AUTH_STATUS_OK) {

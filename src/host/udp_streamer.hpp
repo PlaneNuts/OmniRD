@@ -968,7 +968,8 @@ private:
                     std::string auth_token;
                     std::string invite_id;
                     std::string invite_secret;
-                    if (recvd >= static_cast<int>(sizeof(SessionAuthExtendedPacket))) {
+                    uint8_t request_access = 0;
+                    if (recvd >= static_cast<int>(offsetof(SessionAuthExtendedPacket, request_access))) {
                         const auto& ext = *reinterpret_cast<const SessionAuthExtendedPacket*>(buf);
                         auto copy_z = [](const char* src, size_t max_len) -> std::string {
                             size_t n = 0;
@@ -982,6 +983,9 @@ private:
                         auth_token      = copy_z(ext.auth_token, 80);
                         invite_id       = copy_z(ext.invite_id, 20);
                         invite_secret   = copy_z(ext.invite_secret, 48);
+                        if (recvd >= static_cast<int>(sizeof(SessionAuthExtendedPacket))) {
+                            request_access = ext.request_access;
+                        }
                     }
                     OMNI_LOG_NET(LOG_LEVEL_INFO, "Connection request from %s (%s, Mode: %s, User: '%s', Port: %u, ClientId: '%s')",
                                   sender_ip_str, client_hostname.empty() ? "unknown" : client_hostname.c_str(),
@@ -1051,20 +1055,145 @@ private:
 
                     // Validate Windows / AD user credentials if RDP User Logon mode
                     std::string auth_msg;
+                    ActiveSessionConflict sess_conflict;
+                    bool takeover_approved = false;
                     if (req.session_mode == SESSION_MODE_RDP_LOGON) {
                         resp_ext.base.status = HostSessionManager::AuthenticateWindowsUser(
                             req.username, req.domain, req.password, auth_msg);
 
                         if (resp_ext.base.status == AUTH_STATUS_OK) {
-                            std::string console_user = HostStartupManager::GetActiveConsoleUsername(
-                                HostStartupManager::GetCurrentSessionId());
-                            if (!console_user.empty() && !HostSessionManager::UsersMatch(console_user, req.username)) {
-                                resp_ext.base.status = AUTH_STATUS_ACCESS_DENIED_GROUP;
-                                char conflict_buf[160];
-                                std::snprintf(conflict_buf, sizeof(conflict_buf),
-                                              "Another user (%s) is currently logged in to the Host session.",
-                                              console_user.c_str());
-                                auth_msg = conflict_buf;
+                            auto sess_snap = HostStartupManager::InspectActiveHostSessions();
+                            sess_conflict = EvaluateActiveSessionConflict(
+                                req.session_mode, req.username,
+                                sess_snap.console_sid, sess_snap.console_user, sess_snap.console_locked,
+                                sess_snap.active_rdp_sid, sess_snap.active_rdp_user);
+
+                            if (sess_conflict.has_conflict) {
+                                if (request_access == 0) {
+                                    resp_ext.base.status = AUTH_STATUS_OTHER_USER_ACTIVE;
+                                    resp_ext.base.conflict_flags = sess_conflict.is_rdp_session ? 0x01 : 0x00;
+                                    resp_ext.conflict_flags = resp_ext.base.conflict_flags;
+                                    char conflict_buf[160];
+                                    std::snprintf(conflict_buf, sizeof(conflict_buf),
+                                                  "Another user (%s) is currently signed in%s.",
+                                                  sess_conflict.active_username.c_str(),
+                                                  sess_conflict.is_rdp_session ? " via Windows RDP" : " on this Host");
+                                    strncpy_s(resp_ext.base.message, sizeof(resp_ext.base.message), conflict_buf, _TRUNCATE);
+                                    send_auth_reply_direct(resp_ext);
+                                    OMNI_LOG_ACT("ActiveSessionConflict: incoming='%s' active='%s' is_rdp=%d (prompted client to request access)",
+                                                  req.username, sess_conflict.active_username.c_str(),
+                                                  sess_conflict.is_rdp_session ? 1 : 0);
+                                    continue;
+                                }
+
+                                int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                                std::string req_key = std::string(sender_ip_str) + "|" + client_id + "|" + req.username;
+                                auto poll = access_coordinator_.BeginOrPollRequest(req_key, now_ms);
+                                if (poll.spawned_new_prompt) {
+                                    DWORD prompt_sid = sess_conflict.target_session_id;
+                                    uint64_t seq = poll.request_seq;
+                                    std::string cli_lbl = client_hostname.empty()
+                                        ? std::string(sender_ip_str)
+                                        : (client_hostname + " (" + sender_ip_str + ")");
+                                    std::string ruser = req.username;
+                                    OMNI_LOG_ACT("AccessRequestStarted: client='%s' req_user='%s' active_user='%s' sid=%lu (30s auto-approve)",
+                                                  cli_lbl.c_str(), ruser.c_str(), sess_conflict.active_username.c_str(),
+                                                  static_cast<unsigned long>(prompt_sid));
+
+                                    std::thread([this, prompt_sid, seq, cli_lbl, ruser]() {
+                                        std::string pipe_name = "\\\\.\\pipe\\OmniRD_AccessReq_" + std::to_string(seq) +
+                                                                "_" + std::to_string(GetCurrentProcessId());
+                                        SECURITY_ATTRIBUTES sa = {};
+                                        SECURITY_DESCRIPTOR sd = {};
+                                        HostStartupManager::InitPermissiveSecurityAttributes(sa, sd);
+                                        HANDLE hPipe = CreateNamedPipeA(
+                                            pipe_name.c_str(),
+                                            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+                                            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                            1, 256, 256, 0, &sa);
+
+                                        HANDLE hProc = HostStartupManager::LaunchAccessPromptInSession(
+                                            prompt_sid, pipe_name, cli_lbl, ruser, 30);
+
+                                        bool decided = false;
+                                        bool approved = true;
+                                        if (hPipe != INVALID_HANDLE_VALUE) {
+                                            OVERLAPPED ov{};
+                                            ov.hEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+                                            BOOL conn = ConnectNamedPipe(hPipe, &ov);
+                                            if (!conn && GetLastError() == ERROR_IO_PENDING) {
+                                                auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(32);
+                                                while (std::chrono::steady_clock::now() < deadline) {
+                                                    int64_t tnow = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                                                    if (!access_coordinator_.IsPromptStillPending(seq, tnow)) break;
+                                                    DWORD w = WaitForSingleObject(ov.hEvent, 200);
+                                                    if (w == WAIT_OBJECT_0) { conn = TRUE; break; }
+                                                    if (hProc && WaitForSingleObject(hProc, 0) == WAIT_OBJECT_0) break;
+                                                }
+                                            } else if (!conn && GetLastError() == ERROR_PIPE_CONNECTED) {
+                                                conn = TRUE;
+                                            }
+                                            if (conn) {
+                                                char rbuf[64] = {};
+                                                DWORD read_bytes = 0;
+                                                OVERLAPPED rov{};
+                                                rov.hEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+                                                if (ReadFile(hPipe, rbuf, sizeof(rbuf) - 1, &read_bytes, &rov) ||
+                                                    (GetLastError() == ERROR_IO_PENDING &&
+                                                     WaitForSingleObject(rov.hEvent, 2000) == WAIT_OBJECT_0 &&
+                                                     GetOverlappedResult(hPipe, &rov, &read_bytes, FALSE))) {
+                                                    if (_strnicmp(rbuf, "DENY", 4) == 0) {
+                                                        approved = false;
+                                                        decided = true;
+                                                    } else if (_strnicmp(rbuf, "APPROVE", 7) == 0) {
+                                                        approved = true;
+                                                        decided = true;
+                                                    }
+                                                }
+                                                if (rov.hEvent) CloseHandle(rov.hEvent);
+                                            }
+                                            if (ov.hEvent) CloseHandle(ov.hEvent);
+                                            DisconnectNamedPipe(hPipe);
+                                            CloseHandle(hPipe);
+                                        }
+                                        if (hProc) CloseHandle(hProc);
+                                        if (decided) {
+                                            access_coordinator_.SubmitDecision(seq, approved);
+                                            OMNI_LOG_ACT("AccessRequestDecision: seq=%llu verdict=%s",
+                                                          static_cast<unsigned long long>(seq),
+                                                          approved ? "APPROVED" : "DENIED");
+                                        }
+                                    }).detach();
+                                }
+
+                                if (poll.outcome == HostAccessRequestCoordinator::PollOutcome::Pending) {
+                                    resp_ext.base.status = AUTH_STATUS_ACCESS_PENDING;
+                                    resp_ext.base.conflict_flags = sess_conflict.is_rdp_session ? 0x01 : 0x00;
+                                    resp_ext.conflict_flags = resp_ext.base.conflict_flags;
+                                    resp_ext.retry_after_sec = poll.remaining_sec;
+                                    std::snprintf(resp_ext.base.message, sizeof(resp_ext.base.message),
+                                                  "Waiting for %s to approve access (auto-approves in %us)...",
+                                                  sess_conflict.active_username.c_str(),
+                                                  static_cast<unsigned>(poll.remaining_sec));
+                                    send_auth_reply_direct(resp_ext);
+                                    continue;
+                                }
+                                if (poll.outcome == HostAccessRequestCoordinator::PollOutcome::Denied) {
+                                    resp_ext.base.status = AUTH_STATUS_REQUEST_DENIED;
+                                    std::snprintf(resp_ext.base.message, sizeof(resp_ext.base.message),
+                                                  "Access request was denied by %s on the Host.",
+                                                  sess_conflict.active_username.c_str());
+                                    send_auth_reply_direct(resp_ext);
+                                    OMNI_LOG_ACT("AccessRequestDeniedReply: incoming='%s' active='%s'",
+                                                  req.username, sess_conflict.active_username.c_str());
+                                    continue;
+                                }
+                                takeover_approved = true;
+                                OMNI_LOG_ACT("AccessRequestApproved: incoming='%s' taking over session %lu (user='%s')",
+                                              req.username, static_cast<unsigned long>(sess_conflict.target_session_id),
+                                              sess_conflict.active_username.c_str());
                             }
                         }
 
@@ -1076,6 +1205,11 @@ private:
                             continue;
                         }
                     } else {
+                        auto sess_snap = HostStartupManager::InspectActiveHostSessions();
+                        sess_conflict = EvaluateActiveSessionConflict(
+                            req.session_mode, "",
+                            sess_snap.console_sid, sess_snap.console_user, sess_snap.console_locked,
+                            sess_snap.active_rdp_sid, sess_snap.active_rdp_user);
                         resp_ext.base.status = AUTH_STATUS_OK;
                         auth_msg = "Direct Mirror Session Connected.";
                     }
@@ -1169,57 +1303,104 @@ private:
                         bool is_default_desk = IsInputDesktopDefault();
                         DWORD cur_sid = HostStartupManager::GetCurrentSessionId();
                         bool session_locked = HostStartupManager::IsSessionLocked(cur_sid) || IsInputDesktopWinlogon();
-                        if (session_locked && cred_unlock_srv_) {
+                        bool need_rdp_handover = (sess_conflict.same_user_rdp_active || (takeover_approved && sess_conflict.is_rdp_session));
+                        bool need_unlock_arm = ((session_locked || takeover_approved) && cred_unlock_srv_);
+
+                        if (need_unlock_arm) {
                             cred_unlock_srv_->ArmUnlock(req.username, req.domain, req.password);
                             last_auto_unlock_armed_us_.store(auth_now_us, std::memory_order_release);
-                            OMNI_LOG_ACT("CredProvAutoUnlockArmed: user='%s' session=%lu winlogon=%d",
+                            OMNI_LOG_ACT("CredProvAutoUnlockArmed: user='%s' session=%lu winlogon=%d takeover=%d",
                                           req.username, static_cast<unsigned long>(cur_sid),
-                                          IsInputDesktopWinlogon() ? 1 : 0);
-                            std::thread([]() {
-                                HMODULE hSas = LoadLibraryA("sas.dll");
-                                if (hSas) {
-                                    using PfnSendSAS = VOID(WINAPI*)(BOOL);
-                                    auto pSendSAS = reinterpret_cast<PfnSendSAS>(GetProcAddress(hSas, "SendSAS"));
-                                    if (pSendSAS) pSendSAS(FALSE);
-                                    FreeLibrary(hSas);
-                                }
-                                Sleep(220);
-                                if (IsInputDesktopWinlogon()) {
-                                    SwitchThreadToInputDesktop();
-                                    INPUT space[2] = {};
-                                    space[0].type = INPUT_KEYBOARD;
-                                    space[0].ki.wVk = VK_SPACE;
-                                    space[0].ki.dwExtraInfo = OMNI_INJECTED_INPUT_TAG;
-                                    space[1] = space[0];
-                                    space[1].ki.dwFlags = KEYEVENTF_KEYUP;
-                                    SendInput(2, space, sizeof(INPUT));
-                                }
-                            }).detach();
+                                          IsInputDesktopWinlogon() ? 1 : 0, takeover_approved ? 1 : 0);
                         }
-                        auto lock_policy = ParsecVddManager::ComputeRdpConnectPolicy(can_winlogon, is_default_desk);
-                        if (lock_policy.enable_privacy_curtain) {
-                            ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
-                        }
-                        if (session_mode_cb_) {
-                            session_mode_cb_(lock_policy.allow_virtual_only_now,
-                                             req_mons,
-                                             lock_policy.should_lock_workstation);
-                        }
-                        OMNI_LOG_ACT("HostSessionConnectDisplayIsolation: user='%s' allow_vonly=%d lock_on_connect=%d can_winlogon=%d default_desk=%d",
-                                      req.username,
-                                      lock_policy.allow_virtual_only_now ? 1 : 0,
-                                      lock_policy.should_lock_workstation ? 1 : 0,
-                                      can_winlogon ? 1 : 0,
-                                      is_default_desk ? 1 : 0);
 
-                        BroadcastTopology();
-                        CheckAndSendCursorUpdate(true);
-                        if (force_idr_cb_) force_idr_cb_();
+                        if (need_rdp_handover || takeover_approved) {
+                            DWORD target_sid = sess_conflict.target_session_id;
+                            bool was_rdp = sess_conflict.is_rdp_session;
+                            bool do_takeover = takeover_approved;
+                            auto mode_cb = session_mode_cb_;
+                            auto idr_cb = force_idr_cb_;
+                            std::thread([this, target_sid, was_rdp, do_takeover, req_mons, mode_cb, idr_cb]() {
+                                if (was_rdp && target_sid != 0xFFFFFFFF) {
+                                    bool ok_tscon = HostStartupManager::HandoverRdpSessionToConsole(target_sid);
+                                    OMNI_LOG_ACT("RdpSessionHandoverToConsole: sid=%lu ok=%d takeover=%d",
+                                                  static_cast<unsigned long>(target_sid), ok_tscon ? 1 : 0, do_takeover ? 1 : 0);
+                                    Sleep(400);
+                                }
+                                if (do_takeover) {
+                                    HostStartupManager::LockConsoleWorkStation(target_sid);
+                                    Sleep(220);
+                                    HMODULE hSas = LoadLibraryA("sas.dll");
+                                    if (hSas) {
+                                        using PfnSendSAS = VOID(WINAPI*)(BOOL);
+                                        auto pSendSAS = reinterpret_cast<PfnSendSAS>(GetProcAddress(hSas, "SendSAS"));
+                                        if (pSendSAS) pSendSAS(FALSE);
+                                        FreeLibrary(hSas);
+                                    }
+                                    Sleep(220);
+                                }
+                                if (!running_.load(std::memory_order_acquire)) return;
+                                if (mode_cb) {
+                                    mode_cb(true, req_mons, false);
+                                }
+                                BroadcastTopology();
+                                CheckAndSendCursorUpdate(true);
+                                if (idr_cb) idr_cb();
+                            }).detach();
+                        } else {
+                            if (session_locked && cred_unlock_srv_) {
+                                std::thread([]() {
+                                    HMODULE hSas = LoadLibraryA("sas.dll");
+                                    if (hSas) {
+                                        using PfnSendSAS = VOID(WINAPI*)(BOOL);
+                                        auto pSendSAS = reinterpret_cast<PfnSendSAS>(GetProcAddress(hSas, "SendSAS"));
+                                        if (pSendSAS) pSendSAS(FALSE);
+                                        FreeLibrary(hSas);
+                                    }
+                                    Sleep(220);
+                                    if (IsInputDesktopWinlogon()) {
+                                        SwitchThreadToInputDesktop();
+                                        INPUT space[2] = {};
+                                        space[0].type = INPUT_KEYBOARD;
+                                        space[0].ki.wVk = VK_SPACE;
+                                        space[0].ki.dwExtraInfo = OMNI_INJECTED_INPUT_TAG;
+                                        space[1] = space[0];
+                                        space[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                                        SendInput(2, space, sizeof(INPUT));
+                                    }
+                                }).detach();
+                            }
+                            auto lock_policy = ParsecVddManager::ComputeRdpConnectPolicy(can_winlogon, is_default_desk);
+                            if (lock_policy.enable_privacy_curtain) {
+                                ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
+                            }
+                            if (session_mode_cb_) {
+                                session_mode_cb_(lock_policy.allow_virtual_only_now,
+                                                 req_mons,
+                                                 lock_policy.should_lock_workstation);
+                            }
+                            OMNI_LOG_ACT("HostSessionConnectDisplayIsolation: user='%s' allow_vonly=%d lock_on_connect=%d can_winlogon=%d default_desk=%d",
+                                          req.username,
+                                          lock_policy.allow_virtual_only_now ? 1 : 0,
+                                          lock_policy.should_lock_workstation ? 1 : 0,
+                                          can_winlogon ? 1 : 0,
+                                          is_default_desk ? 1 : 0);
+
+                            BroadcastTopology();
+                            CheckAndSendCursorUpdate(true);
+                            if (force_idr_cb_) force_idr_cb_();
+                        }
                     } else {
                         bool was_rdp = is_rdp_session_active_.exchange(false);
                         rdp_session_started_us_.store(0, std::memory_order_release);
                         HostSessionManager::SetLocalLockScreenCurtain(false, "");
                         ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
+                        if (sess_conflict.same_user_rdp_active && sess_conflict.target_session_id != 0xFFFFFFFF) {
+                            DWORD rdp_sid = sess_conflict.target_session_id;
+                            std::thread([rdp_sid]() {
+                                HostStartupManager::HandoverRdpSessionToConsole(rdp_sid);
+                            }).detach();
+                        }
                         if (was_rdp && session_mode_cb_) {
                             session_mode_cb_(false, req_mons, false);
                         }
@@ -1745,6 +1926,7 @@ private:
     std::atomic<int64_t> rdp_session_started_us_{0};
     std::atomic<int64_t> last_auto_unlock_armed_us_{0};
     std::string expected_rdp_user_;
+    HostAccessRequestCoordinator access_coordinator_;
     HostCursorTracker cursor_tracker_;
     RemoteCursorType last_cursor_type_ = CURSOR_TYPE_ARROW;
     bool last_cursor_visible_ = true;

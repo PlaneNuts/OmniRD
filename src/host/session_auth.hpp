@@ -353,4 +353,147 @@ private:
     static inline std::function<void()> s_disconnect_cb_;
 };
 
+struct ActiveSessionConflict {
+    bool has_conflict = false;
+    bool is_rdp_session = false;
+    bool same_user_rdp_active = false;
+    DWORD target_session_id = 0xFFFFFFFF;
+    std::string active_username;
+};
+
+inline ActiveSessionConflict EvaluateActiveSessionConflict(
+    uint8_t session_mode,
+    const std::string& incoming_user,
+    DWORD console_sid,
+    const std::string& console_user,
+    bool console_locked,
+    DWORD active_rdp_sid,
+    const std::string& active_rdp_user) {
+    ActiveSessionConflict out;
+    if (session_mode != SESSION_MODE_RDP_LOGON) {
+        // In Mirror mode, still detect an active Windows RDP session so it can be handed over cleanly to Console.
+        if (active_rdp_sid != 0xFFFFFFFF && active_rdp_sid != 0) {
+            out.same_user_rdp_active = true;
+            out.is_rdp_session = true;
+            out.target_session_id = active_rdp_sid;
+            out.active_username = active_rdp_user;
+        }
+        return out;
+    }
+
+    if (active_rdp_sid != 0xFFFFFFFF && active_rdp_sid != 0 && !active_rdp_user.empty()) {
+        if (!HostSessionManager::UsersMatch(active_rdp_user, incoming_user)) {
+            out.has_conflict = true;
+            out.is_rdp_session = true;
+            out.target_session_id = active_rdp_sid;
+            out.active_username = active_rdp_user;
+        } else {
+            out.same_user_rdp_active = true;
+            out.is_rdp_session = true;
+            out.target_session_id = active_rdp_sid;
+            out.active_username = active_rdp_user;
+        }
+        return out;
+    }
+
+    if (console_sid != 0xFFFFFFFF && console_sid != 0 && !console_user.empty() && !console_locked) {
+        if (!HostSessionManager::UsersMatch(console_user, incoming_user)) {
+            out.has_conflict = true;
+            out.is_rdp_session = false;
+            out.target_session_id = console_sid;
+            out.active_username = console_user;
+        }
+    }
+    return out;
+}
+
+// Thread-safe state machine for pending remote access approval (Approve / Deny / 30s auto-approve).
+class HostAccessRequestCoordinator {
+public:
+    static constexpr int64_t kAutoApproveTimeoutMs = 30000;
+
+    enum class PollOutcome {
+        Pending = 0,
+        Approved = 1,
+        Denied = 2
+    };
+
+    struct PollResult {
+        PollOutcome outcome = PollOutcome::Pending;
+        bool spawned_new_prompt = false;
+        uint64_t request_seq = 0;
+        uint8_t remaining_sec = 30;
+    };
+
+    PollResult BeginOrPollRequest(const std::string& request_key, int64_t now_ms) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (active_ && request_key_ != request_key) {
+            // Stale unanswered request >40s or superseded by a newer client attempt
+            if ((now_ms - started_ms_) > (kAutoApproveTimeoutMs + 10000) ||
+                (now_ms - last_poll_ms_) > 8000) {
+                active_ = false;
+            }
+        }
+
+        PollResult res;
+        if (!active_ || request_key_ != request_key) {
+            active_ = true;
+            request_key_ = request_key;
+            started_ms_ = now_ms;
+            last_poll_ms_ = now_ms;
+            verdict_ = PollOutcome::Pending;
+            request_seq_++;
+            res.spawned_new_prompt = true;
+        } else {
+            last_poll_ms_ = now_ms;
+        }
+
+        res.request_seq = request_seq_;
+        if (verdict_ == PollOutcome::Denied) {
+            res.outcome = PollOutcome::Denied;
+            res.remaining_sec = 0;
+            active_ = false;
+            return res;
+        }
+
+        int64_t elapsed_ms = std::max<int64_t>(0, now_ms - started_ms_);
+        if (verdict_ == PollOutcome::Approved || elapsed_ms >= kAutoApproveTimeoutMs) {
+            res.outcome = PollOutcome::Approved;
+            res.remaining_sec = 0;
+            active_ = false;
+            return res;
+        }
+
+        int64_t rem_ms = kAutoApproveTimeoutMs - elapsed_ms;
+        res.outcome = PollOutcome::Pending;
+        res.remaining_sec = static_cast<uint8_t>(std::clamp<int64_t>((rem_ms + 999) / 1000, 1, 30));
+        return res;
+    }
+
+    void SubmitDecision(uint64_t request_seq, bool approve) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (active_ && request_seq_ == request_seq) {
+            verdict_ = approve ? PollOutcome::Approved : PollOutcome::Denied;
+        }
+    }
+
+    bool IsPromptStillPending(uint64_t request_seq, int64_t now_ms) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!active_ || request_seq_ != request_seq) return false;
+        if (verdict_ != PollOutcome::Pending) return false;
+        if ((now_ms - started_ms_) >= kAutoApproveTimeoutMs) return false;
+        if ((now_ms - last_poll_ms_) > 8000) return false;
+        return true;
+    }
+
+private:
+    mutable std::mutex mtx_;
+    bool active_ = false;
+    std::string request_key_;
+    int64_t started_ms_ = 0;
+    int64_t last_poll_ms_ = 0;
+    uint64_t request_seq_ = 0;
+    PollOutcome verdict_ = PollOutcome::Pending;
+};
+
 } // namespace omni::host

@@ -519,8 +519,8 @@ void TestHostClientHistoryAndProtocol() {
     OMNI_CHECK(sizeof(omni::SessionAuthRequestPacket) == 212,
                 "Base SessionAuthRequestPacket must stay 212 bytes for backward compatibility");
     OMNI_CHECK(offsetof(omni::SessionAuthExtendedPacket, client_hostname) == sizeof(omni::SessionAuthRequestPacket) &&
-                sizeof(omni::SessionAuthExtendedPacket) == sizeof(omni::SessionAuthRequestPacket) + 144 + 188,
-                "Extended auth packet must preserve v2 offsets and append v3 trust/invite fields cleanly");
+                sizeof(omni::SessionAuthExtendedPacket) == sizeof(omni::SessionAuthRequestPacket) + 144 + 192,
+                "Extended auth packet must preserve v2 offsets and append v3/v4 trust, invite, and access_request fields cleanly");
 
     std::vector<HostClientHistoryEntry> entries;
     HostClientHistoryEntry e1;
@@ -1874,6 +1874,68 @@ void TestOffstreamWindowRetryTracker() {
     OMNI_CHECK(tracker.TryAcquire(hwnd_id, 68000), "Tracker permits retry cleanly after suppression window expires");
 }
 
+void TestActiveSessionConflictAndAccessRequest() {
+    using namespace omni;
+    using namespace omni::host;
+
+    // 1. Different user actively signed into a Windows RDP session -> triggers warning + request access
+    auto c1 = EvaluateActiveSessionConflict(
+        SESSION_MODE_RDP_LOGON, "alice@domain.com",
+        1, "bob", false,
+        2, "bob@domain.com");
+    OMNI_CHECK(c1.has_conflict && c1.is_rdp_session && c1.target_session_id == 2,
+                "Different user on active Windows RDP must trigger conflict on RDP session");
+
+    // 2. Different user actively signed into unlocked local console -> triggers conflict
+    auto c2 = EvaluateActiveSessionConflict(
+        SESSION_MODE_RDP_LOGON, "alice",
+        1, "bob", false,
+        0xFFFFFFFF, "");
+    OMNI_CHECK(c2.has_conflict && !c2.is_rdp_session && c2.target_session_id == 1,
+                "Different user on unlocked console must trigger conflict");
+
+    // 3. Different user on locked console with no active RDP -> no blocking conflict
+    auto c3 = EvaluateActiveSessionConflict(
+        SESSION_MODE_RDP_LOGON, "alice",
+        1, "bob", true,
+        0xFFFFFFFF, "");
+    OMNI_CHECK(!c3.has_conflict, "Locked console session allows switching user without waiting 30s");
+
+    // 4. Same user already in active Windows RDP session -> hands over RDP session to Console seamlessly
+    auto c4 = EvaluateActiveSessionConflict(
+        SESSION_MODE_RDP_LOGON, "terrell.eaton@gameloft.com",
+        1, "", true,
+        2, "terrell.eaton");
+    OMNI_CHECK(!c4.has_conflict && c4.same_user_rdp_active && c4.target_session_id == 2,
+                "Same user with active Windows RDP session must hand over RDP to Console without conflict");
+
+    // 5. Coordinator: 30s auto-approve, manual Approve, and manual Deny
+    HostAccessRequestCoordinator coord;
+    auto p0 = coord.BeginOrPollRequest("10.0.0.5|cid1|alice", 1000);
+    OMNI_CHECK(p0.spawned_new_prompt && p0.outcome == HostAccessRequestCoordinator::PollOutcome::Pending && p0.remaining_sec == 30,
+                "Initial request spawns prompt with 30s countdown");
+    auto p1 = coord.BeginOrPollRequest("10.0.0.5|cid1|alice", 16000);
+    OMNI_CHECK(!p1.spawned_new_prompt && p1.outcome == HostAccessRequestCoordinator::PollOutcome::Pending && p1.remaining_sec == 15,
+                "Polling at 15s updates remaining seconds cleanly without respawning prompt");
+    auto p2 = coord.BeginOrPollRequest("10.0.0.5|cid1|alice", 31000);
+    OMNI_CHECK(p2.outcome == HostAccessRequestCoordinator::PollOutcome::Approved,
+                "Request must automatically approve after 30 seconds");
+
+    auto d0 = coord.BeginOrPollRequest("10.0.0.5|cid1|alice", 40000);
+    OMNI_CHECK(d0.spawned_new_prompt && d0.outcome == HostAccessRequestCoordinator::PollOutcome::Pending,
+                "Subsequent request after completion starts cleanly");
+    coord.SubmitDecision(d0.request_seq, false);
+    auto d1 = coord.BeginOrPollRequest("10.0.0.5|cid1|alice", 41000);
+    OMNI_CHECK(d1.outcome == HostAccessRequestCoordinator::PollOutcome::Denied,
+                "Explicit Deny verdict on Host rejects request immediately");
+
+    auto a0 = coord.BeginOrPollRequest("10.0.0.5|cid1|alice", 50000);
+    coord.SubmitDecision(a0.request_seq, true);
+    auto a1 = coord.BeginOrPollRequest("10.0.0.5|cid1|alice", 50500);
+    OMNI_CHECK(a1.outcome == HostAccessRequestCoordinator::PollOutcome::Approved,
+                "Explicit Approve verdict on Host grants access immediately");
+}
+
 } // namespace
 
 int main() {
@@ -1905,6 +1967,7 @@ int main() {
     TestHostPowerPolicyRespectsWindowsDisplayOff();
     TestConnectionStringAndHostTrustWorkflow();
     TestOffstreamWindowRetryTracker();
+    TestActiveSessionConflictAndAccessRequest();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

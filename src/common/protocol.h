@@ -105,6 +105,9 @@ enum AuthStatus : uint8_t {
     AUTH_STATUS_OK                  = 0,
     AUTH_STATUS_INVALID_CREDENTIALS = 1,
     AUTH_STATUS_ACCESS_DENIED_GROUP = 2,
+    AUTH_STATUS_OTHER_USER_ACTIVE   = 3, // Another user is actively signed in (Local or Windows RDP); client may request access
+    AUTH_STATUS_ACCESS_PENDING      = 4, // Host access request prompt is awaiting Approve/Deny or 30s auto-approve
+    AUTH_STATUS_REQUEST_DENIED      = 5, // Signed-in user on Host denied the connection request
 };
 
 struct SessionAuthRequestPacket {
@@ -121,20 +124,22 @@ struct SessionAuthRequestPacket {
 // Optional extended authentication payload identifying the connecting Client PC & v3.0.0 Trust/Invite credentials
 struct SessionAuthExtendedPacket {
     SessionAuthRequestPacket base;
-    char client_hostname[64]; // Local computer name of connecting Client
-    char client_user[64];     // Local Windows username on connecting Client
-    char client_version[16];  // Client Omni RD version string
-    char client_id[40];       // Persistent unique Client ID
-    char auth_token[80];      // Persistent per-client trust token (64 hex chars when paired)
-    char invite_id[20];       // Connection String invite ID (16 hex chars when pairing)
-    char invite_secret[48];   // Connection String invite secret (32 hex chars when pairing)
+    char     client_hostname[64]; // Local computer name of connecting Client
+    char     client_user[64];     // Local Windows username on connecting Client
+    char     client_version[16];  // Client Omni RD version string
+    char     client_id[40];       // Persistent unique Client ID
+    char     auth_token[80];      // Persistent per-client trust token (64 hex chars when paired)
+    char     invite_id[20];       // Connection String invite ID (16 hex chars when pairing)
+    char     invite_secret[48];   // Connection String invite secret (32 hex chars when pairing)
+    uint8_t  request_access;      // 1 = client explicitly requested access over active signed-in user conflict
+    uint8_t  reserved_v4[3];
 };
 
 struct SessionAuthResponsePacket {
     uint8_t  status;            // AuthStatus
     uint8_t  session_mode;      // SessionMode active
     uint8_t  active_monitors;   // Number of monitors active on Host
-    uint8_t  reserved;
+    uint8_t  conflict_flags;    // bit 0: active session is Windows RDP
     char     message[160];      // Human-readable status or error message
 };
 
@@ -142,7 +147,8 @@ struct SessionAuthResponseExtendedPacket {
     SessionAuthResponsePacket base; // Preserves exact 164-byte base header
     uint8_t trust_issued;           // 1 = Host issued a new persistent trust token
     uint8_t client_rejected;        // 1 = Host rejected/removed client; clear cached trust token
-    uint8_t reserved2[2];
+    uint8_t conflict_flags;         // bit 0: active session is Windows RDP
+    uint8_t retry_after_sec;        // Remaining seconds until 30s auto-approve when status == AUTH_STATUS_ACCESS_PENDING
     char    issued_client_id[40];
     char    issued_trust_token[80]; // Persistent trust token for future reconnects
 };
