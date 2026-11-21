@@ -70,10 +70,16 @@ struct StreamRenderState {
     float mouse_x = 0.0f;
     float mouse_y = 500.0f;
     bool toolbar_open = false;
+    bool options_menu_open = false;
+    omni::common::SessionOptionId hovered_option = omni::common::SessionOptionId::None;
     bool relative_mouse_mode = false;
     bool input_locked = false;
-    bool webcam_enabled = false;
     bool gamepad_enabled = true;
+    bool webcam_enabled = false;
+    bool clipboard_enabled = true;
+    bool printers_enabled = true;
+    bool mic_enabled = true;
+    bool audio_enabled = true;
 
     // Movable & Resizable Developer FPS / Latency HUD metrics
     float hud_x = 16.0f;
@@ -771,7 +777,7 @@ static void RenderStreamWindow(StreamRenderState* s,
 
     // Draw Top-Center Floating Session Control Bar using shared layout geometry & strict pill hover
     auto tb_lay = omni::common::ComputeSessionToolbarLayout(
-        win_w, s->is_fullscreen, show_fps_hud, s->input_locked, s->webcam_enabled, s->gamepad_enabled);
+        win_w, s->is_fullscreen, show_fps_hud, s->input_locked, s->options_menu_open);
     bool show_expanded_bar = (!s->relative_mouse_mode && s->toolbar_open);
 
     if (show_expanded_bar) {
@@ -802,6 +808,48 @@ static void RenderStreamWindow(StreamRenderState* s,
                                    : (btn.active ? pal.text_on_accent : pal.text_primary),
                         255);
             SDL_RenderDebugText(s->renderer, btn.text_x, btn.text_y, btn.label);
+        }
+
+        if (s->options_menu_open) {
+            auto opt_lay = omni::common::ComputeSessionOptionsMenuLayout(
+                tb_lay, s->gamepad_enabled, s->webcam_enabled, s->clipboard_enabled,
+                s->printers_enabled, s->mic_enabled, s->audio_enabled);
+            SDL_FRect menu_bg = {
+                opt_lay.menu_rect.x, opt_lay.menu_rect.y, opt_lay.menu_rect.w, opt_lay.menu_rect.h
+            };
+            SetSdlColor(s->renderer, pal.bg_nav, 248);
+            SDL_RenderFillRect(s->renderer, &menu_bg);
+            SetSdlColor(s->renderer, pal.accent_dim, 255);
+            SDL_RenderRect(s->renderer, &menu_bg);
+
+            for (int i = 0; i < omni::common::SessionOptionsMenuLayout::kItemCount; ++i) {
+                const auto& it = opt_lay.items[i];
+                bool hov = (s->hovered_option == it.id);
+                SDL_FRect rr = { it.rect.x, it.rect.y, it.rect.w, it.rect.h };
+                SetSdlColor(s->renderer, hov ? pal.accent_soft : pal.bg_btn, hov ? 250 : 210);
+                SDL_RenderFillRect(s->renderer, &rr);
+                SetSdlColor(s->renderer, hov ? pal.accent : pal.border, 190);
+                SDL_RenderRect(s->renderer, &rr);
+
+                SDL_FRect ck = { it.check_rect.x, it.check_rect.y, it.check_rect.w, it.check_rect.h };
+                if (it.enabled) {
+                    SetSdlColor(s->renderer, pal.accent, 255);
+                    SDL_RenderFillRect(s->renderer, &ck);
+                    SetSdlColor(s->renderer, pal.text_on_accent, 255);
+                    SDL_RenderLine(s->renderer, ck.x + 2.5f, ck.y + 6.0f, ck.x + 5.0f, ck.y + 9.0f);
+                    SDL_RenderLine(s->renderer, ck.x + 5.0f, ck.y + 9.0f, ck.x + 9.5f, ck.y + 3.0f);
+                } else {
+                    SetSdlColor(s->renderer, pal.bg_nav, 255);
+                    SDL_RenderFillRect(s->renderer, &ck);
+                    SetSdlColor(s->renderer, pal.border, 255);
+                    SDL_RenderRect(s->renderer, &ck);
+                }
+
+                SetSdlColor(s->renderer, pal.text_primary, 255);
+                SDL_RenderDebugText(s->renderer, it.text_x, it.text_y, it.label);
+                SetSdlColor(s->renderer, it.enabled ? pal.accent : pal.text_secondary, 255);
+                SDL_RenderDebugText(s->renderer, it.state_x, it.text_y, it.enabled ? "ON" : "OFF");
+            }
         }
     } else if (!s->relative_mouse_mode) {
         SDL_FRect pill = { tb_lay.pill_rect.x, tb_lay.pill_rect.y, tb_lay.pill_rect.w, tb_lay.pill_rect.h };
@@ -1621,8 +1669,12 @@ int main(int argc, char* argv[]) {
         peripherals.Initialize(enable_gamepad, enable_mic, enable_webcam, usbip_bus_id,
                                enable_host_audio, preferred_webcam);
         for (auto& s : streams) {
-            s->webcam_enabled = peripherals.IsWebcamEnabled();
             s->gamepad_enabled = peripherals.IsGamepadEnabled();
+            s->webcam_enabled = peripherals.IsWebcamEnabled();
+            s->clipboard_enabled = enable_clipboard;
+            s->printers_enabled = enable_printers;
+            s->mic_enabled = peripherals.IsMicEnabled();
+            s->audio_enabled = peripherals.IsHostAudioEnabled();
         }
         net_engine.SetRumbleCallback([&peripherals](const GamepadRumblePacket& rumble) {
             peripherals.OnHostRumblePacket(rumble);
@@ -1634,16 +1686,16 @@ int main(int argc, char* argv[]) {
             peripherals.OnWebcamControl(want_stream);
         });
 
-        // 4.5 Start Multiplexed TCP Local Resources Bridge (Drives, Printers, COM Ports, Location)
+        // 4.5 Start Multiplexed TCP Local Resources Bridge (Printers, COM Ports, Location)
         omni::common::TcpResourceClientBridge tcp_res_client;
         tcp_res_client.SetLogger([](const std::string& msg) {
             OMNI_LOG_NET(LOG_LEVEL_INFO, "%s", msg.c_str());
         });
-        if (enable_drives || enable_printers || enable_ports || enable_location) {
+        {
             uint16_t res_port = (input_port == DEFAULT_INPUT_UDP_PORT)
                 ? DEFAULT_TCP_RESOURCE_PORT
                 : static_cast<uint16_t>(DEFAULT_TCP_RESOURCE_PORT + (input_port % 1000));
-            tcp_res_client.StartAsync(host_ip, res_port, enable_drives, shared_drives,
+            tcp_res_client.StartAsync(host_ip, res_port, false, shared_drives,
                                       enable_printers, "", enable_ports, enable_location);
         }
 
@@ -1908,12 +1960,19 @@ int main(int argc, char* argv[]) {
                             SDL_GetWindowSize(st->window, &cur_w, &cur_h);
                             if (win_hwnd && GetCursorPos(&pt_scr) && ScreenToClient(win_hwnd, &pt_scr)) {
                                 auto lay = omni::common::ComputeSessionToolbarLayout(
-                                    cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, st->webcam_enabled, st->gamepad_enabled);
+                                    cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, st->options_menu_open);
+                                auto opt_lay = omni::common::ComputeSessionOptionsMenuLayout(
+                                    lay, st->gamepad_enabled, st->webcam_enabled, st->clipboard_enabled,
+                                    st->printers_enabled, st->mic_enabled, st->audio_enabled);
                                 still_in_bar = lay.bar_rect.Contains(
-                                    static_cast<float>(pt_scr.x), static_cast<float>(pt_scr.y), 6.0f, 6.0f);
+                                    static_cast<float>(pt_scr.x), static_cast<float>(pt_scr.y), 6.0f, 6.0f) ||
+                                    (st->options_menu_open && opt_lay.menu_rect.Contains(
+                                        static_cast<float>(pt_scr.x), static_cast<float>(pt_scr.y), 6.0f, 6.0f));
                             }
                             if (!still_in_bar) {
                                 st->toolbar_open = false;
+                                st->options_menu_open = false;
+                                st->hovered_option = omni::common::SessionOptionId::None;
                                 st->ui_dirty = true;
                             }
                         }
@@ -1949,6 +2008,11 @@ int main(int argc, char* argv[]) {
                             relative_mouse_mode = !relative_mouse_mode;
                             for (auto& s : streams) {
                                 s->relative_mouse_mode = relative_mouse_mode;
+                                if (relative_mouse_mode) {
+                                    s->toolbar_open = false;
+                                    s->options_menu_open = false;
+                                    s->hovered_option = omni::common::SessionOptionId::None;
+                                }
                                 SDL_SetWindowRelativeMouseMode(s->window, relative_mouse_mode);
                                 s->ui_dirty = true;
                             }
@@ -2020,13 +2084,30 @@ int main(int argc, char* argv[]) {
                         SDL_GetWindowSize(st->window, &cur_w, &cur_h);
 
                         bool was_open = st->toolbar_open;
+                        bool was_opt_open = st->options_menu_open;
+                        auto was_hov_opt = st->hovered_option;
                         st->mouse_x = ev.motion.x;
                         st->mouse_y = ev.motion.y;
-                        bool now_open = omni::common::UpdateToolbarOpenState(
-                            was_open, relative_mouse_mode, cur_w, ev.motion.x, ev.motion.y);
+                        bool now_open = false;
+                        bool now_opt_open = false;
+                        omni::common::UpdateToolbarAndOptionsOpenState(
+                            was_open, was_opt_open, relative_mouse_mode, cur_w, ev.motion.x, ev.motion.y,
+                            now_open, now_opt_open);
                         st->toolbar_open = now_open;
+                        st->options_menu_open = now_opt_open;
+                        if (now_opt_open) {
+                            auto tb_tmp = omni::common::ComputeSessionToolbarLayout(
+                                cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, true);
+                            auto opt_tmp = omni::common::ComputeSessionOptionsMenuLayout(
+                                tb_tmp, st->gamepad_enabled, st->webcam_enabled, st->clipboard_enabled,
+                                st->printers_enabled, st->mic_enabled, st->audio_enabled);
+                            st->hovered_option = omni::common::HitTestSessionOptionsItem(
+                                opt_tmp, true, ev.motion.x, ev.motion.y);
+                        } else {
+                            st->hovered_option = omni::common::SessionOptionId::None;
+                        }
                         auto ui_now = std::chrono::steady_clock::now();
-                        if (was_open != now_open) {
+                        if (was_open != now_open || was_opt_open != now_opt_open || was_hov_opt != st->hovered_option) {
                             st->ui_dirty = true;
                             st->last_ui_motion_tp = ui_now;
                         } else if (now_open &&
@@ -2093,7 +2174,7 @@ int main(int argc, char* argv[]) {
                             }
                         }
 
-                        if (!st->input_locked) {
+                        if (!st->input_locked && !st->options_menu_open && !st->toolbar_open) {
                             if (relative_mouse_mode) {
                                 pending_rel_dx += ev.motion.xrel;
                                 pending_rel_dy += ev.motion.yrel;
@@ -2192,12 +2273,59 @@ int main(int argc, char* argv[]) {
                             }
                         }
 
-                        // Check if user clicked a button on the EXPANDED Top-Center Session Control Bar.
+                        // Check if user clicked a button on the EXPANDED Top-Center Session Control Bar or Options dropdown.
                         // When collapsed, clicks near the top edge pass straight through to the remote Host OS.
                         int cur_w = 1280, cur_h = 720;
                         SDL_GetWindowSize(st->window, &cur_w, &cur_h);
                         auto tb_lay = omni::common::ComputeSessionToolbarLayout(
-                            cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, st->webcam_enabled, st->gamepad_enabled);
+                            cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, st->options_menu_open);
+                        auto opt_lay = omni::common::ComputeSessionOptionsMenuLayout(
+                            tb_lay, st->gamepad_enabled, st->webcam_enabled, st->clipboard_enabled,
+                            st->printers_enabled, st->mic_enabled, st->audio_enabled);
+                        if (!relative_mouse_mode && st->toolbar_open && st->options_menu_open &&
+                            opt_lay.menu_rect.Contains(ev.button.x, ev.button.y)) {
+                            if (down && ev.button.button == SDL_BUTTON_LEFT) {
+                                using OptId = omni::common::SessionOptionId;
+                                OptId oid = omni::common::HitTestSessionOptionsItem(
+                                    opt_lay, true, ev.button.x, ev.button.y);
+                                if (oid == OptId::Gamepad) {
+                                    peripherals.ToggleGamepads();
+                                    bool on = peripherals.IsGamepadEnabled();
+                                    for (auto& s : streams) { s->gamepad_enabled = on; s->ui_dirty = true; }
+                                    OMNI_LOG_ACT("GamepadToggle: %s (trigger=options stream=%d)", on ? "ON" : "OFF", stream_idx);
+                                } else if (oid == OptId::Webcam) {
+                                    peripherals.ToggleWebcam();
+                                    bool on = peripherals.IsWebcamEnabled();
+                                    for (auto& s : streams) { s->webcam_enabled = on; s->ui_dirty = true; }
+                                    OMNI_LOG_ACT("WebcamToggle: %s (trigger=options stream=%d)", on ? "ON" : "OFF", stream_idx);
+                                } else if (oid == OptId::Clipboard) {
+                                    enable_clipboard = !enable_clipboard;
+                                    if (!enable_clipboard) {
+                                        std::lock_guard<std::mutex> lk(remote_clip_mutex);
+                                        pending_remote_clip.clear();
+                                        has_pending_remote_clip = false;
+                                    }
+                                    for (auto& s : streams) { s->clipboard_enabled = enable_clipboard; s->ui_dirty = true; }
+                                    OMNI_LOG_ACT("ClipboardToggle: %s (trigger=options stream=%d)", enable_clipboard ? "ON" : "OFF", stream_idx);
+                                } else if (oid == OptId::Printers) {
+                                    enable_printers = !enable_printers;
+                                    tcp_res_client.SetPrintersEnabled(enable_printers);
+                                    for (auto& s : streams) { s->printers_enabled = enable_printers; s->ui_dirty = true; }
+                                    OMNI_LOG_ACT("PrintersToggle: %s (trigger=options stream=%d)", enable_printers ? "ON" : "OFF", stream_idx);
+                                } else if (oid == OptId::MicPassthrough) {
+                                    peripherals.ToggleMic();
+                                    bool on = peripherals.IsMicEnabled();
+                                    for (auto& s : streams) { s->mic_enabled = on; s->ui_dirty = true; }
+                                    OMNI_LOG_ACT("MicPassthroughToggle: %s (trigger=options stream=%d)", on ? "ON" : "OFF", stream_idx);
+                                } else if (oid == OptId::RemoteAudio) {
+                                    peripherals.ToggleHostAudio();
+                                    bool on = peripherals.IsHostAudioEnabled();
+                                    for (auto& s : streams) { s->audio_enabled = on; s->ui_dirty = true; }
+                                    OMNI_LOG_ACT("RemoteAudioToggle: %s (trigger=options stream=%d)", on ? "ON" : "OFF", stream_idx);
+                                }
+                            }
+                            break; // Do not forward Options dropdown clicks to remote Host
+                        }
                         if (!relative_mouse_mode && st->toolbar_open &&
                             tb_lay.bar_rect.Contains(ev.button.x, ev.button.y)) {
                             if (down && ev.button.button == SDL_BUTTON_LEFT) {
@@ -2223,22 +2351,9 @@ int main(int argc, char* argv[]) {
                                     show_fps_hud = !show_fps_hud;
                                     OMNI_LOG_ACT("StatsHud: %s (trigger=toolbar stream=%d)", show_fps_hud ? "ON" : "OFF", stream_idx);
                                     for (auto& s : streams) s->ui_dirty = true;
-                                } else if (hit == Act::Webcam) {
-                                    peripherals.ToggleWebcam();
-                                    bool cam_on = peripherals.IsWebcamEnabled();
-                                    for (auto& s : streams) {
-                                        s->webcam_enabled = cam_on;
-                                        s->ui_dirty = true;
-                                    }
-                                    OMNI_LOG_ACT("WebcamToggle: %s (trigger=toolbar stream=%d)", cam_on ? "ON" : "OFF", stream_idx);
-                                } else if (hit == Act::Gamepad) {
-                                    peripherals.ToggleGamepads();
-                                    bool pad_on = peripherals.IsGamepadEnabled();
-                                    for (auto& s : streams) {
-                                        s->gamepad_enabled = pad_on;
-                                        s->ui_dirty = true;
-                                    }
-                                    OMNI_LOG_ACT("GamepadToggle: %s (trigger=toolbar stream=%d)", pad_on ? "ON" : "OFF", stream_idx);
+                                } else if (hit == Act::Options) {
+                                    st->options_menu_open = !st->options_menu_open;
+                                    st->ui_dirty = true;
                                 } else if (hit == Act::InputLock) {
                                     st->input_locked = !st->input_locked;
                                     std::printf("[Client] Stream %d Input Locked: %s\n",
@@ -2257,6 +2372,11 @@ int main(int argc, char* argv[]) {
                             break; // Do not forward expanded toolbar clicks to remote Host
                         }
 
+                        if (st->options_menu_open) {
+                            st->options_menu_open = false;
+                            st->hovered_option = omni::common::SessionOptionId::None;
+                            st->ui_dirty = true;
+                        }
                         if (!st->input_locked) {
                             int target_stream = stream_idx;
                             float target_x = ev.button.x;

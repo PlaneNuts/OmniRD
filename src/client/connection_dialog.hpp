@@ -212,6 +212,7 @@ public:
             }
             if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && s_active_tab_ == Tab::Hosts &&
                 s_edit_pass_ && (msg.hwnd == s_edit_pass_ || GetFocus() == s_edit_pass_)) {
+                SaveCurrentHostProfileFromForm(true);
                 PostMessageA(hwnd, WM_COMMAND, MAKEWPARAM(IDC_BTN_CONNECT, BN_CLICKED),
                              reinterpret_cast<LPARAM>(s_btn_connect_));
                 continue;
@@ -356,8 +357,9 @@ private:
     static constexpr int IDC_CHK_BORDER      = 3118;
     static constexpr int IDC_BTN_CONNECT     = 3121;
     static constexpr int IDC_BTN_CANCEL      = 3122;
-    static constexpr int IDC_BTN_LOCAL_RES   = 3123;
-    static constexpr int IDC_BTN_DECODE_STR  = 3124;
+    static constexpr int IDC_BTN_LOCAL_RES         = 3123;
+    static constexpr int IDC_BTN_DECODE_STR        = 3124;
+    static constexpr int IDC_BTN_SAVE_DISPLAY_HOST = 3125;
 
     // Settings Tab IDs
     static constexpr int IDC_RAD_THEME_SYS   = 3201;
@@ -940,11 +942,10 @@ private:
         std::string sum = "Active Passthrough: ";
         if (s_cur_enable_host_audio_) sum += "Audio ";
         if (s_cur_enable_mic_)        sum += "Mic ";
-        if (s_cur_enable_webcam_)     sum += "Cam ";
+        if (s_cur_enable_webcam_)     sum += "Webcam ";
         if (s_cur_enable_gamepad_)    sum += "Gamepad ";
         if (s_cur_enable_clipboard_)  sum += "Clip ";
         if (s_cur_enable_printers_)   sum += "Print ";
-        if (s_cur_enable_drives_)     sum += ("Drives(" + s_cur_shared_drives_ + ") ");
         static const char* kWinKeys[] = { "WinKeys:Fullscreen", "WinKeys:Remote", "WinKeys:Local" };
         sum += "| ";
         sum += kWinKeys[std::clamp(s_cur_win_key_mode_, 0, 2)];
@@ -961,8 +962,6 @@ private:
         HWND cmb_winkeys = nullptr;
         HWND chk_clip = nullptr;
         HWND chk_print = nullptr;
-        HWND chk_drives = nullptr;
-        HWND edit_drives = nullptr;
         HWND chk_cam = nullptr;
         HWND cmb_cam = nullptr;
         HWND chk_pad = nullptr;
@@ -997,10 +996,7 @@ private:
                     s_cur_win_key_mode_      = std::clamp(static_cast<int>(SendMessageA(st->cmb_winkeys, CB_GETCURSEL, 0, 0)), 0, 2);
                     s_cur_enable_clipboard_  = (SendMessageA(st->chk_clip, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     s_cur_enable_printers_   = (SendMessageA(st->chk_print, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    s_cur_enable_drives_     = (SendMessageA(st->chk_drives, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    char dbuf[64] = {};
-                    GetWindowTextA(st->edit_drives, dbuf, sizeof(dbuf));
-                    s_cur_shared_drives_ = dbuf[0] ? std::string(dbuf) : "*";
+                    s_cur_enable_drives_     = false;
 
                     s_cur_enable_webcam_ = (SendMessageA(st->chk_cam, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     int cam_sel = static_cast<int>(SendMessageA(st->cmb_cam, CB_GETCURSEL, 0, 0));
@@ -1052,7 +1048,7 @@ private:
         auto sc = [](int v) { return omni::common::ScaleDpi(v, s_dpi_ > 0 ? s_dpi_ : 96); };
         const DWORD modal_style = WS_POPUP | WS_SYSMENU;
         int w = sc(552);
-        int h = sc(368 + kModalTopBarH);
+        int h = sc(336 + kModalTopBarH);
         RECT prc{};
         GetWindowRect(parent, &prc);
         int px = prc.left + ((prc.right - prc.left) - w) / 2;
@@ -1112,26 +1108,9 @@ private:
         st.chk_print = add_chk("Printers (Silent PDF Redirection)", s_cur_enable_printers_, 290, y, 240, 22);
 
         y += 28;
-        st.chk_drives = add_chk("Drives (WebDAV): Filter:", s_cur_enable_drives_, 28, y, 185, 22);
-        st.edit_drives = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT",
-                                         s_cur_shared_drives_.empty() ? "*" : s_cur_shared_drives_.c_str(),
-                                         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
-                                         sc(220), sc(y - 1), sc(90), sc(24), dlg, nullptr, nullptr, nullptr);
-        omni::common::SetCtrlFont(st.edit_drives, s_fonts_, omni::common::UiFontRole::Body);
-        auto fixed_drvs = omni::common::EnumerateLocalFixedDrives();
-        std::string drv_hint = "(*=All fixed, or C,D | Detected:";
-        for (const auto& d : fixed_drvs) {
-            drv_hint += " ";
-            drv_hint.push_back(d.letter);
-            drv_hint.push_back(':');
-        }
-        drv_hint += ")";
-        add_lbl(drv_hint.c_str(), 316, y + 3, 224, 18, omni::common::UiFontRole::Small);
-
-        y += 30;
-        st.chk_cam = add_chk("Video capture:", s_cur_enable_webcam_, 28, y, 130, 22);
+        st.chk_cam = add_chk("Webcam:", s_cur_enable_webcam_, 28, y, 100, 22);
         st.cmb_cam = CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
-                                     sc(164), sc(y - 1), sc(360), sc(160), dlg, nullptr, nullptr, nullptr);
+                                     sc(136), sc(y - 1), sc(388), sc(160), dlg, nullptr, nullptr, nullptr);
         omni::common::SetCtrlFont(st.cmb_cam, s_fonts_, omni::common::UiFontRole::Body);
         SendMessageA(st.cmb_cam, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Auto (First Available Physical Camera)"));
         int cam_sel_idx = 0;
@@ -1148,10 +1127,10 @@ private:
         st.chk_pad = add_chk("Gamepads && Controllers (ViGEmBus)", s_cur_enable_gamepad_, 28, y, 320, 22);
 
         HWND btn_ok = CreateWindowExA(0, "BUTTON", "Apply & Save", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                      sc(306), sc(kModalTopBarH + 316), sc(120), sc(36), dlg,
+                                      sc(306), sc(kModalTopBarH + 284), sc(120), sc(36), dlg,
                                       reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
         HWND btn_cancel = CreateWindowExA(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                          sc(436), sc(kModalTopBarH + 316), sc(100), sc(36), dlg,
+                                          sc(436), sc(kModalTopBarH + 284), sc(100), sc(36), dlg,
                                           reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
         omni::common::SetCtrlFont(btn_ok, s_fonts_, omni::common::UiFontRole::Body);
         omni::common::SetCtrlFont(btn_cancel, s_fonts_, omni::common::UiFontRole::Body);
@@ -1509,6 +1488,31 @@ private:
         if (saved_list_dirty) PopulateSavedHostsList();
     }
 
+    static bool SaveCurrentHostProfileFromForm(bool quiet) {
+        auto p = ReadHostFromForm();
+        if (p.host_ip.empty()) {
+            if (!quiet && s_lbl_host_hint_) {
+                SetWindowTextA(s_lbl_host_hint_, "Enter a valid Host IP before saving.");
+            }
+            return false;
+        }
+        s_selected_host_id_ = omni::common::UpsertHostProfile(s_store_.hosts, p);
+        omni::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
+        PopulateSavedHostsList();
+        if (s_lbl_host_hint_) {
+            SetWindowTextA(s_lbl_host_hint_, ("Saved host profile & defaults for '" + p.custom_name + "'.").c_str());
+        }
+        OMNI_LOG_ACT("SavedHostProfile: id=%s name=%s ip=%s mons=%d mic=%d webcam=%d",
+                      s_selected_host_id_.c_str(), p.custom_name.c_str(), p.host_ip.c_str(),
+                      p.num_monitors, p.enable_mic ? 1 : 0, p.enable_webcam ? 1 : 0);
+        return true;
+    }
+
+    static void MinimizeLauncherToTray(HWND hwnd) {
+        ShowWindow(hwnd, SW_HIDE);
+        s_tray_.EnsureCreated(false, "Omni Remote Desktop (Click to Open)");
+    }
+
     static void CreateHostsControls(HWND hwnd) {
         auto reg = [](HWND h) { s_tab_hosts_ctrls_.push_back(h); return h; };
 
@@ -1518,10 +1522,9 @@ private:
                                             206, 86, 294, 72, hwnd, reinterpret_cast<HMENU>(IDC_SAVED_LIST), nullptr, nullptr));
         omni::common::SetCtrlFont(s_list_saved_, s_fonts_, omni::common::UiFontRole::Small);
 
-        s_btn_new_host_   = reg(AddOwnerBtn(hwnd, "+ New",       IDC_BTN_NEW_HOST,   206, 165, 66, 28, omni::common::UiFontRole::Small));
-        s_btn_save_host_  = reg(AddOwnerBtn(hwnd, "Save Host",   IDC_BTN_SAVE_HOST,  276, 165, 84, 28, omni::common::UiFontRole::Small));
-        s_btn_def_host_   = reg(AddOwnerBtn(hwnd, "Set Default", IDC_BTN_DEF_HOST,   364, 165, 76, 28, omni::common::UiFontRole::Small));
-        s_btn_del_host_   = reg(AddOwnerBtn(hwnd, "Delete",      IDC_BTN_DEL_HOST,   444, 165, 56, 28, omni::common::UiFontRole::Small));
+        s_btn_new_host_   = reg(AddOwnerBtn(hwnd, "+ New",       IDC_BTN_NEW_HOST,   206, 165, 92, 28, omni::common::UiFontRole::Small));
+        s_btn_def_host_   = reg(AddOwnerBtn(hwnd, "Set Default", IDC_BTN_DEF_HOST,   306, 165, 108, 28, omni::common::UiFontRole::Small));
+        s_btn_del_host_   = reg(AddOwnerBtn(hwnd, "Delete",      IDC_BTN_DEL_HOST,   422, 165, 78, 28, omni::common::UiFontRole::Small));
 
         // Card 1R: LAN Discovery
         s_list_hosts_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", nullptr,
@@ -1576,7 +1579,8 @@ private:
         omni::common::SetCtrlFont(s_edit_pass_, s_fonts_, omni::common::UiFontRole::Body);
 
         s_lbl_auth_tip_ = reg(AddLabel(hwnd, "Paste a Connection String from the Host to pair, or select an already-paired Saved Host above.",
-                                       206, 374, 640, 32, 1, omni::common::UiFontRole::Small));
+                                       206, 374, 494, 32, 1, omni::common::UiFontRole::Small));
+        s_btn_save_host_ = reg(AddOwnerBtn(hwnd, "Save Host", IDC_BTN_SAVE_HOST, 708, 373, 140, 28, omni::common::UiFontRole::Small));
 
         // Card 3: Per-Host Display & Peripheral Defaults
         s_lbl_mons_ = reg(AddLabel(hwnd, "Monitors to Open:", 206, 434, 122, 20));
@@ -1598,8 +1602,9 @@ private:
         omni::common::SetCtrlFont(s_chk_border_, s_fonts_, omni::common::UiFontRole::Body);
         omni::common::TagControlSurface(s_chk_border_, 1);
 
-        s_lbl_host_hint_ = reg(AddLabel(hwnd, "Tip: Click 'Save Host' above to store these display & passthrough options for this host.",
-                                        206, 512, 620, 36, 1, omni::common::UiFontRole::Small));
+        s_lbl_host_hint_ = reg(AddLabel(hwnd, "Tip: Click 'Save Host' to store these display & passthrough options for this host.",
+                                        206, 512, 494, 36, 1, omni::common::UiFontRole::Small));
+        s_btn_save_display_host_ = reg(AddOwnerBtn(hwnd, "Save Host", IDC_BTN_SAVE_DISPLAY_HOST, 708, 512, 140, 28, omni::common::UiFontRole::Small));
 
         // Footer
         s_btn_connect_ = reg(AddOwnerBtn(hwnd, "CONNECT TO HOST", IDC_BTN_CONNECT, 566, 606, 170, 40, omni::common::UiFontRole::Title));
@@ -1881,15 +1886,13 @@ private:
         int c1l_w = (lay.h_card1l.right - lay.h_card1l.left) - s(28);
         mv(s_list_saved_, c1l_x, s(86), c1l_w, s(66 + dh));
         int btn_y1 = s(158 + dh);
-        int gap_s = s(4);
-        int w_new  = s(66 + (dw / 12));
-        int w_save = s(84 + (dw / 10));
-        int w_def  = s(76 + (dw / 10));
-        int w_del  = std::max(s(56), c1l_w - (w_new + w_save + w_def + gap_s * 3));
-        mv(s_btn_new_host_,  c1l_x, btn_y1, w_new, s(28));
-        mv(s_btn_save_host_, c1l_x + w_new + gap_s, btn_y1, w_save, s(28));
-        mv(s_btn_def_host_,  c1l_x + w_new + w_save + gap_s * 2, btn_y1, w_def, s(28));
-        mv(s_btn_del_host_,  c1l_x + w_new + w_save + w_def + gap_s * 3, btn_y1, w_del, s(28));
+        int gap_s = s(6);
+        int w_new  = std::max(s(80), (c1l_w - gap_s * 2) * 30 / 100);
+        int w_def  = std::max(s(96), (c1l_w - gap_s * 2) * 38 / 100);
+        int w_del  = std::max(s(72), c1l_w - (w_new + w_def + gap_s * 2));
+        mv(s_btn_new_host_, c1l_x, btn_y1, w_new, s(28));
+        mv(s_btn_def_host_, c1l_x + w_new + gap_s, btn_y1, w_def, s(28));
+        mv(s_btn_del_host_, c1l_x + w_new + w_def + gap_s * 2, btn_y1, w_del, s(28));
 
         int c1r_x = lay.h_card1r.left + s(12);
         int c1r_w = (lay.h_card1r.right - lay.h_card1r.left) - s(26);
@@ -1928,7 +1931,9 @@ private:
         mv(s_edit_user_,    s(308),     s(340 + dh), s(201 + dw_u), s(24));
         mv(s_lbl_pass_,     x_pass_lbl, s(342 + dh), s(68),         s(20));
         mv(s_edit_pass_,    x_pass_ed,  s(340 + dh), std::max(s(160), lay.main_r - s(16) - x_pass_ed), s(24));
-        mv(s_lbl_auth_tip_, s(206),     s(374 + dh), lay.main_w - s(28), s(32));
+        int tip_w = std::max(s(220), dec_x - s(12) - s(206));
+        mv(s_lbl_auth_tip_, s(206),     s(374 + dh), tip_w, s(32));
+        mv(s_btn_save_host_, dec_x,     s(373 + dh), dec_w, s(28));
 
         mv(s_lbl_mons_,  s(206), s(460 + dh), s(122), s(20));
         mv(s_cmb_mons_,  s(332), s(456 + dh), s(128), s(120));
@@ -1936,7 +1941,8 @@ private:
         mv(s_cmb_res_,   s(580), s(456 + dh), std::max(s(220), lay.main_r - s(16) - s(580)), s(160));
         mv(s_chk_border_,    s(206),          s(498 + dh), s(190), s(22));
         mv(s_btn_local_res_, s(412 + dw / 4), s(494 + dh), std::max(s(220), lay.main_r - s(16) - s(412 + dw / 4)), s(28));
-        mv(s_lbl_host_hint_, s(206), s(540 + dh), lay.main_w - s(28), s(36));
+        mv(s_lbl_host_hint_, s(206),          s(540 + dh), tip_w, s(36));
+        mv(s_btn_save_display_host_, dec_x,   s(540 + dh), dec_w, s(28));
         mv(s_btn_connect_, lay.main_r - s(278), lay.footer_y, s(170), s(40));
         mv(s_btn_cancel_,  lay.main_r - s(98),  lay.footer_y, s(98),  s(40));
 
@@ -2340,12 +2346,10 @@ private:
                 POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
                 auto hit = omni::common::HitTestTopBarButtons(top_lay, pt);
                 if (hit == omni::common::TopBarBtn::Close) {
-                    s_config_.accepted = false;
-                    DestroyWindow(hwnd);
+                    MinimizeLauncherToTray(hwnd);
                 } else if (hit == omni::common::TopBarBtn::Minimize) {
                     if (s_store_.app_settings.minimize_to_tray) {
-                        ShowWindow(hwnd, SW_HIDE);
-                        s_tray_.EnsureCreated(false, "Omni Remote Desktop (Click to Open)");
+                        MinimizeLauncherToTray(hwnd);
                     } else {
                         ShowWindow(hwnd, SW_MINIMIZE);
                     }
@@ -2456,7 +2460,7 @@ private:
                     kind = (s_active_tab_ == Tab::Settings) ? omni::common::ThemedBtnKind::NavTabActive : omni::common::ThemedBtnKind::NavTabIdle;
                 } else if (id == IDC_NAV_LOGS) {
                     kind = (s_active_tab_ == Tab::Logs) ? omni::common::ThemedBtnKind::NavTabActive : omni::common::ThemedBtnKind::NavTabIdle;
-                } else if (id == IDC_BTN_CONNECT || id == IDC_BTN_SAVE_SET || id == IDC_BTN_SAVE_HOST || id == IDC_BTN_HOST_GEN_STR) {
+                } else if (id == IDC_BTN_CONNECT || id == IDC_BTN_SAVE_SET || id == IDC_BTN_SAVE_HOST || id == IDC_BTN_SAVE_DISPLAY_HOST || id == IDC_BTN_HOST_GEN_STR) {
                     kind = omni::common::ThemedBtnKind::Primary;
                 } else if (id == IDC_BTN_HOST_TOGGLE) {
                     kind = s_host_running_cached_ ? omni::common::ThemedBtnKind::Danger : omni::common::ThemedBtnKind::Primary;
@@ -2594,19 +2598,8 @@ private:
                     SendMessageA(s_list_saved_, LB_SETCURSEL, static_cast<WPARAM>(-1), 0);
                     SetFocus(s_edit_name_);
                     SetWindowTextA(s_lbl_host_hint_, "Enter a custom name, Host IP, and options, then click 'Save Host'.");
-                } else if (id == IDC_BTN_SAVE_HOST) {
-                    auto p = ReadHostFromForm();
-                    if (p.host_ip.empty()) {
-                        SetWindowTextA(s_lbl_host_hint_, "Enter a valid Host IP before saving.");
-                        return 0;
-                    }
-                    s_selected_host_id_ = omni::common::UpsertHostProfile(s_store_.hosts, p);
-                    omni::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
-                    PopulateSavedHostsList();
-                    SetWindowTextA(s_lbl_host_hint_, ("Saved host profile & defaults for '" + p.custom_name + "'.").c_str());
-                    OMNI_LOG_ACT("SavedHostProfile: id=%s name=%s ip=%s mons=%d mic=%d webcam=%d",
-                                  s_selected_host_id_.c_str(), p.custom_name.c_str(), p.host_ip.c_str(),
-                                  p.num_monitors, p.enable_mic ? 1 : 0, p.enable_webcam ? 1 : 0);
+                } else if (id == IDC_BTN_SAVE_HOST || id == IDC_BTN_SAVE_DISPLAY_HOST) {
+                    SaveCurrentHostProfileFromForm(false);
                 } else if (id == IDC_BTN_DEF_HOST) {
                     int sel = static_cast<int>(SendMessageA(s_list_saved_, LB_GETCURSEL, 0, 0));
                     if (sel >= 0 && sel < static_cast<int>(s_store_.hosts.size())) {
@@ -2841,9 +2834,8 @@ private:
                         s_host_feedback_ticks_ = 6;
                     }
                 } else if (id == IDC_BTN_CANCEL || id == IDC_BTN_HOST_CLOSE) {
-                    OMNI_LOG_ACT("LauncherCancel");
-                    s_config_.accepted = false;
-                    DestroyWindow(hwnd);
+                    OMNI_LOG_ACT("LauncherMinimizeToTrayFromButton");
+                    MinimizeLauncherToTray(hwnd);
                 } else if (id == IDC_BTN_LOCAL_RES) {
                     ShowLocalResourcesModal(hwnd);
                 } else if (id == IDC_CHK_MIN_TRAY) {
@@ -2933,8 +2925,8 @@ private:
             }
 
             case WM_CLOSE:
-                s_config_.accepted = false;
-                DestroyWindow(hwnd);
+                OMNI_LOG_ACT("LauncherCloseMinimizeToTray");
+                MinimizeLauncherToTray(hwnd);
                 return 0;
 
             case WM_DESTROY:
@@ -2981,6 +2973,7 @@ private:
     static inline HWND s_list_hosts_ = nullptr;
     static inline HWND s_btn_new_host_ = nullptr;
     static inline HWND s_btn_save_host_ = nullptr;
+    static inline HWND s_btn_save_display_host_ = nullptr;
     static inline HWND s_btn_def_host_ = nullptr;
     static inline HWND s_btn_del_host_ = nullptr;
     static inline HWND s_btn_scan_ = nullptr;

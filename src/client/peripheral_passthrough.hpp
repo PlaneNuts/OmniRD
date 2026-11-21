@@ -206,6 +206,23 @@ public:
     bool IsWebcamEnabled() const { return webcam_redirect_enabled_.load(std::memory_order_acquire); }
     bool IsGamepadEnabled() const { return gamepad_redirect_enabled_.load(std::memory_order_acquire); }
     bool IsMicEnabled() const { return mic_redirect_enabled_.load(std::memory_order_acquire); }
+    bool IsHostAudioEnabled() const { return host_audio_playback_enabled_.load(std::memory_order_acquire); }
+
+    void ToggleHostAudio() {
+        bool now_en = !host_audio_playback_enabled_.load(std::memory_order_acquire);
+        host_audio_playback_enabled_.store(now_en, std::memory_order_release);
+        if (!now_en) {
+            std::lock_guard<std::mutex> plk(playback_mutex_);
+            if (playback_stream_) {
+                SDL_DestroyAudioStream(playback_stream_);
+                playback_stream_ = nullptr;
+            }
+            OMNI_LOG_INFO("[Audio] Remote host audio playback disabled/muted");
+        } else {
+            InitHostAudioPlayback();
+            OMNI_LOG_INFO("[Audio] Remote host audio playback enabled");
+        }
+    }
 
     void ToggleMic() {
         bool now_en = !mic_redirect_enabled_.load(std::memory_order_acquire);

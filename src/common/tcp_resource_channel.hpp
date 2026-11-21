@@ -627,7 +627,16 @@ public:
             MapHostWebDavDriveInUserSession();
         }
         if (enable_printers) {
-            ProvisionVirtualPrinter(client_printer_name);
+            bool already_provisioned = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                already_provisioned = !provisioned_printer_name_.empty();
+            }
+            if (!already_provisioned) {
+                ProvisionVirtualPrinter(client_printer_name);
+            }
+        } else {
+            UnmapProvisionedPrinterOnly();
         }
         for (const auto& com : client_com_ports) {
             StartComNamedPipeServer(com);
@@ -1324,32 +1333,15 @@ private:
         }
     }
 
-    void UnmapHostDriveAndPrinter() {
-        std::string drv;
+    void UnmapProvisionedPrinterOnly() {
         std::wstring wprinter, wport;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
-            drv = mapped_drive_letter_;
-            mapped_drive_letter_.clear();
             wprinter = provisioned_printer_name_;
             provisioned_printer_name_.clear();
             wport = provisioned_port_name_;
             provisioned_port_name_.clear();
         }
-
-        if (!drv.empty()) {
-            DWORD sess_id = WTSGetActiveConsoleSessionId();
-            HANDLE user_tok = nullptr;
-            bool imp = false;
-            if (sess_id != 0xFFFFFFFFu && WTSQueryUserToken(sess_id, &user_tok)) {
-                imp = (ImpersonateLoggedOnUser(user_tok) != FALSE);
-            }
-            wchar_t wdrv[4] = { static_cast<wchar_t>(drv[0]), L':', L'\0', L'\0' };
-            WNetCancelConnection2W(wdrv, 0, TRUE);
-            if (imp) RevertToSelf();
-            if (user_tok) CloseHandle(user_tok);
-        }
-
         if (!wprinter.empty()) {
             PRINTER_DEFAULTSW pd{ nullptr, nullptr, PRINTER_ALL_ACCESS };
             HANDLE hp = nullptr;
@@ -1371,6 +1363,30 @@ private:
                 ClosePrinter(hXcv);
             }
         }
+    }
+
+    void UnmapHostDriveAndPrinter() {
+        std::string drv;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            drv = mapped_drive_letter_;
+            mapped_drive_letter_.clear();
+        }
+
+        if (!drv.empty()) {
+            DWORD sess_id = WTSGetActiveConsoleSessionId();
+            HANDLE user_tok = nullptr;
+            bool imp = false;
+            if (sess_id != 0xFFFFFFFFu && WTSQueryUserToken(sess_id, &user_tok)) {
+                imp = (ImpersonateLoggedOnUser(user_tok) != FALSE);
+            }
+            wchar_t wdrv[4] = { static_cast<wchar_t>(drv[0]), L':', L'\0', L'\0' };
+            WNetCancelConnection2W(wdrv, 0, TRUE);
+            if (imp) RevertToSelf();
+            if (user_tok) CloseHandle(user_tok);
+        }
+
+        UnmapProvisionedPrinterOnly();
     }
 
     // -----------------------------------------------------------------------
@@ -1533,7 +1549,7 @@ public:
         tcp_port_           = tcp_port;
         enable_drives_      = enable_drives;
         shared_drives_spec_ = shared_drives_spec.empty() ? "*" : shared_drives_spec;
-        enable_printers_    = enable_printers;
+        enable_printers_.store(enable_printers, std::memory_order_release);
         target_printer_     = target_printer_utf8;
         enable_ports_       = enable_ports;
         enable_location_    = enable_location;
@@ -1563,21 +1579,7 @@ public:
         running_.store(true);
         recv_thread_ = std::thread([this]() { RecvLoop(); });
 
-        // Send Client Resource capabilities to Host (drives, printers, COM ports)
-        {
-            std::vector<uint8_t> caps;
-            AppendU32(caps, enable_drives_ ? 1u : 0u);
-            AppendU32(caps, enable_printers_ ? 1u : 0u);
-            std::string prt_label = target_printer_.empty() ? GetDefaultLocalPrinterUtf8() : target_printer_;
-            AppendStrU16(caps, prt_label);
-            std::vector<std::string> com_ports = enable_ports_ ? EnumerateLocalComPorts() : std::vector<std::string>{};
-            AppendU32(caps, static_cast<uint32_t>(com_ports.size()));
-            for (const auto& cp : com_ports) {
-                AppendStrU16(caps, cp);
-            }
-            SendSrdpFrame(sock_, send_mtx_, SRDP_CH_CONTROL, CTRL_MSG_SESSION_CAPS, 0,
-                          caps.data(), static_cast<uint32_t>(caps.size()));
-        }
+        SendSessionCaps();
 
         if (enable_location_) {
             PublishClientLocationOnce();
@@ -1585,6 +1587,15 @@ public:
         Log("Connected TCP resource bridge to " + host_ip_ + ":" + std::to_string(tcp_port_));
         return true;
     }
+
+    void SetPrintersEnabled(bool enabled) {
+        enable_printers_.store(enabled, std::memory_order_release);
+        if (IsConnected()) {
+            SendSessionCaps();
+        }
+    }
+
+    bool IsPrintersEnabled() const { return enable_printers_.load(std::memory_order_acquire); }
 
     void Stop() {
         stop_requested_.store(true);
@@ -1621,6 +1632,21 @@ private:
         std::thread reader;
     };
 
+    void SendSessionCaps() {
+        std::vector<uint8_t> caps;
+        AppendU32(caps, enable_drives_ ? 1u : 0u);
+        AppendU32(caps, enable_printers_.load(std::memory_order_acquire) ? 1u : 0u);
+        std::string prt_label = target_printer_.empty() ? GetDefaultLocalPrinterUtf8() : target_printer_;
+        AppendStrU16(caps, prt_label);
+        std::vector<std::string> com_ports = enable_ports_ ? EnumerateLocalComPorts() : std::vector<std::string>{};
+        AppendU32(caps, static_cast<uint32_t>(com_ports.size()));
+        for (const auto& cp : com_ports) {
+            AppendStrU16(caps, cp);
+        }
+        SendSrdpFrame(sock_, send_mtx_, SRDP_CH_CONTROL, CTRL_MSG_SESSION_CAPS, 0,
+                      caps.data(), static_cast<uint32_t>(caps.size()));
+    }
+
     void Log(const std::string& msg) {
         std::lock_guard<std::mutex> lk(log_mtx_);
         if (log_fn_) log_fn_("[TCP-Res-Cli] " + msg);
@@ -1632,7 +1658,7 @@ private:
         while (running_.load() && RecvSrdpFrame(sock_, hdr, payload)) {
             if (hdr.channel == SRDP_CH_DRIVES && enable_drives_) {
                 HandleDriveRpc(hdr, payload);
-            } else if (hdr.channel == SRDP_CH_PRINTERS && enable_printers_) {
+            } else if (hdr.channel == SRDP_CH_PRINTERS && enable_printers_.load(std::memory_order_acquire)) {
                 HandlePrinterFrame(hdr, payload);
             } else if (hdr.channel == SRDP_CH_PORTS && enable_ports_) {
                 HandlePortFrame(hdr, payload);
@@ -1944,9 +1970,9 @@ private:
     bool wsa_started_ = false;
     std::string host_ip_;
     uint16_t    tcp_port_ = DEFAULT_TCP_RESOURCE_PORT;
-    bool        enable_drives_ = false;
-    std::string shared_drives_spec_ = "*";
-    bool        enable_printers_ = true;
+    bool              enable_drives_ = false;
+    std::string       shared_drives_spec_ = "*";
+    std::atomic<bool> enable_printers_{ true };
     std::string target_printer_;
     bool        enable_ports_ = false;
     bool        enable_location_ = false;

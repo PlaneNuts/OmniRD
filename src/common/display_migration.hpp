@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 
 namespace omni::common {
 
@@ -219,5 +220,60 @@ inline DisplayWorkRect ComputeTargetTaskbarRect(
             return DisplayWorkRect{ dst_mon_rect.left, dst_mon_rect.bottom - thick, dst_mon_rect.right, dst_mon_rect.bottom };
     }
 }
+
+// Per-window backoff tracker preventing repeated off-stream relocation loops on stubborn/hidden app windows.
+class OffstreamWindowRetryTracker {
+public:
+    static constexpr int64_t kCooldownMs = 2500;
+    static constexpr int64_t kBurstWindowMs = 30000;
+    static constexpr int kMaxBurstAttempts = 3;
+    static constexpr int64_t kSuppressMs = 60000;
+
+    bool TryAcquire(uint64_t window_id, int64_t now_ms) {
+        if (entries_.size() > 256) {
+            PruneStale(now_ms);
+        }
+        auto& st = entries_[window_id];
+        if (now_ms < st.suppressed_until_ms) {
+            return false;
+        }
+        if (st.last_attempt_ms > 0 && (now_ms - st.last_attempt_ms) < kCooldownMs) {
+            return false;
+        }
+        if (st.burst_start_ms == 0 || (now_ms - st.burst_start_ms) > kBurstWindowMs) {
+            st.burst_start_ms = now_ms;
+            st.burst_attempts = 1;
+        } else {
+            st.burst_attempts++;
+        }
+        st.last_attempt_ms = now_ms;
+        if (st.burst_attempts >= kMaxBurstAttempts) {
+            st.suppressed_until_ms = now_ms + kSuppressMs;
+        }
+        return true;
+    }
+
+    void Clear() { entries_.clear(); }
+
+private:
+    struct Entry {
+        int64_t burst_start_ms = 0;
+        int64_t last_attempt_ms = 0;
+        int64_t suppressed_until_ms = 0;
+        int burst_attempts = 0;
+    };
+
+    void PruneStale(int64_t now_ms) {
+        for (auto it = entries_.begin(); it != entries_.end(); ) {
+            if (now_ms - it->second.last_attempt_ms > (kSuppressMs * 2)) {
+                it = entries_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    std::unordered_map<uint64_t, Entry> entries_;
+};
 
 } // namespace omni::common

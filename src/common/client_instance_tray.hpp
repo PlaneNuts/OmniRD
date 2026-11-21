@@ -188,7 +188,7 @@ private:
                         AppendMenuA(menu, MF_STRING, kCmdDisconnect, "Disconnect Session");
                     }
                     AppendMenuA(menu, MF_SEPARATOR, 0, nullptr);
-                    AppendMenuA(menu, MF_STRING, kCmdExit, "Exit Omni RD");
+                    AppendMenuA(menu, MF_STRING, kCmdExit, "Close Omni RD");
                     SetForegroundWindow(hwnd);
                     UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
                     DestroyMenu(menu);

@@ -1782,7 +1782,7 @@ int main(int argc, char* argv[]) {
                         static auto s_last_win_guard = std::chrono::steady_clock::time_point{};
                         auto guard_now = std::chrono::steady_clock::now();
                         if (s_last_win_guard.time_since_epoch().count() == 0 ||
-                            std::chrono::duration_cast<std::chrono::milliseconds>(guard_now - s_last_win_guard).count() >= 200) {
+                            std::chrono::duration_cast<std::chrono::milliseconds>(guard_now - s_last_win_guard).count() >= 1000) {
                             s_last_win_guard = guard_now;
                             auto srects = pipeline.GetStreamedRects();
                             if (!srects.empty()) {

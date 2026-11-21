@@ -29,10 +29,19 @@ enum class SessionToolbarAction {
     Fullscreen,
     Border,
     Stats,
-    Webcam,
-    Gamepad,
+    Options,
     InputLock,
     Disconnect
+};
+
+enum class SessionOptionId {
+    None = -1,
+    Gamepad = 0,
+    Webcam = 1,
+    Clipboard = 2,
+    Printers = 3,
+    MicPassthrough = 4,
+    RemoteAudio = 5
 };
 
 struct SessionToolbarButtonSpec {
@@ -61,8 +70,30 @@ struct SessionToolbarLayout {
     float grip_text_x = 0.0f;
     float grip_text_y = 0.0f;
     const char* grip_label = ":: DRAG WINDOW ::";
-    SessionToolbarButtonSpec buttons[7]{};
-    int button_count = 7;
+    SessionToolbarButtonSpec buttons[6]{};
+    int button_count = 6;
+};
+
+struct SessionOptionItemSpec {
+    SessionOptionId id = SessionOptionId::None;
+    ToolbarRect rect{};
+    ToolbarRect check_rect{};
+    const char* label = "";
+    float text_x = 0.0f;
+    float text_y = 0.0f;
+    float state_x = 0.0f;
+    bool enabled = false;
+};
+
+struct SessionOptionsMenuLayout {
+    static constexpr int kItemCount = 6;
+    static constexpr float kMenuWidth = 224.0f;
+    static constexpr float kRowHeight = 26.0f;
+    static constexpr float kPadY = 4.0f;
+
+    ToolbarRect trigger_rect{};
+    ToolbarRect menu_rect{};
+    SessionOptionItemSpec items[kItemCount]{};
 };
 
 inline float CenteredTextX(const ToolbarRect& r, const char* label) {
@@ -81,8 +112,7 @@ inline SessionToolbarLayout ComputeSessionToolbarLayout(
     bool is_fullscreen,
     bool show_fps_hud,
     bool input_locked,
-    bool webcam_enabled = false,
-    bool gamepad_enabled = true) {
+    bool options_open = false) {
     SessionToolbarLayout lay;
 
     constexpr float kOuterPad = 6.0f;
@@ -91,8 +121,7 @@ inline SessionToolbarLayout ComputeSessionToolbarLayout(
     constexpr float kFullscreenW = 104.0f; // "FULLSCREEN" / "EXIT FULL" (80px + 24px)
     constexpr float kBorderW = 120.0f;     // "BORDER (F11)" (12*8 = 96px + 24px)
     constexpr float kStatsW = 104.0f;      // "STATS (F7)" (10*8 = 80px + 24px)
-    constexpr float kWebcamW = 84.0f;      // "CAM: ON" / "CAM: OFF" (8*8 = 64px + 20px)
-    constexpr float kGamepadW = 84.0f;     // "PAD: ON" / "PAD: OFF" (8*8 = 64px + 20px)
+    constexpr float kOptionsW = 104.0f;    // "OPTIONS v" (9*8 = 72px + 32px)
     constexpr float kInputW = 128.0f;      // "INPUT: ACTIVE"/"INPUT: LOCKED" (13*8 = 104px + 24px)
     constexpr float kDisconnectW = 108.0f; // "DISCONNECT" (10*8 = 80px + 28px)
 
@@ -101,8 +130,7 @@ inline SessionToolbarLayout ComputeSessionToolbarLayout(
         kFullscreenW + kGap +
         kBorderW + kGap +
         kStatsW + kGap +
-        kWebcamW + kGap +
-        kGamepadW + kGap +
+        kOptionsW + kGap +
         kInputW + kGap +
         kDisconnectW + kOuterPad;
 
@@ -140,12 +168,110 @@ inline SessionToolbarLayout ComputeSessionToolbarLayout(
     make_btn(0, SessionToolbarAction::Fullscreen, kFullscreenW, is_fullscreen ? "EXIT FULL" : "FULLSCREEN", is_fullscreen, false);
     make_btn(1, SessionToolbarAction::Border,     kBorderW,     "BORDER (F11)", false, false);
     make_btn(2, SessionToolbarAction::Stats,      kStatsW,      "STATS (F7)",   show_fps_hud, false);
-    make_btn(3, SessionToolbarAction::Webcam,     kWebcamW,     webcam_enabled ? "CAM: ON" : "CAM: OFF", webcam_enabled, false);
-    make_btn(4, SessionToolbarAction::Gamepad,    kGamepadW,    gamepad_enabled ? "PAD: ON" : "PAD: OFF", gamepad_enabled, false);
-    make_btn(5, SessionToolbarAction::InputLock,  kInputW,      input_locked ? "INPUT: LOCKED" : "INPUT: ACTIVE", !input_locked, input_locked);
-    make_btn(6, SessionToolbarAction::Disconnect, kDisconnectW, "DISCONNECT",   false, true);
+    make_btn(3, SessionToolbarAction::Options,    kOptionsW,    "OPTIONS v",    options_open, false);
+    make_btn(4, SessionToolbarAction::InputLock,  kInputW,      input_locked ? "INPUT: LOCKED" : "INPUT: ACTIVE", !input_locked, input_locked);
+    make_btn(5, SessionToolbarAction::Disconnect, kDisconnectW, "DISCONNECT",   false, true);
 
     return lay;
+}
+
+inline SessionOptionsMenuLayout ComputeSessionOptionsMenuLayout(
+    const SessionToolbarLayout& tb_lay,
+    bool gamepad_enabled,
+    bool webcam_enabled,
+    bool clipboard_enabled,
+    bool printers_enabled,
+    bool mic_enabled,
+    bool audio_enabled) {
+    SessionOptionsMenuLayout out;
+    ToolbarRect trigger = tb_lay.buttons[3].rect;
+    for (int i = 0; i < tb_lay.button_count; ++i) {
+        if (tb_lay.buttons[i].action == SessionToolbarAction::Options) {
+            trigger = tb_lay.buttons[i].rect;
+            break;
+        }
+    }
+    out.trigger_rect = trigger;
+    float menu_h = SessionOptionsMenuLayout::kPadY * 2.0f +
+                   static_cast<float>(SessionOptionsMenuLayout::kItemCount) * SessionOptionsMenuLayout::kRowHeight;
+    float menu_x = std::max(4.0f, trigger.x);
+    out.menu_rect = { menu_x, SessionToolbarLayout::kBarHeight, SessionOptionsMenuLayout::kMenuWidth, menu_h };
+
+    struct ItemDef {
+        SessionOptionId id;
+        const char* label;
+        bool enabled;
+    };
+    const ItemDef defs[SessionOptionsMenuLayout::kItemCount] = {
+        { SessionOptionId::Gamepad,        "Gamepad",         gamepad_enabled },
+        { SessionOptionId::Webcam,         "Webcam",          webcam_enabled },
+        { SessionOptionId::Clipboard,      "Clipboard",       clipboard_enabled },
+        { SessionOptionId::Printers,       "Printers",        printers_enabled },
+        { SessionOptionId::MicPassthrough, "Mic Passthrough", mic_enabled },
+        { SessionOptionId::RemoteAudio,    "Remote Audio",    audio_enabled },
+    };
+
+    for (int i = 0; i < SessionOptionsMenuLayout::kItemCount; ++i) {
+        float ry = out.menu_rect.y + SessionOptionsMenuLayout::kPadY +
+                   static_cast<float>(i) * SessionOptionsMenuLayout::kRowHeight;
+        ToolbarRect rr{ out.menu_rect.x + 4.0f, ry, out.menu_rect.w - 8.0f, SessionOptionsMenuLayout::kRowHeight - 2.0f };
+        ToolbarRect ck{ rr.x + 8.0f, rr.y + (rr.h - 12.0f) * 0.5f, 12.0f, 12.0f };
+        out.items[i] = {
+            defs[i].id,
+            rr,
+            ck,
+            defs[i].label,
+            ck.x + ck.w + 8.0f,
+            CenteredTextY(rr),
+            rr.x + rr.w - 30.0f,
+            defs[i].enabled
+        };
+    }
+    return out;
+}
+
+inline SessionOptionId HitTestSessionOptionsItem(
+    const SessionOptionsMenuLayout& opt_lay,
+    bool options_open,
+    float px,
+    float py) {
+    if (!options_open) return SessionOptionId::None;
+    for (int i = 0; i < SessionOptionsMenuLayout::kItemCount; ++i) {
+        if (opt_lay.items[i].rect.Contains(px, py)) {
+            return opt_lay.items[i].id;
+        }
+    }
+    return SessionOptionId::None;
+}
+
+inline void UpdateToolbarAndOptionsOpenState(
+    bool currently_toolbar_open,
+    bool currently_options_open,
+    bool relative_mouse_mode,
+    int win_w,
+    float mouse_x,
+    float mouse_y,
+    bool& out_toolbar_open,
+    bool& out_options_open) {
+    if (relative_mouse_mode) {
+        out_toolbar_open = false;
+        out_options_open = false;
+        return;
+    }
+    auto lay = ComputeSessionToolbarLayout(win_w, false, false, false, currently_options_open);
+    if (!currently_toolbar_open) {
+        out_toolbar_open = lay.pill_rect.Contains(
+            mouse_x, mouse_y, 0.0f,
+            SessionToolbarLayout::kPillTriggerHeight - SessionToolbarLayout::kPillHeight);
+        out_options_open = false;
+        return;
+    }
+
+    auto opt_lay = ComputeSessionOptionsMenuLayout(lay, true, true, true, true, true, true);
+    bool on_options_btn = opt_lay.trigger_rect.Contains(mouse_x, mouse_y, 2.0f, 8.0f);
+    bool on_options_menu = currently_options_open && opt_lay.menu_rect.Contains(mouse_x, mouse_y, 4.0f, 4.0f);
+    out_options_open = on_options_btn || on_options_menu;
+    out_toolbar_open = lay.bar_rect.Contains(mouse_x, mouse_y, 4.0f, 6.0f) || out_options_open;
 }
 
 // Strict pill hover gate: only opens when cursor actually touches the small green top pill.
@@ -155,16 +281,9 @@ inline bool UpdateToolbarOpenState(
     int win_w,
     float mouse_x,
     float mouse_y) {
-    if (relative_mouse_mode) {
-        return false;
-    }
-    auto lay = ComputeSessionToolbarLayout(win_w, false, false, false);
-    if (!currently_open) {
-        return lay.pill_rect.Contains(mouse_x, mouse_y, 0.0f,
-                                      SessionToolbarLayout::kPillTriggerHeight - SessionToolbarLayout::kPillHeight);
-    }
-    // Keep open while cursor remains over the expanded bar (+6px vertical grace)
-    return lay.bar_rect.Contains(mouse_x, mouse_y, 4.0f, 6.0f);
+    bool tb = false, opt = false;
+    UpdateToolbarAndOptionsOpenState(currently_open, false, relative_mouse_mode, win_w, mouse_x, mouse_y, tb, opt);
+    return tb;
 }
 
 inline SessionToolbarAction HitTestSessionToolbarButton(

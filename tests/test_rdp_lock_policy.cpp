@@ -322,10 +322,10 @@ void TestToolbarLayoutStrictPillAndMetrics() {
     using namespace omni::common;
 
     const int kWinW = 1920;
-    auto lay = ComputeSessionToolbarLayout(kWinW, false, false, false, false, true);
-    OMNI_CHECK(lay.button_count == 7, "Top session toolbar must contain 7 buttons (with Webcam & Gamepad toggles)");
+    auto lay = ComputeSessionToolbarLayout(kWinW, false, false, false, false);
+    OMNI_CHECK(lay.button_count == 6, "Top session toolbar must contain 6 buttons (with unified OPTIONS dropdown)");
 
-    // Verify CMD / LOGS removed and all labels have >= 10px left/right padding (no text bleed)
+    // Verify CMD / LOGS / CAM / PAD removed and all labels have >= 8px left/right padding
     float grip_w_text = static_cast<float>(std::strlen(lay.grip_label)) * SessionToolbarLayout::kFontCharW;
     OMNI_CHECK(lay.grip_text_x >= lay.grip_rect.x + 8.0f &&
                 (lay.grip_text_x + grip_w_text) <= (lay.grip_rect.x + lay.grip_rect.w - 8.0f),
@@ -334,8 +334,9 @@ void TestToolbarLayoutStrictPillAndMetrics() {
     for (int i = 0; i < lay.button_count; ++i) {
         const auto& btn = lay.buttons[i];
         std::string lbl(btn.label);
-        OMNI_CHECK(lbl.find("CMD") == std::string::npos && lbl.find("LOGS") == std::string::npos,
-                    "CMD and LOGS must not appear in top toolbar");
+        OMNI_CHECK(lbl.find("CMD") == std::string::npos && lbl.find("LOGS") == std::string::npos &&
+                    lbl.find("CAM:") == std::string::npos && lbl.find("PAD:") == std::string::npos,
+                    "Legacy CMD/LOGS/CAM:/PAD: labels must not appear in top toolbar");
         float text_w = static_cast<float>(lbl.size()) * SessionToolbarLayout::kFontCharW;
         OMNI_CHECK(btn.rect.x > prev_right, "Toolbar buttons must never overlap");
         OMNI_CHECK(btn.text_x >= btn.rect.x + 8.0f &&
@@ -345,8 +346,7 @@ void TestToolbarLayoutStrictPillAndMetrics() {
     }
     OMNI_CHECK(prev_right < lay.bar_rect.x + lay.bar_rect.w, "Last button fits cleanly inside bar_rect");
 
-    // Strict pill hover gate: hovering over a browser tab near top (e.g. y=12, or pill center at y=10)
-    // must NOT open the bar; ONLY touching the actual pill (y<=6 inside pill X) opens it.
+    // Strict pill hover gate + hover Options dropdown
     float pill_cx = lay.pill_rect.x + lay.pill_rect.w * 0.5f;
     OMNI_CHECK(!UpdateToolbarOpenState(false, false, kWinW, pill_cx, 10.0f),
                 "Hovering below the small green pill (y=10) must NOT pop open the toolbar");
@@ -357,25 +357,39 @@ void TestToolbarLayoutStrictPillAndMetrics() {
     OMNI_CHECK(UpdateToolbarOpenState(true, false, kWinW, lay.bar_rect.x + 12.0f, 24.0f),
                 "Moving onto expanded toolbar buttons keeps toolbar open");
     OMNI_CHECK(!UpdateToolbarOpenState(true, false, kWinW, pill_cx, 40.0f),
-                "Moving pointer below expanded toolbar collapses it immediately");
+                "Moving pointer below expanded toolbar collapses it immediately when Options menu is closed");
     OMNI_CHECK(HitTestSessionToolbarButton(lay, false, lay.buttons[0].rect.x + 5.0f, 12.0f) == SessionToolbarAction::None,
                 "Collapsed toolbar must never intercept top-edge clicks");
     OMNI_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[1].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Border,
                 "Expanded toolbar accurately hits BORDER (F11) button");
-    OMNI_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[3].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Webcam,
-                "Expanded toolbar accurately hits CAM button");
-    OMNI_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[4].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Gamepad,
-                "Expanded toolbar accurately hits PAD button");
-    OMNI_CHECK(std::string(lay.buttons[3].label) == "CAM: OFF" && !lay.buttons[3].active,
-                "Webcam button displays CAM: OFF when disabled");
-    OMNI_CHECK(std::string(lay.buttons[4].label) == "PAD: ON" && lay.buttons[4].active,
-                "Gamepad button displays PAD: ON when enabled");
+    OMNI_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[3].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Options,
+                "Expanded toolbar accurately hits OPTIONS button");
+    OMNI_CHECK(std::string(lay.buttons[3].label) == "OPTIONS v",
+                "Options button must display 'OPTIONS v'");
 
-    auto lay_cam_on = ComputeSessionToolbarLayout(kWinW, false, false, false, true, false);
-    OMNI_CHECK(std::string(lay_cam_on.buttons[3].label) == "CAM: ON" && lay_cam_on.buttons[3].active,
-                "Webcam button displays CAM: ON when enabled");
-    OMNI_CHECK(std::string(lay_cam_on.buttons[4].label) == "PAD: OFF" && !lay_cam_on.buttons[4].active,
-                "Gamepad button displays PAD: OFF when disabled");
+    auto opt_lay = ComputeSessionOptionsMenuLayout(lay, true, false, true, false, true, true);
+    OMNI_CHECK(std::string(opt_lay.items[0].label) == "Gamepad" && opt_lay.items[0].enabled, "Item 0 is Gamepad");
+    OMNI_CHECK(std::string(opt_lay.items[1].label) == "Webcam" && !opt_lay.items[1].enabled, "Item 1 is Webcam");
+    OMNI_CHECK(std::string(opt_lay.items[2].label) == "Clipboard" && opt_lay.items[2].enabled, "Item 2 is Clipboard");
+    OMNI_CHECK(std::string(opt_lay.items[3].label) == "Printers" && !opt_lay.items[3].enabled, "Item 3 is Printers");
+    OMNI_CHECK(std::string(opt_lay.items[4].label) == "Mic Passthrough" && opt_lay.items[4].enabled, "Item 4 is Mic Passthrough");
+    OMNI_CHECK(std::string(opt_lay.items[5].label) == "Remote Audio" && opt_lay.items[5].enabled, "Item 5 is Remote Audio");
+
+    bool tb_o = false, opt_o = false;
+    UpdateToolbarAndOptionsOpenState(true, false, false, kWinW,
+                                     lay.buttons[3].rect.x + 12.0f, 16.0f, tb_o, opt_o);
+    OMNI_CHECK(tb_o && opt_o, "Hovering over OPTIONS button must open Options dropdown menu");
+    UpdateToolbarAndOptionsOpenState(true, true, false, kWinW,
+                                     opt_lay.items[4].rect.x + 20.0f, opt_lay.items[4].rect.y + 10.0f, tb_o, opt_o);
+    OMNI_CHECK(tb_o && opt_o, "Hovering inside Options dropdown menu must keep both toolbar and dropdown open");
+    OMNI_CHECK(HitTestSessionOptionsItem(opt_lay, true, opt_lay.items[4].rect.x + 20.0f, opt_lay.items[4].rect.y + 10.0f) == SessionOptionId::MicPassthrough,
+                "Hit-test inside Options dropdown resolves MicPassthrough cleanly");
+    UpdateToolbarAndOptionsOpenState(true, true, false, kWinW,
+                                     lay.buttons[0].rect.x + 10.0f, 16.0f, tb_o, opt_o);
+    OMNI_CHECK(tb_o && !opt_o, "Moving from Options onto Fullscreen closes dropdown while keeping toolbar open");
+    UpdateToolbarAndOptionsOpenState(true, true, false, kWinW,
+                                     lay.buttons[0].rect.x, 300.0f, tb_o, opt_o);
+    OMNI_CHECK(!tb_o && !opt_o, "Moving far below dropdown collapses both toolbar and dropdown");
 
     // Connection uptime formatting & FramePacingTracker percentiles
     OMNI_CHECK(FormatDurationHhMmSs(0) == "00:00:00", "0s formats cleanly");
@@ -1847,6 +1861,19 @@ void TestConnectionStringAndHostTrustWorkflow() {
     std::filesystem::remove(tmp_prof, ec);
 }
 
+void TestOffstreamWindowRetryTracker() {
+    using namespace omni::common;
+
+    OffstreamWindowRetryTracker tracker;
+    const uint64_t hwnd_id = 0x123456;
+    OMNI_CHECK(tracker.TryAcquire(hwnd_id, 1000), "First relocation allowed immediately");
+    OMNI_CHECK(!tracker.TryAcquire(hwnd_id, 2000), "Cooldown blocks immediate retry within 2500ms");
+    OMNI_CHECK(tracker.TryAcquire(hwnd_id, 4000), "Second relocation allowed after cooldown");
+    OMNI_CHECK(tracker.TryAcquire(hwnd_id, 7000), "Third relocation allowed after cooldown");
+    OMNI_CHECK(!tracker.TryAcquire(hwnd_id, 15000), "Max burst cap suppresses further retries for 60s");
+    OMNI_CHECK(tracker.TryAcquire(hwnd_id, 68000), "Tracker permits retry cleanly after suppression window expires");
+}
+
 } // namespace
 
 int main() {
@@ -1877,6 +1904,7 @@ int main() {
     TestRdpResourcesParityAndSingleInstance();
     TestHostPowerPolicyRespectsWindowsDisplayOff();
     TestConnectionStringAndHostTrustWorkflow();
+    TestOffstreamWindowRetryTracker();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

@@ -1683,7 +1683,15 @@ private:
         LONG_PTR style = GetWindowLongPtrA(hwnd, GWL_STYLE);
         LONG_PTR ex_style = GetWindowLongPtrA(hwnd, GWL_EXSTYLE);
         if ((style & WS_CHILD) != 0) return false;
-        if ((ex_style & WS_EX_TOOLWINDOW) != 0) return false;
+        if ((ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) return false;
+        if ((ex_style & WS_EX_LAYERED) != 0) {
+            BYTE alpha = 255;
+            DWORD lwa_flags = 0;
+            if (GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &lwa_flags) &&
+                (lwa_flags & LWA_ALPHA) != 0 && alpha < 8) {
+                return false;
+            }
+        }
 
         char cls[128] = {};
         if (GetClassNameA(hwnd, cls, sizeof(cls)) > 0) {
@@ -1691,12 +1699,22 @@ private:
                 "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
                 "OmniRDLocalPrivacyCurtainWnd", "OmniRDHostDashboard",
                 "Windows.UI.Core.CoreWindow", "IME", "MSCTFIME UI",
-                "EdgeUiInputTopWndClass", "NotifyIconOverflowWindow",
-                "TopLevelWindowForOverflowXamlIsland"
+                "EdgeUiInputTopWndClass", "EdgeUiInputWndClass", "NotifyIconOverflowWindow",
+                "TopLevelWindowForOverflowXamlIsland", "Shell_InputSwitchTopLevelWindow",
+                "Xaml_WindowedPopupClass", "ForegroundStaging",
+                "ApplicationManager_DesktopShellWindow", "SearchHost",
+                "DummyDWMListenerWindow", "StartMenuExperienceHost", "ShellExperienceHost"
             };
             for (const char* skip : kSkipClasses) {
                 if (_stricmp(cls, skip) == 0) return false;
             }
+        }
+
+        if (!IsIconic(hwnd) &&
+            (style & WS_POPUP) != 0 &&
+            (style & (WS_CAPTION | WS_THICKFRAME)) == 0 &&
+            GetWindowTextLengthA(hwnd) == 0) {
+            return false;
         }
 
         // Skip cloaked UWP/virtual-desktop hidden windows cleanly via dynamic dwmapi load
@@ -1886,9 +1904,14 @@ public:
         if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
 
         std::vector<omni::common::DisplayWorkRect> allowed;
+        std::vector<HMONITOR> allowed_hmons;
         allowed.reserve(streamed_rects.size());
+        allowed_hmons.reserve(streamed_rects.size());
         for (const auto& r : streamed_rects) {
             allowed.push_back({ r.left, r.top, r.right, r.bottom });
+            if (HMONITOR hm = MonitorFromRect(&r, MONITOR_DEFAULTTONULL)) {
+                allowed_hmons.push_back(hm);
+            }
         }
 
         // Resolve work area of Stream 0 cleanly
@@ -1908,6 +1931,11 @@ public:
             dst_work_rc.left, dst_work_rc.top, dst_work_rc.right, dst_work_rc.bottom
         };
 
+        static std::mutex s_guard_mtx;
+        static omni::common::OffstreamWindowRetryTracker s_retry_tracker;
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+
         std::thread worker([&]() {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             HDESK hDesk = OpenDesktopA("Default", 0, FALSE,
@@ -1918,21 +1946,39 @@ public:
 
             struct Ctx {
                 const std::vector<omni::common::DisplayWorkRect>* allowed;
+                const std::vector<HMONITOR>* allowed_hmons;
                 omni::common::DisplayWorkRect dst_work;
                 HMONITOR dst_hm;
+                int64_t now_ms;
                 size_t moved = 0;
-            } ctx{ &allowed, dst_work, dst_hm, 0 };
+            } ctx{ &allowed, &allowed_hmons, dst_work, dst_hm, now_ms, 0 };
 
             auto cb = [](HWND hwnd, LPARAM lp) -> BOOL {
                 auto* c = reinterpret_cast<Ctx*>(lp);
                 if (!ShouldMigrateWindow(hwnd)) return TRUE;
                 if (IsIconic(hwnd)) return TRUE;
 
+                if (!c->allowed_hmons->empty()) {
+                    HMONITOR win_hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+                    if (win_hm) {
+                        for (HMONITOR shm : *c->allowed_hmons) {
+                            if (shm == win_hm) return TRUE;
+                        }
+                    }
+                }
+
                 RECT wr = {};
                 if (!GetWindowRect(hwnd, &wr)) return TRUE;
                 omni::common::DisplayWorkRect dwr{ wr.left, wr.top, wr.right, wr.bottom };
                 if (omni::common::IsWindowVisibleOnAnyStreamedMonitor(dwr, c->allowed->data(), c->allowed->size())) {
                     return TRUE;
+                }
+
+                {
+                    std::lock_guard<std::mutex> glk(s_guard_mtx);
+                    if (!s_retry_tracker.TryAcquire(reinterpret_cast<uintptr_t>(hwnd), c->now_ms)) {
+                        return TRUE;
+                    }
                 }
 
                 DWORD_PTR ping = 0;
