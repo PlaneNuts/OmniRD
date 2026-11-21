@@ -199,6 +199,12 @@ public:
             if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && s_active_tab_ == Tab::Hosts) {
                 if (HandleHostsTabOrder(msg.hwnd)) continue;
             }
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && s_active_tab_ == Tab::Hosts &&
+                s_edit_pass_ && (msg.hwnd == s_edit_pass_ || GetFocus() == s_edit_pass_)) {
+                PostMessageA(hwnd, WM_COMMAND, MAKEWPARAM(IDC_BTN_CONNECT, BN_CLICKED),
+                             reinterpret_cast<LPARAM>(s_btn_connect_));
+                continue;
+            }
             if (!IsDialogMessageA(hwnd, &msg)) {
                 TranslateMessage(&msg);
                 DispatchMessageA(&msg);
@@ -337,8 +343,6 @@ private:
     static constexpr int IDC_CMB_MONS        = 3116;
     static constexpr int IDC_CMB_RES         = 3117;
     static constexpr int IDC_CHK_BORDER      = 3118;
-    static constexpr int IDC_CHK_MIC         = 3119;
-    static constexpr int IDC_CHK_WEBCAM      = 3120;
     static constexpr int IDC_BTN_CONNECT     = 3121;
     static constexpr int IDC_BTN_CANCEL      = 3122;
     static constexpr int IDC_BTN_LOCAL_RES   = 3123;
@@ -402,10 +406,10 @@ private:
         cfg.shared_drives            = p.shared_drives.empty() ? "*" : p.shared_drives;
         cfg.preferred_webcam         = p.preferred_webcam;
         cfg.enable_gamepad           = p.enable_gamepad;
-        cfg.enable_ports             = p.enable_ports;
-        cfg.enable_smart_card_webauthn = p.enable_smart_card_webauthn;
-        cfg.usbip_bus_id             = p.usbip_bus_ids;
-        cfg.enable_location          = p.enable_location;
+        cfg.enable_ports             = false;
+        cfg.enable_smart_card_webauthn = false;
+        cfg.usbip_bus_id.clear();
+        cfg.enable_location          = false;
     }
 
     static bool HandleHostsTabOrder(HWND msg_hwnd) {
@@ -531,7 +535,10 @@ private:
                 break;
             }
             case WM_CHAR: {
-                if (wparam == '\r' || wparam == '\n' || wparam == '\t' || wparam == 0x1B) {
+                if (wparam == '\r' || wparam == '\n') {
+                    return 0;
+                }
+                if (wparam == '\t' || wparam == 0x1B) {
                     break;
                 }
                 if (s_pass_is_saved_mask_ && wparam >= 0x20) {
@@ -554,17 +561,14 @@ private:
 
     static void UpdateLocalResourcesSummary() {
         if (!s_lbl_host_hint_) return;
-        std::string sum = "Active Resources: ";
-        if (s_cur_enable_host_audio_) sum += "Audio+";
-        if (s_chk_mic_ && SendMessageA(s_chk_mic_, BM_GETCHECK, 0, 0) == BST_CHECKED) sum += "Mic ";
-        if (s_chk_webcam_ && SendMessageA(s_chk_webcam_, BM_GETCHECK, 0, 0) == BST_CHECKED) sum += "Cam ";
-        if (s_cur_enable_gamepad_) sum += "Gamepad ";
-        if (s_cur_enable_clipboard_) sum += "Clip ";
-        if (s_cur_enable_printers_) sum += "Print ";
-        if (s_cur_enable_drives_) sum += ("Drives(" + s_cur_shared_drives_ + ") ");
-        if (s_cur_enable_ports_) sum += "COM ";
-        if (s_cur_enable_sc_webauthn_) sum += "SecKey ";
-        if (s_cur_enable_location_) sum += "Loc ";
+        std::string sum = "Active Passthrough: ";
+        if (s_cur_enable_host_audio_) sum += "Audio ";
+        if (s_cur_enable_mic_)        sum += "Mic ";
+        if (s_cur_enable_webcam_)     sum += "Cam ";
+        if (s_cur_enable_gamepad_)    sum += "Gamepad ";
+        if (s_cur_enable_clipboard_)  sum += "Clip ";
+        if (s_cur_enable_printers_)   sum += "Print ";
+        if (s_cur_enable_drives_)     sum += ("Drives(" + s_cur_shared_drives_ + ") ");
         static const char* kWinKeys[] = { "WinKeys:Fullscreen", "WinKeys:Remote", "WinKeys:Local" };
         sum += "| ";
         sum += kWinKeys[std::clamp(s_cur_win_key_mode_, 0, 2)];
@@ -585,10 +589,6 @@ private:
         HWND chk_cam = nullptr;
         HWND cmb_cam = nullptr;
         HWND chk_pad = nullptr;
-        HWND chk_ports = nullptr;
-        HWND chk_sc = nullptr;
-        HWND edit_usbip = nullptr;
-        HWND chk_loc = nullptr;
         std::vector<std::string> cam_names;
     };
     static inline LocalResModalState* s_res_modal_ = nullptr;
@@ -629,18 +629,16 @@ private:
                 int id = LOWORD(wparam);
                 if (id == IDOK && st) {
                     s_cur_enable_host_audio_ = (SendMessageA(st->chk_audio, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    bool mic_on = (SendMessageA(st->chk_mic, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    if (s_chk_mic_) SendMessageA(s_chk_mic_, BM_SETCHECK, mic_on ? BST_CHECKED : BST_UNCHECKED, 0);
-                    s_cur_win_key_mode_ = std::clamp(static_cast<int>(SendMessageA(st->cmb_winkeys, CB_GETCURSEL, 0, 0)), 0, 2);
-                    s_cur_enable_clipboard_ = (SendMessageA(st->chk_clip, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    s_cur_enable_printers_  = (SendMessageA(st->chk_print, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    s_cur_enable_drives_    = (SendMessageA(st->chk_drives, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s_cur_enable_mic_        = (SendMessageA(st->chk_mic, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s_cur_win_key_mode_      = std::clamp(static_cast<int>(SendMessageA(st->cmb_winkeys, CB_GETCURSEL, 0, 0)), 0, 2);
+                    s_cur_enable_clipboard_  = (SendMessageA(st->chk_clip, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s_cur_enable_printers_   = (SendMessageA(st->chk_print, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s_cur_enable_drives_     = (SendMessageA(st->chk_drives, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     char dbuf[64] = {};
                     GetWindowTextA(st->edit_drives, dbuf, sizeof(dbuf));
                     s_cur_shared_drives_ = dbuf[0] ? std::string(dbuf) : "*";
 
-                    bool cam_on = (SendMessageA(st->chk_cam, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    if (s_chk_webcam_) SendMessageA(s_chk_webcam_, BM_SETCHECK, cam_on ? BST_CHECKED : BST_UNCHECKED, 0);
+                    s_cur_enable_webcam_ = (SendMessageA(st->chk_cam, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     int cam_sel = static_cast<int>(SendMessageA(st->cmb_cam, CB_GETCURSEL, 0, 0));
                     if (cam_sel <= 0 || cam_sel > static_cast<int>(st->cam_names.size())) {
                         s_cur_preferred_webcam_.clear();
@@ -648,13 +646,7 @@ private:
                         s_cur_preferred_webcam_ = st->cam_names[static_cast<size_t>(cam_sel - 1)];
                     }
 
-                    s_cur_enable_gamepad_     = (SendMessageA(st->chk_pad, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    s_cur_enable_ports_       = (SendMessageA(st->chk_ports, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    s_cur_enable_sc_webauthn_ = (SendMessageA(st->chk_sc, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                    char ubuf[64] = {};
-                    GetWindowTextA(st->edit_usbip, ubuf, sizeof(ubuf));
-                    s_cur_usbip_bus_ids_ = ubuf;
-                    s_cur_enable_location_ = (SendMessageA(st->chk_loc, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s_cur_enable_gamepad_ = (SendMessageA(st->chk_pad, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
                     st->accepted = true;
                     st->running = false;
@@ -694,15 +686,20 @@ private:
         RegisterClassExA(&wc);
 
         auto sc = [](int v) { return omni::common::ScaleDpi(v, s_dpi_ > 0 ? s_dpi_ : 96); };
-        int w = sc(560), h = sc(565);
+        const DWORD modal_style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        const DWORD modal_ex = WS_EX_DLGMODALFRAME;
+        RECT wrc = { 0, 0, sc(552), sc(368) };
+        AdjustWindowRectEx(&wrc, modal_style, FALSE, modal_ex);
+        int w = wrc.right - wrc.left;
+        int h = wrc.bottom - wrc.top;
         RECT prc{};
         GetWindowRect(parent, &prc);
         int px = prc.left + ((prc.right - prc.left) - w) / 2;
         int py = prc.top + ((prc.bottom - prc.top) - h) / 2;
 
-        HWND dlg = CreateWindowExA(WS_EX_DLGMODALFRAME, wc.lpszClassName,
-                                   "Local Resources & Devices (RDP Parity)",
-                                   WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        HWND dlg = CreateWindowExA(modal_ex, wc.lpszClassName,
+                                   "Passthrough Settings",
+                                   modal_style,
                                    px, py, w, h, parent, nullptr, wc.hInstance, nullptr);
         if (!dlg) {
             s_res_modal_ = nullptr;
@@ -732,8 +729,7 @@ private:
         y += 24;
         st.chk_audio = add_chk("Play Host computer audio on this computer", s_cur_enable_host_audio_, 28, y, 480, 22);
         y += 26;
-        bool cur_mic = s_chk_mic_ ? (SendMessageA(s_chk_mic_, BM_GETCHECK, 0, 0) == BST_CHECKED) : true;
-        st.chk_mic = add_chk("Record from this computer's microphone (Mic Passthrough)", cur_mic, 28, y, 480, 22);
+        st.chk_mic = add_chk("Record from this computer's microphone (Mic Passthrough)", s_cur_enable_mic_, 28, y, 480, 22);
 
         y += 32;
         add_lbl("Keyboard - Apply Windows key combinations:", 18, y, 360, 20, omni::common::UiFontRole::Card);
@@ -753,7 +749,7 @@ private:
         st.chk_print = add_chk("Printers (Silent PDF Redirection)", s_cur_enable_printers_, 290, y, 240, 22);
 
         y += 28;
-        st.chk_drives = add_chk("Drives (WebDAV): Filter:", 28 ? s_cur_enable_drives_ : false, 28, y, 185, 22);
+        st.chk_drives = add_chk("Drives (WebDAV): Filter:", s_cur_enable_drives_, 28, y, 185, 22);
         st.edit_drives = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT",
                                          s_cur_shared_drives_.empty() ? "*" : s_cur_shared_drives_.c_str(),
                                          WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
@@ -770,8 +766,7 @@ private:
         add_lbl(drv_hint.c_str(), 316, y + 3, 224, 18, omni::common::UiFontRole::Small);
 
         y += 30;
-        bool cur_cam = s_chk_webcam_ ? (SendMessageA(s_chk_webcam_, BM_GETCHECK, 0, 0) == BST_CHECKED) : true;
-        st.chk_cam = add_chk("Video capture:", cur_cam, 28, y, 130, 22);
+        st.chk_cam = add_chk("Video capture:", s_cur_enable_webcam_, 28, y, 130, 22);
         st.cmb_cam = CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP,
                                      sc(164), sc(y - 1), sc(360), sc(160), dlg, nullptr, nullptr, nullptr);
         omni::common::SetCtrlFont(st.cmb_cam, s_fonts_, omni::common::UiFontRole::Body);
@@ -787,32 +782,13 @@ private:
         SendMessageA(st.cmb_cam, CB_SETCURSEL, cam_sel_idx, 0);
 
         y += 30;
-        st.chk_pad = add_chk("Gamepads && Controllers (ViGEmBus)", s_cur_enable_gamepad_, 28, y, 265, 22);
-        auto com_ports = omni::common::EnumerateLocalComPorts();
-        std::string com_lbl = "Ports (COM" + (com_ports.empty() ? std::string(": None)") : (": " + com_ports[0] + ")"));
-        st.chk_ports = add_chk(com_lbl.c_str(), s_cur_enable_ports_, 300, y, 225, 22);
+        st.chk_pad = add_chk("Gamepads && Controllers (ViGEmBus)", s_cur_enable_gamepad_, 28, y, 320, 22);
 
-        y += 28;
-        st.chk_sc = add_chk("Smart Cards / WebAuthn Security Keys", s_cur_enable_sc_webauthn_, 28, y, 480, 22);
-        y += 26;
-        auto sec_devs = omni::common::EnumerateLocalSecurityAndPnpDevices();
-        std::string sec_hint = sec_devs.empty()
-            ? "Detected security devices: None (enter optional USB/IP BusID):"
-            : ("Detected: " + sec_devs[0] + " | USB/IP BusID:");
-        add_lbl(sec_hint.c_str(), 44, y + 2, 340, 20, omni::common::UiFontRole::Small);
-        st.edit_usbip = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_cur_usbip_bus_ids_.c_str(),
-                                        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
-                                        sc(392), sc(y), sc(132), sc(24), dlg, nullptr, nullptr, nullptr);
-        omni::common::SetCtrlFont(st.edit_usbip, s_fonts_, omni::common::UiFontRole::Body);
-
-        y += 30;
-        st.chk_loc = add_chk("Location (Share Client Geolocation / Timezone)", s_cur_enable_location_, 28, y, 480, 22);
-
-        HWND btn_ok = CreateWindowExA(0, "BUTTON", "Apply && Save", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                      sc(300), sc(480), sc(120), sc(36), dlg,
+        HWND btn_ok = CreateWindowExA(0, "BUTTON", "Apply & Save", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                                      sc(306), sc(316), sc(120), sc(36), dlg,
                                       reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
         HWND btn_cancel = CreateWindowExA(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                          sc(430), sc(480), sc(100), sc(36), dlg,
+                                          sc(436), sc(316), sc(100), sc(36), dlg,
                                           reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
         omni::common::SetCtrlFont(btn_ok, s_fonts_, omni::common::UiFontRole::Body);
         omni::common::SetCtrlFont(btn_cancel, s_fonts_, omni::common::UiFontRole::Body);
@@ -858,8 +834,8 @@ private:
         SendMessageA(s_cmb_mons_, CB_SETCURSEL, std::clamp(p.num_monitors - 1, 0, 3), 0);
         SendMessageA(s_cmb_res_, CB_SETCURSEL, std::clamp(p.res_preset, 0, 5), 0);
         SendMessageA(s_chk_border_, BM_SETCHECK, p.borderless ? BST_CHECKED : BST_UNCHECKED, 0);
-        SendMessageA(s_chk_mic_, BM_SETCHECK, p.enable_mic ? BST_CHECKED : BST_UNCHECKED, 0);
-        SendMessageA(s_chk_webcam_, BM_SETCHECK, p.enable_webcam ? BST_CHECKED : BST_UNCHECKED, 0);
+        s_cur_enable_mic_         = p.enable_mic;
+        s_cur_enable_webcam_      = p.enable_webcam;
         s_cur_enable_host_audio_  = p.enable_host_audio;
         s_cur_win_key_mode_       = std::clamp(p.win_key_mode, 0, 2);
         s_cur_enable_clipboard_   = p.enable_clipboard;
@@ -868,10 +844,6 @@ private:
         s_cur_shared_drives_      = p.shared_drives.empty() ? "*" : p.shared_drives;
         s_cur_preferred_webcam_   = p.preferred_webcam;
         s_cur_enable_gamepad_     = p.enable_gamepad;
-        s_cur_enable_ports_       = p.enable_ports;
-        s_cur_enable_sc_webauthn_ = p.enable_smart_card_webauthn;
-        s_cur_usbip_bus_ids_      = p.usbip_bus_ids;
-        s_cur_enable_location_    = p.enable_location;
         UpdateLocalResourcesSummary();
     }
 
@@ -916,8 +888,8 @@ private:
         if (!p.start_fullscreen) {
             p.borderless = (SendMessageA(s_chk_border_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         }
-        p.enable_mic                = (SendMessageA(s_chk_mic_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-        p.enable_webcam             = (SendMessageA(s_chk_webcam_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        p.enable_mic                = s_cur_enable_mic_;
+        p.enable_webcam             = s_cur_enable_webcam_;
         p.enable_host_audio         = s_cur_enable_host_audio_;
         p.win_key_mode              = std::clamp(s_cur_win_key_mode_, 0, 2);
         p.enable_clipboard          = s_cur_enable_clipboard_;
@@ -926,10 +898,10 @@ private:
         p.shared_drives             = s_cur_shared_drives_.empty() ? "*" : s_cur_shared_drives_;
         p.preferred_webcam          = s_cur_preferred_webcam_;
         p.enable_gamepad            = s_cur_enable_gamepad_;
-        p.enable_ports              = s_cur_enable_ports_;
-        p.enable_smart_card_webauthn = s_cur_enable_sc_webauthn_;
-        p.usbip_bus_ids             = s_cur_usbip_bus_ids_;
-        p.enable_location           = s_cur_enable_location_;
+        p.enable_ports              = false;
+        p.enable_smart_card_webauthn = false;
+        p.usbip_bus_ids.clear();
+        p.enable_location           = false;
         return p;
     }
 
@@ -1220,22 +1192,12 @@ private:
         s_chk_border_ = reg(CreateWindowExA(0, "BUTTON", "Borderless Windows",
                                             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                             206, 470, 190, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_BORDER), nullptr, nullptr));
-        s_chk_mic_ = reg(CreateWindowExA(0, "BUTTON", "Pass Through Microphone (Auto-Redirect)",
-                                         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                         412, 470, 320, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_MIC), nullptr, nullptr));
-        s_chk_webcam_ = reg(CreateWindowExA(0, "BUTTON", "Pass Through Local Webcam + Gamepads",
-                                            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                            206, 500, 290, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_WEBCAM), nullptr, nullptr));
-        s_btn_local_res_ = reg(AddOwnerBtn(hwnd, "Local Resources & Devices...", IDC_BTN_LOCAL_RES, 506, 496, 250, 28, omni::common::UiFontRole::Small));
+        s_btn_local_res_ = reg(AddOwnerBtn(hwnd, "Passthrough Settings...", IDC_BTN_LOCAL_RES, 412, 466, 250, 28, omni::common::UiFontRole::Small));
         omni::common::SetCtrlFont(s_chk_border_, s_fonts_, omni::common::UiFontRole::Body);
-        omni::common::SetCtrlFont(s_chk_mic_,    s_fonts_, omni::common::UiFontRole::Body);
-        omni::common::SetCtrlFont(s_chk_webcam_, s_fonts_, omni::common::UiFontRole::Body);
         omni::common::TagControlSurface(s_chk_border_, 1);
-        omni::common::TagControlSurface(s_chk_mic_, 1);
-        omni::common::TagControlSurface(s_chk_webcam_, 1);
 
-        s_lbl_host_hint_ = reg(AddLabel(hwnd, "Tip: Click 'Save Host' above to store these display & peripheral options for this host.",
-                                        206, 540, 620, 20, 1, omni::common::UiFontRole::Small));
+        s_lbl_host_hint_ = reg(AddLabel(hwnd, "Tip: Click 'Save Host' above to store these display & passthrough options for this host.",
+                                        206, 512, 620, 36, 1, omni::common::UiFontRole::Small));
 
         // Footer
         s_btn_connect_ = reg(AddOwnerBtn(hwnd, "CONNECT TO HOST", IDC_BTN_CONNECT, 566, 606, 170, 40, omni::common::UiFontRole::Title));
@@ -1528,11 +1490,9 @@ private:
         mv(s_cmb_mons_,  s(332), s(430 + dh), s(128), s(120));
         mv(s_lbl_res_,   s(480), s(434 + dh), s(96),  s(20));
         mv(s_cmb_res_,   s(580), s(430 + dh), std::max(s(220), lay.main_r - s(16) - s(580)), s(160));
-        mv(s_chk_border_, s(206),          s(470 + dh), s(190), s(22));
-        mv(s_chk_mic_,    s(412 + dw / 4), s(470 + dh), s(320), s(22));
-        mv(s_chk_webcam_, s(206),          s(500 + dh), s(290), s(22));
-        mv(s_btn_local_res_, s(506 + dw / 4), s(496 + dh), std::max(s(230), lay.main_r - s(16) - s(506 + dw / 4)), s(28));
-        mv(s_lbl_host_hint_, s(206), s(540 + dh), lay.main_w - s(28), s(20));
+        mv(s_chk_border_,    s(206),          s(470 + dh), s(190), s(22));
+        mv(s_btn_local_res_, s(412 + dw / 4), s(466 + dh), std::max(s(220), lay.main_r - s(16) - s(412 + dw / 4)), s(28));
+        mv(s_lbl_host_hint_, s(206), s(512 + dh), lay.main_w - s(28), s(36));
         mv(s_btn_connect_, lay.main_r - s(278), lay.footer_y, s(170), s(40));
         mv(s_btn_cancel_,  lay.main_r - s(98),  lay.footer_y, s(98),  s(40));
 
@@ -2086,7 +2046,6 @@ private:
                         const auto& p = s_store_.hosts[static_cast<size_t>(sel)];
                         s_selected_host_id_ = p.id;
                         LoadHostIntoForm(p);
-                        SetWindowTextA(s_lbl_host_hint_, ("Loaded saved profile: " + p.custom_name).c_str());
                         InvalidateRect(hwnd, nullptr, FALSE);
                     }
                 } else if (id == IDC_LAN_LIST && (code == LBN_SELCHANGE || code == LBN_DBLCLK)) {
@@ -2310,8 +2269,6 @@ private:
                     DestroyWindow(hwnd);
                 } else if (id == IDC_BTN_LOCAL_RES) {
                     ShowLocalResourcesModal(hwnd);
-                } else if (id == IDC_CHK_MIC || id == IDC_CHK_WEBCAM) {
-                    UpdateLocalResourcesSummary();
                 } else if (id == IDC_CHK_MIN_TRAY) {
                     bool min_tray = (SendMessageA(s_chk_min_tray_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     s_store_.app_settings.minimize_to_tray = min_tray;
@@ -2444,10 +2401,10 @@ private:
     static inline HWND s_lbl_res_ = nullptr;
     static inline HWND s_cmb_res_ = nullptr;
     static inline HWND s_chk_border_ = nullptr;
-    static inline HWND s_chk_mic_ = nullptr;
-    static inline HWND s_chk_webcam_ = nullptr;
     static inline HWND s_btn_local_res_ = nullptr;
     static inline HWND s_lbl_host_hint_ = nullptr;
+    static inline bool s_cur_enable_mic_ = true;
+    static inline bool s_cur_enable_webcam_ = true;
     static inline bool s_cur_enable_host_audio_ = true;
     static inline int  s_cur_win_key_mode_ = 0;
     static inline bool s_cur_enable_clipboard_ = true;
@@ -2456,10 +2413,6 @@ private:
     static inline std::string s_cur_shared_drives_ = "*";
     static inline std::string s_cur_preferred_webcam_;
     static inline bool s_cur_enable_gamepad_ = true;
-    static inline bool s_cur_enable_ports_ = false;
-    static inline bool s_cur_enable_sc_webauthn_ = false;
-    static inline std::string s_cur_usbip_bus_ids_;
-    static inline bool s_cur_enable_location_ = false;
     static inline HWND s_btn_connect_ = nullptr;
     static inline HWND s_btn_cancel_ = nullptr;
 

@@ -1582,6 +1582,27 @@ void TestRdpResourcesParityAndSingleInstance() {
                     "Second launch attempt must signal primary instance to restore & focus");
         primary.Release();
     }
+
+    // 7. Passthrough Defaults (Everything enabled except Drives)
+    {
+        ClientAppSettings def_app;
+        SavedHostProfile def_p = MakeDefaultProfileFromSettings(def_app);
+        omni::client::ClientConnectionConfig def_cfg;
+        OMNI_CHECK(def_app.default_enable_host_audio && def_app.default_enable_mic &&
+                    def_app.default_enable_webcam && def_app.default_enable_clipboard &&
+                    def_app.default_enable_printers && !def_app.default_enable_drives,
+                    "ClientAppSettings must enable all active passthrough options by default except Drives");
+        OMNI_CHECK(def_p.enable_host_audio && def_p.enable_mic && def_p.enable_webcam &&
+                    def_p.enable_gamepad && def_p.enable_clipboard && def_p.enable_printers &&
+                    !def_p.enable_drives && !def_p.enable_ports &&
+                    !def_p.enable_smart_card_webauthn && !def_p.enable_location,
+                    "Default SavedHostProfile must enable all active passthrough options except Drives");
+        OMNI_CHECK(def_cfg.enable_host_audio && def_cfg.enable_mic && def_cfg.enable_webcam &&
+                    def_cfg.enable_gamepad && def_cfg.enable_clipboard && def_cfg.enable_printers &&
+                    !def_cfg.enable_drives && !def_cfg.enable_ports &&
+                    !def_cfg.enable_smart_card_webauthn && !def_cfg.enable_location,
+                    "Default ClientConnectionConfig must enable all active passthrough options except Drives");
+    }
 }
 
 void TestHostPowerPolicyRespectsWindowsDisplayOff() {
