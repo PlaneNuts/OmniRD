@@ -1937,12 +1937,16 @@ void TestActiveSessionConflictAndAccessRequest() {
     auto p2 = coord.BeginOrPollRequest("10.0.0.5|cid1|alice", 31000);
     OMNI_CHECK(p2.outcome == HostAccessRequestCoordinator::PollOutcome::Approved,
                 "Request must automatically approve after 30 seconds");
+    OMNI_CHECK(coord.IsRecentlyApproved("10.0.0.5|cid1|alice", 35000),
+                "Approved request remains honored across UDP retry grace window (<=10s)");
+    OMNI_CHECK(!coord.IsRecentlyApproved("10.0.0.5|cid1|alice", 45000),
+                "Approval grace expires cleanly after 10s");
 
-    auto d0 = coord.BeginOrPollRequest("10.0.0.5|cid1|alice", 40000);
+    auto d0 = coord.BeginOrPollRequest("10.0.0.5|cid1|alice", 45000);
     OMNI_CHECK(d0.spawned_new_prompt && d0.outcome == HostAccessRequestCoordinator::PollOutcome::Pending,
-                "Subsequent request after completion starts cleanly");
+                "Subsequent request after grace expiry starts cleanly");
     coord.SubmitDecision(d0.request_seq, false);
-    auto d1 = coord.BeginOrPollRequest("10.0.0.5|cid1|alice", 41000);
+    auto d1 = coord.BeginOrPollRequest("10.0.0.5|cid1|alice", 46000);
     OMNI_CHECK(d1.outcome == HostAccessRequestCoordinator::PollOutcome::Denied,
                 "Explicit Deny verdict on Host rejects request immediately");
 

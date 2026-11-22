@@ -1600,7 +1600,7 @@ int main(int argc, char* argv[]) {
                                 DestroyWindow(hwnd);
                                 return 0;
                             case WM_DESTROY:
-                                PostQuitMessage(0);
+                                s->running = false;
                                 return 0;
                         }
                         return DefWindowProcA(hwnd, msg, wparam, lparam);
@@ -1609,6 +1609,9 @@ int main(int argc, char* argv[]) {
                     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
                     wc.lpszClassName = "OmniRDConflictWarnWnd";
                     RegisterClassExA(&wc);
+
+                    MSG qm{};
+                    while (PeekMessageA(&qm, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {}
 
                     auto sc = [&](int v) { return omni::common::ScaleDpi(v, ws.dpi); };
                     const int w = sc(500);
@@ -1647,12 +1650,20 @@ int main(int argc, char* argv[]) {
                     UpdateWindow(hwnd);
 
                     MSG msg;
-                    while (ws.running && GetMessageA(&msg, nullptr, 0, 0) > 0) {
+                    while (ws.running && IsWindow(hwnd) && GetMessageA(&msg, nullptr, 0, 0) > 0) {
+                        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+                            PostMessageA(hwnd, WM_COMMAND, IDCANCEL, 0);
+                            continue;
+                        }
                         if (!IsDialogMessageA(hwnd, &msg)) {
                             TranslateMessage(&msg);
                             DispatchMessageA(&msg);
                         }
                     }
+                    if (IsWindow(hwnd)) {
+                        DestroyWindow(hwnd);
+                    }
+                    while (PeekMessageA(&qm, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {}
                     ws.brushes.Release();
                     ws.fonts.Release();
                     s_ws = nullptr;
@@ -1821,7 +1832,7 @@ int main(int argc, char* argv[]) {
                                 DestroyWindow(hwnd);
                                 return 0;
                             case WM_DESTROY:
-                                PostQuitMessage(0);
+                                s->running = false;
                                 return 0;
                         }
                         return DefWindowProcA(hwnd, msg, wparam, lparam);
@@ -1830,6 +1841,9 @@ int main(int argc, char* argv[]) {
                     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
                     wc.lpszClassName = "OmniRDWaitAccessWnd";
                     RegisterClassExA(&wc);
+
+                    MSG qm{};
+                    while (PeekMessageA(&qm, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {}
 
                     auto sc = [&](int v) { return omni::common::ScaleDpi(v, wait_st.dpi); };
                     const int w = sc(460);
@@ -1858,15 +1872,25 @@ int main(int argc, char* argv[]) {
                         ShowWindow(hwnd, SW_SHOW);
                         SetForegroundWindow(hwnd);
                         UpdateWindow(hwnd);
-                        SetTimer(hwnd, 1, 450, nullptr);
+                        SetTimer(hwnd, 1, 250, nullptr);
 
                         MSG msg;
-                        while (wait_st.running && GetMessageA(&msg, nullptr, 0, 0) > 0) {
+                        while (wait_st.running && IsWindow(hwnd) && GetMessageA(&msg, nullptr, 0, 0) > 0) {
+                            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+                                PostMessageA(hwnd, WM_COMMAND, IDCANCEL, 0);
+                                continue;
+                            }
                             if (!IsDialogMessageA(hwnd, &msg)) {
                                 TranslateMessage(&msg);
                                 DispatchMessageA(&msg);
                             }
                         }
+                        if (IsWindow(hwnd)) {
+                            DestroyWindow(hwnd);
+                        }
+                        while (PeekMessageA(&qm, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {}
+                    } else {
+                        wait_st.timed_out = true;
                     }
                     canceled_by_user = wait_st.canceled;
                     timed_out_wait = wait_st.timed_out;

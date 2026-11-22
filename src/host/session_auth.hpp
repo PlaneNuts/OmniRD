@@ -429,6 +429,17 @@ public:
         }
 
         PollResult res;
+        if (!active_ &&
+            !last_approved_key_.empty() &&
+            last_approved_key_ == request_key &&
+            now_ms >= last_approved_ms_ &&
+            (now_ms - last_approved_ms_) <= 10000) {
+            res.outcome = PollOutcome::Approved;
+            res.request_seq = request_seq_;
+            res.remaining_sec = 0;
+            return res;
+        }
+
         if (!active_ || request_key_ != request_key) {
             active_ = true;
             request_key_ = request_key;
@@ -446,6 +457,7 @@ public:
             res.outcome = PollOutcome::Denied;
             res.remaining_sec = 0;
             active_ = false;
+            last_approved_key_.clear();
             return res;
         }
 
@@ -454,6 +466,8 @@ public:
             res.outcome = PollOutcome::Approved;
             res.remaining_sec = 0;
             active_ = false;
+            last_approved_key_ = request_key;
+            last_approved_ms_ = now_ms;
             return res;
         }
 
@@ -461,6 +475,14 @@ public:
         res.outcome = PollOutcome::Pending;
         res.remaining_sec = static_cast<uint8_t>(std::clamp<int64_t>((rem_ms + 999) / 1000, 1, 30));
         return res;
+    }
+
+    bool IsRecentlyApproved(const std::string& request_key, int64_t now_ms) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return !last_approved_key_.empty() &&
+               last_approved_key_ == request_key &&
+               now_ms >= last_approved_ms_ &&
+               (now_ms - last_approved_ms_) <= 10000;
     }
 
     void SubmitDecision(uint64_t request_seq, bool approve) {
@@ -487,6 +509,8 @@ private:
     int64_t last_poll_ms_ = 0;
     uint64_t request_seq_ = 0;
     PollOutcome verdict_ = PollOutcome::Pending;
+    std::string last_approved_key_;
+    int64_t last_approved_ms_ = 0;
 };
 
 } // namespace omni::host

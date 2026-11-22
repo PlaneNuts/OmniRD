@@ -1207,6 +1207,7 @@ static int RunHostAccessPromptModal(const std::string& pipe_name,
         bool approved = true;
         bool running = true;
         HWND lbl_timer = nullptr;
+        std::function<void(bool)> send_fn;
         omni::common::ThemePreference pref = omni::common::ThemePreference::System;
         omni::common::ThemePalette pal{};
         omni::common::ThemedBrushSet brushes{};
@@ -1238,15 +1239,23 @@ static int RunHostAccessPromptModal(const std::string& pipe_name,
         st.approved = approve;
         if (!st.pipe_name.empty()) {
             HANDLE hp = CreateFileA(st.pipe_name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (hp == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
+                WaitNamedPipeA(st.pipe_name.c_str(), 400);
+                hp = CreateFileA(st.pipe_name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            }
             if (hp != INVALID_HANDLE_VALUE) {
                 const char* msg = approve ? "APPROVE" : "DENY";
                 DWORD wr = 0;
                 WriteFile(hp, msg, static_cast<DWORD>(std::strlen(msg)), &wr, nullptr);
                 FlushFileBuffers(hp);
                 CloseHandle(hp);
+                OMNI_LOG_ACT("HostAccessPromptVerdictSent: verdict=%s pipe='%s'", msg, st.pipe_name.c_str());
+            } else {
+                OMNI_LOG_ACT("HostAccessPromptPipeOpenFailed: err=%lu pipe='%s'", GetLastError(), st.pipe_name.c_str());
             }
         }
     };
+    st.send_fn = send_verdict;
 
     WNDCLASSEXA wc = { sizeof(wc) };
     wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) -> LRESULT {
@@ -1327,6 +1336,7 @@ static int RunHostAccessPromptModal(const std::string& pipe_name,
                 }
                 if (p->remaining_sec <= 0) {
                     KillTimer(hwnd, 1);
+                    if (p->send_fn) p->send_fn(true);
                     p->approved = true;
                     p->running = false;
                     DestroyWindow(hwnd);
@@ -1342,12 +1352,14 @@ static int RunHostAccessPromptModal(const std::string& pipe_name,
                 int id = LOWORD(wparam);
                 if (id == IDOK) {
                     KillTimer(hwnd, 1);
+                    if (p->send_fn) p->send_fn(true);
                     p->approved = true;
                     p->running = false;
                     DestroyWindow(hwnd);
                     return 0;
                 } else if (id == IDCANCEL) {
                     KillTimer(hwnd, 1);
+                    if (p->send_fn) p->send_fn(false);
                     p->approved = false;
                     p->running = false;
                     DestroyWindow(hwnd);
@@ -1357,12 +1369,13 @@ static int RunHostAccessPromptModal(const std::string& pipe_name,
             }
             case WM_CLOSE:
                 KillTimer(hwnd, 1);
+                if (p->send_fn) p->send_fn(false);
                 p->approved = false;
                 p->running = false;
                 DestroyWindow(hwnd);
                 return 0;
             case WM_DESTROY:
-                PostQuitMessage(0);
+                p->running = false;
                 return 0;
         }
         return DefWindowProcA(hwnd, msg, wparam, lparam);

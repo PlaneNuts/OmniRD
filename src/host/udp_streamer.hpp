@@ -1060,6 +1060,13 @@ private:
 
                     // Returns true if auth should proceed immediately; false if a response was already sent and caller must continue.
                     auto resolve_session_conflict = [&](const std::string& req_user_label) -> bool {
+                        std::string req_key = std::string(sender_ip_str) + "|" + client_id + "|" + req_user_label;
+                        int64_t now_ms_check = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                        if (access_coordinator_.IsRecentlyApproved(req_key, now_ms_check)) {
+                            takeover_approved = true;
+                            return true;
+                        }
                         auto sess_snap = HostStartupManager::InspectActiveHostSessions();
                         sess_conflict = EvaluateActiveSessionConflict(
                             req.session_mode, req_user_label,
@@ -1093,7 +1100,6 @@ private:
 
                         int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
-                        std::string req_key = std::string(sender_ip_str) + "|" + client_id + "|" + req_user_label;
                         auto poll = access_coordinator_.BeginOrPollRequest(req_key, now_ms);
                         if (poll.spawned_new_prompt) {
                             DWORD prompt_sid = sess_conflict.target_session_id;
@@ -1132,10 +1138,18 @@ private:
                                         while (std::chrono::steady_clock::now() < deadline) {
                                             int64_t tnow = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                 std::chrono::steady_clock::now().time_since_epoch()).count();
-                                            if (!access_coordinator_.IsPromptStillPending(seq, tnow)) break;
                                             DWORD w = WaitForSingleObject(ov.hEvent, 200);
                                             if (w == WAIT_OBJECT_0) { conn = TRUE; break; }
-                                            if (hProc && WaitForSingleObject(hProc, 0) == WAIT_OBJECT_0) break;
+                                            if (hProc && WaitForSingleObject(hProc, 0) == WAIT_OBJECT_0) {
+                                                if (WaitForSingleObject(ov.hEvent, 250) == WAIT_OBJECT_0) {
+                                                    conn = TRUE;
+                                                }
+                                                break;
+                                            }
+                                            if (!access_coordinator_.IsPromptStillPending(seq, tnow)) {
+                                                if (hProc) TerminateProcess(hProc, 1);
+                                                break;
+                                            }
                                         }
                                     } else if (!conn && GetLastError() == ERROR_PIPE_CONNECTED) {
                                         conn = TRUE;
