@@ -59,6 +59,7 @@ public:
             InitGamepads();
         }
         mic_redirect_enabled_.store(enable_mic, std::memory_order_release);
+        SendMicEnableSignal(enable_mic);
         if (enable_mic) {
             InitMicrophone();
         }
@@ -227,6 +228,7 @@ public:
     void ToggleMic() {
         bool now_en = !mic_redirect_enabled_.load(std::memory_order_acquire);
         mic_redirect_enabled_.store(now_en, std::memory_order_release);
+        SendMicEnableSignal(now_en);
         if (!now_en) {
             if (mic_stream_) {
                 SDL_DestroyAudioStream(mic_stream_);
@@ -237,6 +239,13 @@ public:
             InitMicrophone();
             OMNI_LOG_INFO("[Audio] Client microphone passthrough enabled");
         }
+    }
+
+    void SendMicEnableSignal(bool enabled) {
+        MicEnablePacket pkt = {};
+        pkt.msg_type = INPUT_MSG_MIC_ENABLE;
+        pkt.enabled = enabled ? 1 : 0;
+        net_.SendRawPeripheralPacket(&pkt, sizeof(pkt));
     }
 
     void Shutdown() {
@@ -251,6 +260,7 @@ public:
         }
         wic_factory_.Reset();
         if (mic_stream_) {
+            SendMicEnableSignal(false);
             SDL_DestroyAudioStream(mic_stream_);
             mic_stream_ = nullptr;
         }

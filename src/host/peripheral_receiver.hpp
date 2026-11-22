@@ -86,7 +86,10 @@ public:
 
     bool Initialize() {
         InitVigemGamepadBus();
-        InitWasapiVirtualMicSink();
+        {
+            std::lock_guard<std::mutex> lock(audio_mutex_);
+            InitWasapiVirtualMicSinkLocked();
+        }
         InitSharedWebcamSink();
         return true;
     }
@@ -133,30 +136,56 @@ public:
 
     // 2. Push 10ms 48kHz 16-bit PCM Microphone Samples into WASAPI Endpoint
     void OnMicrophonePacket(const MicrophoneAudioPacket& pkt) {
-        mic_packets_++;
+        uint64_t pkt_idx = ++mic_packets_;
         if (!mic_enabled_.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lock(audio_mutex_);
-        if (!audio_client_ || !render_client_) return;
+
+        if (!audio_client_ || !render_client_) {
+            ULONGLONG now_ms = GetTickCount64();
+            if (last_mic_init_attempt_ms_ == 0 || (now_ms - last_mic_init_attempt_ms_) >= 1500) {
+                last_mic_init_attempt_ms_ = now_ms;
+                InitWasapiVirtualMicSinkLocked();
+            }
+            if (!audio_client_ || !render_client_) {
+                return;
+            }
+        }
+
+        if (pkt_idx == 1 || !mic_logged_first_rx_) {
+            mic_logged_first_rx_ = true;
+            OMNI_LOG_INFO("[Audio] Receiving Client mic PCM packets on Host (%u Hz, %u ch, sink_ready=%d, vmic_found=%d)",
+                           pkt.sample_rate, pkt.channels,
+                           (audio_client_ && render_client_) ? 1 : 0,
+                           virtual_mic_capture_id_.empty() ? 0 : 1);
+        }
 
         // RDP-style Automatic Default Mic Redirection:
         // On first incoming Client microphone packet, automatically switch the Host's default
         // Recording Endpoint to "CABLE Output" (and save the original physical mic ID to restore on disconnect).
         if (!mic_redirected_ && !virtual_mic_capture_id_.empty()) {
-            SwitchHostDefaultMicrophone(virtual_mic_capture_id_);
-            mic_redirected_ = true;
-            std::printf("[Peripherals] RDP-Style Mic Redirection ACTIVE: Automatically switched Host Default Mic to Virtual Mic.\n");
-            OMNI_LOG_INFO("[Audio] Host Default Microphone switched to Virtual Mic ('CABLE Output')");
+            if (SwitchHostDefaultMicrophone(virtual_mic_capture_id_)) {
+                mic_redirected_ = true;
+                std::printf("[Peripherals] RDP-Style Mic Redirection ACTIVE: Automatically switched Host Default Mic to Virtual Mic.\n");
+                OMNI_LOG_INFO("[Audio] Host Default Microphone switched to Virtual Mic ('CABLE Output')");
+            }
         }
 
         UINT32 padding = 0;
-        if (FAILED(audio_client_->GetCurrentPadding(&padding))) return;
+        HRESULT pad_hr = audio_client_->GetCurrentPadding(&padding);
+        if (FAILED(pad_hr)) {
+            OMNI_LOG_WARN("[Audio] Host Virtual Mic GetCurrentPadding failed hr=0x%08lX; re-acquiring WASAPI sink...",
+                           static_cast<unsigned long>(pad_hr));
+            ResetWasapiMicSinkLocked();
+            return;
+        }
 
         UINT32 available = buffer_frame_count_ - padding;
         UINT32 frames_to_write = std::min<UINT32>(available, pkt.sample_count);
         if (frames_to_write == 0) return;
 
         BYTE* data = nullptr;
-        if (SUCCEEDED(render_client_->GetBuffer(frames_to_write, &data)) && data) {
+        HRESULT buf_hr = render_client_->GetBuffer(frames_to_write, &data);
+        if (SUCCEEDED(buf_hr) && data) {
             if (mix_channels_ == 1 && mix_bits_ == 16 && !mix_is_float_) {
                 std::memcpy(data, pkt.pcm_samples, frames_to_write * sizeof(int16_t));
             } else if (mix_is_float_ && mix_bits_ == 32) {
@@ -183,18 +212,43 @@ public:
                     }
                 }
             }
-            render_client_->ReleaseBuffer(frames_to_write, 0);
+            HRESULT rel_hr = render_client_->ReleaseBuffer(frames_to_write, 0);
+            if (FAILED(rel_hr)) {
+                OMNI_LOG_WARN("[Audio] Host Virtual Mic ReleaseBuffer failed hr=0x%08lX; re-acquiring WASAPI sink...",
+                               static_cast<unsigned long>(rel_hr));
+                ResetWasapiMicSinkLocked();
+            }
+        } else if (FAILED(buf_hr)) {
+            OMNI_LOG_WARN("[Audio] Host Virtual Mic GetBuffer failed hr=0x%08lX; re-acquiring WASAPI sink...",
+                           static_cast<unsigned long>(buf_hr));
+            ResetWasapiMicSinkLocked();
         }
+    }
+
+    void OnSessionTopologyOrAudioReset() {
+        std::lock_guard<std::mutex> lock(audio_mutex_);
+        ResetWasapiMicSinkLocked();
+        mic_redirected_ = false;
+        mic_logged_first_rx_ = false;
+        last_mic_init_attempt_ms_ = 0;
+        InitWasapiVirtualMicSinkLocked();
     }
 
     void SetMicrophoneEnabled(bool enabled) {
         bool prev = mic_enabled_.exchange(enabled, std::memory_order_acq_rel);
+        std::lock_guard<std::mutex> lock(audio_mutex_);
         if (!enabled && prev) {
-            std::lock_guard<std::mutex> lock(audio_mutex_);
             if (mic_redirected_ && !original_mic_capture_id_.empty()) {
                 SwitchHostDefaultMicrophone(original_mic_capture_id_);
                 mic_redirected_ = false;
                 OMNI_LOG_INFO("[Audio] Client muted microphone -> restored Host Default Microphone");
+            }
+        } else if (enabled) {
+            mic_redirected_ = false;
+            mic_logged_first_rx_ = false;
+            if (!audio_client_ || !render_client_) {
+                last_mic_init_attempt_ms_ = 0;
+                InitWasapiVirtualMicSinkLocked();
             }
         }
     }
@@ -454,8 +508,18 @@ private:
         }
     }
 
-    void InitWasapiVirtualMicSink() {
+    void ResetWasapiMicSinkLocked() {
+        if (audio_client_) {
+            audio_client_->Stop();
+            audio_client_.Reset();
+        }
+        render_client_.Reset();
+        buffer_frame_count_ = 0;
+    }
+
+    void InitWasapiVirtualMicSinkLocked() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        ResetWasapiMicSinkLocked();
 
         ComPtr<IMMDeviceEnumerator> enumerator;
         HRESULT hr = CoCreateInstance(
@@ -577,21 +641,45 @@ private:
         }
     }
 
+    static bool IsVirtualCaptureEndpointName(const wchar_t* name) {
+        if (!name) return false;
+        return std::wcsstr(name, L"CABLE Output") != nullptr ||
+               std::wcsstr(name, L"VB-Audio") != nullptr ||
+               std::wcsstr(name, L"VoiceMeeter") != nullptr;
+    }
+
     void DiscoverCaptureMicEndpoints(IMMDeviceEnumerator* enumerator) {
         if (!enumerator) return;
 
-        // 1. Save current default physical Capture (Recording) endpoint ID
+        auto get_dev_name = [](IMMDevice* d) -> std::wstring {
+            if (!d) return L"";
+            ComPtr<IPropertyStore> props;
+            if (FAILED(d->OpenPropertyStore(STGM_READ, props.GetAddressOf())) || !props) return L"";
+            PROPVARIANT v;
+            PropVariantInit(&v);
+            std::wstring out;
+            if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &v)) && v.vt == VT_LPWSTR && v.pwszVal) {
+                out = v.pwszVal;
+            }
+            PropVariantClear(&v);
+            return out;
+        };
+
+        // 1. Save current default physical Capture (Recording) endpoint ID if it isn't already our virtual mic
         ComPtr<IMMDevice> current_default_mic;
         if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, current_default_mic.GetAddressOf())) &&
             current_default_mic) {
-            LPWSTR id_str = nullptr;
-            if (SUCCEEDED(current_default_mic->GetId(&id_str)) && id_str) {
-                original_mic_capture_id_ = id_str;
-                CoTaskMemFree(id_str);
+            std::wstring cur_name = get_dev_name(current_default_mic.Get());
+            if (!IsVirtualCaptureEndpointName(cur_name.c_str())) {
+                LPWSTR id_str = nullptr;
+                if (SUCCEEDED(current_default_mic->GetId(&id_str)) && id_str) {
+                    original_mic_capture_id_ = id_str;
+                    CoTaskMemFree(id_str);
+                }
             }
         }
 
-        // 2. Find "CABLE Output" Capture endpoint ID (search all states: ACTIVE, UNPLUGGED, DISABLED)
+        // 2. Find "CABLE Output" Capture endpoint ID (and fallback physical mic if default was already virtual)
         ComPtr<IMMDeviceCollection> capture_devs;
         if (SUCCEEDED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATEMASK_ALL, capture_devs.GetAddressOf()))) {
             UINT count = 0;
@@ -599,37 +687,35 @@ private:
             for (UINT i = 0; i < count; ++i) {
                 ComPtr<IMMDevice> dev;
                 if (SUCCEEDED(capture_devs->Item(i, dev.GetAddressOf()))) {
-                    ComPtr<IPropertyStore> props;
-                    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, props.GetAddressOf()))) {
-                        PROPVARIANT var_name;
-                        PropVariantInit(&var_name);
-                        if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &var_name)) && var_name.vt == VT_LPWSTR) {
-                            if (std::wcsstr(var_name.pwszVal, L"CABLE Output") != nullptr ||
-                                std::wcsstr(var_name.pwszVal, L"VB-Audio") != nullptr ||
-                                std::wcsstr(var_name.pwszVal, L"VoiceMeeter") != nullptr) {
-                                LPWSTR id_str = nullptr;
-                                if (SUCCEEDED(dev->GetId(&id_str)) && id_str) {
-                                    virtual_mic_capture_id_ = id_str;
-                                    // Ensure endpoint visibility is enabled in PolicyConfig if disabled
-                                    ComPtr<IPolicyConfig> pc;
-                                    if (SUCCEEDED(CoCreateInstance(CLSID_CPolicyConfigClient, nullptr, CLSCTX_ALL,
-                                                                   __uuidof(IPolicyConfig), reinterpret_cast<void**>(pc.GetAddressOf()))) && pc) {
-                                        pc->SetEndpointVisibility(id_str, 1);
-                                    }
-                                    CoTaskMemFree(id_str);
-                                }
+                    std::wstring fname = get_dev_name(dev.Get());
+                    if (fname.empty()) continue;
+                    LPWSTR id_str = nullptr;
+                    if (!SUCCEEDED(dev->GetId(&id_str)) || !id_str) continue;
+
+                    if (IsVirtualCaptureEndpointName(fname.c_str())) {
+                        if (virtual_mic_capture_id_.empty()) {
+                            virtual_mic_capture_id_ = id_str;
+                            ComPtr<IPolicyConfig> pc;
+                            if (SUCCEEDED(CoCreateInstance(CLSID_CPolicyConfigClient, nullptr, CLSCTX_ALL,
+                                                           __uuidof(IPolicyConfig), reinterpret_cast<void**>(pc.GetAddressOf()))) && pc) {
+                                pc->SetEndpointVisibility(id_str, 1);
                             }
                         }
-                        PropVariantClear(&var_name);
+                    } else if (original_mic_capture_id_.empty()) {
+                        DWORD state = 0;
+                        if (SUCCEEDED(dev->GetState(&state)) && state == DEVICE_STATE_ACTIVE) {
+                            original_mic_capture_id_ = id_str;
+                        }
                     }
+                    CoTaskMemFree(id_str);
                 }
-                if (!virtual_mic_capture_id_.empty()) break;
             }
         }
     }
 
-    static void SwitchHostDefaultMicrophone(const std::wstring& device_id) {
-        if (device_id.empty()) return;
+    static bool SwitchHostDefaultMicrophone(const std::wstring& device_id) {
+        if (device_id.empty()) return false;
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         ComPtr<IPolicyConfig> policy_config;
         HRESULT hr = CoCreateInstance(
             CLSID_CPolicyConfigClient,
@@ -639,10 +725,19 @@ private:
             reinterpret_cast<void**>(policy_config.GetAddressOf()));
 
         if (SUCCEEDED(hr) && policy_config) {
-            policy_config->SetDefaultEndpoint(device_id.c_str(), eConsole);
-            policy_config->SetDefaultEndpoint(device_id.c_str(), eMultimedia);
-            policy_config->SetDefaultEndpoint(device_id.c_str(), eCommunications);
+            HRESULT hr_c = policy_config->SetDefaultEndpoint(device_id.c_str(), eConsole);
+            HRESULT hr_m = policy_config->SetDefaultEndpoint(device_id.c_str(), eMultimedia);
+            HRESULT hr_k = policy_config->SetDefaultEndpoint(device_id.c_str(), eCommunications);
+            if (SUCCEEDED(hr_c) || SUCCEEDED(hr_m) || SUCCEEDED(hr_k)) {
+                return true;
+            }
+            OMNI_LOG_WARN("[Audio] SwitchHostDefaultMicrophone SetDefaultEndpoint failed hr=0x%08lX/0x%08lX",
+                           static_cast<unsigned long>(hr_c), static_cast<unsigned long>(hr_k));
+            return false;
         }
+        OMNI_LOG_WARN("[Audio] SwitchHostDefaultMicrophone CoCreateInstance(IPolicyConfig) failed hr=0x%08lX",
+                       static_cast<unsigned long>(hr));
+        return false;
     }
 
     bool DecodeJpegToBgra(
@@ -968,6 +1063,8 @@ private:
     bool mix_is_float_ = true;
     std::atomic<bool> mic_enabled_{true};
     bool mic_redirected_ = false;
+    bool mic_logged_first_rx_ = false;
+    ULONGLONG last_mic_init_attempt_ms_ = 0;
     std::wstring original_mic_capture_id_;
     std::wstring virtual_mic_capture_id_;
 

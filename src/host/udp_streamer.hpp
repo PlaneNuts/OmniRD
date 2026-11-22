@@ -917,6 +917,7 @@ private:
                 ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
                 if (peripheral_mgr_) {
                     peripheral_mgr_->ClearWebcamStream();
+                    peripheral_mgr_->SetMicrophoneEnabled(false);
                 }
                 if (cred_unlock_srv_) {
                     cred_unlock_srv_->ClearArmedCredential();
@@ -1355,6 +1356,9 @@ private:
                                     OMNI_LOG_ACT("RdpSessionHandoverToConsole: sid=%lu ok=%d lock_switch=%d",
                                                   static_cast<unsigned long>(target_sid), ok_tscon ? 1 : 0, do_lock_switch ? 1 : 0);
                                     Sleep(650);
+                                    if (peripheral_mgr_) {
+                                        peripheral_mgr_->OnSessionTopologyOrAudioReset();
+                                    }
                                 }
                                 if (do_lock_switch) {
                                     HostStartupManager::LockConsoleWorkStation(target_sid);
@@ -1495,6 +1499,7 @@ private:
                 ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
                 if (peripheral_mgr_) {
                     peripheral_mgr_->ClearWebcamStream();
+                    peripheral_mgr_->SetMicrophoneEnabled(false);
                 }
                 if (cred_unlock_srv_) {
                     cred_unlock_srv_->ClearArmedCredential();
