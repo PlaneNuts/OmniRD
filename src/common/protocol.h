@@ -106,8 +106,10 @@ enum AuthStatus : uint8_t {
     AUTH_STATUS_INVALID_CREDENTIALS = 1,
     AUTH_STATUS_ACCESS_DENIED_GROUP = 2,
     AUTH_STATUS_OTHER_USER_ACTIVE   = 3, // Another user is actively signed in (Local or Windows RDP); client may request access
-    AUTH_STATUS_ACCESS_PENDING      = 4, // Host access request prompt is awaiting Approve/Deny or 30s auto-approve
+    AUTH_STATUS_ACCESS_PENDING      = 4, // Host access request prompt is awaiting Approve/Deny or timeout
     AUTH_STATUS_REQUEST_DENIED      = 5, // Signed-in user on Host denied the connection request
+    AUTH_STATUS_NO_ACTIVE_SESSION   = 6, // Mirror requested with no active logged-in session on Host
+    AUTH_STATUS_REQUEST_TIMEOUT     = 7, // Mirror approval timed out (60s) without acceptance on Host
 };
 
 struct SessionAuthRequestPacket {

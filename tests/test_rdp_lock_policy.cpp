@@ -1920,13 +1920,42 @@ void TestActiveSessionConflictAndAccessRequest() {
     OMNI_CHECK(c4.has_conflict && c4.is_rdp_session && c4.same_user_rdp_active && c4.target_session_id == 2,
                 "Same user with active Windows RDP session must warn + request access before disconnecting RDP");
 
-    // 4b. Mirror mode with active Windows RDP session -> also triggers warning + 30s approval before disconnecting RDP
+    // 4b. Mirror mode with active Windows RDP session -> triggers Host acceptance prompt on RDP session
     auto c4b = EvaluateActiveSessionConflict(
         SESSION_MODE_MIRROR, "",
         1, "", true,
         2, "terrell.eaton");
-    OMNI_CHECK(c4b.has_conflict && c4b.is_rdp_session && !c4b.same_user_rdp_active && c4b.target_session_id == 2,
-                "Mirror connect with active Windows RDP session must warn + request access");
+    OMNI_CHECK(c4b.has_conflict && !c4b.no_active_session && c4b.is_rdp_session && !c4b.same_user_rdp_active && c4b.target_session_id == 2,
+                "Mirror connect with active Windows RDP session must require Host acceptance");
+
+    // 4b2. Mirror mode gating: no active session (locked/logged-off) vs active Console vs active Omni RD
+    auto m_none_logged_off = EvaluateActiveSessionConflict(
+        SESSION_MODE_MIRROR, "",
+        0xFFFFFFFF, "", true,
+        0xFFFFFFFF, "", false);
+    OMNI_CHECK(m_none_logged_off.no_active_session && !m_none_logged_off.has_conflict,
+                "Mirror mode with no logged-in session must reject with no_active_session");
+
+    auto m_none_locked = EvaluateActiveSessionConflict(
+        SESSION_MODE_MIRROR, "",
+        1, "terrell.eaton", true,
+        0xFFFFFFFF, "", false);
+    OMNI_CHECK(m_none_locked.no_active_session && !m_none_locked.has_conflict,
+                "Mirror mode with locked console and no RDP/Omni session must reject with no_active_session");
+
+    auto m_console = EvaluateActiveSessionConflict(
+        SESSION_MODE_MIRROR, "",
+        1, "terrell.eaton", false,
+        0xFFFFFFFF, "", false);
+    OMNI_CHECK(m_console.has_conflict && !m_console.no_active_session && !m_console.is_rdp_session && m_console.target_session_id == 1,
+                "Mirror mode with unlocked physical console session must trigger Host acceptance prompt");
+
+    auto m_omni_rd = EvaluateActiveSessionConflict(
+        SESSION_MODE_MIRROR, "",
+        1, "", false,
+        0xFFFFFFFF, "", true);
+    OMNI_CHECK(m_omni_rd.has_conflict && !m_omni_rd.no_active_session && m_omni_rd.target_session_id == 1,
+                "Mirror mode with active Omni RD session must allow and trigger Host acceptance prompt");
 
     // 4c. Tray monitor rect matching fallback preserves Monitor 1 secondary taskbar association
     omni::common::DisplayWorkRect mons[2] = {
@@ -1966,6 +1995,35 @@ void TestActiveSessionConflictAndAccessRequest() {
     auto a1 = coord.BeginOrPollRequest("10.0.0.5|cid1|alice", 50500);
     OMNI_CHECK(a1.outcome == HostAccessRequestCoordinator::PollOutcome::Approved,
                 "Explicit Approve verdict on Host grants access immediately");
+
+    // 6. Coordinator Mirror mode: 60s wait, NO auto-approve on timeout (PollOutcome::TimedOut)
+    auto m0 = coord.BeginOrPollRequest(
+        "10.0.0.9|cid2|Mirror", 100000,
+        HostAccessRequestCoordinator::kMirrorApproveTimeoutMs, false);
+    OMNI_CHECK(m0.spawned_new_prompt && m0.outcome == HostAccessRequestCoordinator::PollOutcome::Pending && m0.remaining_sec == 60,
+                "Mirror request starts with 60s non-auto-approving countdown");
+    auto m1 = coord.BeginOrPollRequest(
+        "10.0.0.9|cid2|Mirror", 130000,
+        HostAccessRequestCoordinator::kMirrorApproveTimeoutMs, false);
+    OMNI_CHECK(m1.outcome == HostAccessRequestCoordinator::PollOutcome::Pending && m1.remaining_sec == 30,
+                "Mirror request does NOT auto-approve at 30s");
+    auto m2 = coord.BeginOrPollRequest(
+        "10.0.0.9|cid2|Mirror", 160000,
+        HostAccessRequestCoordinator::kMirrorApproveTimeoutMs, false);
+    OMNI_CHECK(m2.outcome == HostAccessRequestCoordinator::PollOutcome::TimedOut,
+                "Mirror request expires as TimedOut at 60s instead of auto-approving");
+    OMNI_CHECK(!coord.IsRecentlyApproved("10.0.0.9|cid2|Mirror", 161000),
+                "Timed-out Mirror request must NOT grant approval grace");
+
+    auto m3 = coord.BeginOrPollRequest(
+        "10.0.0.9|cid3|Mirror", 200000,
+        HostAccessRequestCoordinator::kMirrorApproveTimeoutMs, false);
+    coord.SubmitTimeoutDecision(m3.request_seq);
+    auto m4 = coord.BeginOrPollRequest(
+        "10.0.0.9|cid3|Mirror", 201000,
+        HostAccessRequestCoordinator::kMirrorApproveTimeoutMs, false);
+    OMNI_CHECK(m4.outcome == HostAccessRequestCoordinator::PollOutcome::TimedOut,
+                "Explicit TIMEOUT verdict from Host prompt transitions Mirror request to TimedOut");
 }
 
 } // namespace

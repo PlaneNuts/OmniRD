@@ -1077,14 +1077,30 @@ private:
                             return true;
                         }
                         auto sess_snap = HostStartupManager::InspectActiveHostSessions();
+                        bool is_mirror_mode = (req.session_mode != SESSION_MODE_RDP_LOGON);
+                        bool omni_rd_active = is_rdp_session_active_.load(std::memory_order_acquire) ||
+                                              has_active_client_.load(std::memory_order_acquire);
                         sess_conflict = EvaluateActiveSessionConflict(
                             req.session_mode, req_user_label,
                             sess_snap.console_sid, sess_snap.console_user, sess_snap.console_locked,
-                            sess_snap.active_rdp_sid, sess_snap.active_rdp_user);
+                            sess_snap.active_rdp_sid, sess_snap.active_rdp_user,
+                            omni_rd_active);
+                        if (sess_conflict.no_active_session) {
+                            resp_ext.base.status = AUTH_STATUS_NO_ACTIVE_SESSION;
+                            strncpy_s(resp_ext.base.message, sizeof(resp_ext.base.message),
+                                      "No active session to mirror", _TRUNCATE);
+                            send_auth_reply_direct(resp_ext);
+                            OMNI_LOG_ACT("MirrorRejectedNoActiveSession: client='%s' console_sid=%lu locked=%d rdp_sid=%lu",
+                                          sender_ip_str,
+                                          static_cast<unsigned long>(sess_snap.console_sid),
+                                          sess_snap.console_locked ? 1 : 0,
+                                          static_cast<unsigned long>(sess_snap.active_rdp_sid));
+                            return false;
+                        }
                         if (!sess_conflict.has_conflict) {
                             return true;
                         }
-                        if (request_access == 0) {
+                        if (!is_mirror_mode && request_access == 0) {
                             resp_ext.base.status = AUTH_STATUS_OTHER_USER_ACTIVE;
                             resp_ext.base.conflict_flags = sess_conflict.is_rdp_session ? 0x01 : 0x00;
                             resp_ext.conflict_flags = resp_ext.base.conflict_flags;
@@ -1107,9 +1123,16 @@ private:
                             return false;
                         }
 
+                        int64_t timeout_ms = is_mirror_mode
+                            ? HostAccessRequestCoordinator::kMirrorApproveTimeoutMs
+                            : HostAccessRequestCoordinator::kAutoApproveTimeoutMs;
+                        bool auto_approve_timeout = !is_mirror_mode;
+                        int prompt_timeout_sec = is_mirror_mode ? 60 : 30;
+
                         int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
-                        auto poll = access_coordinator_.BeginOrPollRequest(req_key, now_ms);
+                        auto poll = access_coordinator_.BeginOrPollRequest(
+                            req_key, now_ms, timeout_ms, auto_approve_timeout);
                         if (poll.spawned_new_prompt) {
                             DWORD prompt_sid = sess_conflict.target_session_id;
                             uint64_t seq = poll.request_seq;
@@ -1117,11 +1140,14 @@ private:
                                 ? std::string(sender_ip_str)
                                 : (client_hostname + " (" + sender_ip_str + ")");
                             std::string ruser = req_user_label.empty() ? std::string("Mirror Session") : req_user_label;
-                            OMNI_LOG_ACT("AccessRequestStarted: client='%s' req_user='%s' active_user='%s' sid=%lu (30s auto-approve)",
+                            OMNI_LOG_ACT("AccessRequestStarted: mode=%s client='%s' req_user='%s' active_user='%s' sid=%lu timeout=%ds auto_approve=%d",
+                                          is_mirror_mode ? "Mirror" : "ADLogon",
                                           cli_lbl.c_str(), ruser.c_str(), sess_conflict.active_username.c_str(),
-                                          static_cast<unsigned long>(prompt_sid));
+                                          static_cast<unsigned long>(prompt_sid),
+                                          prompt_timeout_sec,
+                                          auto_approve_timeout ? 1 : 0);
 
-                            std::thread([this, prompt_sid, seq, cli_lbl, ruser]() {
+                            std::thread([this, prompt_sid, seq, cli_lbl, ruser, prompt_timeout_sec, auto_approve_timeout]() {
                                 std::string pipe_name = "\\\\.\\pipe\\OmniRD_AccessReq_" + std::to_string(seq) +
                                                         "_" + std::to_string(GetCurrentProcessId());
                                 SECURITY_ATTRIBUTES sa = {};
@@ -1134,16 +1160,17 @@ private:
                                     1, 256, 256, 0, &sa);
 
                                 HANDLE hProc = HostStartupManager::LaunchAccessPromptInSession(
-                                    prompt_sid, pipe_name, cli_lbl, ruser, 30);
+                                    prompt_sid, pipe_name, cli_lbl, ruser, prompt_timeout_sec, auto_approve_timeout);
 
                                 bool decided = false;
-                                bool approved = true;
+                                bool approved = auto_approve_timeout;
+                                bool timed_out = false;
                                 if (hPipe != INVALID_HANDLE_VALUE) {
                                     OVERLAPPED ov{};
                                     ov.hEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
                                     BOOL conn = ConnectNamedPipe(hPipe, &ov);
                                     if (!conn && GetLastError() == ERROR_IO_PENDING) {
-                                        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(32);
+                                        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(prompt_timeout_sec + 2);
                                         while (std::chrono::steady_clock::now() < deadline) {
                                             int64_t tnow = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                 std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1172,7 +1199,11 @@ private:
                                             (GetLastError() == ERROR_IO_PENDING &&
                                              WaitForSingleObject(rov.hEvent, 2000) == WAIT_OBJECT_0 &&
                                              GetOverlappedResult(hPipe, &rov, &read_bytes, FALSE))) {
-                                            if (_strnicmp(rbuf, "DENY", 4) == 0) {
+                                            if (_strnicmp(rbuf, "TIMEOUT", 7) == 0) {
+                                                timed_out = true;
+                                                decided = true;
+                                                approved = false;
+                                            } else if (_strnicmp(rbuf, "DENY", 4) == 0) {
                                                 approved = false;
                                                 decided = true;
                                             } else if (_strnicmp(rbuf, "APPROVE", 7) == 0) {
@@ -1187,7 +1218,11 @@ private:
                                     CloseHandle(hPipe);
                                 }
                                 if (hProc) CloseHandle(hProc);
-                                if (decided) {
+                                if (timed_out) {
+                                    access_coordinator_.SubmitTimeoutDecision(seq);
+                                    OMNI_LOG_ACT("AccessRequestDecision: seq=%llu verdict=TIMEOUT",
+                                                  static_cast<unsigned long long>(seq));
+                                } else if (decided) {
                                     access_coordinator_.SubmitDecision(seq, approved);
                                     OMNI_LOG_ACT("AccessRequestDecision: seq=%llu verdict=%s",
                                                   static_cast<unsigned long long>(seq),
@@ -1198,14 +1233,32 @@ private:
 
                         if (poll.outcome == HostAccessRequestCoordinator::PollOutcome::Pending) {
                             resp_ext.base.status = AUTH_STATUS_ACCESS_PENDING;
-                            resp_ext.base.conflict_flags = sess_conflict.is_rdp_session ? 0x01 : 0x00;
+                            resp_ext.base.conflict_flags =
+                                (sess_conflict.is_rdp_session ? 0x01 : 0x00) |
+                                (is_mirror_mode ? 0x02 : 0x00);
                             resp_ext.conflict_flags = resp_ext.base.conflict_flags;
                             resp_ext.retry_after_sec = poll.remaining_sec;
-                            std::snprintf(resp_ext.base.message, sizeof(resp_ext.base.message),
-                                          "Waiting for %s to approve access (auto-approves in %us)...",
-                                          sess_conflict.active_username.c_str(),
-                                          static_cast<unsigned>(poll.remaining_sec));
+                            if (is_mirror_mode) {
+                                std::snprintf(resp_ext.base.message, sizeof(resp_ext.base.message),
+                                              "Waiting for %s on the Host to accept Mirror connection (%us left)...",
+                                              sess_conflict.active_username.c_str(),
+                                              static_cast<unsigned>(poll.remaining_sec));
+                            } else {
+                                std::snprintf(resp_ext.base.message, sizeof(resp_ext.base.message),
+                                              "Waiting for %s to approve access (auto-approves in %us)...",
+                                              sess_conflict.active_username.c_str(),
+                                              static_cast<unsigned>(poll.remaining_sec));
+                            }
                             send_auth_reply_direct(resp_ext);
+                            return false;
+                        }
+                        if (poll.outcome == HostAccessRequestCoordinator::PollOutcome::TimedOut) {
+                            resp_ext.base.status = AUTH_STATUS_REQUEST_TIMEOUT;
+                            strncpy_s(resp_ext.base.message, sizeof(resp_ext.base.message),
+                                      "The connection was not accepted in the given amount of time.", _TRUNCATE);
+                            send_auth_reply_direct(resp_ext);
+                            OMNI_LOG_ACT("AccessRequestTimedOutReply: incoming='%s' active='%s'",
+                                          req_user_label.c_str(), sess_conflict.active_username.c_str());
                             return false;
                         }
                         if (poll.outcome == HostAccessRequestCoordinator::PollOutcome::Denied) {
@@ -1242,7 +1295,7 @@ private:
                             continue;
                         }
                     } else {
-                        if (!resolve_session_conflict("Mirror")) {
+                        if (!is_loopback_test_pkt && !resolve_session_conflict("Mirror")) {
                             continue;
                         }
                         resp_ext.base.status = AUTH_STATUS_OK;

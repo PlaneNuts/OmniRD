@@ -357,6 +357,7 @@ struct ActiveSessionConflict {
     bool has_conflict = false;
     bool is_rdp_session = false;
     bool same_user_rdp_active = false;
+    bool no_active_session = false;
     DWORD target_session_id = 0xFFFFFFFF;
     std::string active_username;
 };
@@ -368,10 +369,11 @@ inline ActiveSessionConflict EvaluateActiveSessionConflict(
     const std::string& console_user,
     bool console_locked,
     DWORD active_rdp_sid,
-    const std::string& active_rdp_user) {
+    const std::string& active_rdp_user,
+    bool omni_rd_session_active = false) {
     ActiveSessionConflict out;
     // Any active Windows RDP session (mstsc) will be disconnected on handover to Console,
-    // so ALWAYS trigger the warning + Request Access + 30s approval prompt (even for the same user!).
+    // so ALWAYS trigger the warning + approval prompt (even for the same user!).
     if (active_rdp_sid != 0xFFFFFFFF && active_rdp_sid != 0) {
         out.has_conflict = true;
         out.is_rdp_session = true;
@@ -386,6 +388,17 @@ inline ActiveSessionConflict EvaluateActiveSessionConflict(
     }
 
     if (session_mode != SESSION_MODE_RDP_LOGON) {
+        // Mirror Active Console Session requires an active logged-in unlocked session
+        // (physically on Console, via Windows RDP, or via this tool), and ALWAYS prompts Host to accept.
+        if (console_sid != 0xFFFFFFFF && console_sid != 0 && !console_locked &&
+            (!console_user.empty() || omni_rd_session_active)) {
+            out.has_conflict = true;
+            out.is_rdp_session = false;
+            out.target_session_id = console_sid;
+            out.active_username = !console_user.empty() ? console_user : "Omni RD User";
+            return out;
+        }
+        out.no_active_session = true;
         return out;
     }
 
@@ -400,15 +413,17 @@ inline ActiveSessionConflict EvaluateActiveSessionConflict(
     return out;
 }
 
-// Thread-safe state machine for pending remote access approval (Approve / Deny / 30s auto-approve).
+// Thread-safe state machine for pending remote access / mirror approval (Approve / Deny / Timeout).
 class HostAccessRequestCoordinator {
 public:
     static constexpr int64_t kAutoApproveTimeoutMs = 30000;
+    static constexpr int64_t kMirrorApproveTimeoutMs = 60000;
 
     enum class PollOutcome {
         Pending = 0,
         Approved = 1,
-        Denied = 2
+        Denied = 2,
+        TimedOut = 3
     };
 
     struct PollResult {
@@ -418,11 +433,16 @@ public:
         uint8_t remaining_sec = 30;
     };
 
-    PollResult BeginOrPollRequest(const std::string& request_key, int64_t now_ms) {
+    PollResult BeginOrPollRequest(
+        const std::string& request_key,
+        int64_t now_ms,
+        int64_t timeout_ms = kAutoApproveTimeoutMs,
+        bool auto_approve_on_timeout = true) {
         std::lock_guard<std::mutex> lk(mtx_);
+        int64_t effective_timeout = (timeout_ms >= 5000 && timeout_ms <= 120000) ? timeout_ms : kAutoApproveTimeoutMs;
         if (active_ && request_key_ != request_key) {
-            // Stale unanswered request >40s or superseded by a newer client attempt
-            if ((now_ms - started_ms_) > (kAutoApproveTimeoutMs + 10000) ||
+            // Stale unanswered request beyond its deadline or superseded by a newer client attempt
+            if ((now_ms - started_ms_) > (timeout_ms_ + 10000) ||
                 (now_ms - last_poll_ms_) > 8000) {
                 active_ = false;
             }
@@ -445,6 +465,8 @@ public:
             request_key_ = request_key;
             started_ms_ = now_ms;
             last_poll_ms_ = now_ms;
+            timeout_ms_ = effective_timeout;
+            auto_approve_ = auto_approve_on_timeout;
             verdict_ = PollOutcome::Pending;
             request_seq_++;
             res.spawned_new_prompt = true;
@@ -461,8 +483,16 @@ public:
             return res;
         }
 
+        if (verdict_ == PollOutcome::TimedOut) {
+            res.outcome = PollOutcome::TimedOut;
+            res.remaining_sec = 0;
+            active_ = false;
+            last_approved_key_.clear();
+            return res;
+        }
+
         int64_t elapsed_ms = std::max<int64_t>(0, now_ms - started_ms_);
-        if (verdict_ == PollOutcome::Approved || elapsed_ms >= kAutoApproveTimeoutMs) {
+        if (verdict_ == PollOutcome::Approved) {
             res.outcome = PollOutcome::Approved;
             res.remaining_sec = 0;
             active_ = false;
@@ -471,9 +501,26 @@ public:
             return res;
         }
 
-        int64_t rem_ms = kAutoApproveTimeoutMs - elapsed_ms;
+        if (elapsed_ms >= timeout_ms_) {
+            if (auto_approve_) {
+                res.outcome = PollOutcome::Approved;
+                res.remaining_sec = 0;
+                active_ = false;
+                last_approved_key_ = request_key;
+                last_approved_ms_ = now_ms;
+            } else {
+                res.outcome = PollOutcome::TimedOut;
+                res.remaining_sec = 0;
+                active_ = false;
+                last_approved_key_.clear();
+            }
+            return res;
+        }
+
+        int64_t rem_ms = timeout_ms_ - elapsed_ms;
+        int64_t max_sec = std::max<int64_t>(1, timeout_ms_ / 1000);
         res.outcome = PollOutcome::Pending;
-        res.remaining_sec = static_cast<uint8_t>(std::clamp<int64_t>((rem_ms + 999) / 1000, 1, 30));
+        res.remaining_sec = static_cast<uint8_t>(std::clamp<int64_t>((rem_ms + 999) / 1000, 1, max_sec));
         return res;
     }
 
@@ -492,11 +539,18 @@ public:
         }
     }
 
+    void SubmitTimeoutDecision(uint64_t request_seq) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (active_ && request_seq_ == request_seq && verdict_ == PollOutcome::Pending) {
+            verdict_ = auto_approve_ ? PollOutcome::Approved : PollOutcome::TimedOut;
+        }
+    }
+
     bool IsPromptStillPending(uint64_t request_seq, int64_t now_ms) const {
         std::lock_guard<std::mutex> lk(mtx_);
         if (!active_ || request_seq_ != request_seq) return false;
         if (verdict_ != PollOutcome::Pending) return false;
-        if ((now_ms - started_ms_) >= kAutoApproveTimeoutMs) return false;
+        if ((now_ms - started_ms_) >= timeout_ms_) return false;
         if ((now_ms - last_poll_ms_) > 8000) return false;
         return true;
     }
@@ -507,6 +561,8 @@ private:
     std::string request_key_;
     int64_t started_ms_ = 0;
     int64_t last_poll_ms_ = 0;
+    int64_t timeout_ms_ = kAutoApproveTimeoutMs;
+    bool auto_approve_ = true;
     uint64_t request_seq_ = 0;
     PollOutcome verdict_ = PollOutcome::Pending;
     std::string last_approved_key_;

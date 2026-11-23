@@ -1518,8 +1518,27 @@ int main(int argc, char* argv[]) {
                 break;
             }
 
-            if (resp_copy.base.status == AUTH_STATUS_OTHER_USER_ACTIVE) {
-                // Show themed Warning dialog offering "Request Access" or "Cancel"
+            if (resp_copy.base.status == AUTH_STATUS_NO_ACTIVE_SESSION) {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                net_engine.Shutdown();
+                const char* no_sess_msg = (resp_copy.base.message[0] != '\0')
+                    ? resp_copy.base.message
+                    : "No active session to mirror";
+                OMNI_LOG_NET(LOG_LEVEL_WARN, "Mirror connection rejected: %s", no_sess_msg);
+                MessageBoxA(nullptr, no_sess_msg, "Omni RD - No Active Session", MB_ICONWARNING | MB_OK);
+                if (show_launcher_gui) continue;
+                break;
+            }
+
+            if (resp_copy.base.status == AUTH_STATUS_OTHER_USER_ACTIVE ||
+                resp_copy.base.status == AUTH_STATUS_ACCESS_PENDING) {
+                const bool is_pending_direct = (resp_copy.base.status == AUTH_STATUS_ACCESS_PENDING);
+                const bool is_mirror_wait =
+                    (resp_copy.conflict_flags & 0x02) != 0 ||
+                    (resp_copy.base.conflict_flags & 0x02) != 0 ||
+                    (auth_ext.base.session_mode != SESSION_MODE_RDP_LOGON);
+                const int64_t client_wait_timeout_sec = is_mirror_wait ? 68 : 38;
+                // Show themed Warning dialog offering "Request Access" or "Cancel" for AD Logon conflicts
                 auto show_conflict_warning = [&](const std::string& conflict_msg) -> bool {
                     struct WarnState {
                         std::string text;
@@ -1698,15 +1717,17 @@ int main(int argc, char* argv[]) {
                     return ws.request_access;
                 };
 
-                if (!show_conflict_warning(resp_copy.base.message)) {
+                if (!is_pending_direct && !show_conflict_warning(resp_copy.base.message)) {
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
                     net_engine.Shutdown();
                     if (show_launcher_gui) continue;
                     break;
                 }
 
-                // User confirmed Request Access: send request_access=1 & wait for Approve / Deny / 30s auto-approve
-                OMNI_LOG_ACT("AccessRequestSubmittedByClient: host=%s user=%s", host_ip.c_str(), win_username.c_str());
+                // Wait for Host Approve / Deny / Timeout
+                OMNI_LOG_ACT("AccessRequestSubmittedByClient: host=%s user=%s mirror=%d direct_pending=%d",
+                             host_ip.c_str(), win_username.c_str(),
+                             is_mirror_wait ? 1 : 0, is_pending_direct ? 1 : 0);
                 {
                     std::lock_guard<std::mutex> lock(auth_mutex);
                     auth_received = false;
@@ -1732,6 +1753,11 @@ int main(int argc, char* argv[]) {
                         omni::common::TopBarBtn hovered = omni::common::TopBarBtn::None;
                         int dpi = 96;
                     } wait_st;
+                    if (is_pending_direct && resp_copy.base.message[0] != '\0') {
+                        wait_st.status_text = resp_copy.base.message;
+                    } else if (is_mirror_wait) {
+                        wait_st.status_text = "Waiting for Host user to accept Mirror connection (expires in 60s)...";
+                    }
 
                     wait_st.poll_fn = [&]() -> int {
                         bool got = false;
@@ -1758,7 +1784,7 @@ int main(int argc, char* argv[]) {
                             return 1; // terminal verdict received
                         }
                         if (std::chrono::duration_cast<std::chrono::seconds>(
-                                std::chrono::steady_clock::now() - wait_st.start_tp).count() >= 38) {
+                                std::chrono::steady_clock::now() - wait_st.start_tp).count() >= client_wait_timeout_sec) {
                             return -1; // timeout
                         }
                         net_engine.SendAuthRequest(auth_ext);
@@ -1936,8 +1962,11 @@ int main(int argc, char* argv[]) {
                 if (timed_out_wait) {
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
                     net_engine.Shutdown();
+                    const char* timeout_msg = is_mirror_wait
+                        ? "The connection was not accepted in the given amount of time."
+                        : "Timed out waiting for Host approval response.";
                     MessageBoxA(nullptr,
-                                "Timed out waiting for Host approval response.",
+                                timeout_msg,
                                 "Omni RD - Access Request Timeout",
                                 MB_ICONWARNING | MB_OK);
                     if (show_launcher_gui) continue;
@@ -1952,10 +1981,16 @@ int main(int argc, char* argv[]) {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
                 net_engine.Shutdown();
                 OMNI_LOG_NET(LOG_LEVEL_ERROR, "Host authentication denied: %s", resp_copy.base.message);
+                const char* err_title = (resp_copy.base.status == AUTH_STATUS_REQUEST_TIMEOUT)
+                    ? "Omni RD - Connection Timed Out"
+                    : (resp_copy.client_rejected ? "Omni RD - Client Removed / Access Denied" : "Omni RD - Host Access Denied");
+                const UINT err_icon = (resp_copy.base.status == AUTH_STATUS_REQUEST_TIMEOUT)
+                    ? (MB_ICONWARNING | MB_OK)
+                    : (MB_ICONERROR | MB_OK);
                 MessageBoxA(nullptr,
                             resp_copy.base.message,
-                            resp_copy.client_rejected ? "Omni RD - Client Removed / Access Denied" : "Omni RD - Host Access Denied",
-                            MB_ICONERROR | MB_OK);
+                            err_title,
+                            err_icon);
                 if (show_launcher_gui) continue;
                 break;
             }

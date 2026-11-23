@@ -1200,17 +1200,22 @@ private:
 static int RunHostAccessPromptModal(const std::string& pipe_name,
                                     const std::string& client_label,
                                     const std::string& req_user,
-                                    int timeout_sec) {
+                                    int timeout_sec,
+                                    bool auto_approve = true) {
     struct PromptState {
+        enum class Verdict { Deny = 0, Approve = 1, Timeout = 2 };
         std::string pipe_name;
+        std::string title_bar;
         std::string body_msg;
         std::string status_msg;
         int remaining_sec = 30;
+        bool auto_approve = true;
         bool decided = false;
         bool approved = true;
+        Verdict verdict = Verdict::Approve;
         bool running = true;
         HWND lbl_timer = nullptr;
-        std::function<void(bool)> send_fn;
+        std::function<void(Verdict)> send_fn;
         omni::common::ThemePreference pref = omni::common::ThemePreference::System;
         omni::common::ThemePalette pal{};
         omni::common::ThemedBrushSet brushes{};
@@ -1220,12 +1225,23 @@ static int RunHostAccessPromptModal(const std::string& pipe_name,
     } st;
 
     st.pipe_name = pipe_name;
-    st.remaining_sec = std::clamp(timeout_sec, 5, 60);
-    st.body_msg = std::string("User '") + (req_user.empty() ? "Remote User" : req_user) +
-                  "' from " + (client_label.empty() ? "Remote Client" : client_label) +
-                  " is requesting access to connect to this Host.\n\n"
-                  "Approving will lock/disconnect your current session so they can sign in.";
-    st.status_msg = "Auto-approving automatically in " + std::to_string(st.remaining_sec) + " seconds...";
+    st.auto_approve = auto_approve;
+    st.remaining_sec = std::clamp(timeout_sec, 5, 120);
+    st.approved = auto_approve;
+    st.verdict = auto_approve ? PromptState::Verdict::Approve : PromptState::Verdict::Deny;
+    st.title_bar = auto_approve ? "OMNI RD // ACCESS REQUEST" : "OMNI RD // MIRROR REQUEST";
+    if (auto_approve) {
+        st.body_msg = std::string("User '") + (req_user.empty() ? "Remote User" : req_user) +
+                      "' from " + (client_label.empty() ? "Remote Client" : client_label) +
+                      " is requesting access to connect to this Host.\n\n"
+                      "Approving will lock/disconnect your current session so they can sign in.";
+        st.status_msg = "Auto-approving automatically in " + std::to_string(st.remaining_sec) + " seconds...";
+    } else {
+        st.body_msg = std::string("Client ") + (client_label.empty() ? "Remote Client" : client_label) +
+                      " is requesting to connect and mirror your active desktop session.\n\n"
+                      "Accept or deny this Mirror connection request.";
+        st.status_msg = "Request expires in " + std::to_string(st.remaining_sec) + " seconds (does not auto-accept)...";
+    }
 
     st.pref = omni::common::LoadThemePreference();
     st.pal = omni::common::ResolveThemePalette(st.pref, omni::common::DetectOsLightTheme());
@@ -1236,10 +1252,11 @@ static int RunHostAccessPromptModal(const std::string& pipe_name,
     static PromptState* s_pst = nullptr;
     s_pst = &st;
 
-    auto send_verdict = [&](bool approve) {
+    auto send_verdict = [&](PromptState::Verdict v) {
         if (st.decided) return;
         st.decided = true;
-        st.approved = approve;
+        st.verdict = v;
+        st.approved = (v == PromptState::Verdict::Approve);
         if (!st.pipe_name.empty()) {
             HANDLE hp = CreateFileA(st.pipe_name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
             if (hp == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
@@ -1247,7 +1264,9 @@ static int RunHostAccessPromptModal(const std::string& pipe_name,
                 hp = CreateFileA(st.pipe_name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
             }
             if (hp != INVALID_HANDLE_VALUE) {
-                const char* msg = approve ? "APPROVE" : "DENY";
+                const char* msg = (v == PromptState::Verdict::Approve)
+                    ? "APPROVE"
+                    : (v == PromptState::Verdict::Timeout ? "TIMEOUT" : "DENY");
                 DWORD wr = 0;
                 WriteFile(hp, msg, static_cast<DWORD>(std::strlen(msg)), &wr, nullptr);
                 FlushFileBuffers(hp);
@@ -1313,7 +1332,7 @@ static int RunHostAccessPromptModal(const std::string& pipe_name,
                 GetClientRect(hwnd, &c);
                 omni::common::DrawWindowChromeAndTopBar(
                     hdc, c.right - c.left, c.bottom - c.top, 0, top_lay, p->pal, p->pref,
-                    "OMNI RD // ACCESS REQUEST", p->hovered, p->fonts.title, p->fonts.hint, p->dpi);
+                    p->title_bar.c_str(), p->hovered, p->fonts.title, p->fonts.hint, p->dpi);
                 EndPaint(hwnd, &ps);
                 return 0;
             }
@@ -1339,13 +1358,24 @@ static int RunHostAccessPromptModal(const std::string& pipe_name,
                 }
                 if (p->remaining_sec <= 0) {
                     KillTimer(hwnd, 1);
-                    if (p->send_fn) p->send_fn(true);
-                    p->approved = true;
+                    if (p->auto_approve) {
+                        if (p->send_fn) p->send_fn(PromptState::Verdict::Approve);
+                        p->approved = true;
+                        p->verdict = PromptState::Verdict::Approve;
+                    } else {
+                        if (p->send_fn) p->send_fn(PromptState::Verdict::Timeout);
+                        p->approved = false;
+                        p->verdict = PromptState::Verdict::Timeout;
+                    }
                     p->running = false;
                     DestroyWindow(hwnd);
                     return 0;
                 }
-                p->status_msg = "Auto-approving automatically in " + std::to_string(p->remaining_sec) + " seconds...";
+                if (p->auto_approve) {
+                    p->status_msg = "Auto-approving automatically in " + std::to_string(p->remaining_sec) + " seconds...";
+                } else {
+                    p->status_msg = "Request expires in " + std::to_string(p->remaining_sec) + " seconds (does not auto-accept)...";
+                }
                 if (p->lbl_timer) {
                     SetWindowTextA(p->lbl_timer, p->status_msg.c_str());
                 }
@@ -1355,15 +1385,17 @@ static int RunHostAccessPromptModal(const std::string& pipe_name,
                 int id = LOWORD(wparam);
                 if (id == IDOK) {
                     KillTimer(hwnd, 1);
-                    if (p->send_fn) p->send_fn(true);
+                    if (p->send_fn) p->send_fn(PromptState::Verdict::Approve);
                     p->approved = true;
+                    p->verdict = PromptState::Verdict::Approve;
                     p->running = false;
                     DestroyWindow(hwnd);
                     return 0;
                 } else if (id == IDCANCEL) {
                     KillTimer(hwnd, 1);
-                    if (p->send_fn) p->send_fn(false);
+                    if (p->send_fn) p->send_fn(PromptState::Verdict::Deny);
                     p->approved = false;
+                    p->verdict = PromptState::Verdict::Deny;
                     p->running = false;
                     DestroyWindow(hwnd);
                     return 0;
@@ -1372,8 +1404,9 @@ static int RunHostAccessPromptModal(const std::string& pipe_name,
             }
             case WM_CLOSE:
                 KillTimer(hwnd, 1);
-                if (p->send_fn) p->send_fn(false);
+                if (p->send_fn) p->send_fn(PromptState::Verdict::Deny);
                 p->approved = false;
+                p->verdict = PromptState::Verdict::Deny;
                 p->running = false;
                 DestroyWindow(hwnd);
                 return 0;
@@ -1400,8 +1433,8 @@ static int RunHostAccessPromptModal(const std::string& pipe_name,
         WS_EX_TOPMOST, wc.lpszClassName, "Omni RD - Access Request",
         WS_POPUP | WS_SYSMENU, x, y, w, h, nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) {
-        send_verdict(true);
-        return 0;
+        send_verdict(st.auto_approve ? PromptState::Verdict::Approve : PromptState::Verdict::Timeout);
+        return st.auto_approve ? 0 : 1;
     }
 
     omni::common::ApplyModernWindowChrome(hwnd, st.pal, sc(12), true);
@@ -1441,7 +1474,7 @@ static int RunHostAccessPromptModal(const std::string& pipe_name,
         }
     }
 
-    send_verdict(st.approved);
+    send_verdict(st.verdict);
     st.brushes.Release();
     st.fonts.Release();
     s_pst = nullptr;
@@ -1497,7 +1530,8 @@ int main(int argc, char* argv[]) {
             std::string cli_lbl = argv[++i];
             std::string ruser = argv[++i];
             int tsec = (i + 1 < argc) ? std::stoi(argv[++i]) : 30;
-            return RunHostAccessPromptModal(pipe_n, cli_lbl, ruser, tsec);
+            bool auto_app = (i + 1 < argc) ? (std::stoi(argv[++i]) != 0) : true;
+            return RunHostAccessPromptModal(pipe_n, cli_lbl, ruser, tsec, auto_app);
         }
     }
 

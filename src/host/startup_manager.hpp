@@ -354,7 +354,8 @@ public:
                                               const std::string& pipe_name,
                                               const std::string& client_label,
                                               const std::string& req_user,
-                                              int timeout_sec) {
+                                              int timeout_sec,
+                                              bool auto_approve = true) {
         char exe_path[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
         std::string work_dir = exe_path;
@@ -374,7 +375,8 @@ public:
                           quote(pipe_name) + " " +
                           quote(client_label) + " " +
                           quote(req_user) + " " +
-                          std::to_string(std::clamp(timeout_sec, 5, 60));
+                          std::to_string(std::clamp(timeout_sec, 5, 120)) +
+                          (auto_approve ? " 1" : " 0");
 
         if (target_sid != 0xFFFFFFFF && target_sid != 0) {
             HANDLE hProcToken = nullptr;
