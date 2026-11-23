@@ -782,33 +782,50 @@ private:
         }
 
         DWORD console_session = WTSGetActiveConsoleSessionId();
+        bool console_has_user = false;
         if (console_session != 0xFFFFFFFF && console_session != 0) {
             HANDLE hTok = nullptr;
             if (WTSQueryUserToken(console_session, &hTok) && hTok != nullptr) {
                 CloseHandle(hTok);
-                out_has_logged_in_user = true;
-                return console_session;
+                console_has_user = true;
+                if (!IsSessionLocked(console_session)) {
+                    out_has_logged_in_user = true;
+                    return console_session;
+                }
             }
         }
 
         WTS_SESSION_INFOA* pSessions = nullptr;
         DWORD count = 0;
         if (WTSEnumerateSessionsA(WTS_CURRENT_SERVER_HANDLE, 0, 1, &pSessions, &count) && pSessions) {
+            DWORD fallback_active_sid = 0xFFFFFFFF;
             for (DWORD i = 0; i < count; ++i) {
-                if (pSessions[i].State == WTSActive && pSessions[i].SessionId != 0) {
+                DWORD sid = pSessions[i].SessionId;
+                if (pSessions[i].State == WTSActive && sid != 0) {
                     HANDLE hTok = nullptr;
-                    if (WTSQueryUserToken(pSessions[i].SessionId, &hTok) && hTok != nullptr) {
+                    if (WTSQueryUserToken(sid, &hTok) && hTok != nullptr) {
                         CloseHandle(hTok);
-                        DWORD active_sid = pSessions[i].SessionId;
-                        WTSFreeMemory(pSessions);
-                        out_has_logged_in_user = true;
-                        return active_sid;
+                        if (!IsSessionLocked(sid)) {
+                            WTSFreeMemory(pSessions);
+                            out_has_logged_in_user = true;
+                            return sid;
+                        }
+                        if (fallback_active_sid == 0xFFFFFFFF) {
+                            fallback_active_sid = sid;
+                        }
                     }
                 }
             }
             WTSFreeMemory(pSessions);
+            if (!console_has_user && fallback_active_sid != 0xFFFFFFFF) {
+                out_has_logged_in_user = true;
+                return fallback_active_sid;
+            }
         }
 
+        if (console_has_user) {
+            out_has_logged_in_user = true;
+        }
         return console_session;
     }
 

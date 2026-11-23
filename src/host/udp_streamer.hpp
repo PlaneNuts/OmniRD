@@ -1489,13 +1489,6 @@ private:
                         rdp_session_started_us_.store(0, std::memory_order_release);
                         HostSessionManager::SetLocalLockScreenCurtain(false, "");
                         ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
-                        if (sess_conflict.is_rdp_session && sess_conflict.target_session_id != 0xFFFFFFFF) {
-                            DWORD rdp_sid = sess_conflict.target_session_id;
-                            std::thread([rdp_sid]() {
-                                ParsecVddManager::Instance().CapturePreHandoverSnapshot();
-                                HostStartupManager::HandoverRdpSessionToConsole(rdp_sid);
-                            }).detach();
-                        }
                         if (was_rdp && session_mode_cb_) {
                             session_mode_cb_(false, req_mons, false);
                         }
