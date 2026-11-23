@@ -914,6 +914,9 @@ private:
             if (has_active_client_.load(std::memory_order_relaxed) &&
                 std::chrono::duration_cast<std::chrono::seconds>(now - last_client_activity).count() >= 20) {
                 has_active_client_.store(false, std::memory_order_release);
+                last_paired_invite_id_.clear();
+                last_paired_client_id_.clear();
+                last_paired_trust_token_.clear();
                 {
                     std::lock_guard<std::mutex> lock(send_mutex_);
                     connected_client_ip_.clear();
@@ -1036,11 +1039,12 @@ private:
                     if (!is_loopback_test_pkt) {
                         auto retry_age = std::chrono::duration_cast<std::chrono::seconds>(
                             std::chrono::steady_clock::now() - last_paired_tp_).count();
-                        if (!invite_id.empty() && !client_id.empty() &&
+                        if (has_active_client_.load(std::memory_order_acquire) &&
+                            !invite_id.empty() && !client_id.empty() &&
+                            !last_paired_invite_id_.empty() &&
                             retry_age >= 0 && retry_age <= 10 &&
                             _stricmp(invite_id.c_str(), last_paired_invite_id_.c_str()) == 0 &&
-                            _stricmp(client_id.c_str(), last_paired_client_id_.c_str()) == 0 &&
-                            !last_paired_trust_token_.empty()) {
+                            _stricmp(client_id.c_str(), last_paired_client_id_.c_str()) == 0) {
                             is_retry_pair = true;
                             used_invite = true;
                         } else {
@@ -1313,11 +1317,13 @@ private:
                         if (!client_version.empty()) info_str += " | v" + client_version;
 
                         if (is_retry_pair) {
-                            resp_ext.trust_issued = 1;
-                            strncpy_s(resp_ext.issued_client_id, sizeof(resp_ext.issued_client_id),
-                                      last_paired_client_id_.c_str(), _TRUNCATE);
-                            strncpy_s(resp_ext.issued_trust_token, sizeof(resp_ext.issued_trust_token),
-                                      last_paired_trust_token_.c_str(), _TRUNCATE);
+                            if (!last_paired_trust_token_.empty()) {
+                                resp_ext.trust_issued = 1;
+                                strncpy_s(resp_ext.issued_client_id, sizeof(resp_ext.issued_client_id),
+                                          last_paired_client_id_.c_str(), _TRUNCATE);
+                                strncpy_s(resp_ext.issued_trust_token, sizeof(resp_ext.issued_trust_token),
+                                          last_paired_trust_token_.c_str(), _TRUNCATE);
+                            }
                         } else {
                             std::string issued_tok;
                             omni::common::CommitClientPairingAndSession(
@@ -1330,16 +1336,18 @@ private:
                                 used_invite ? invite_id : "",
                                 used_invite,
                                 issued_tok);
-                            if (used_invite && !issued_tok.empty()) {
+                            if (used_invite) {
                                 last_paired_invite_id_ = invite_id;
                                 last_paired_client_id_ = client_id;
                                 last_paired_trust_token_ = issued_tok;
                                 last_paired_tp_ = std::chrono::steady_clock::now();
-                                resp_ext.trust_issued = 1;
-                                strncpy_s(resp_ext.issued_client_id, sizeof(resp_ext.issued_client_id),
-                                          client_id.c_str(), _TRUNCATE);
-                                strncpy_s(resp_ext.issued_trust_token, sizeof(resp_ext.issued_trust_token),
-                                          issued_tok.c_str(), _TRUNCATE);
+                                if (!issued_tok.empty()) {
+                                    resp_ext.trust_issued = 1;
+                                    strncpy_s(resp_ext.issued_client_id, sizeof(resp_ext.issued_client_id),
+                                              client_id.c_str(), _TRUNCATE);
+                                    strncpy_s(resp_ext.issued_trust_token, sizeof(resp_ext.issued_trust_token),
+                                              issued_tok.c_str(), _TRUNCATE);
+                                }
                             }
                         }
                     }
@@ -1541,6 +1549,9 @@ private:
                 OMNI_LOG_NET(LOG_LEVEL_INFO, "Client disconnected cleanly; pausing stream & restoring host state");
                 OMNI_LOG_ACT("ClientDisconnected: clean_disconnect=1");
                 has_active_client_.store(false, std::memory_order_release);
+                last_paired_invite_id_.clear();
+                last_paired_client_id_.clear();
+                last_paired_trust_token_.clear();
                 HostSessionManager::SetLocalLockScreenCurtain(false, "");
                 {
                     std::lock_guard<std::mutex> lock(send_mutex_);

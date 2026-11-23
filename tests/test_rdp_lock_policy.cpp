@@ -656,8 +656,8 @@ void TestLauncherDialogResizeLayout() {
     auto lay_mid = Dlg::ComputeDialogLayout(1120, 820);
     auto lay_big = Dlg::ComputeDialogLayout(1920, 1080);
 
-    OMNI_CHECK(lay_min.h_card1l.right < lay_min.h_card1r.left,
-                "Connect dual list cards must remain horizontally separated");
+    OMNI_CHECK(lay_min.h_card1l.left == lay_min.main_x && lay_min.h_card1l.right == lay_min.main_r,
+                "Saved Host Profiles card must span full main panel width");
     OMNI_CHECK(lay_mid.main_w > lay_min.main_w && lay_big.main_w > lay_mid.main_w,
                 "Main panel width must scale monotonically as window widens");
     OMNI_CHECK((lay_mid.h_card1l.bottom - lay_mid.h_card1l.top) >
@@ -693,8 +693,8 @@ void TestLauncherDialogResizeLayout() {
     OMNI_CHECK(lay_150.top_bar_h == omni::common::ScaleDpi(Dlg::kTopBarH, 144) &&
                 lay_200.top_bar_h == omni::common::ScaleDpi(Dlg::kTopBarH, 192),
                 "Top bar height must scale with Windows monitor DPI");
-    OMNI_CHECK(lay_150.h_card1l.right < lay_150.h_card1r.left &&
-                lay_200.h_card1l.right < lay_200.h_card1r.left,
+    OMNI_CHECK(lay_150.h_card1l.bottom < lay_150.h_card2.top &&
+                lay_200.h_card1l.bottom < lay_200.h_card2.top,
                 "Scaled cards must preserve non-overlapping margins at 150% and 200% DPI");
     OMNI_CHECK(lay_200.side_card.bottom < lay_200.ch &&
                 lay_200.footer_y < lay_200.ch &&
@@ -1786,21 +1786,73 @@ void TestConnectionStringAndHostTrustWorkflow() {
         OMNI_CHECK(CommitClientPairingAndSession(trust_path, cid1, "CLIENT-PC", "10.54.12.88",
                                                 "10.54.12.88 | User: alice | 2 Mon", "Mirror Session",
                                                 dec.invite_id, true, issued_tok, t0 + 100) &&
-                    !issued_tok.empty(),
-                    "CommitClientPairingAndSession must persist client entry and issue trust token");
+                    issued_tok.empty(),
+                    "One-time Connection String must NOT issue a reusable trust token");
 
         // Reusing one-time invite must now fail
         auto reuse_chk = AuthorizeClientAttempt(trust_path, cid1, "", dec.invite_id, dec.invite_secret, t0 + 105);
         OMNI_CHECK(!reuse_chk.authorized, "One-time Connection String must fail on second use");
 
-        // Reconnecting with persistent trust token must succeed cleanly
-        auto tok_chk = AuthorizeClientAttempt(trust_path, cid1, issued_tok, "", "", t0 + 200);
-        OMNI_CHECK(tok_chk.authorized && !tok_chk.used_invite, "Paired client must reconnect using saved trust token");
+        // Attempting to reconnect without a new string using any token must also fail for a one-time client
+        auto tok_chk = AuthorizeClientAttempt(trust_path, cid1, "stale_or_previous_token", "", "", t0 + 200);
+        OMNI_CHECK(!tok_chk.authorized && tok_chk.client_was_rejected,
+                    "One-time client must not reconnect using a trust token without a new Connection String");
 
-        // Verify saved client list contains the client, and DPAPI token survives client INI roundtrip
+        // Verify saved client list contains the client
         auto store_check = LoadHostTrustStore(trust_path);
-        OMNI_CHECK(store_check.clients.size() == 1 && store_check.clients[0].client_name == "CLIENT-PC",
-                    "Host trust store must persist paired client entry");
+        OMNI_CHECK(store_check.clients.size() == 1 && store_check.clients[0].client_name == "CLIENT-PC" &&
+                    store_check.clients[0].token_max_uses == 1 && store_check.clients[0].token_uses_count == 1,
+                    "Host trust store must record one-time client with consumed use count");
+
+        // 2b. Time-limited reusable Connection String bounds BOTH invite string and issued token lifetime
+        ConnectionStringOptions timed_opts = opts;
+        timed_opts.one_time = false;
+        timed_opts.ttl_seconds = 300; // expires at t0 + 500 when created at t0 + 200
+        std::string timed_cstr, timed_sum;
+        OMNI_CHECK(CreateAndStoreHostInvite(timed_opts, timed_cstr, timed_sum, err, trust_path, t0 + 200),
+                    "CreateAndStoreHostInvite (time-limited reusable) must succeed");
+        DecodedConnectionString timed_dec;
+        OMNI_CHECK(DecodeConnectionString(timed_cstr, "", timed_dec, err, t0 + 210),
+                    "Time-limited Connection String must decode while active");
+        auto timed_inv_ok = AuthorizeClientAttempt(trust_path, cid1, "", timed_dec.invite_id, timed_dec.invite_secret, t0 + 210);
+        OMNI_CHECK(timed_inv_ok.authorized && timed_inv_ok.used_invite,
+                    "Time-limited Connection String must authorize before expiry");
+        OMNI_CHECK(CommitClientPairingAndSession(trust_path, cid1, "CLIENT-PC", "10.54.12.88",
+                                                "10.54.12.88 | User: alice | 2 Mon", "Windows/AD Logon",
+                                                timed_dec.invite_id, true, issued_tok, t0 + 210) &&
+                    !issued_tok.empty(),
+                    "Time-limited reusable Connection String must issue bounded trust token");
+
+        // Within time limit -> both token and string work
+        auto tok_within = AuthorizeClientAttempt(trust_path, cid1, issued_tok, "", "", t0 + 400);
+        OMNI_CHECK(tok_within.authorized && !tok_within.used_invite,
+                    "Time-limited trust token must work while within time limit");
+        auto inv_within = AuthorizeClientAttempt(trust_path, cid1, "", timed_dec.invite_id, timed_dec.invite_secret, t0 + 400);
+        OMNI_CHECK(inv_within.authorized && inv_within.used_invite,
+                    "Time-limited reusable Connection String must allow repeat connects within time limit");
+
+        // After time limit expires (t0 + 600 > t0 + 500) -> BOTH token and string must expire
+        auto tok_exp = AuthorizeClientAttempt(trust_path, cid1, issued_tok, "", "", t0 + 600);
+        OMNI_CHECK(!tok_exp.authorized && tok_exp.client_was_rejected,
+                    "Time-limited trust token must expire when the Time Limit elapses");
+        auto inv_exp = AuthorizeClientAttempt(trust_path, cid1, "", timed_dec.invite_id, timed_dec.invite_secret, t0 + 600);
+        OMNI_CHECK(!inv_exp.authorized,
+                    "Time-limited Connection String must expire when the Time Limit elapses");
+
+        // Re-pair cleanly for permanent DPAPI + revocation test below
+        timed_opts.ttl_seconds = 0; // permanent
+        std::string perm_cstr, perm_sum;
+        OMNI_CHECK(CreateAndStoreHostInvite(timed_opts, perm_cstr, perm_sum, err, trust_path, t0 + 220),
+                    "CreateAndStoreHostInvite (permanent) must succeed");
+        DecodedConnectionString perm_dec;
+        OMNI_CHECK(DecodeConnectionString(perm_cstr, "", perm_dec, err, t0 + 220), "Permanent invite decode");
+        OMNI_CHECK(CommitClientPairingAndSession(trust_path, cid1, "CLIENT-PC", "10.54.12.88",
+                                                "10.54.12.88 | User: alice | 2 Mon", "Mirror Session",
+                                                perm_dec.invite_id, true, issued_tok, t0 + 220) &&
+                    !issued_tok.empty(),
+                    "Permanent invite must issue persistent trust token");
+        auto perm_chk = AuthorizeClientAttempt(trust_path, cid1, issued_tok, "", "", t0 + 20000);
+        OMNI_CHECK(perm_chk.authorized && !perm_chk.used_invite, "Permanent trust token remains valid indefinitely until revoked");
 
         ClientProfileStore cp_store;
         SavedHostProfile hp;

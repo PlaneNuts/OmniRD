@@ -1074,9 +1074,10 @@ int main(int argc, char* argv[]) {
     bool allow_multiple = false;
     bool show_debug_console = false;
     bool show_fps_hud = false;
-    bool rdp_user_logon = false;
+    bool rdp_user_logon = true;
     std::string win_username;
     std::string win_password;
+    std::string conn_string_input;
     std::string usbip_bus_id;
     int duration_seconds = 0;
     bool show_launcher_gui = true;
@@ -1147,6 +1148,7 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--duration" && i + 1 < argc) {
             duration_seconds = std::stoi(argv[++i]);
             show_launcher_gui = false;
+            rdp_user_logon = false;
         } else if (arg == "--connect") {
             show_launcher_gui = false;
         } else if (arg == "--host") {
@@ -1254,6 +1256,7 @@ int main(int argc, char* argv[]) {
             cfg.rdp_user_logon = rdp_user_logon;
             cfg.win_username = win_username;
             cfg.win_password = win_password;
+            cfg.conn_string_input = conn_string_input;
             cfg.initial_tab = initial_tab;
             initial_tab = 0; // subsequent disconnects return to Connect tab by default
 
@@ -1297,6 +1300,7 @@ int main(int argc, char* argv[]) {
             rdp_user_logon = cfg.rdp_user_logon;
             win_username = cfg.win_username;
             win_password = cfg.win_password;
+            conn_string_input = cfg.conn_string_input;
             DebugConsole::SetVisible(cfg.show_debug_console);
         }
 
@@ -2028,6 +2032,9 @@ int main(int argc, char* argv[]) {
                 }
                 invite_id.clear();
                 invite_secret.clear();
+            } else if (!invite_id.empty()) {
+                // One-time invites do not issue a reusable trust token; clear any stale saved trust token for this Host.
+                clear_saved_host_trust_token();
             }
 
             std::printf("[Auth] %s\n", resp_copy.base.message);

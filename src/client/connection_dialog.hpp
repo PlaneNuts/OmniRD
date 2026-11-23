@@ -74,9 +74,10 @@ struct ClientConnectionConfig {
     bool        show_debug_console = false;
     bool        show_fps_hud = false;
     bool        enhanced_logging = false;
-    bool        rdp_user_logon = false;
+    bool        rdp_user_logon = true;
     std::string win_username;
     std::string win_password;
+    std::string conn_string_input;
     int         initial_tab = 0; // 0=Connect, 1=Host, 2=Settings, 3=Logs
 };
 
@@ -87,7 +88,6 @@ public:
         s_config_ = config;
         s_config_.accepted = false;
         s_single_instance_ = single_instance;
-        s_hosts_.clear();
         switch (config.initial_tab) {
             case 1:  s_active_tab_ = Tab::HostServer; break;
             case 2:  s_active_tab_ = Tab::Settings;   break;
@@ -126,22 +126,6 @@ public:
         s_local_ips_cache_ = QueryLocalIpv4Addresses();
         s_host_snap_ = omni::common::ReadHostRuntimeSnapshot();
         s_prev_side_sig_.clear();
-
-        s_disc_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (s_disc_sock_ != INVALID_SOCKET) {
-            BOOL opt = TRUE;
-            setsockopt(s_disc_sock_, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&opt), sizeof(opt));
-            setsockopt(s_disc_sock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
-
-            u_long non_blocking = 1;
-            ioctlsocket(s_disc_sock_, FIONBIO, &non_blocking);
-
-            sockaddr_in bind_addr = {};
-            bind_addr.sin_family = AF_INET;
-            bind_addr.sin_addr.s_addr = INADDR_ANY;
-            bind_addr.sin_port = htons(DEFAULT_DISCOVERY_UDP_PORT);
-            bind(s_disc_sock_, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr));
-        }
 
         INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES };
         InitCommonControlsEx(&icc);
@@ -202,7 +186,6 @@ public:
             UpdateWindow(hwnd);
         }
 
-        SendDiscoveryProbe();
         SetTimer(hwnd, 1, 250, nullptr);
 
         MSG msg;
@@ -223,10 +206,6 @@ public:
             }
         }
 
-        if (s_disc_sock_ != INVALID_SOCKET) {
-            closesocket(s_disc_sock_);
-            s_disc_sock_ = INVALID_SOCKET;
-        }
         s_tray_.Destroy();
         s_hwnd_ = nullptr;
         config = s_config_;
@@ -254,7 +233,7 @@ public:
         int footer_y = kMinWinH - 74;
         RECT side_card{};
         RECT side_txt{};
-        RECT h_card1l{}, h_card1r{}, h_card2{}, h_card3{};
+        RECT h_card1l{}, h_card2{}, h_card3{};
         RECT hs_card1{}, hs_card2{}, hs_card3{};
         RECT s_card1{}, s_card2{}, s_card3{};
         RECT l_card1{};
@@ -281,10 +260,8 @@ public:
         lay.side_card = { s(12), lay.ch - s(176), lay.sidebar_w - s(12), lay.ch - s(14) };
         lay.side_txt  = { s(22), lay.ch - s(146), lay.sidebar_w - s(22), lay.ch - s(22) };
 
-        int left_w = (lay.main_w - s(10) + 1) / 2;
         int card1_b = s(198 + lay.dh);
-        lay.h_card1l = { lay.main_x, s(56), lay.main_x + left_w, card1_b };
-        lay.h_card1r = { lay.main_x + left_w + s(10), s(56), lay.main_r, card1_b };
+        lay.h_card1l = { lay.main_x, s(56), lay.main_r, card1_b };
         lay.h_card2  = { lay.main_x, s(208 + lay.dh), lay.main_r, s(414 + lay.dh) };
         lay.h_card3  = { lay.main_x, s(424 + lay.dh), lay.main_r, s(620 + lay.dh) };
 
@@ -338,13 +315,10 @@ private:
 
     // Hosts Tab IDs
     static constexpr int IDC_SAVED_LIST      = 3101;
-    static constexpr int IDC_LAN_LIST        = 3102;
     static constexpr int IDC_BTN_NEW_HOST    = 3103;
     static constexpr int IDC_BTN_SAVE_HOST   = 3104;
     static constexpr int IDC_BTN_DEF_HOST    = 3105;
     static constexpr int IDC_BTN_DEL_HOST    = 3106;
-    static constexpr int IDC_BTN_SCAN        = 3107;
-    static constexpr int IDC_BTN_IMPORT_LAN  = 3108;
     static constexpr int IDC_EDIT_NAME       = 3109;
     static constexpr int IDC_EDIT_IP         = 3110;
     static constexpr int IDC_EDIT_CONN_STR   = 3111;
@@ -753,7 +727,7 @@ private:
         if (req_pass) {
             if (!allow_passcode_prompt) {
                 if (s_lbl_auth_tip_) {
-                    SetWindowTextA(s_lbl_auth_tip_, "Passcode-protected Connection String detected. Click 'Decode String' or 'CONNECT TO HOST' to enter passcode.");
+                    SetWindowTextA(s_lbl_auth_tip_, "Passcode-protected Connection String detected. Click 'Process Key' or 'CONNECT TO HOST' to enter passcode.");
                 }
                 return false;
             }
@@ -764,6 +738,7 @@ private:
                 omni::common::DecodedConnectionString dec;
                 if (omni::common::DecodeConnectionString(raw, pass, dec, err)) {
                     s_decoded_conn_str_raw_ = raw;
+                    s_config_.conn_string_input = raw;
                     s_cur_invite_id_ = dec.invite_id;
                     s_cur_invite_secret_ = dec.invite_secret;
                     s_cur_invite_vport_ = dec.video_port;
@@ -802,6 +777,7 @@ private:
             return false;
         }
         s_decoded_conn_str_raw_ = raw;
+        s_config_.conn_string_input = raw;
         s_cur_invite_id_ = dec.invite_id;
         s_cur_invite_secret_ = dec.invite_secret;
         s_cur_invite_vport_ = dec.video_port;
@@ -861,22 +837,14 @@ private:
         int sel_to_apply = -1;
         for (size_t i = 0; i < s_store_.hosts.size(); ++i) {
             const auto& h = s_store_.hosts[i];
-            std::string online_tag;
-            for (const auto& b : s_hosts_) {
-                if (std::strcmp(b.host_ip, h.host_ip.c_str()) == 0) {
-                    online_tag = " [ONLINE]";
-                    break;
-                }
-            }
             std::string trust_tag = h.encrypted_trust_token_hex.empty() ? " [PAIR]" : " [PAIRED]";
             char line[256];
-            std::snprintf(line, sizeof(line), "%s%s (%s) | %dM%s%s",
+            std::snprintf(line, sizeof(line), "%s%s (%s) | %dM%s",
                           h.is_default ? "* " : "",
                           h.custom_name.c_str(),
                           h.host_ip.c_str(),
                           h.num_monitors,
-                          trust_tag.c_str(),
-                          online_tag.c_str());
+                          trust_tag.c_str());
             SendMessageA(s_list_saved_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line));
             if (_stricmp(h.id.c_str(), s_selected_host_id_.c_str()) == 0) {
                 sel_to_apply = static_cast<int>(i);
@@ -1160,11 +1128,13 @@ private:
         }
     }
 
-    static void LoadHostIntoForm(const omni::common::SavedHostProfile& p) {
-        if (s_edit_conn_str_) SetWindowTextA(s_edit_conn_str_, "");
-        s_decoded_conn_str_raw_.clear();
-        s_cur_invite_id_.clear();
-        s_cur_invite_secret_.clear();
+    static void LoadHostIntoForm(const omni::common::SavedHostProfile& p, bool preserve_conn_str = false) {
+        if (!preserve_conn_str) {
+            if (s_edit_conn_str_) SetWindowTextA(s_edit_conn_str_, "");
+            s_decoded_conn_str_raw_.clear();
+            s_cur_invite_id_.clear();
+            s_cur_invite_secret_.clear();
+        }
         s_cur_invite_vport_ = p.video_port > 0 ? p.video_port : DEFAULT_VIDEO_UDP_PORT;
         s_cur_invite_iport_ = p.input_port > 0 ? p.input_port : DEFAULT_INPUT_UDP_PORT;
         s_cur_trust_token_.clear();
@@ -1231,6 +1201,8 @@ private:
         if (s_cur_invite_iport_ > 0) p.input_port = s_cur_invite_iport_;
         if (!s_cur_trust_token_.empty()) {
             p.encrypted_trust_token_hex = omni::common::DpapiEncryptSecretToHex(s_cur_trust_token_);
+        } else if (!s_cur_invite_id_.empty()) {
+            p.encrypted_trust_token_hex.clear();
         }
         p.custom_name = name_buf;
         p.host_ip     = ip_buf;
@@ -1342,27 +1314,6 @@ private:
         UpdateWindow(hwnd);
     }
 
-    static void SendDiscoveryProbe() {
-        if (s_disc_sock_ == INVALID_SOCKET) return;
-        HostDiscoveryBeacon probe = {};
-        std::memcpy(probe.magic, "OMDC", 4);
-        probe.is_probe = 1;
-
-        sockaddr_in bcast = {};
-        bcast.sin_family = AF_INET;
-        bcast.sin_port = htons(DEFAULT_DISCOVERY_UDP_PORT);
-        bcast.sin_addr.s_addr = INADDR_BROADCAST;
-        sendto(s_disc_sock_, reinterpret_cast<const char*>(&probe), sizeof(probe),
-               0, reinterpret_cast<const sockaddr*>(&bcast), sizeof(bcast));
-
-        sockaddr_in loop = {};
-        loop.sin_family = AF_INET;
-        loop.sin_port = htons(DEFAULT_DISCOVERY_UDP_PORT);
-        inet_pton(AF_INET, "127.0.0.1", &loop.sin_addr);
-        sendto(s_disc_sock_, reinterpret_cast<const char*>(&probe), sizeof(probe),
-               0, reinterpret_cast<const sockaddr*>(&loop), sizeof(loop));
-    }
-
     static std::vector<std::string> QueryLocalIpv4Addresses() {
         std::vector<std::string> ips;
         char hostbuf[256] = {};
@@ -1396,98 +1347,6 @@ private:
         return "127.0.0.1";
     }
 
-    static void PollDiscoveryBeacons() {
-        if (s_disc_sock_ == INVALID_SOCKET) return;
-        char local_comp[MAX_COMPUTERNAME_LENGTH + 1] = {};
-        DWORD comp_sz = sizeof(local_comp);
-        GetComputerNameA(local_comp, &comp_sz);
-
-        bool saved_list_dirty = false;
-        while (true) {
-            HostDiscoveryBeacon beacon = {};
-            sockaddr_in sender = {};
-            int sender_len = sizeof(sender);
-            int r = recvfrom(s_disc_sock_, reinterpret_cast<char*>(&beacon), sizeof(beacon),
-                             0, reinterpret_cast<sockaddr*>(&sender), &sender_len);
-            if (r < static_cast<int>(sizeof(HostDiscoveryBeacon))) break;
-            if (std::memcmp(beacon.magic, "OMDC", 4) != 0 || beacon.is_probe != 0) continue;
-            beacon.hostname[sizeof(beacon.hostname) - 1] = '\0';
-            beacon.host_ip[sizeof(beacon.host_ip) - 1] = '\0';
-            beacon.gpu_name[sizeof(beacon.gpu_name) - 1] = '\0';
-
-            char sender_ip[INET_ADDRSTRLEN] = {};
-            if (inet_ntop(AF_INET, &sender.sin_addr, sender_ip, sizeof(sender_ip))) {
-                if (std::strcmp(sender_ip, "127.0.0.1") != 0 && std::strcmp(sender_ip, "0.0.0.0") != 0) {
-                    strncpy_s(beacon.host_ip, sizeof(beacon.host_ip), sender_ip, _TRUNCATE);
-                }
-            }
-
-            if (omni::common::IsSelfHostBeacon(beacon.hostname, beacon.host_ip, local_comp, s_local_ips_cache_)) {
-                continue;
-            }
-
-            auto format_beacon_line = [&](const HostDiscoveryBeacon& b) -> std::string {
-                bool paired = false;
-                for (const auto& sh : s_store_.hosts) {
-                    if (sh.host_ip == b.host_ip && !sh.encrypted_trust_token_hex.empty()) {
-                        paired = true;
-                        break;
-                    }
-                }
-                char buf[256];
-                std::snprintf(buf, sizeof(buf), "%s (%s) | %uM | %s",
-                              b.hostname, b.host_ip, b.active_monitors,
-                              paired ? "Paired" : "Needs Conn. String");
-                return std::string(buf);
-            };
-            std::string line = format_beacon_line(beacon);
-
-            int existing_idx = -1;
-            for (size_t i = 0; i < s_hosts_.size(); ++i) {
-                if (_stricmp(s_hosts_[i].hostname, beacon.hostname) == 0) {
-                    existing_idx = static_cast<int>(i);
-                    break;
-                }
-            }
-
-            if (existing_idx >= 0) {
-                auto& prev = s_hosts_[existing_idx];
-                bool prev_is_loopback = (std::strcmp(prev.host_ip, "127.0.0.1") == 0);
-                bool new_is_loopback  = (std::strcmp(beacon.host_ip, "127.0.0.1") == 0);
-                if (!prev_is_loopback && new_is_loopback) {
-                    strncpy_s(beacon.host_ip, sizeof(beacon.host_ip), prev.host_ip, _TRUNCATE);
-                    line = format_beacon_line(beacon);
-                }
-                if (std::strcmp(prev.host_ip, beacon.host_ip) != 0 ||
-                    prev.active_monitors != beacon.active_monitors ||
-                    std::strcmp(prev.gpu_name, beacon.gpu_name) != 0) {
-                    int cur_sel = static_cast<int>(SendMessageA(s_list_hosts_, LB_GETCURSEL, 0, 0));
-                    prev = beacon;
-                    SendMessageA(s_list_hosts_, LB_DELETESTRING, existing_idx, 0);
-                    SendMessageA(s_list_hosts_, LB_INSERTSTRING, existing_idx, reinterpret_cast<LPARAM>(line.c_str()));
-                    if (cur_sel == existing_idx) {
-                        SendMessageA(s_list_hosts_, LB_SETCURSEL, existing_idx, 0);
-                    }
-                    saved_list_dirty = true;
-                }
-            } else {
-                s_hosts_.push_back(beacon);
-                int idx = static_cast<int>(SendMessageA(s_list_hosts_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line.c_str())));
-                saved_list_dirty = true;
-                // Only auto-populate form fields on initial discovery if user has no saved hosts yet
-                if (s_hosts_.size() == 1 && s_store_.hosts.empty()) {
-                    SendMessageA(s_list_hosts_, LB_SETCURSEL, idx, 0);
-                    SetWindowTextA(s_edit_name_, beacon.hostname);
-                    SetWindowTextA(s_edit_ip_, beacon.host_ip);
-                    if (beacon.active_monitors >= 1 && beacon.active_monitors <= 4) {
-                        SendMessageA(s_cmb_mons_, CB_SETCURSEL, beacon.active_monitors - 1, 0);
-                    }
-                }
-            }
-        }
-        if (saved_list_dirty) PopulateSavedHostsList();
-    }
-
     static bool SaveCurrentHostProfileFromForm(bool quiet) {
         auto p = ReadHostFromForm();
         if (p.host_ip.empty()) {
@@ -1516,31 +1375,22 @@ private:
     static void CreateHostsControls(HWND hwnd) {
         auto reg = [](HWND h) { s_tab_hosts_ctrls_.push_back(h); return h; };
 
-        // Card 1L: Saved Hosts
+        // Card 1: Saved Host Profiles (Full Width)
         s_list_saved_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", nullptr,
                                             WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                                            206, 86, 294, 72, hwnd, reinterpret_cast<HMENU>(IDC_SAVED_LIST), nullptr, nullptr));
+                                            206, 86, 624, 72, hwnd, reinterpret_cast<HMENU>(IDC_SAVED_LIST), nullptr, nullptr));
         omni::common::SetCtrlFont(s_list_saved_, s_fonts_, omni::common::UiFontRole::Small);
 
-        s_btn_new_host_   = reg(AddOwnerBtn(hwnd, "+ New",       IDC_BTN_NEW_HOST,   206, 165, 92, 28, omni::common::UiFontRole::Small));
-        s_btn_def_host_   = reg(AddOwnerBtn(hwnd, "Set Default", IDC_BTN_DEF_HOST,   306, 165, 108, 28, omni::common::UiFontRole::Small));
-        s_btn_del_host_   = reg(AddOwnerBtn(hwnd, "Delete",      IDC_BTN_DEL_HOST,   422, 165, 78, 28, omni::common::UiFontRole::Small));
-
-        // Card 1R: LAN Discovery
-        s_list_hosts_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", nullptr,
-                                            WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                                            536, 86, 294, 72, hwnd, reinterpret_cast<HMENU>(IDC_LAN_LIST), nullptr, nullptr));
-        omni::common::SetCtrlFont(s_list_hosts_, s_fonts_, omni::common::UiFontRole::Small);
-
-        s_btn_scan_       = reg(AddOwnerBtn(hwnd, "Scan LAN",          IDC_BTN_SCAN,       536, 165, 118, 28, omni::common::UiFontRole::Small));
-        s_btn_import_lan_ = reg(AddOwnerBtn(hwnd, "+ Import to Saved", IDC_BTN_IMPORT_LAN, 660, 165, 170, 28, omni::common::UiFontRole::Small));
+        s_btn_new_host_   = reg(AddOwnerBtn(hwnd, "+ New",       IDC_BTN_NEW_HOST,   206, 165, 196, 28, omni::common::UiFontRole::Small));
+        s_btn_def_host_   = reg(AddOwnerBtn(hwnd, "Set Default", IDC_BTN_DEF_HOST,   410, 165, 224, 28, omni::common::UiFontRole::Small));
+        s_btn_del_host_   = reg(AddOwnerBtn(hwnd, "Delete",      IDC_BTN_DEL_HOST,   642, 165, 188, 28, omni::common::UiFontRole::Small));
 
         // Card 2: Target Connection & Connection String Authentication
         s_lbl_conn_str_ = reg(AddLabel(hwnd, "Conn. String:", 206, 242, 96, 20));
         s_edit_conn_str_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
                                                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
                                                304, 240, 396, 24, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_CONN_STR), nullptr, nullptr));
-        s_btn_decode_str_ = reg(AddOwnerBtn(hwnd, "Decode String", IDC_BTN_DECODE_STR, 708, 240, 140, 24, omni::common::UiFontRole::Small));
+        s_btn_decode_str_ = reg(AddOwnerBtn(hwnd, "Process Key", IDC_BTN_DECODE_STR, 708, 240, 140, 24, omni::common::UiFontRole::Small));
         omni::common::SetCtrlFont(s_edit_conn_str_, s_fonts_, omni::common::UiFontRole::Body);
 
         s_lbl_name_ = reg(AddLabel(hwnd, "Custom Name:", 206, 276, 96, 20));
@@ -1555,16 +1405,16 @@ private:
         omni::common::SetCtrlFont(s_edit_name_, s_fonts_, omni::common::UiFontRole::Body);
         omni::common::SetCtrlFont(s_edit_ip_,   s_fonts_, omni::common::UiFontRole::Body);
 
-        s_rad_mirror_ = reg(CreateWindowExA(0, "BUTTON", "Mirror Active Console Session",
-                                            WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP,
-                                            206, 308, 234, 22, hwnd, reinterpret_cast<HMENU>(IDC_RAD_MIRROR), nullptr, nullptr));
         s_rad_rdp_ = reg(CreateWindowExA(0, "BUTTON", "Windows / AD User Logon (Virtual Displays && Lock)",
-                                         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-                                         446, 308, 388, 22, hwnd, reinterpret_cast<HMENU>(IDC_RAD_RDP), nullptr, nullptr));
-        omni::common::SetCtrlFont(s_rad_mirror_, s_fonts_, omni::common::UiFontRole::Body);
+                                         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP,
+                                         206, 308, 384, 22, hwnd, reinterpret_cast<HMENU>(IDC_RAD_RDP), nullptr, nullptr));
+        s_rad_mirror_ = reg(CreateWindowExA(0, "BUTTON", "Mirror Active Console Session",
+                                            WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
+                                            598, 308, 236, 22, hwnd, reinterpret_cast<HMENU>(IDC_RAD_MIRROR), nullptr, nullptr));
         omni::common::SetCtrlFont(s_rad_rdp_,    s_fonts_, omni::common::UiFontRole::Body);
-        omni::common::TagControlSurface(s_rad_mirror_, 1);
+        omni::common::SetCtrlFont(s_rad_mirror_, s_fonts_, omni::common::UiFontRole::Body);
         omni::common::TagControlSurface(s_rad_rdp_, 1);
+        omni::common::TagControlSurface(s_rad_mirror_, 1);
 
         s_lbl_user_ = reg(AddLabel(hwnd, "User / Domain:", 206, 342, 100, 20));
         s_edit_user_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", s_config_.win_username.c_str(),
@@ -1618,6 +1468,10 @@ private:
             auto temp = omni::common::MakeDefaultProfileFromSettings(s_store_.app_settings);
             temp.host_ip = s_config_.host_ip;
             LoadHostIntoForm(temp);
+        }
+        if (!s_config_.conn_string_input.empty() && s_edit_conn_str_) {
+            SetWindowTextA(s_edit_conn_str_, s_config_.conn_string_input.c_str());
+            DecodeConnectionStringBox(hwnd, false, true);
         }
         PopulateSavedHostsList();
     }
@@ -1886,22 +1740,13 @@ private:
         int c1l_w = (lay.h_card1l.right - lay.h_card1l.left) - s(28);
         mv(s_list_saved_, c1l_x, s(86), c1l_w, s(66 + dh));
         int btn_y1 = s(158 + dh);
-        int gap_s = s(6);
-        int w_new  = std::max(s(80), (c1l_w - gap_s * 2) * 30 / 100);
-        int w_def  = std::max(s(96), (c1l_w - gap_s * 2) * 38 / 100);
-        int w_del  = std::max(s(72), c1l_w - (w_new + w_def + gap_s * 2));
+        int gap_s = s(8);
+        int w_new  = std::max(s(100), (c1l_w - gap_s * 2) * 30 / 100);
+        int w_def  = std::max(s(120), (c1l_w - gap_s * 2) * 40 / 100);
+        int w_del  = std::max(s(100), c1l_w - (w_new + w_def + gap_s * 2));
         mv(s_btn_new_host_, c1l_x, btn_y1, w_new, s(28));
         mv(s_btn_def_host_, c1l_x + w_new + gap_s, btn_y1, w_def, s(28));
         mv(s_btn_del_host_, c1l_x + w_new + w_def + gap_s * 2, btn_y1, w_del, s(28));
-
-        int c1r_x = lay.h_card1r.left + s(12);
-        int c1r_w = (lay.h_card1r.right - lay.h_card1r.left) - s(26);
-        mv(s_list_hosts_, c1r_x, s(86), c1r_w, s(66 + dh));
-        int gap_r = s(6);
-        int w_scan = std::max(s(118), (c1r_w - gap_r) * 41 / 100);
-        int w_imp  = std::max(s(150), c1r_w - gap_r - w_scan);
-        mv(s_btn_scan_,       c1r_x, btn_y1, w_scan, s(28));
-        mv(s_btn_import_lan_, c1r_x + w_scan + gap_r, btn_y1, w_imp, s(28));
 
         int dec_w = s(140);
         int dec_x = lay.main_r - s(16) - dec_w;
@@ -1920,9 +1765,9 @@ private:
         mv(s_edit_ip_,         x_ip_ed,  s(274 + dh), s(148 + dw_ip),   s(24));
         mv(s_lbl_trust_badge_, x_trust,  s(276 + dh), std::max(s(120), lay.main_r - s(14) - x_trust), s(20));
 
-        int x_rad_rdp = s(446 + dw / 4);
-        mv(s_rad_mirror_, s(206),    s(308 + dh), s(234), s(22));
-        mv(s_rad_rdp_,    x_rad_rdp, s(308 + dh), std::max(s(388), lay.main_r - x_rad_rdp - s(10)), s(22));
+        int x_rad_mirror = s(598 + dw / 2);
+        mv(s_rad_rdp_,    s(206),       s(308 + dh), std::max(s(380), x_rad_mirror - s(206) - s(8)), s(22));
+        mv(s_rad_mirror_, x_rad_mirror, s(308 + dh), std::max(s(234), lay.main_r - x_rad_mirror - s(10)), s(22));
 
         int dw_u = dw / 2;
         int x_pass_lbl = s(522 + dw_u);
@@ -2399,7 +2244,6 @@ private:
 
                 if (s_active_tab_ == Tab::Hosts) {
                     omni::common::DrawTechCard(mem, lay.h_card1l, s_palette_, "SAVED HOST PROFILES", s_fonts_.card, dpi);
-                    omni::common::DrawTechCard(mem, lay.h_card1r, s_palette_, "LAN AUTO-DISCOVERY", s_fonts_.card, dpi);
                     omni::common::DrawTechCard(mem, lay.h_card2,  s_palette_, "TARGET IDENTITY & CONNECTION STRING", s_fonts_.card, dpi);
                     omni::common::DrawTechCard(mem, lay.h_card3,  s_palette_, "PER-HOST DISPLAY & PERIPHERAL DEFAULTS", s_fonts_.card, dpi);
                 } else if (s_active_tab_ == Tab::HostServer) {
@@ -2502,7 +2346,6 @@ private:
                 if (HandleTrayAction(hwnd)) {
                     return 0;
                 }
-                PollDiscoveryBeacons();
                 if (++s_host_poll_ticks_ >= 4) {
                     s_host_poll_ticks_ = 0;
                     if (s_active_tab_ == Tab::HostServer) {
@@ -2542,56 +2385,32 @@ private:
                     if (sel >= 0 && sel < static_cast<int>(s_store_.hosts.size())) {
                         const auto& p = s_store_.hosts[static_cast<size_t>(sel)];
                         s_selected_host_id_ = p.id;
+                        s_config_.conn_string_input.clear();
                         LoadHostIntoForm(p);
                         InvalidateRect(hwnd, nullptr, FALSE);
-                    }
-                } else if (id == IDC_LAN_LIST && (code == LBN_SELCHANGE || code == LBN_DBLCLK)) {
-                    int sel = static_cast<int>(SendMessageA(s_list_hosts_, LB_GETCURSEL, 0, 0));
-                    if (sel >= 0 && sel < static_cast<int>(s_hosts_.size())) {
-                        const auto& b = s_hosts_[static_cast<size_t>(sel)];
-                        // Match existing saved profile by IP or start fresh so Save Host never clobbers another host
-                        int matched_saved = -1;
-                        for (size_t i = 0; i < s_store_.hosts.size(); ++i) {
-                            if (s_store_.hosts[i].host_ip == b.host_ip) {
-                                matched_saved = static_cast<int>(i);
-                                break;
-                            }
-                        }
-                        if (matched_saved >= 0) {
-                            const auto& saved = s_store_.hosts[static_cast<size_t>(matched_saved)];
-                            s_selected_host_id_ = saved.id;
-                            SendMessageA(s_list_saved_, LB_SETCURSEL, matched_saved, 0);
-                            LoadHostIntoForm(saved);
-                        } else {
-                            s_selected_host_id_.clear();
-                            s_cur_trust_token_.clear();
-                            s_cur_invite_id_.clear();
-                            s_cur_invite_secret_.clear();
-                            SendMessageA(s_list_saved_, LB_SETCURSEL, static_cast<WPARAM>(-1), 0);
-                            SetWindowTextA(s_edit_name_, b.hostname);
-                            SetWindowTextA(s_edit_ip_, b.host_ip);
-                            UpdateTrustStatusUi();
-                            if (b.active_monitors >= 1 && b.active_monitors <= 4) {
-                                SendMessageA(s_cmb_mons_, CB_SETCURSEL, b.active_monitors - 1, 0);
-                            }
-                            if (s_lbl_auth_tip_) {
-                                SetWindowTextA(s_lbl_auth_tip_, "Discovered LAN host selected. Paste a Connection String from the Host to pair and connect.");
-                            }
-                        }
-                        if (code == LBN_DBLCLK) {
-                            SendMessageA(hwnd, WM_COMMAND, IDC_BTN_IMPORT_LAN, 0);
-                        }
                     }
                 } else if (id == IDC_EDIT_CONN_STR && code == EN_CHANGE) {
                     char cbuf[1024] = {};
                     GetWindowTextA(s_edit_conn_str_, cbuf, sizeof(cbuf));
-                    if (omni::common::TrimConnStringToken(cbuf).rfind(omni::common::kConnStringPrefix, 0) == 0) {
+                    s_config_.conn_string_input = omni::common::TrimConnStringToken(cbuf);
+                    if (s_config_.conn_string_input.rfind(omni::common::kConnStringPrefix, 0) == 0) {
                         DecodeConnectionStringBox(hwnd, false, true);
                     }
                 } else if (id == IDC_BTN_DECODE_STR) {
-                    DecodeConnectionStringBox(hwnd, true, false);
+                    char cbuf[1024] = {};
+                    if (s_edit_conn_str_) GetWindowTextA(s_edit_conn_str_, cbuf, sizeof(cbuf));
+                    if (omni::common::TrimConnStringToken(cbuf).empty()) {
+                        MessageBoxA(hwnd,
+                                    "Paste a Connection String in the field above, then click 'Process Key'.",
+                                    "Omni RD - Connection String Empty",
+                                    MB_ICONINFORMATION | MB_OK);
+                        if (s_edit_conn_str_) SetFocus(s_edit_conn_str_);
+                    } else {
+                        DecodeConnectionStringBox(hwnd, true, false);
+                    }
                 } else if (id == IDC_BTN_NEW_HOST) {
                     s_selected_host_id_.clear();
+                    s_config_.conn_string_input.clear();
                     auto fresh = omni::common::MakeDefaultProfileFromSettings(s_store_.app_settings);
                     fresh.host_ip.clear();
                     LoadHostIntoForm(fresh);
@@ -2616,6 +2435,7 @@ private:
                         omni::common::DeleteHostProfile(s_store_.hosts, s_store_.hosts[static_cast<size_t>(sel)].id);
                         omni::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
                         int next_def = omni::common::FindDefaultHostIndex(s_store_.hosts);
+                        s_config_.conn_string_input.clear();
                         if (next_def >= 0) {
                             s_selected_host_id_ = s_store_.hosts[static_cast<size_t>(next_def)].id;
                             LoadHostIntoForm(s_store_.hosts[static_cast<size_t>(next_def)]);
@@ -2624,33 +2444,6 @@ private:
                         }
                         PopulateSavedHostsList();
                         SetWindowTextA(s_lbl_host_hint_, ("Deleted saved host '" + removed_name + "'.").c_str());
-                    }
-                } else if (id == IDC_BTN_SCAN) {
-                    s_hosts_.clear();
-                    SendMessageA(s_list_hosts_, LB_RESETCONTENT, 0, 0);
-                    SendDiscoveryProbe();
-                    OMNI_LOG_ACT("LauncherScanNetwork");
-                } else if (id == IDC_BTN_IMPORT_LAN) {
-                    int sel = static_cast<int>(SendMessageA(s_list_hosts_, LB_GETCURSEL, 0, 0));
-                    if (sel >= 0 && sel < static_cast<int>(s_hosts_.size())) {
-                        const auto& b = s_hosts_[static_cast<size_t>(sel)];
-                        auto p = omni::common::MakeDefaultProfileFromSettings(s_store_.app_settings);
-                        for (const auto& existing : s_store_.hosts) {
-                            if (existing.host_ip == b.host_ip) {
-                                p = existing;
-                                break;
-                            }
-                        }
-                        if (p.custom_name.empty()) p.custom_name = b.hostname[0] ? b.hostname : b.host_ip;
-                        p.host_ip      = b.host_ip;
-                        p.video_port   = b.default_video_port > 0 ? b.default_video_port : DEFAULT_VIDEO_UDP_PORT;
-                        p.input_port   = b.host_input_port > 0 ? b.host_input_port : DEFAULT_INPUT_UDP_PORT;
-                        p.num_monitors = std::clamp<int>(b.active_monitors, 1, 4);
-                        s_selected_host_id_ = omni::common::UpsertHostProfile(s_store_.hosts, p);
-                        omni::common::SaveClientProfilesToPath(s_store_, s_profiles_path_);
-                        LoadHostIntoForm(p);
-                        PopulateSavedHostsList();
-                        SetWindowTextA(s_lbl_host_hint_, ("Saved '" + p.custom_name + "' in Saved Hosts.").c_str());
                     }
                 } else if (id == IDC_RAD_MIRROR || id == IDC_RAD_RDP) {
                     bool rdp = (SendMessageA(s_rad_rdp_, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -2847,6 +2640,7 @@ private:
                         char cbuf[1024] = {};
                         GetWindowTextA(s_edit_conn_str_, cbuf, sizeof(cbuf));
                         std::string raw_cs = omni::common::TrimConnStringToken(cbuf);
+                        s_config_.conn_string_input = raw_cs;
                         if (!raw_cs.empty() && raw_cs != s_decoded_conn_str_raw_) {
                             if (!DecodeConnectionStringBox(hwnd, true, false)) {
                                 return 0;
@@ -2956,9 +2750,6 @@ private:
     static inline int s_win_w_ = kMinWinW;
     static inline int s_win_h_ = kMinWinH;
 
-    static inline SOCKET s_disc_sock_ = INVALID_SOCKET;
-    static inline std::vector<HostDiscoveryBeacon> s_hosts_;
-
     static inline std::vector<HWND> s_tab_hosts_ctrls_;
     static inline std::vector<HWND> s_tab_host_srv_ctrls_;
     static inline std::vector<HWND> s_tab_settings_ctrls_;
@@ -2970,14 +2761,11 @@ private:
     static inline HWND s_btn_nav_logs_     = nullptr;
 
     static inline HWND s_list_saved_ = nullptr;
-    static inline HWND s_list_hosts_ = nullptr;
     static inline HWND s_btn_new_host_ = nullptr;
     static inline HWND s_btn_save_host_ = nullptr;
     static inline HWND s_btn_save_display_host_ = nullptr;
     static inline HWND s_btn_def_host_ = nullptr;
     static inline HWND s_btn_del_host_ = nullptr;
-    static inline HWND s_btn_scan_ = nullptr;
-    static inline HWND s_btn_import_lan_ = nullptr;
     static inline HWND s_lbl_conn_str_ = nullptr;
     static inline HWND s_edit_conn_str_ = nullptr;
     static inline HWND s_btn_decode_str_ = nullptr;

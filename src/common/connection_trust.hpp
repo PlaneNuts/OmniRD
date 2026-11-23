@@ -75,6 +75,9 @@ struct TrustedClientRecord {
     std::string client_info;
     std::string connection_type;
     std::string token_hash;
+    int64_t     token_expires_epoch = 0; // 0 = no expiration; >0 = copied from invite Time Limit
+    uint32_t    token_max_uses = 0;      // 0 = unlimited until expired/revoked; 1 = one-time use
+    uint32_t    token_uses_count = 0;
     int64_t     paired_epoch = 0;
     int64_t     last_connected_epoch = 0;
     std::string last_connected_str;
@@ -721,8 +724,11 @@ inline HostTrustStore LoadHostTrustStoreUnlocked(const std::string& path) {
             else if (k == "ip")          cur_cli.client_ip = v;
             else if (k == "info")        cur_cli.client_info = v;
             else if (k == "type")        cur_cli.connection_type = v;
-            else if (k == "token_hash")  cur_cli.token_hash = v;
-            else if (k == "paired_epoch") cur_cli.paired_epoch = _strtoi64(v.c_str(), nullptr, 10);
+            else if (k == "token_hash")    cur_cli.token_hash = v;
+            else if (k == "token_expires") cur_cli.token_expires_epoch = _strtoi64(v.c_str(), nullptr, 10);
+            else if (k == "token_max_uses") cur_cli.token_max_uses = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 10));
+            else if (k == "token_uses_count") cur_cli.token_uses_count = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 10));
+            else if (k == "paired_epoch")  cur_cli.paired_epoch = _strtoi64(v.c_str(), nullptr, 10);
             else if (k == "last_epoch")  cur_cli.last_connected_epoch = _strtoi64(v.c_str(), nullptr, 10);
             else if (k == "last_str")    cur_cli.last_connected_str = v;
             else if (k == "count")       cur_cli.session_count = std::max<uint32_t>(1, static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 10)));
@@ -778,6 +784,9 @@ inline bool SaveHostTrustStoreUnlocked(const HostTrustStore& store, const std::s
             out << "info=" << SanitizeTrustField(c.client_info) << "\n";
             out << "type=" << SanitizeTrustField(c.connection_type) << "\n";
             out << "token_hash=" << SanitizeTrustField(c.token_hash) << "\n";
+            out << "token_expires=" << c.token_expires_epoch << "\n";
+            out << "token_max_uses=" << c.token_max_uses << "\n";
+            out << "token_uses_count=" << c.token_uses_count << "\n";
             out << "paired_epoch=" << c.paired_epoch << "\n";
             out << "last_epoch=" << c.last_connected_epoch << "\n";
             out << "last_str=" << SanitizeTrustField(c.last_connected_str) << "\n";
@@ -956,14 +965,28 @@ inline HostAuthCheckResult AuthorizeClientAttempt(const std::string& trust_path,
         const std::string presented_hash = ComputeSha256Hex(auth_token);
         for (const auto& c : store.clients) {
             if (_stricmp(c.client_id.c_str(), cid.c_str()) == 0) {
-                if (ConstantTimeEquals(presented_hash, c.token_hash)) {
+                if (!c.token_hash.empty() && ConstantTimeEquals(presented_hash, c.token_hash)) {
+                    if (c.token_expires_epoch > 0 && now > c.token_expires_epoch) {
+                        res.client_was_rejected = true;
+                        res.reason = "Your Connection String / trust token time limit has expired. Paste a new Connection String from the Host.";
+                        return res;
+                    }
+                    if (c.token_max_uses > 0 && c.token_uses_count >= c.token_max_uses) {
+                        res.client_was_rejected = true;
+                        res.reason = "This one-time access token has already been used. Paste a new Connection String from the Host.";
+                        return res;
+                    }
                     res.authorized = true;
                     res.used_invite = false;
                     res.reason = "Trusted client verified.";
                     return res;
                 }
                 res.client_was_rejected = true;
-                res.reason = "Saved trust token is no longer valid. Paste a new Connection String to reconnect.";
+                if (c.token_max_uses > 0 && c.token_uses_count >= c.token_max_uses) {
+                    res.reason = "Your previous one-time access has already been used. Paste a new Connection String from the Host.";
+                } else {
+                    res.reason = "Saved trust token is no longer valid. Paste a new Connection String to reconnect.";
+                }
                 return res;
             }
         }
@@ -996,17 +1019,24 @@ inline bool CommitClientPairingAndSession(const std::string& trust_path,
     std::lock_guard<std::mutex> lk(GetHostTrustFileMutex());
     HostTrustStore store = LoadHostTrustStoreUnlocked(trust_path);
 
+    bool have_inv = false;
+    int64_t inv_expires = 0;
+    uint32_t inv_max_uses = 0;
     if (!used_invite_id.empty()) {
         for (auto& inv : store.invites) {
             if (_stricmp(inv.invite_id.c_str(), used_invite_id.c_str()) == 0) {
                 inv.uses_count++;
+                have_inv = true;
+                inv_expires = inv.expires_epoch;
+                inv_max_uses = inv.max_uses;
                 break;
             }
         }
     }
 
+    const bool allow_persistent_token = issue_new_token && (!have_inv || inv_max_uses == 0);
     std::string new_token_hash;
-    if (issue_new_token) {
+    if (allow_persistent_token) {
         out_issued_token = GenerateRandomHex(32); // 64 hex chars (256-bit persistent trust token)
         new_token_hash = ComputeSha256Hex(out_issued_token);
     }
@@ -1018,8 +1048,20 @@ inline bool CommitClientPairingAndSession(const std::string& trust_path,
             c.client_ip = client_ip;
             c.client_info = client_info;
             c.connection_type = conn_type;
-            if (!new_token_hash.empty()) {
-                c.token_hash = new_token_hash;
+            if (have_inv) {
+                c.token_expires_epoch = inv_expires;
+                c.token_max_uses = inv_max_uses;
+                c.token_uses_count = 1;
+                if (inv_max_uses > 0) {
+                    c.token_hash.clear();
+                } else if (!new_token_hash.empty()) {
+                    c.token_hash = new_token_hash;
+                }
+            } else {
+                if (!new_token_hash.empty()) {
+                    c.token_hash = new_token_hash;
+                }
+                c.token_uses_count = std::max<uint32_t>(1, c.token_uses_count + 1);
             }
             c.last_connected_epoch = now;
             c.last_connected_str = FormatTrustTimestamp(now);
@@ -1029,7 +1071,7 @@ inline bool CommitClientPairingAndSession(const std::string& trust_path,
         }
     }
     if (!updated) {
-        if (new_token_hash.empty()) {
+        if (!have_inv && new_token_hash.empty() && allow_persistent_token) {
             out_issued_token = GenerateRandomHex(32);
             new_token_hash = ComputeSha256Hex(out_issued_token);
         }
@@ -1040,6 +1082,9 @@ inline bool CommitClientPairingAndSession(const std::string& trust_path,
         rec.client_info = client_info;
         rec.connection_type = conn_type;
         rec.token_hash = new_token_hash;
+        rec.token_expires_epoch = have_inv ? inv_expires : 0;
+        rec.token_max_uses = have_inv ? inv_max_uses : 0;
+        rec.token_uses_count = 1;
         rec.paired_epoch = now;
         rec.last_connected_epoch = now;
         rec.last_connected_str = FormatTrustTimestamp(now);

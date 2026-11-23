@@ -42,7 +42,7 @@ struct SavedHostProfile {
     uint16_t    video_port = DEFAULT_VIDEO_UDP_PORT;
     uint16_t    input_port = DEFAULT_INPUT_UDP_PORT;
     std::string access_code;
-    bool        rdp_user_logon = false;
+    bool        rdp_user_logon = true;
     std::string win_username;
     std::string encrypted_password_hex;
     std::string encrypted_trust_token_hex;
