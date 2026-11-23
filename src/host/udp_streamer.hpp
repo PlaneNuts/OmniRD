@@ -34,6 +34,7 @@
 #include "vdd_manager.hpp"
 #include "../common/connection_trust.hpp"
 #include "../common/host_state.hpp"
+#include "../common/input_routing.hpp"
 #include "../common/logger.hpp"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -275,14 +276,21 @@ public:
         return &stream_input_activity_us_[(stream_id < 4) ? stream_id : 0];
     }
 
-    bool WasRecentRemoteWinlogonActivity(int64_t window_us = 30'000'000) const {
+    bool WasRecentRemoteWinlogonActivity(int64_t window_us = 90'000'000) const {
         int64_t last_us = last_winlogon_remote_input_us_.load(std::memory_order_acquire);
         if (last_us <= 0) return false;
         int64_t now_us = QpcClock::NowMicroseconds();
         return (now_us >= last_us) && ((now_us - last_us) <= window_us);
     }
 
-    bool WasRecentAutoUnlock(int64_t window_us = 25'000'000) const {
+    bool WasRecentRemoteActivity(int64_t window_us = 10'000'000) const {
+        int64_t last_us = last_remote_any_input_us_.load(std::memory_order_acquire);
+        if (last_us <= 0) return false;
+        int64_t now_us = QpcClock::NowMicroseconds();
+        return (now_us >= last_us) && ((now_us - last_us) <= window_us);
+    }
+
+    bool WasRecentAutoUnlock(int64_t window_us = 45'000'000) const {
         int64_t last_us = last_auto_unlock_armed_us_.load(std::memory_order_acquire);
         if (last_us <= 0) return false;
         int64_t now_us = QpcClock::NowMicroseconds();
@@ -1659,16 +1667,22 @@ private:
                 }
             }
 
-            if (pkt.msg_type == INPUT_MSG_MOUSE_BUTTON ||
+            if (pkt.msg_type == INPUT_MSG_MOUSE_MOVE ||
+                pkt.msg_type == INPUT_MSG_MOUSE_BUTTON ||
                 pkt.msg_type == INPUT_MSG_MOUSE_WHEEL ||
                 pkt.msg_type == INPUT_MSG_KEY) {
-                // Only discrete actions (clicks/wheel/keys) wake idle capture; continuous mouse motion
-                // already streams on the cursor channel and real hover/drag pixel updates mark DXGI dirty.
-                uint32_t act_sid = (pkt.stream_id < 4) ? pkt.stream_id : 0;
-                stream_input_activity_us_[act_sid].store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
-                if ((pkt.msg_type == INPUT_MSG_MOUSE_BUTTON || pkt.msg_type == INPUT_MSG_KEY) &&
-                    !IsInputDesktopDefault()) {
-                    last_winlogon_remote_input_us_.store(QpcClock::NowMicroseconds(), std::memory_order_release);
+                int64_t in_now_us = QpcClock::NowMicroseconds();
+                last_remote_any_input_us_.store(in_now_us, std::memory_order_release);
+                if (!IsInputDesktopDefault()) {
+                    last_winlogon_remote_input_us_.store(in_now_us, std::memory_order_release);
+                }
+                if (pkt.msg_type == INPUT_MSG_MOUSE_BUTTON ||
+                    pkt.msg_type == INPUT_MSG_MOUSE_WHEEL ||
+                    pkt.msg_type == INPUT_MSG_KEY) {
+                    // Only discrete actions (clicks/wheel/keys) wake idle capture; continuous mouse motion
+                    // already streams on the cursor channel and real hover/drag pixel updates mark DXGI dirty.
+                    uint32_t act_sid = (pkt.stream_id < 4) ? pkt.stream_id : 0;
+                    stream_input_activity_us_[act_sid].store(in_now_us, std::memory_order_relaxed);
                 }
             }
 
@@ -1863,18 +1877,12 @@ private:
             case INPUT_MSG_KEY: {
                 input.type = INPUT_KEYBOARD;
                 input.ki.wVk = static_cast<WORD>(pkt.vk_code);
-                WORD vsc = (pkt.scan_code != 0) ? static_cast<WORD>(pkt.scan_code & 0xFFFF)
-                                                : static_cast<WORD>(MapVirtualKeyA(pkt.vk_code, MAPVK_VK_TO_VSC));
+                WORD raw_low = static_cast<WORD>(pkt.scan_code & 0xFFu);
+                WORD vsc = (raw_low != 0) ? raw_low
+                                          : static_cast<WORD>(MapVirtualKeyA(pkt.vk_code, MAPVK_VK_TO_VSC) & 0xFFu);
                 input.ki.wScan = vsc;
                 input.ki.dwFlags = (pkt.button_or_state == 0) ? KEYEVENTF_KEYUP : 0;
-                if (pkt.vk_code == VK_LEFT || pkt.vk_code == VK_RIGHT ||
-                    pkt.vk_code == VK_UP || pkt.vk_code == VK_DOWN ||
-                    pkt.vk_code == VK_HOME || pkt.vk_code == VK_END ||
-                    pkt.vk_code == VK_PRIOR || pkt.vk_code == VK_NEXT ||
-                    pkt.vk_code == VK_INSERT || pkt.vk_code == VK_DELETE ||
-                    pkt.vk_code == VK_DIVIDE || pkt.vk_code == VK_RCONTROL ||
-                    pkt.vk_code == VK_RMENU || pkt.vk_code == VK_LWIN ||
-                    pkt.vk_code == VK_RWIN || pkt.vk_code == VK_APPS) {
+                if (omni::common::ShouldSetExtendedKeyFlag(pkt.vk_code, pkt.scan_code)) {
                     input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
                 }
                 send_input_with_retry(input);
@@ -1971,6 +1979,7 @@ private:
     std::atomic<uint64_t> bytes_sent_{0};
     std::atomic<int64_t> stream_input_activity_us_[4] = {};
     std::atomic<int64_t> last_winlogon_remote_input_us_{0};
+    std::atomic<int64_t> last_remote_any_input_us_{0};
 
     std::atomic<uint32_t> clipboard_tx_id_{1};
     omni::common::ClipboardReassembler clipboard_reassembler_;

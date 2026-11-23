@@ -164,4 +164,33 @@ inline bool ShouldForwardSystemKeyCombo(
     return stream_is_fullscreen;
 }
 
+inline bool IsStandardExtendedKeyVk(uint32_t vk) {
+    return vk == VK_LEFT || vk == VK_RIGHT ||
+           vk == VK_UP || vk == VK_DOWN ||
+           vk == VK_HOME || vk == VK_END ||
+           vk == VK_PRIOR || vk == VK_NEXT ||
+           vk == VK_INSERT || vk == VK_DELETE ||
+           vk == VK_DIVIDE || vk == VK_RCONTROL ||
+           vk == VK_RMENU || vk == VK_LWIN ||
+           vk == VK_RWIN || vk == VK_APPS ||
+           vk == VK_SNAPSHOT;
+}
+
+// Determines whether SendInput should set KEYEVENTF_EXTENDEDKEY.
+// Uses explicit 0xE000 prefix from client wire scan_code when present so Numpad keys
+// (even NumLock-OFF navigation keys) are cleanly distinguished from dedicated arrow/nav cluster keys.
+inline bool ShouldSetExtendedKeyFlag(uint32_t vk, uint32_t wire_scan_code) {
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return false;
+    if (vk == VK_DECIMAL || vk == VK_MULTIPLY || vk == VK_SUBTRACT || vk == VK_ADD || vk == VK_CLEAR) {
+        return false;
+    }
+    if ((wire_scan_code & 0xFF00u) == 0xE000u) {
+        return true;
+    }
+    if ((wire_scan_code & 0xFF00u) == 0x0100u) {
+        return false; // Explicitly non-extended numpad scan code tagged by client
+    }
+    return IsStandardExtendedKeyVk(vk);
+}
+
 } // namespace omni::common

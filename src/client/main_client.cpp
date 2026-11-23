@@ -860,10 +860,38 @@ static void RenderStreamWindow(StreamRenderState* s,
     SDL_RenderPresent(s->renderer);
 }
 
-static uint32_t SdlKeyToWin32Vk(SDL_Scancode scancode, SDL_Keycode key, uint16_t raw_scan) {
-    // 1. If we have a native Windows scan code from SDL on Windows client, map it directly
+static uint32_t SdlKeyToWin32Vk(SDL_Scancode scancode, SDL_Keycode key, uint16_t raw_scan, SDL_Keymod mod = 0) {
+    // 1. Handle physical Numpad keys BEFORE MapVirtualKeyA(raw_scan): Windows MapVirtualKeyA maps
+    //    numpad scancodes (0x47..0x53) to VK_HOME/VK_UP/VK_END/VK_CLEAR regardless of NumLock state,
+    //    which breaks typing numbers 0..9 on the Numpad!
+    const bool numlock_on = ((mod & SDL_KMOD_NUM) != 0);
+    if (scancode >= SDL_SCANCODE_KP_1 && scancode <= SDL_SCANCODE_KP_9) {
+        if (numlock_on || (key >= SDLK_KP_1 && key <= SDLK_KP_9)) {
+            return static_cast<uint32_t>(VK_NUMPAD1 + (scancode - SDL_SCANCODE_KP_1));
+        }
+        static constexpr UINT kKpNavVks[9] = {
+            VK_END, VK_DOWN, VK_NEXT, VK_LEFT, VK_CLEAR, VK_RIGHT, VK_HOME, VK_UP, VK_PRIOR
+        };
+        return static_cast<uint32_t>(kKpNavVks[scancode - SDL_SCANCODE_KP_1]);
+    }
+    switch (scancode) {
+        case SDL_SCANCODE_KP_0:
+            return (numlock_on || key == SDLK_KP_0) ? static_cast<uint32_t>(VK_NUMPAD0)
+                                                   : static_cast<uint32_t>(VK_INSERT);
+        case SDL_SCANCODE_KP_PERIOD:
+            return (numlock_on || key == SDLK_KP_PERIOD) ? static_cast<uint32_t>(VK_DECIMAL)
+                                                        : static_cast<uint32_t>(VK_DELETE);
+        case SDL_SCANCODE_KP_DIVIDE:    return VK_DIVIDE;
+        case SDL_SCANCODE_KP_MULTIPLY:  return VK_MULTIPLY;
+        case SDL_SCANCODE_KP_MINUS:     return VK_SUBTRACT;
+        case SDL_SCANCODE_KP_PLUS:      return VK_ADD;
+        case SDL_SCANCODE_KP_ENTER:     return VK_RETURN;
+        default: break;
+    }
+
+    // 2. If we have a native Windows scan code from SDL on Windows client, map it directly
     if (raw_scan != 0) {
-        UINT vk = MapVirtualKeyA(raw_scan, MAPVK_VSC_TO_VK_EX);
+        UINT vk = MapVirtualKeyA(raw_scan & 0xFFu, MAPVK_VSC_TO_VK_EX);
         if (vk != 0) return vk;
     }
 
@@ -2483,7 +2511,7 @@ int main(int argc, char* argv[]) {
                         }
 
                         if (!streams[win_idx]->input_locked) {
-                            uint32_t vk = SdlKeyToWin32Vk(ev.key.scancode, ev.key.key, ev.key.raw);
+                            uint32_t vk = SdlKeyToWin32Vk(ev.key.scancode, ev.key.key, ev.key.raw, ev.key.mod);
                             if (vk == VK_LWIN || vk == VK_RWIN) {
                                 if (!omni::common::ShouldForwardSystemKeyCombo(
                                         win_key_mode, true, streams[win_idx]->is_fullscreen, streams[win_idx]->input_locked)) {
@@ -2496,8 +2524,18 @@ int main(int argc, char* argv[]) {
                                 pkt.stream_id = static_cast<uint8_t>(win_idx);
                                 pkt.button_or_state = is_down ? 1 : 0;
                                 pkt.vk_code = vk;
-                                pkt.scan_code = (ev.key.raw != 0) ? static_cast<uint32_t>(ev.key.raw)
-                                                                  : static_cast<uint32_t>(MapVirtualKeyA(vk, MAPVK_VK_TO_VSC));
+                                uint32_t base_scan = (ev.key.raw != 0)
+                                    ? static_cast<uint32_t>(ev.key.raw & 0xFFu)
+                                    : static_cast<uint32_t>(MapVirtualKeyA(vk, MAPVK_VK_TO_VSC) & 0xFFu);
+                                bool is_kp_non_ext = (ev.key.scancode >= SDL_SCANCODE_KP_1 && ev.key.scancode <= SDL_SCANCODE_KP_0) ||
+                                                     ev.key.scancode == SDL_SCANCODE_KP_PERIOD ||
+                                                     ev.key.scancode == SDL_SCANCODE_KP_MULTIPLY ||
+                                                     ev.key.scancode == SDL_SCANCODE_KP_MINUS ||
+                                                     ev.key.scancode == SDL_SCANCODE_KP_PLUS;
+                                bool is_ext_sc = (ev.key.scancode == SDL_SCANCODE_KP_ENTER ||
+                                                  ev.key.scancode == SDL_SCANCODE_KP_DIVIDE ||
+                                                  (!is_kp_non_ext && omni::common::IsStandardExtendedKeyVk(vk)));
+                                pkt.scan_code = base_scan | (is_ext_sc ? 0xE000u : 0x0100u);
                                 pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
                                 net_engine.SendInputPacket(pkt);
                             }

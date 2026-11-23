@@ -186,6 +186,15 @@ void TestResolveClientMouseTarget() {
     auto r_no_cross = ResolveClientMouseTarget(0, 2400.0f, 400.0f, false, dual_fs);
     OMNI_CHECK(r_no_cross.stream_id == 0 && !r_no_cross.rerouted, "Must not reroute when allow_cross_window=false");
 
+    // Verify Numpad extended-key flag routing prevents Numpad 0..9 / nav from colliding with dedicated arrows
+    OMNI_CHECK(!omni::common::ShouldSetExtendedKeyFlag(VK_NUMPAD1, 0x014Fu), "Numpad 1 must not set EXTENDEDKEY");
+    OMNI_CHECK(!omni::common::ShouldSetExtendedKeyFlag(VK_NUMPAD0, 0x0152u), "Numpad 0 must not set EXTENDEDKEY");
+    OMNI_CHECK(!omni::common::ShouldSetExtendedKeyFlag(VK_DECIMAL, 0x0153u), "Numpad decimal must not set EXTENDEDKEY");
+    OMNI_CHECK(!omni::common::ShouldSetExtendedKeyFlag(VK_END, 0x014Fu), "Un-NumLocked Numpad End uses 0x0100 non-extended scancode");
+    OMNI_CHECK(omni::common::ShouldSetExtendedKeyFlag(VK_END, 0xE04Fu), "Dedicated End key sets EXTENDEDKEY");
+    OMNI_CHECK(omni::common::ShouldSetExtendedKeyFlag(VK_RETURN, 0xE01Cu), "Numpad Enter sets EXTENDEDKEY");
+    OMNI_CHECK(omni::common::ShouldSetExtendedKeyFlag(VK_DIVIDE, 0xE035u), "Numpad Divide sets EXTENDEDKEY");
+
     // Case 2: Side-by-side windowed mode with a 40px desktop gap between Stream 0 and Stream 1
     std::vector<ClientStreamWindowRect> dual_win = {
         {0, 40, 50, 1280, 720},
@@ -507,9 +516,11 @@ void TestLocalUnlockDisconnectPolicy() {
                 "Mirror session does not disconnect on local unlock");
     OMNI_CHECK(HostSessionManager::ShouldDisconnectOnLocalUnlock(true, false, true),
                 "Different user at local console must always disconnect remote session");
-    OMNI_CHECK(HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, false),
-                "Same user unlocking locally without recent remote Winlogon input must disconnect remote session");
-    OMNI_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, true),
+    OMNI_CHECK(HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, false, true, false),
+                "Same user unlocking locally without recent remote input must disconnect remote session");
+    OMNI_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, false, false, false),
+                "Spurious unlock event when session was never locked must keep remote session active");
+    OMNI_CHECK(!HostSessionManager::ShouldDisconnectOnLocalUnlock(true, true, true, true, false),
                 "Remote user unlocking or approving UAC on Winlogon must keep remote session active");
 }
 

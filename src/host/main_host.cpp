@@ -81,6 +81,7 @@ static HANDLE g_show_dash_event = nullptr;
 static HANDLE g_graceful_exit_event = nullptr;
 static std::atomic<bool> g_handoff_exit{false};
 static std::atomic<bool> g_local_unlock_event{false};
+static std::atomic<bool> g_saw_session_lock_event{false};
 
 // Helper to determine the Host PC's primary LAN IPv4 address
 static std::string GetLocalLanIp() {
@@ -1076,7 +1077,9 @@ static LRESULT CALLBACK HostDashboardWndProc(HWND hwnd, UINT msg, WPARAM wparam,
             return 0;
 
         case WM_WTSSESSION_CHANGE: {
-            if (wparam == WTS_SESSION_UNLOCK) {
+            if (wparam == WTS_SESSION_LOCK) {
+                g_saw_session_lock_event.store(true, std::memory_order_release);
+            } else if (wparam == WTS_SESSION_UNLOCK) {
                 g_local_unlock_event.store(true, std::memory_order_release);
                 PostMessageA(hwnd, WM_TIMER, 1, 0);
             }
@@ -1734,6 +1737,7 @@ int main(int argc, char* argv[]) {
         if (!rdp_active) {
             prev_rdp_active = false;
             ad_idr_settle_pulses = 0;
+            g_saw_session_lock_event.store(false, std::memory_order_release);
             prev_desktop_was_winlogon = desktop_winlogon;
             prev_session_locked = cur_locked;
             return;
@@ -1742,6 +1746,7 @@ int main(int argc, char* argv[]) {
             prev_rdp_active = true;
             ad_idr_settle_pulses = 6;
             last_ad_idr_pulse_tp = std::chrono::steady_clock::now();
+            g_saw_session_lock_event.store(cur_locked, std::memory_order_release);
             prev_desktop_was_winlogon = desktop_winlogon;
             prev_session_locked = cur_locked;
             wts_unlocked = false;
@@ -1762,21 +1767,32 @@ int main(int argc, char* argv[]) {
         if (!in_startup_grace && !actual_user.empty() && !expected_user.empty() && !same_user) {
             prev_desktop_was_winlogon = desktop_winlogon;
             prev_session_locked = cur_locked;
+            g_saw_session_lock_event.store(false, std::memory_order_release);
             net_engine.ForceDisconnectForOtherUser(actual_user, false);
             return;
         }
-        bool unlocked_transition = wts_unlocked || (prev_desktop_was_winlogon && desktop_default && prev_session_locked);
-        if (!in_startup_grace && unlocked_transition && desktop_default) {
-            bool recent_remote = net_engine.WasRecentRemoteWinlogonActivity(30'000'000);
-            bool auto_unlocked = net_engine.WasRecentAutoUnlock(25'000'000);
+        if (cur_locked) {
+            g_saw_session_lock_event.store(true, std::memory_order_release);
+        }
+        bool saw_real_lock = g_saw_session_lock_event.load(std::memory_order_acquire);
+        bool was_really_locked = prev_session_locked && (prev_desktop_was_winlogon || saw_real_lock);
+        bool unlocked_transition = (wts_unlocked || (prev_desktop_was_winlogon && prev_session_locked)) && desktop_default;
+        if (!in_startup_grace && unlocked_transition && was_really_locked) {
+            bool recent_remote = net_engine.WasRecentRemoteWinlogonActivity(90'000'000) ||
+                                 net_engine.WasRecentRemoteActivity(10'000'000);
+            bool auto_unlocked = net_engine.WasRecentAutoUnlock(45'000'000);
             if (HostSessionManager::ShouldDisconnectOnLocalUnlock(
-                    true, same_user, recent_remote, prev_session_locked || wts_unlocked, auto_unlocked)) {
+                    true, same_user, recent_remote, was_really_locked, auto_unlocked)) {
                 prev_desktop_was_winlogon = false;
                 prev_session_locked = false;
+                g_saw_session_lock_event.store(false, std::memory_order_release);
                 std::string takeover_user = !actual_user.empty() ? actual_user : expected_user;
                 net_engine.ForceDisconnectForOtherUser(takeover_user, true);
                 return;
             }
+        }
+        if (desktop_default && !cur_locked) {
+            g_saw_session_lock_event.store(false, std::memory_order_release);
         }
         prev_desktop_was_winlogon = desktop_winlogon;
         prev_session_locked = cur_locked;
