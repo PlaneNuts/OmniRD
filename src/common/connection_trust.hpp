@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <aclapi.h>
 #include <bcrypt.h>
+#include <sddl.h>
 #include <shlobj.h>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -600,11 +601,13 @@ inline std::string GetDefaultHostTrustPath() {
 }
 
 inline void EnsureSharedFileAcl(const std::string& path) {
-    // Allow interactive users (Host UI tab) and SYSTEM service (omni_host.exe) to read/write shared trust state
-    SECURITY_DESCRIPTOR sd = {};
-    if (InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
-        SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE)) {
-        SetFileSecurityA(path.c_str(), DACL_SECURITY_INFORMATION, &sd);
+    // Restrict shared trust state to SYSTEM, Administrators, and Interactive Users (no Everyone/Network/Guest NULL DACL)
+    PSECURITY_DESCRIPTOR psd = nullptr;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)",
+            SDDL_REVISION_1, &psd, nullptr) && psd) {
+        SetFileSecurityA(path.c_str(), DACL_SECURITY_INFORMATION, psd);
+        LocalFree(psd);
     }
 }
 

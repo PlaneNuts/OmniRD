@@ -25,7 +25,6 @@ set_source_files_properties(assets/app_icon.rc PROPERTIES
 target_include_directories(omni_host PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/common
     ${CMAKE_CURRENT_SOURCE_DIR}/src/host
-    ${CMAKE_CURRENT_SOURCE_DIR}/parsec-vdd-main/parsec-vdd/core
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvenc
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vigem
 )
@@ -161,6 +160,8 @@ target_link_libraries(Omni_RD_Setup PRIVATE
     gdi32
     dwmapi
     uxtheme
+    setupapi
+    cfgmgr32
 )
 
 # ============================================================================
@@ -175,7 +176,6 @@ target_include_directories(omni_rd_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/common
     ${CMAKE_CURRENT_SOURCE_DIR}/src/host
     ${CMAKE_CURRENT_SOURCE_DIR}/src/client
-    ${CMAKE_CURRENT_SOURCE_DIR}/parsec-vdd-main/parsec-vdd/core
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vigem
 )
 

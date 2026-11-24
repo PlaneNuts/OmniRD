@@ -119,6 +119,56 @@ inline MigratedWindowRect SnapOffstreamWindowToWorkRect(
     return MigratedWindowRect{ nx, ny, w, h };
 }
 
+// Selects the best streamed monitor for an off-stream window instead of blindly forcing Monitor 1:
+// 1. If the window is the active foreground window and the user's cursor is currently inside a
+//    streamed monitor (e.g. clicking a minimized taskbar button on Monitor 2), keep it on that monitor.
+// 2. Otherwise, pick the streamed monitor closest to the window's center point so apps remembering
+//    Monitor 2's former physical coordinates land on Virtual Monitor 2 instead of Monitor 1.
+inline size_t SelectBestStreamedMonitorIndexForOffstreamWindow(
+    const DisplayWorkRect& win_rect,
+    const DisplayWorkRect* streamed_rects,
+    size_t streamed_count,
+    bool has_cursor_on_stream,
+    size_t cursor_stream_idx,
+    bool window_is_foreground) {
+    if (!streamed_rects || streamed_count <= 1) return 0;
+    if (window_is_foreground && has_cursor_on_stream && cursor_stream_idx < streamed_count) {
+        return cursor_stream_idx;
+    }
+
+    int64_t wx = (static_cast<int64_t>(win_rect.left) + static_cast<int64_t>(win_rect.right)) / 2;
+    int64_t wy = (static_cast<int64_t>(win_rect.top) + static_cast<int64_t>(win_rect.bottom)) / 2;
+
+    size_t best_idx = 0;
+    int64_t best_dist2 = (1LL << 62);
+    for (size_t i = 0; i < streamed_count; ++i) {
+        const auto& sr = streamed_rects[i];
+        int64_t cx = std::clamp<int64_t>(wx, sr.left, std::max<long>(sr.left, sr.right - 1));
+        int64_t cy = std::clamp<int64_t>(wy, sr.top, std::max<long>(sr.top, sr.bottom - 1));
+        int64_t dx = wx - cx;
+        int64_t dy = wy - cy;
+        int64_t d2 = dx * dx + dy * dy;
+        if (d2 < best_dist2) {
+            best_dist2 = d2;
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
+
+// Converts screen coordinates into Win32 WINDOWPLACEMENT workspace coordinates
+// (which are relative to the primary monitor's work-area origin).
+inline DisplayWorkRect ConvertScreenRectToWorkspaceRect(
+    const DisplayWorkRect& screen_rect,
+    const DisplayWorkRect& primary_work_rect) {
+    return DisplayWorkRect{
+        screen_rect.left - primary_work_rect.left,
+        screen_rect.top - primary_work_rect.top,
+        screen_rect.right - primary_work_rect.left,
+        screen_rect.bottom - primary_work_rect.top
+    };
+}
+
 // Converts effective Windows monitor DPI (96=100%, 120=125%, 144=150%, etc.) to 25% step units
 inline int32_t DpiToQuarterStepIndex(uint32_t dpi) {
     if (dpi < 96) dpi = 96;

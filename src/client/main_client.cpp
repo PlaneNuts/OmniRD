@@ -58,6 +58,7 @@ struct StreamRenderState {
     SDL_Texture* nv12_texture = nullptr;
     uint32_t tex_width = 0;
     uint32_t tex_height = 0;
+    bool tex_is_p010 = false;
     bool tex_is_nearest = false;
 
     bool is_fullscreen = false;
@@ -103,6 +104,7 @@ struct StreamRenderState {
 
     std::mutex frame_mutex;
     bool has_new_frame = false;
+    bool frame_is_p010 = false;
     uint32_t frame_width = 1920;
     uint32_t frame_height = 1080;
     int y_pitch = 1920;
@@ -1408,7 +1410,8 @@ int main(int argc, char* argv[]) {
             const uint8_t* data,
             size_t size,
             uint16_t frame_id,
-            uint64_t capture_qpc_us) {
+            uint64_t capture_qpc_us,
+            uint8_t codec_flags) {
             if (frame_id <= 5 || frame_id % 120 == 0) {
                 int64_t recv_time_us = QpcClock::NowMicroseconds();
                 double latency_ms = 0.0;
@@ -1416,11 +1419,11 @@ int main(int argc, char* argv[]) {
                     int64_t host_cap_client_time = static_cast<int64_t>(capture_qpc_us) - net_engine.GetClockOffsetUs();
                     latency_ms = static_cast<double>(recv_time_us - host_cap_client_time) / 1000.0;
                 }
-                OMNI_LOG_DEC(LOG_LEVEL_DEBUG, "[Stream %u] Frame #%u received: size=%zu bytes, latency=%.2f ms",
-                              stream_id, frame_id, size, latency_ms);
+                OMNI_LOG_DEC(LOG_LEVEL_DEBUG, "[Stream %u] Frame #%u received: size=%zu bytes, latency=%.2f ms, flags=0x%02X",
+                              stream_id, frame_id, size, latency_ms, codec_flags);
             }
             if (stream_id < decoders.size() && decoders[stream_id]) {
-                decoders[stream_id]->PushAccessUnit(data, size, capture_qpc_us);
+                decoders[stream_id]->PushAccessUnit(data, size, capture_qpc_us, codec_flags);
             }
         });
 
@@ -2084,7 +2087,25 @@ int main(int argc, char* argv[]) {
             // Position side-by-side cleanly on the client screen
             SDL_SetWindowPosition(state->window, 40 + i * (win_width + 20), 50);
 
-            state->renderer = SDL_CreateRenderer(state->window, "direct3d11");
+            // Detect if the client display hosting this window has Windows HDR enabled
+            bool disp_hdr = false;
+            if (SDL_DisplayID did = SDL_GetDisplayForWindow(state->window)) {
+                SDL_PropertiesID dprops = SDL_GetDisplayProperties(did);
+                if (dprops) {
+                    disp_hdr = SDL_GetBooleanProperty(dprops, SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, false);
+                }
+            }
+            if (disp_hdr) {
+                SDL_PropertiesID rprops = SDL_CreateProperties();
+                SDL_SetPointerProperty(rprops, SDL_PROP_RENDERER_CREATE_WINDOW_POINTER, state->window);
+                SDL_SetStringProperty(rprops, SDL_PROP_RENDERER_CREATE_NAME_STRING, "direct3d11");
+                SDL_SetNumberProperty(rprops, SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER, SDL_COLORSPACE_HDR10);
+                state->renderer = SDL_CreateRendererWithProperties(rprops);
+                SDL_DestroyProperties(rprops);
+            }
+            if (!state->renderer) {
+                state->renderer = SDL_CreateRenderer(state->window, "direct3d11");
+            }
             if (!state->renderer) {
                 state->renderer = SDL_CreateRenderer(state->window, nullptr);
             }
@@ -2129,7 +2150,8 @@ int main(int argc, char* argv[]) {
                 int uv_pitch,
                 uint32_t width,
                 uint32_t height,
-                uint64_t capture_qpc_us) {
+                uint64_t capture_qpc_us,
+                bool is_p010_hdr10) {
                 thread_local std::vector<uint8_t> tl_y;
                 thread_local std::vector<uint8_t> tl_uv;
                 size_t y_bytes = static_cast<size_t>(y_pitch) * height;
@@ -2147,6 +2169,7 @@ int main(int argc, char* argv[]) {
                     state_ptr->y_pitch = y_pitch;
                     state_ptr->uv_pitch = uv_pitch;
                     state_ptr->capture_qpc_us = capture_qpc_us;
+                    state_ptr->frame_is_p010 = is_p010_hdr10;
                     state_ptr->pending_y.swap(tl_y);
                     state_ptr->pending_uv.swap(tl_uv);
                     state_ptr->has_new_frame = true;
@@ -2157,6 +2180,26 @@ int main(int argc, char* argv[]) {
 
             streams.push_back(std::move(state));
             decoders.push_back(std::move(dec));
+        }
+
+        // Advertise Client HEVC Main10 & HDR10 Display capabilities to Host
+        {
+            bool any_hdr_disp = false;
+            for (const auto& s : streams) {
+                if (s && s->window) {
+                    if (SDL_DisplayID did = SDL_GetDisplayForWindow(s->window)) {
+                        SDL_PropertiesID dp = SDL_GetDisplayProperties(did);
+                        if (dp && SDL_GetBooleanProperty(dp, SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, false)) {
+                            any_hdr_disp = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            bool hevc_hw_avail = MfH264Decoder::IsHevcHardwareDecodeAvailable();
+            net_engine.SendHdrCaps(hevc_hw_avail, any_hdr_disp, any_hdr_disp);
+            OMNI_LOG_ACT("AdvertisedHdrCaps: hevc_p010=%d client_hdr_display=%d",
+                          hevc_hw_avail ? 1 : 0, any_hdr_disp ? 1 : 0);
         }
 
         // Request an immediate IDR keyframe now that decoders are ready, passing requested monitors
@@ -2247,7 +2290,7 @@ int main(int argc, char* argv[]) {
                     return static_cast<int>(i);
                 }
             }
-            return 0;
+            return -1;
         };
 
         auto build_stream_window_rects = [&streams]() -> std::vector<omni::common::ClientStreamWindowRect> {
@@ -2419,6 +2462,7 @@ int main(int argc, char* argv[]) {
                     case SDL_EVENT_WINDOW_RESIZED:
                     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
                         int idx = find_stream_by_window_id(ev.window.windowID);
+                        if (idx < 0) break;
                         auto* st = streams[idx].get();
                         int cur_w = 0, cur_h = 0;
                         SDL_GetWindowSize(st->window, &cur_w, &cur_h);
@@ -2439,12 +2483,14 @@ int main(int argc, char* argv[]) {
 
                     case SDL_EVENT_WINDOW_EXPOSED: {
                         int idx = find_stream_by_window_id(ev.window.windowID);
+                        if (idx < 0) break;
                         streams[idx]->ui_dirty = true;
                         break;
                     }
 
                     case SDL_EVENT_WINDOW_MOUSE_LEAVE: {
                         int idx = find_stream_by_window_id(ev.window.windowID);
+                        if (idx < 0) break;
                         auto* st = streams[idx].get();
                         if (st->toolbar_open) {
                             // Do not collapse if the OS pointer is still inside the expanded top toolbar zone
@@ -2484,6 +2530,7 @@ int main(int argc, char* argv[]) {
                     case SDL_EVENT_KEY_UP: {
                         bool is_down = (ev.type == SDL_EVENT_KEY_DOWN);
                         int win_idx = find_stream_by_window_id(ev.key.windowID);
+                        if (win_idx < 0) break;
                         if (is_down && ev.key.key == SDLK_F5 && (ev.key.mod & (SDL_KMOD_ALT | SDL_KMOD_CTRL)) == 0) {
                             sharpen_enabled = !sharpen_enabled;
                             std::printf("[Client] Luma Edge Sharpening: %s\n", sharpen_enabled ? "ON" : "OFF");
@@ -2587,6 +2634,7 @@ int main(int argc, char* argv[]) {
 
                     case SDL_EVENT_MOUSE_MOTION: {
                         int stream_idx = find_stream_by_window_id(ev.motion.windowID);
+                        if (stream_idx < 0) break;
                         auto* st = streams[stream_idx].get();
                         int cur_w = 1280, cur_h = 720;
                         SDL_GetWindowSize(st->window, &cur_w, &cur_h);
@@ -2735,6 +2783,7 @@ int main(int argc, char* argv[]) {
                     case SDL_EVENT_MOUSE_BUTTON_UP: {
                         flush_pending_mouse_move();
                         int stream_idx = find_stream_by_window_id(ev.button.windowID);
+                        if (stream_idx < 0) break;
                         auto* st = streams[stream_idx].get();
                         bool down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
 
@@ -2922,6 +2971,7 @@ int main(int argc, char* argv[]) {
                     case SDL_EVENT_MOUSE_WHEEL: {
                         flush_pending_mouse_move();
                         int s_idx = find_stream_by_window_id(ev.wheel.windowID);
+                        if (s_idx < 0) break;
                         if (!streams[s_idx]->input_locked) {
                             ClientInputPacket pkt = {};
                             pkt.msg_type = INPUT_MSG_MOUSE_WHEEL;
@@ -3078,6 +3128,7 @@ int main(int argc, char* argv[]) {
             bool rendered_any = false;
             for (auto& s : streams) {
                 bool got_frame = false;
+                bool is_p010 = false;
                 uint64_t cap_qpc = 0;
                 uint32_t fw = 0, fh = 0;
                 int yp = 0, uvp = 0;
@@ -3091,6 +3142,7 @@ int main(int argc, char* argv[]) {
                         yp = s->y_pitch;
                         uvp = s->uv_pitch;
                         cap_qpc = s->capture_qpc_us;
+                        is_p010 = s->frame_is_p010;
                         s->has_new_frame = false;
                         s->rendered_count++;
                         got_frame = true;
@@ -3099,24 +3151,40 @@ int main(int argc, char* argv[]) {
 
                 if (got_frame) {
                     auto ren_t0 = std::chrono::steady_clock::now();
-                    if (!s->nv12_texture || s->tex_width != fw || s->tex_height != fh) {
+                    if (!s->nv12_texture || s->tex_width != fw || s->tex_height != fh || s->tex_is_p010 != is_p010) {
                         if (s->nv12_texture) SDL_DestroyTexture(s->nv12_texture);
-                        s->nv12_texture = SDL_CreateTexture(
-                            s->renderer,
-                            SDL_PIXELFORMAT_NV12,
-                            SDL_TEXTUREACCESS_STREAMING,
-                            static_cast<int>(fw),
-                            static_cast<int>(fh));
+                        if (is_p010) {
+                            SDL_PropertiesID tprops = SDL_CreateProperties();
+                            SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, SDL_PIXELFORMAT_P010);
+                            SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STREAMING);
+                            SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, static_cast<Sint64>(fw));
+                            SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, static_cast<Sint64>(fh));
+                            SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, SDL_COLORSPACE_BT2020_LIMITED);
+                            s->nv12_texture = SDL_CreateTextureWithProperties(s->renderer, tprops);
+                            SDL_DestroyProperties(tprops);
+                        } else {
+                            s->nv12_texture = SDL_CreateTexture(
+                                s->renderer,
+                                SDL_PIXELFORMAT_NV12,
+                                SDL_TEXTUREACCESS_STREAMING,
+                                static_cast<int>(fw),
+                                static_cast<int>(fh));
+                        }
                         if (s->nv12_texture) {
                             SDL_SetTextureScaleMode(s->nv12_texture, SDL_SCALEMODE_LINEAR);
                             s->tex_is_nearest = false;
                         }
                         s->tex_width = fw;
                         s->tex_height = fh;
+                        s->tex_is_p010 = is_p010;
                     }
 
                     if (s->nv12_texture) {
-                        if (sharpen_enabled) {
+                        int ren_pw = 0, ren_ph = 0;
+                        if (s->renderer) SDL_GetCurrentRenderOutputSize(s->renderer, &ren_pw, &ren_ph);
+                        bool is_native_1to1_frame = (static_cast<uint32_t>(ren_pw) == fw &&
+                                                     static_cast<uint32_t>(ren_ph) == fh);
+                        if (sharpen_enabled && !is_p010 && !is_native_1to1_frame) {
                             ApplyLumaSharpenSse2(s->render_y, fw, fh, yp, sharpen_scratch);
                         }
                         SDL_UpdateNVTexture(

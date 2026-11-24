@@ -130,10 +130,16 @@ inline int64_t ComputeEffectiveActivityAgeUs(int64_t now_us, int64_t last_dirty_
     return std::min(dirty_age, input_age);
 }
 
-// Adaptive idle heartbeat interval: holds smooth 60 FPS for 250ms after any pixel change or
-// discrete user input event (covering animation frame-to-frame gaps), then relaxes to 4 FPS.
+// Adaptive idle heartbeat interval:
+// - Holds rock-solid 60+ FPS (16ms floor) for 2.0s after any pixel change or remote input
+//   (covers window dragging, hover transitions, video/3D frame pacing gaps without micro-freezes)
+// - Smoothly glides down to 30 FPS (33ms) between 2.0s and 5.0s
+// - Relaxes to 8 FPS (125ms) on truly static idle desktops (>=5.0s) so idle bandwidth stays tiny
+//   without jarring 250ms wake stalls.
 inline int64_t ComputeIdleFloorIntervalUs(int64_t us_since_last_activity) {
-    return (us_since_last_activity < 250'000) ? 16'000 : 250'000;
+    if (us_since_last_activity < 2'000'000) return 16'000;
+    if (us_since_last_activity < 5'000'000) return 33'000;
+    return 125'000;
 }
 
 // Mirrors RDP "Apply Windows key combinations" setting:

@@ -216,16 +216,17 @@ void TestCapturePacingIntervals() {
     int64_t pace120 = ComputeCaptureMinIntervalUs(120);
     OMNI_CHECK(pace120 >= 7000 && pace120 <= 8334, "120 Hz pacing interval must support ~120 FPS");
 
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(20'000) == 16'000, "Recent activity (<250ms) keeps 60 Hz floor");
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(200'000) == 16'000, "Active tail (200ms) keeps 60 Hz across animation gaps");
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(260'000) == 250'000, "Idle desktop (>=250ms) relaxes to 4 FPS (250ms)");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(20'000) == 16'000, "Recent activity (<2s) keeps 60 Hz floor");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(1'500'000) == 16'000, "Active tail (1.5s) keeps 60 Hz across window drags & animation gaps");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(2'500'000) == 33'000, "Settling desktop (2-5s) glides smoothly to 30 FPS (33ms)");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(6'000'000) == 125'000, "Deep idle desktop (>=5s) relaxes to 8 FPS (125ms, no harsh 250ms freeze)");
 
     // Remote mouse/key input wakes capture out of idle floor immediately even before dirty pixels appear
-    int64_t no_input_age = ComputeEffectiveActivityAgeUs(2'000'000, 500'000, 0);
-    OMNI_CHECK(no_input_age == 1'500'000 && ComputeIdleFloorIntervalUs(no_input_age) == 250'000,
+    int64_t no_input_age = ComputeEffectiveActivityAgeUs(8'000'000, 1'000'000, 0);
+    OMNI_CHECK(no_input_age == 7'000'000 && ComputeIdleFloorIntervalUs(no_input_age) == 125'000,
                 "Without input boost, stale dirty frame remains idle");
 
-    int64_t input_boosted_age = ComputeEffectiveActivityAgeUs(2'000'000, 500'000, 1'980'000);
+    int64_t input_boosted_age = ComputeEffectiveActivityAgeUs(8'000'000, 1'000'000, 7'980'000);
     OMNI_CHECK(input_boosted_age == 20'000 && ComputeIdleFloorIntervalUs(input_boosted_age) == 16'000,
                 "Fresh remote input must immediately arm 60 Hz capture floor");
 }
@@ -420,17 +421,17 @@ void TestToolbarLayoutStrictPillAndMetrics() {
 void TestConnectingAnimRandomRange() {
     using namespace omni::common;
 
-    OMNI_CHECK(ConnectingAnimStepToMs(-5) == 5000, "Underflow step clamps to 5000ms (5.0s)");
-    OMNI_CHECK(ConnectingAnimStepToMs(0) == 5000, "Step 0 equals 5000ms (5.0s)");
-    OMNI_CHECK(ConnectingAnimStepToMs(7) == 5700, "Step 7 equals 5700ms (5.7s)");
-    OMNI_CHECK(ConnectingAnimStepToMs(20) == 7000, "Step 20 equals 7000ms (7.0s)");
-    OMNI_CHECK(ConnectingAnimStepToMs(99) == 7000, "Overflow step clamps to 7000ms (7.0s)");
+    OMNI_CHECK(ConnectingAnimStepToMs(-5) == 600, "Underflow step clamps to 600ms (0.6s)");
+    OMNI_CHECK(ConnectingAnimStepToMs(0) == 600, "Step 0 equals 600ms (0.6s)");
+    OMNI_CHECK(ConnectingAnimStepToMs(2) == 800, "Step 2 equals 800ms (0.8s)");
+    OMNI_CHECK(ConnectingAnimStepToMs(4) == 1000, "Step 4 equals 1000ms (1.0s)");
+    OMNI_CHECK(ConnectingAnimStepToMs(99) == 1000, "Overflow step clamps to 1000ms (1.0s)");
 
     int64_t first = ComputeRandomConnectingAnimMs();
     bool saw_variation = false;
     for (int i = 0; i < 64; ++i) {
         int64_t d = ComputeRandomConnectingAnimMs();
-        OMNI_CHECK(d >= 5000 && d <= 7000, "Randomized duration must stay within [5.0s, 7.0s]");
+        OMNI_CHECK(d >= 600 && d <= 1000, "Randomized duration must stay within [0.6s, 1.0s] for fast connect");
         OMNI_CHECK((d % 100) == 0, "Randomized duration must be in 0.1s (100ms) steps");
         if (d != first) saw_variation = true;
     }
@@ -2078,6 +2079,191 @@ void TestActiveSessionConflictAndAccessRequest() {
                 "Explicit TIMEOUT verdict from Host prompt transitions Mirror request to TimedOut");
 }
 
+void TestOffstreamMonitor2Placement() {
+    using namespace omni::common;
+
+    DisplayWorkRect streamed[2] = {
+        { 0, 0, 1920, 1080 },       // Monitor 1
+        { 1920, 0, 3840, 1080 }     // Monitor 2
+    };
+
+    // 1. Clicking a minimized app on Monitor 2's taskbar restores it to stale Monitor 1 / un-detached coords (0,0),
+    //    but because it is foreground and cursor is on Monitor 2, it MUST stay on Monitor 2 (index 1).
+    DisplayWorkRect restored_from_old_primary = { -1920, 100, -1000, 700 };
+    size_t idx_taskbar = SelectBestStreamedMonitorIndexForOffstreamWindow(
+        restored_from_old_primary, streamed, 2, true, 1, true);
+    OMNI_CHECK(idx_taskbar == 1, "Foreground window restored while cursor is on Monitor 2 must snap to Monitor 2");
+
+    // 2. App saved on former physical Monitor 2 (e.g. x=4000..4800) with cursor elsewhere must snap to nearest (Monitor 2).
+    DisplayWorkRect former_mon2_win = { 4000, 100, 4800, 700 };
+    size_t idx_nearest = SelectBestStreamedMonitorIndexForOffstreamWindow(
+        former_mon2_win, streamed, 2, false, 0, false);
+    OMNI_CHECK(idx_nearest == 1, "Off-stream window near Monitor 2 coordinates must snap to Monitor 2, not Monitor 1");
+
+    // 3. Workspace coordinate conversion for minimized SetWindowPlacement with top taskbar (work.top = 48)
+    DisplayWorkRect pri_work = { 0, 48, 1920, 1080 };
+    DisplayWorkRect mon2_screen = { 2000, 100, 2800, 700 };
+    auto ws = ConvertScreenRectToWorkspaceRect(mon2_screen, pri_work);
+    OMNI_CHECK(ws.left == 2000 && ws.top == 52 && ws.right == 2800 && ws.bottom == 652,
+                "ConvertScreenRectToWorkspaceRect must offset by primary work area origin");
+}
+
+void TestWindowLayoutLedgerAndMultiMonitorContinuity() {
+    using namespace omni::common;
+
+    WindowLayoutLedger ledger;
+    DisplayWorkRect phys_mon2 = { 2560, 0, 5120, 1392 }; // 2560x1440 Monitor 2 with 48px taskbar
+    DisplayWorkRect app_rect  = { 2816, 140, 4352, 1114 }; // Centered-ish window on Monitor 2
+    std::string app_key = WindowLayoutLedger::BuildAppKey("Code.exe", "Chrome_WidgetWin_1");
+    OMNI_CHECK(app_key == "code.exe|chrome_widgetwin_1", "BuildAppKey must normalize case cleanly");
+
+    auto rec = WindowLayoutLedger::MakeRecordFromRects(1, phys_mon2, app_rect, false, false, 1000);
+    ledger.RecordWindow(0x123456, app_key, rec);
+    ledger.RecordTaskbarSpecs({
+        { 0, kTaskbarEdgeBottom, 92, 1920, 1080 },
+        { 1, kTaskbarEdgeBottom, 48, 2560, 1440 }
+    });
+
+    // 1. Even if Windows collapses the window to Monitor 0 during Physical -> Virtual or RDP handover,
+    //    ResolveTargetMonitorOrdinal must recover Monitor 1 (index 1) from the ledger!
+    size_t recovered_ord = ledger.ResolveTargetMonitorOrdinal(0x123456, app_key, 0, 2, true);
+    OMNI_CHECK(recovered_ord == 1, "Collapsed Monitor 2 window must recover Monitor 2 from WindowLayoutLedger");
+
+    // 2. Proportional scaling across different resolutions (2560x1440 physical -> 1920x1080 virtual)
+    DisplayWorkRect virt_mon2 = { 1920, 0, 3840, 1040 };
+    auto mapped = WindowLayoutLedger::ResolveRectForTargetMonitor(rec, virt_mon2);
+    OMNI_CHECK(mapped.x >= virt_mon2.left && mapped.x + mapped.w <= virt_mon2.right,
+                "Mapped virtual Monitor 2 window must stay cleanly inside Monitor 2 horizontal bounds");
+    OMNI_CHECK(mapped.y >= virt_mon2.top && mapped.y + mapped.h <= virt_mon2.bottom,
+                "Mapped virtual Monitor 2 window must stay cleanly inside Monitor 2 vertical bounds");
+
+    // 3. Minimized taskbar restore on Monitor 2: cursor is on Monitor 2 (index 1)
+    size_t restore_ord = ledger.ResolveTargetMonitorOrdinal(0x999999, "teams.exe|widget", 0, 2, true, true, 1, true);
+    OMNI_CHECK(restore_ord == 1, "Taskbar restore while cursor is on Monitor 2 must keep app on Monitor 2");
+
+    // 4. Persist to disk and reload in a fresh ledger (survives Host restart & Physical <-> Virtual <-> RDP)
+    char tmp_dir[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, tmp_dir);
+    std::string ledger_file = std::string(tmp_dir) + "omni_rd_test_window_layout.ini";
+    OMNI_CHECK(ledger.SaveToFile(ledger_file), "WindowLayoutLedger::SaveToFile must succeed");
+
+    WindowLayoutLedger reloaded;
+    OMNI_CHECK(reloaded.LoadFromFile(ledger_file), "WindowLayoutLedger::LoadFromFile must succeed");
+    WindowPlacementRecord loaded_rec{};
+    OMNI_CHECK(reloaded.LookupByAppKey(app_key, loaded_rec) && loaded_rec.monitor_ordinal == 1,
+                "Reloaded ledger must preserve app's Monitor 2 assignment across restarts");
+    auto loaded_tb = reloaded.GetTaskbarSpecs();
+    OMNI_CHECK(loaded_tb.size() == 2 && loaded_tb[0].thickness == 92 && loaded_tb[1].thickness == 48,
+                "Reloaded ledger must preserve per-monitor taskbar dimensions");
+    DeleteFileA(ledger_file.c_str());
+}
+
+void TestMttVddConfigAndAllResolutions() {
+    using omni::host::ParsecVddManager;
+
+    std::vector<std::pair<int, int>> custom_res = { { 1720, 1440 }, { 2560, 1080 } };
+    std::string sig_a = ParsecVddManager::BuildMttConfigSignature(2, false, custom_res);
+    std::string sig_b = ParsecVddManager::BuildMttConfigSignature(3, false, custom_res);
+    std::string sig_c = ParsecVddManager::BuildMttConfigSignature(2, true, custom_res);
+    OMNI_CHECK(sig_a != sig_b, "Different monitor counts must produce distinct MttVDD config signatures");
+    OMNI_CHECK(sig_a != sig_c, "HDR state change must produce distinct MttVDD config signature");
+    OMNI_CHECK(sig_a.find("hwc1") != std::string::npos, "MttVDD config signature must assert HardwareCursor=true");
+
+    // Verify WriteMttSettingsXml includes HardwareCursor=true, exact count, and standard + ultrawide + 5K + custom sizes
+    char tmp_dir[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, tmp_dir);
+    std::string test_vdd_dir = std::string(tmp_dir) + "omni_rd_test_mttvdd";
+    CreateDirectoryA(test_vdd_dir.c_str(), nullptr);
+    OMNI_CHECK(ParsecVddManager::WriteMttSettingsXml(2, false, custom_res, test_vdd_dir),
+                "WriteMttSettingsXml must write valid MttVDD XML config");
+    std::string xml_path = test_vdd_dir + "\\vdd_settings.xml";
+    std::ifstream in(xml_path, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    DeleteFileA(xml_path.c_str());
+    RemoveDirectoryA(test_vdd_dir.c_str());
+    OMNI_CHECK(content.find("<count>2</count>") != std::string::npos, "XML must match exact requested monitor count");
+    OMNI_CHECK(content.find("<options>") != std::string::npos, "XML must use v25.7.23 <options> block");
+    OMNI_CHECK(content.find("<HardwareCursor>true</HardwareCursor>") != std::string::npos,
+                "XML must enable HardwareCursor to prevent duplicate cursor & mouse trails");
+    OMNI_CHECK(content.find("<SDR10bit>false</SDR10bit>") != std::string::npos, "SDR10bit must stay false to avoid HDRPlus conflict");
+    OMNI_CHECK(content.find("<width>1920</width>") != std::string::npos, "XML must support 1080p");
+    OMNI_CHECK(content.find("<width>3440</width>") != std::string::npos, "XML must support 21:9 ultrawide 3440x1440");
+    OMNI_CHECK(content.find("<width>5120</width>") != std::string::npos, "XML must support 32:9 super-ultrawide 5120x1440");
+    OMNI_CHECK(content.find("<width>1720</width>") != std::string::npos, "XML must inject custom client resolutions");
+    OMNI_CHECK(content.find("<g_refresh_rate>240</g_refresh_rate>") == std::string::npos,
+                "Refresh rates must stay <= 144Hz so pixelRate never overflows MttVDD v25.7.23 32-bit math");
+}
+
+void TestTaskbarMergeAndTrayMonitorMapping() {
+    using namespace omni::common;
+
+    // 1. Multi-monitor taskbar specs (Mon 0 = 92px 3-row, Mon 1 = 61px 2-row) MUST survive
+    //    a subsequent 1-monitor physical capture (e.g. after terminating Windows RDP)!
+    WindowLayoutLedger ledger;
+    ledger.RecordTaskbarSpecs({
+        { 0, kTaskbarEdgeBottom, 92, 1920, 1080 },
+        { 1, kTaskbarEdgeBottom, 61, 1920, 1080 }
+    });
+    // Simulate 1-monitor physical fallback capture:
+    ledger.RecordTaskbarSpecs({
+        { 0, kTaskbarEdgeBottom, 92, 1920, 1080 }
+    });
+    auto tb_after = ledger.GetTaskbarSpecs();
+    OMNI_CHECK(tb_after.size() == 2 && tb_after[0].thickness == 92 && tb_after[1].thickness == 61,
+                "1-monitor physical capture must NEVER erase Monitor 1's persisted 61px taskbar height");
+
+    // 2. ResolveMergedTaskbarSpec recovers Monitor 0 (92px) AND Monitor 1 (61px) even when
+    //    only 1 live physical monitor spec was captured at connect time.
+    PersistedTaskbarSpec live_one[1] = { { 0, kTaskbarEdgeBottom, 92, 1920, 1080 } };
+    PersistedTaskbarSpec out0{}, out1{};
+    OMNI_CHECK(ledger.ResolveMergedTaskbarSpec(0, live_one, 1, out0) && out0.thickness == 92,
+                "Merged Monitor 0 taskbar spec must resolve to 92px");
+    OMNI_CHECK(ledger.ResolveMergedTaskbarSpec(1, live_one, 1, out1) && out1.thickness == 61,
+                "Merged Monitor 1 taskbar spec must recover persisted 61px height after 1-monitor gap");
+
+    // 3. Per-HWND persistence in window_layout.ini distinguishes two separate Edge windows
+    //    (one on Monitor 0, one on Monitor 1) even across Host agent restarts!
+    DisplayWorkRect mon0_work = { 0, 0, 1920, 988 };
+    DisplayWorkRect mon1_work = { 1920, 0, 3840, 1019 };
+    std::string edge_key = WindowLayoutLedger::BuildAppKey("msedge.exe", "Chrome_WidgetWin_1");
+    auto edge_m0 = WindowLayoutLedger::MakeRecordFromRects(0, mon0_work, { 100, 100, 1200, 800 }, false, false, 1000);
+    auto edge_m1 = WindowLayoutLedger::MakeRecordFromRects(1, mon1_work, { 2020, 100, 3600, 900 }, true, false, 1001);
+    ledger.RecordWindow(0x111100ULL, edge_key, edge_m0);
+    ledger.RecordWindow(0x222200ULL, edge_key, edge_m1);
+
+    char tmp_dir[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, tmp_dir);
+    std::string ini_path = std::string(tmp_dir) + "omni_rd_test_hwnd_layout.ini";
+    OMNI_CHECK(ledger.SaveToFile(ini_path), "SaveToFile with [Hwnds] must succeed");
+
+    WindowLayoutLedger reloaded;
+    OMNI_CHECK(reloaded.LoadFromFile(ini_path), "LoadFromFile with [Hwnds] must succeed");
+    DeleteFileA(ini_path.c_str());
+
+    WindowPlacementRecord r0{}, r1{};
+    OMNI_CHECK(reloaded.LookupBest(0x111100ULL, edge_key, r0) && r0.monitor_ordinal == 0,
+                "Reloaded [Hwnds] must keep Edge window #1 on Monitor 0");
+    OMNI_CHECK(reloaded.LookupBest(0x222200ULL, edge_key, r1) && r1.monitor_ordinal == 1,
+                "Reloaded [Hwnds] must keep Edge window #2 on Monitor 1");
+
+    // 4. SelectTrayTargetMonitorIndex must NEVER yank Shell_TrayWnd onto a non-primary virtual monitor
+    //    (curtain fallback mode), which previously collided with Monitor 1's Shell_SecondaryTrayWnd!
+    const bool curtain_mode_pri[2] = { false, false };
+    OMNI_CHECK(SelectTrayTargetMonitorIndex(true, SIZE_MAX, curtain_mode_pri, 2) == SIZE_MAX,
+                "Shell_TrayWnd on un-detached physical primary must NOT be forced onto non-primary Virtual 0");
+    OMNI_CHECK(SelectTrayTargetMonitorIndex(false, 0, curtain_mode_pri, 2) == 0,
+                "Shell_SecondaryTrayWnd on Virtual 0 must map to Virtual 0");
+    OMNI_CHECK(SelectTrayTargetMonitorIndex(false, 1, curtain_mode_pri, 2) == 1,
+                "Shell_SecondaryTrayWnd on Virtual 1 must map to Virtual 1");
+
+    const bool pure_virtual_pri[2] = { true, false };
+    OMNI_CHECK(SelectTrayTargetMonitorIndex(true, SIZE_MAX, pure_virtual_pri, 2) == 0,
+                "Shell_TrayWnd must map to Primary Virtual 0 when Virtual 0 is Windows Primary");
+    OMNI_CHECK(SelectTrayTargetMonitorIndex(false, 1, pure_virtual_pri, 2) == 1,
+                "Shell_SecondaryTrayWnd on Virtual 1 must map to Virtual 1 in pure virtual mode");
+}
+
 } // namespace
 
 int main() {
@@ -2110,6 +2296,10 @@ int main() {
     TestConnectionStringAndHostTrustWorkflow();
     TestOffstreamWindowRetryTracker();
     TestActiveSessionConflictAndAccessRequest();
+    TestOffstreamMonitor2Placement();
+    TestWindowLayoutLedgerAndMultiMonitorContinuity();
+    TestMttVddConfigAndAllResolutions();
+    TestTaskbarMergeAndTrayMonitorMapping();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

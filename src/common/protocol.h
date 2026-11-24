@@ -34,6 +34,8 @@ enum PacketFlags : uint8_t {
     FLAG_KEYFRAME      = 1 << 0, // IDR / Intra-refresh start
     FLAG_END_OF_FRAME  = 1 << 1, // Last fragment of current frame
     FLAG_FEC_PARITY    = 1 << 2, // XOR FEC parity packet for the frame group
+    FLAG_CODEC_HEVC    = 1 << 3, // Bitstream is HEVC/H.265 (0 = H.264 AVC)
+    FLAG_HDR10_PQ      = 1 << 4, // Color space is HDR10 BT.2020 SMPTE 2084 PQ 10-bit (0 = SDR BT.709 8-bit)
 };
 
 // 16-Byte Multiplexed Wire Header for UDP Video, Webcam, & Audio Transport
@@ -94,6 +96,7 @@ enum InputMessageType : uint8_t {
     INPUT_MSG_CLIPBOARD         = 16, // Client -> Host clipboard text/file/image fragment
     INPUT_MSG_WEBCAM_ENABLE     = 17, // Client -> Host toggle Virtual Webcam visibility in Device Manager & apps
     INPUT_MSG_MIC_ENABLE        = 18, // Client -> Host toggle Microphone passthrough mute/restore
+    INPUT_MSG_HDR_CAPS          = 19, // Client -> Host advertise HEVC Main10 decode & HDR10 display capability
 };
 
 enum SessionMode : uint8_t {
@@ -197,6 +200,16 @@ struct ResolutionChangePacket {
     uint16_t reserved;
     uint32_t width;             // Requested native width (e.g. 1920)
     uint32_t height;            // Requested native height (e.g. 1080)
+};
+
+// Client -> Host HDR & HEVC Main10 capability advertisement
+struct HdrCapsPacket {
+    uint8_t  msg_type;              // INPUT_MSG_HDR_CAPS
+    uint8_t  hevc_decode_supported; // 1 = Client has HEVC Main10 (P010) hardware/MFT decoder
+    uint8_t  hdr10_display_enabled; // 1 = Client local monitor currently has Windows HDR enabled
+    uint8_t  hdr_requested;         // 1 = Client wants Host to enable HDR on virtual displays if supported
+    uint16_t max_luminance_nits;    // e.g. 1000
+    uint16_t sdr_white_nits;        // e.g. 240
 };
 
 // High-precision clock calibration packet for microsecond-exact glass-to-glass latency

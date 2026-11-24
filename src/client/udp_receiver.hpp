@@ -34,7 +34,8 @@ using CompleteFrameCallback = std::function<void(
     const uint8_t* data,
     size_t size,
     uint16_t frame_id,
-    uint64_t capture_qpc_us)>;
+    uint64_t capture_qpc_us,
+    uint8_t codec_flags)>;
 
 using TopologyUpdateCallback = std::function<void(const TopologyPacket&)>;
 using RumbleUpdateCallback = std::function<void(const GamepadRumblePacket&)>;
@@ -52,6 +53,7 @@ struct FrameReassemblySlot {
     bool active = false;
     bool delivered = false;
     bool is_keyframe = false;
+    uint8_t codec_flags = 0;
     uint16_t frame_id = 0;
     uint16_t total_fragments = 0;
     uint16_t received_count = 0;
@@ -285,6 +287,18 @@ public:
         SendRawPeripheralPacket(&req, sizeof(req));
     }
 
+    void SendHdrCaps(bool hevc_supported, bool hdr10_display, bool hdr_requested,
+                     uint16_t max_nits = 1000, uint16_t sdr_white_nits = 240) {
+        HdrCapsPacket pkt = {};
+        pkt.msg_type = INPUT_MSG_HDR_CAPS;
+        pkt.hevc_decode_supported = hevc_supported ? 1 : 0;
+        pkt.hdr10_display_enabled = hdr10_display ? 1 : 0;
+        pkt.hdr_requested = hdr_requested ? 1 : 0;
+        pkt.max_luminance_nits = max_nits;
+        pkt.sdr_white_nits = sdr_white_nits;
+        SendRawPeripheralPacket(&pkt, sizeof(pkt));
+    }
+
     void SendDisconnect() {
         SendControlMessage(INPUT_MSG_CLIENT_DISCONNECT);
     }
@@ -316,8 +330,16 @@ private:
         StreamReassembler streams[4];
 
         while (running_.load(std::memory_order_relaxed)) {
-            int bytes = recvfrom(video_sock_, reinterpret_cast<char*>(buffer), sizeof(buffer), 0, nullptr, nullptr);
+            sockaddr_in from_addr{};
+            int from_len = sizeof(from_addr);
+            int bytes = recvfrom(video_sock_, reinterpret_cast<char*>(buffer), sizeof(buffer), 0,
+                                 reinterpret_cast<sockaddr*>(&from_addr), &from_len);
             if (bytes < static_cast<int>(sizeof(VideoPacketHeader))) {
+                continue;
+            }
+            // Security: reject spoofed LAN UDP packets not originating from the connected Host IP
+            if (host_input_addr_.sin_addr.s_addr != 0 &&
+                from_addr.sin_addr.s_addr != host_input_addr_.sin_addr.s_addr) {
                 continue;
             }
             bytes_received_.fetch_add(static_cast<uint64_t>(bytes), std::memory_order_relaxed);
@@ -497,6 +519,9 @@ private:
             FrameReassemblySlot& slot = s.slots[hdr->frame_id & 1];
             if (!slot.active || slot.frame_id != hdr->frame_id) {
                 slot.Reset(hdr->frame_id, hdr->total_fragments, hdr->capture_qpc_us, pkt_is_keyframe);
+                slot.codec_flags = hdr->flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ);
+            } else {
+                slot.codec_flags |= (hdr->flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ));
             }
 
             if (slot.delivered || slot.total_fragments != hdr->total_fragments) {
@@ -534,7 +559,15 @@ private:
                         if (static_cast<int>(i) == missing_idx) continue;
                         const uint8_t* src = slot.frame_buffer.data() + static_cast<size_t>(i) * MAX_UDP_PAYLOAD_SIZE;
                         size_t len = slot.frag_sizes[i];
-                        for (size_t b = 0; b < len; ++b) {
+                        size_t b = 0;
+                        for (; b + 8 <= len; b += 8) {
+                            uint64_t d_word, s_word;
+                            std::memcpy(&d_word, dst + b, 8);
+                            std::memcpy(&s_word, src + b, 8);
+                            d_word ^= s_word;
+                            std::memcpy(dst + b, &d_word, 8);
+                        }
+                        for (; b < len; ++b) {
                             dst[b] ^= src[b];
                         }
                     }
@@ -613,7 +646,7 @@ private:
 
         size_t total_bytes = static_cast<size_t>(slot.total_fragments - 1) * MAX_UDP_PAYLOAD_SIZE +
                              slot.frag_sizes[slot.total_fragments - 1];
-        frame_cb_(stream_id, slot.frame_buffer.data(), total_bytes, slot.frame_id, slot.capture_qpc_us);
+        frame_cb_(stream_id, slot.frame_buffer.data(), total_bytes, slot.frame_id, slot.capture_qpc_us, slot.codec_flags);
     }
 
     SOCKET video_sock_ = INVALID_SOCKET;

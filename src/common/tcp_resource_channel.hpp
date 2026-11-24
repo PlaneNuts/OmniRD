@@ -734,16 +734,22 @@ private:
             int nodelay = 1;
             setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 
-            CloseSocketSafe(client_sock_);
-            client_sock_ = s;
-            client_connected_.store(true);
+            {
+                std::lock_guard<std::mutex> slk(client_send_mtx_);
+                CloseSocketSafe(client_sock_);
+                client_sock_ = s;
+                client_connected_.store(true);
+            }
             Log("Client TCP resource channel connected.");
 
             RecvLoop(s);
 
-            client_connected_.store(false);
-            if (client_sock_ == s) {
-                CloseSocketSafe(client_sock_);
+            {
+                std::lock_guard<std::mutex> slk(client_send_mtx_);
+                client_connected_.store(false);
+                if (client_sock_ == s) {
+                    CloseSocketSafe(client_sock_);
+                }
             }
             Log("Client TCP resource channel disconnected.");
         }
@@ -1764,7 +1770,9 @@ private:
                     AppendU32(out, 200);
                     AppendU64(out, total_sz);
                     if (foff < total_sz && max_len > 0) {
-                        uint32_t to_read = static_cast<uint32_t>(std::min<uint64_t>(max_len, total_sz - foff));
+                        constexpr uint32_t kMaxDriveReadChunk = 4u * 1024u * 1024u;
+                        uint32_t capped_len = std::min<uint32_t>(max_len, kMaxDriveReadChunk);
+                        uint32_t to_read = static_cast<uint32_t>(std::min<uint64_t>(capped_len, total_sz - foff));
                         size_t base = out.size();
                         out.resize(base + to_read);
                         f.seekg(static_cast<std::streamoff>(foff));

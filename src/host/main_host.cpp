@@ -169,6 +169,30 @@ static omni::common::HostPowerState g_host_power_state;
 static std::mutex g_host_power_mutex;
 static omni::common::HighResTimerController g_high_res_timer;
 
+// Wakes Windows display power immediately when an authenticated remote client connects
+// (so capture does not stay paused in OFF/SUSPENDED waiting for the user to jiggle the mouse!).
+static void WakeHostDisplayForRemoteClient() {
+    SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    {
+        std::lock_guard<std::mutex> lk(g_host_power_mutex);
+        g_host_power_state.display_off = false;
+        g_host_power_state.suspended = false;
+        g_host_power_state.dimmed = false;
+    }
+    bool was_asleep = !g_host_displays_awake.exchange(true, std::memory_order_release);
+    INPUT wake_in = {};
+    wake_in.type = INPUT_MOUSE;
+    wake_in.mi.dx = 0;
+    wake_in.mi.dy = 0;
+    wake_in.mi.dwFlags = MOUSEEVENTF_MOVE;
+    wake_in.mi.dwExtraInfo = OMNI_INJECTED_INPUT_TAG;
+    SendInput(1, &wake_in, sizeof(INPUT));
+    if (was_asleep) {
+        g_high_res_timer.SetActive(true);
+        OMNI_LOG_INFO("[Power] Woke Host display power for connecting remote client.");
+    }
+}
+
 struct HostStreamPipeline {
     std::mutex pipeline_mutex;
     std::vector<std::unique_ptr<DxgiDisplayCapturer>> capturers;
@@ -178,12 +202,49 @@ struct HostStreamPipeline {
     omni::host::HostNetworkEngine* net_engine = nullptr;
     uint32_t bitrate_mbps = 35;
     std::string gpu_name;
+    std::atomic<bool> client_hdr_enabled_{false};
 
     void Initialize(omni::host::HostNetworkEngine* engine, uint32_t bitrate, const std::string& gpu) {
         net_engine = engine;
         bitrate_mbps = bitrate;
         gpu_name = gpu;
         std::memcpy(topo.magic, "OMRD", 4);
+    }
+
+    void UpdateClientHdrCaps(bool hevc_supported, bool hdr10_display, bool hdr_requested) {
+        bool host_hevc10_ok = false;
+        {
+            std::lock_guard<std::mutex> lock(pipeline_mutex);
+            if (!capturers.empty() && capturers[0] && capturers[0]->GetDevice()) {
+                host_hevc10_ok = NvencD3D11Encoder::IsHevcMain10Supported(capturers[0]->GetDevice());
+            }
+        }
+        bool want_hdr = hevc_supported && hdr10_display && hdr_requested && host_hevc10_ok;
+        bool prev = client_hdr_enabled_.exchange(want_hdr, std::memory_order_acq_rel);
+        OMNI_LOG_INFO("[Pipeline] Client HDR caps updated: hevc=%d hdr10_disp=%d req=%d host_hevc10=%d -> allow_hdr10=%d (prev=%d)",
+                       hevc_supported ? 1 : 0, hdr10_display ? 1 : 0, hdr_requested ? 1 : 0,
+                       host_hevc10_ok ? 1 : 0, want_hdr ? 1 : 0, prev ? 1 : 0);
+        MttVddManager::Instance().SetHdrDesired(want_hdr);
+        if (want_hdr != prev) {
+            std::lock_guard<std::mutex> lock(pipeline_mutex);
+            for (size_t i = 0; i < capturers.size() && i < encoders.size(); ++i) {
+                if (capturers[i] && encoders[i] && capturers[i]->IsHdrActive()) {
+                    encoders[i]->Shutdown();
+                    uint32_t stream_bitrate = (capturers.size() >= 3)
+                        ? std::clamp<uint32_t>(bitrate_mbps * 2 / 3, 16, 25)
+                        : ((capturers.size() == 2) ? std::clamp<uint32_t>(bitrate_mbps * 4 / 5, 20, 30) : bitrate_mbps);
+                    encoders[i]->Initialize(
+                        capturers[i]->GetDevice(),
+                        capturers[i]->GetTargetTexture(),
+                        capturers[i]->GetWidth(),
+                        capturers[i]->GetHeight(),
+                        240,
+                        stream_bitrate * 1'000'000,
+                        want_hdr);
+                    encoders[i]->ForceIdr();
+                }
+            }
+        }
     }
 
     size_t GetDesiredMonitors() const { return desired_monitors_; }
@@ -359,8 +420,13 @@ struct HostStreamPipeline {
                        requested_count, virtual_only ? 1 : 0, cur_count);
         std::printf("[Pipeline] Client requested %zu monitor(s) (%s). Ensuring dedicated Parsec Virtual Displays...\n",
                     target_count, virtual_only ? "Virtual-Only" : "Mirror+Extend");
-        if (ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count), 1920, 1080, 60, virtual_only)) {
-            std::this_thread::sleep_for(600ms);
+        if (ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count), 1920, 1080, 120, virtual_only)) {
+            auto ready_deadline = std::chrono::steady_clock::now() + 400ms;
+            while (std::chrono::steady_clock::now() < ready_deadline) {
+                auto probe = EnumerateActiveOutputs(nullptr, virtual_only);
+                if (probe.size() >= target_count) break;
+                std::this_thread::sleep_for(50ms);
+            }
         }
         bool vonly_achieved = !virtual_only ||
                               ParsecVddManager::Instance().IsVirtualOnlyActive() ||
@@ -442,16 +508,18 @@ struct HostStreamPipeline {
             }
 
             auto enc = std::make_unique<NvencD3D11Encoder>(sid);
+            bool allow_hdr10 = client_hdr_enabled_.load(std::memory_order_acquire);
             if (enc->Initialize(
                     cap->GetDevice(),
                     cap->GetTargetTexture(),
                     cap->GetWidth(),
                     cap->GetHeight(),
                     240,
-                    stream_bitrate * 1'000'000)) {
+                    stream_bitrate * 1'000'000,
+                    allow_hdr10)) {
 
                 NvencD3D11Encoder* enc_ptr = enc.get();
-                enc->SetPacketCallback([this](
+                enc->SetPacketCallback([this, enc_ptr](
                     uint32_t stream_id,
                     const uint8_t* data,
                     size_t size,
@@ -459,7 +527,9 @@ struct HostStreamPipeline {
                     uint64_t capture_qpc_us,
                     bool is_keyframe) {
                     if (net_engine) {
-                        net_engine->SendVideoFrame(stream_id, data, size, frame_id, capture_qpc_us, is_keyframe);
+                        net_engine->SendVideoFrame(
+                            stream_id, data, size, frame_id, capture_qpc_us, is_keyframe,
+                            enc_ptr->GetStreamFlags());
                     }
                 });
 
@@ -477,7 +547,8 @@ struct HostStreamPipeline {
                 cap->SetResolutionChangedCallback([this, cap_ptr, enc_ptr, sid, stream_bitrate](
                     uint32_t stream_id, uint32_t new_w, uint32_t new_h) {
                     std::lock_guard<std::mutex> lock(pipeline_mutex);
-                    OMNI_LOG_INFO("[Pipeline] Dynamically adapting Stream %u to %ux%u...", stream_id, new_w, new_h);
+                    OMNI_LOG_INFO("[Pipeline] Dynamically adapting Stream %u to %ux%u (hdr=%d)...",
+                                   stream_id, new_w, new_h, cap_ptr->IsHdrActive() ? 1 : 0);
                     std::printf("[Pipeline] Dynamically adapting Stream %u to %ux%u...\n", stream_id, new_w, new_h);
 
                     enc_ptr->Shutdown();
@@ -487,7 +558,8 @@ struct HostStreamPipeline {
                             new_w,
                             new_h,
                             240,
-                            stream_bitrate * 1'000'000)) {
+                            stream_bitrate * 1'000'000,
+                            client_hdr_enabled_.load(std::memory_order_acquire))) {
                         OMNI_LOG_ERROR("[Pipeline] Failed to re-initialize encoder for Stream %u (%ux%u)", stream_id, new_w, new_h);
                     }
 
@@ -1659,19 +1731,23 @@ int main(int argc, char* argv[]) {
     }
 
     bool start_virtual_only = false;
-    if (has_saved_session && saved_session_mode == SESSION_MODE_RDP_LOGON && !saved_session_user.empty()) {
-        std::string actual_user = HostStartupManager::GetActiveConsoleUsername(
-            HostStartupManager::GetCurrentSessionId());
-        if (!actual_user.empty() && !HostSessionManager::UsersMatch(actual_user, saved_session_user)) {
-            std::string reason = "Another user (" + actual_user +
-                                 ") logged in to the Host session. Your remote session was disconnected.";
-            OMNI_LOG_WARN("[Security] %s (expected='%s')", reason.c_str(), saved_session_user.c_str());
-            net_engine.SendSessionNoticeTo(saved_client_ip, saved_video_port,
-                                           SESSION_NOTICE_DISCONNECTED_OTHER_USER, reason);
-            HostStartupManager::ClearActiveClientSession();
-            has_saved_session = false;
-        } else {
+    if (has_saved_session && saved_session_mode == SESSION_MODE_RDP_LOGON) {
+        if (!saved_session_user.empty()) {
+            std::string actual_user = HostStartupManager::GetActiveConsoleUsername(
+                HostStartupManager::GetCurrentSessionId());
+            if (!actual_user.empty() && !HostSessionManager::UsersMatch(actual_user, saved_session_user)) {
+                std::string reason = "Another user (" + actual_user +
+                                     ") logged in to the Host session. Your remote session was disconnected.";
+                OMNI_LOG_WARN("[Security] %s (expected='%s')", reason.c_str(), saved_session_user.c_str());
+                net_engine.SendSessionNoticeTo(saved_client_ip, saved_video_port,
+                                               SESSION_NOTICE_DISCONNECTED_OTHER_USER, reason);
+                HostStartupManager::ClearActiveClientSession();
+                has_saved_session = false;
+            }
+        }
+        if (has_saved_session) {
             start_virtual_only = true;
+            WakeHostDisplayForRemoteClient();
             ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
         }
     }
@@ -1701,6 +1777,9 @@ int main(int argc, char* argv[]) {
         pipeline.pending_virtual_only_.store(true, std::memory_order_release);
     }
 
+    // Start continuous window placement ledger & taskbar-restore WinEvent tracker
+    ParsecVddManager::Instance().StartWindowLayoutTracker();
+
     // Initialize displays immediately (preserving Virtual-Only if resuming an unlocked RDP Logon session)
     size_t boot_monitors = start_virtual_only
         ? std::clamp<size_t>(saved_monitors, 1, 3)
@@ -1713,10 +1792,18 @@ int main(int argc, char* argv[]) {
     }
 
     net_engine.SetMonitorsRequestedCallback([&pipeline](uint8_t count) {
+        if (!g_host_displays_awake.load(std::memory_order_acquire)) {
+            WakeHostDisplayForRemoteClient();
+        }
         pipeline.RequestMonitorsAsync(count);
     });
 
+    net_engine.SetHdrCapsCallback([&pipeline](bool hevc_supported, bool hdr10_display, bool hdr_requested) {
+        pipeline.UpdateClientHdrCaps(hevc_supported, hdr10_display, hdr_requested);
+    });
+
     net_engine.SetSessionModeCallback([&pipeline](bool rdp_virtual_only, uint8_t monitors, bool lock_after_virtual_ready) {
+        WakeHostDisplayForRemoteClient();
         pipeline.RequestModeAndMonitorsAsync(monitors, rdp_virtual_only, lock_after_virtual_ready);
     });
 

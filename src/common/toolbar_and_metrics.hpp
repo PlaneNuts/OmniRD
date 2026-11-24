@@ -433,11 +433,12 @@ private:
     SmoothnessSummary last_window_summary_{};
 };
 
-// Connecting laser animation duration: random value in [5.0s, 7.0s] in exact 0.1s (100ms) steps.
-constexpr int64_t kConnectAnimMinMs = 5000;
-constexpr int64_t kConnectAnimMaxMs = 7000;
+// Connecting laser animation minimum hold: crisp [0.6s, 1.0s] showcase while frames warm up,
+// never artificially stalling a ready stream for 5-7 seconds.
+constexpr int64_t kConnectAnimMinMs = 600;
+constexpr int64_t kConnectAnimMaxMs = 1000;
 constexpr int64_t kConnectAnimStepMs = 100;
-constexpr int kConnectAnimStepCount = 21; // 5.0, 5.1, ..., 7.0
+constexpr int kConnectAnimStepCount = 5; // 0.6, 0.7, 0.8, 0.9, 1.0
 
 inline int64_t ConnectingAnimStepToMs(int step) {
     int clamped = std::clamp(step, 0, kConnectAnimStepCount - 1);

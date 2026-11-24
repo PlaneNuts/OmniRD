@@ -304,7 +304,8 @@ public:
                         const char* src_name = reinterpret_cast<const char*>(p + sizeof(EVENTLOGRECORD));
                         if (std::strstr(src_name, "Display") || std::strstr(src_name, "DWM") ||
                             std::strstr(src_name, "Graphics") || std::strstr(src_name, "Omni") ||
-                            std::strstr(src_name, "Parsec") || std::strstr(src_name, "Application Error")) {
+                            std::strstr(src_name, "MttVDD") || std::strstr(src_name, "Parsec") ||
+                            std::strstr(src_name, "Application Error")) {
                             char time_str[64] = {};
                             std::tm tm_buf = {};
                             localtime_s(&tm_buf, &ev_t);

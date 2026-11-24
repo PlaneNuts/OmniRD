@@ -31,6 +31,8 @@
 #include <vector>
 
 #include "nvEncodeAPI.h"
+#include "../common/protocol.h"
+#include <d3dcompiler.h>
 
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
@@ -39,6 +41,120 @@
 namespace omni::host {
 
 using Microsoft::WRL::ComPtr;
+
+namespace detail {
+
+class EncMftAsyncCallback final : public IMFAsyncCallback {
+public:
+    explicit EncMftAsyncCallback(IMFMediaEventGenerator* gen) : gen_(gen) {}
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFAsyncCallback)) {
+            *ppv = static_cast<IMFAsyncCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override {
+        return ref_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG c = ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (c == 0) delete this;
+        return c;
+    }
+
+    STDMETHODIMP GetParameters(DWORD* pdwFlags, DWORD* pdwQueue) override {
+        if (!pdwFlags || !pdwQueue) return E_POINTER;
+        *pdwFlags = 0;
+        *pdwQueue = MFASYNC_CALLBACK_QUEUE_MULTITHREADED;
+        return S_OK;
+    }
+
+    STDMETHODIMP Invoke(IMFAsyncResult* pAsyncResult) override {
+        ComPtr<IMFMediaEventGenerator> gen_ref;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (closed_ || !gen_) return S_OK;
+            gen_ref = gen_;
+        }
+        ComPtr<IMFMediaEvent> evt;
+        HRESULT hr = gen_ref->EndGetEvent(pAsyncResult, evt.GetAddressOf());
+        if (FAILED(hr) || !evt) {
+            std::lock_guard<std::mutex> lk(mu_);
+            error_ = true;
+            cv_.notify_all();
+            return S_OK;
+        }
+        MediaEventType met = MEUnknown;
+        evt->GetType(&met);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (closed_) return S_OK;
+            if (met == METransformNeedInput) need_input_++;
+            else if (met == METransformHaveOutput) have_output_++;
+            else if (met == MEError) error_ = true;
+            cv_.notify_all();
+        }
+        if (!closed_.load(std::memory_order_acquire) && met != METransformDrainComplete) {
+            gen_ref->BeginGetEvent(this, nullptr);
+        }
+        return S_OK;
+    }
+
+    void Close() {
+        std::lock_guard<std::mutex> lk(mu_);
+        closed_.store(true, std::memory_order_release);
+        gen_.Reset();
+        cv_.notify_all();
+    }
+
+    bool WaitNeedInput(int timeout_ms, bool& out_err) {
+        std::unique_lock<std::mutex> lk(mu_);
+        auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        cv_.wait_until(lk, dl, [this]() {
+            return closed_.load(std::memory_order_relaxed) || error_ || need_input_ > 0;
+        });
+        out_err = error_;
+        if (need_input_ > 0) { need_input_--; return true; }
+        return false;
+    }
+
+    bool WaitHaveOutput(int timeout_ms, bool& out_err) {
+        std::unique_lock<std::mutex> lk(mu_);
+        auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        cv_.wait_until(lk, dl, [this]() {
+            return closed_.load(std::memory_order_relaxed) || error_ || have_output_ > 0;
+        });
+        out_err = error_;
+        if (have_output_ > 0) { have_output_--; return true; }
+        return false;
+    }
+
+    bool ConsumeHaveOutput() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (have_output_ > 0) { have_output_--; return true; }
+        return false;
+    }
+
+private:
+    ~EncMftAsyncCallback() = default;
+    std::atomic<ULONG> ref_count_{1};
+    std::atomic<bool> closed_{false};
+    std::mutex mu_;
+    std::condition_variable cv_;
+    ComPtr<IMFMediaEventGenerator> gen_;
+    int need_input_ = 0;
+    int have_output_ = 0;
+    bool error_ = false;
+};
+
+} // namespace detail
 
 // Callback fired when NVENC produces an encoded H.264 bitstream packet
 using EncodedPacketCallback = std::function<void(
@@ -71,8 +187,53 @@ public:
         force_idr_.store(true, std::memory_order_release);
     }
 
+    bool IsHevc() const { return is_hevc_.load(std::memory_order_acquire); }
+    bool IsHdr10() const { return is_hdr10_.load(std::memory_order_acquire); }
+    uint8_t GetStreamFlags() const {
+        uint8_t f = 0;
+        if (is_hevc_.load(std::memory_order_acquire))  f |= omni::FLAG_CODEC_HEVC;
+        if (is_hdr10_.load(std::memory_order_acquire)) f |= omni::FLAG_HDR10_PQ;
+        return f;
+    }
+
+    // Probes whether the Host GPU's NVENC engine supports 10-bit HEVC Main10 encoding
+    // (returns false on Maxwell Gen 1 like GTX 750 Ti, true on Pascal GTX 10-series / Turing / Ampere / Ada+).
+    static bool IsHevcMain10Supported(ID3D11Device* d3d_device) {
+        if (!d3d_device) return false;
+        HMODULE dll = LoadLibraryA("nvEncodeAPI64.dll");
+        if (!dll) return false;
+        using PFN_Create = NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*);
+        auto create_fn = reinterpret_cast<PFN_Create>(GetProcAddress(dll, "NvEncodeAPICreateInstance"));
+        if (!create_fn) { FreeLibrary(dll); return false; }
+
+        NV_ENCODE_API_FUNCTION_LIST fn = {};
+        fn.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+        if (create_fn(&fn) != NV_ENC_SUCCESS) { FreeLibrary(dll); return false; }
+
+        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS sp = {};
+        sp.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+        sp.device = d3d_device;
+        sp.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
+        sp.apiVersion = NVENCAPI_VERSION;
+        void* enc = nullptr;
+        if (fn.nvEncOpenEncodeSessionEx(&sp, &enc) != NV_ENC_SUCCESS || !enc) {
+            FreeLibrary(dll);
+            return false;
+        }
+
+        NV_ENC_CAPS_PARAM cap = {};
+        cap.version = NV_ENC_CAPS_PARAM_VER;
+        cap.capsToQuery = NV_ENC_CAPS_SUPPORT_10BIT_ENCODE;
+        int cap_val = 0;
+        bool ok = (fn.nvEncGetEncodeCaps(enc, NV_ENC_CODEC_HEVC_GUID, &cap, &cap_val) == NV_ENC_SUCCESS && cap_val != 0);
+        fn.nvEncDestroyEncoder(enc);
+        FreeLibrary(dll);
+        return ok;
+    }
+
     bool Initialize(ID3D11Device* d3d_device, ID3D11Texture2D* shared_gpu_texture,
-                    uint32_t width, uint32_t height, uint32_t fps = 240, uint32_t bitrate_bps = 35'000'000) {
+                    uint32_t width, uint32_t height, uint32_t fps = 240,
+                    uint32_t bitrate_bps = 35'000'000, bool allow_hevc_hdr10 = false) {
         std::lock_guard<std::mutex> lock(encode_mutex_);
         ShutdownLocked();
 
@@ -88,20 +249,67 @@ public:
         width_ = width;
         height_ = height;
 
-        if (TryInitNvenc(fps, bitrate_bps)) {
-            use_mf_fallback_ = false;
-            initialized_ = true;
-            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[NVENC Stream %u] Initialized Hardware H.264 Encoder (%ux%u @ %u fps, %u Mbps)",
-                          stream_id_, width_, height_, fps, bitrate_bps / 1'000'000);
-            return true;
+        D3D11_TEXTURE2D_DESC src_desc = {};
+        shared_gpu_texture_->GetDesc(&src_desc);
+        input_is_fp16_ = (src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+        // 1. If input is FP16 HDR and client supports HEVC Main10 HDR10, try NVENC HEVC Main10 + PQ CS
+        if (input_is_fp16_ && allow_hevc_hdr10) {
+            if (InitHdrComputePipeline(true) && TryInitNvenc(fps, bitrate_bps, true)) {
+                use_mf_fallback_ = false;
+                is_hevc_.store(true, std::memory_order_release);
+                is_hdr10_.store(true, std::memory_order_release);
+                initialized_ = true;
+                OMNI_LOG_ENC(LOG_LEVEL_INFO, "[NVENC Stream %u] Initialized Hardware HEVC Main10 HDR10 Encoder (%ux%u @ %u fps, %u Mbps)",
+                              stream_id_, width_, height_, fps, bitrate_bps / 1'000'000);
+                return true;
+            }
+            // Clean up failed HDR attempt before falling back to SDR H.264
+            ReleaseNvencOnlyLocked();
+            ReleaseHdrComputeLocked();
         }
 
-        std::printf("[Encoder %u] NVENC unavailable on this GPU/VM. Falling back to Windows Media Foundation H.264 Encoder...\n",
+        // 2. If input is FP16 HDR but we're encoding SDR H.264, set up GPU tone-mapping FP16 -> BGRA8
+        if (input_is_fp16_) {
+            if (!InitHdrComputePipeline(false)) {
+                OMNI_LOG_ENC(LOG_LEVEL_WARN, "[Encoder %u] Failed to init FP16->SDR tone-map compute shader", stream_id_);
+            }
+        }
+
+        if (TryInitNvenc(fps, bitrate_bps, false)) {
+            use_mf_fallback_ = false;
+            is_hevc_.store(false, std::memory_order_release);
+            is_hdr10_.store(false, std::memory_order_release);
+            initialized_ = true;
+            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[NVENC Stream %u] Initialized Hardware H.264 Encoder (%ux%u @ %u fps, %u Mbps%s)",
+                          stream_id_, width_, height_, fps, bitrate_bps / 1'000'000,
+                          input_is_fp16_ ? ", FP16->SDR ToneMap" : "");
+            return true;
+        }
+        ReleaseNvencOnlyLocked();
+
+        // Tier 1.5: Hardware Media Foundation H.264 MFT (NVIDIA H.264 Encoder MFT / AMD AMF / Intel QSV).
+        // Unlocks full 60+ FPS hardware VEnc on Maxwell Gen 1 (GTX 750 Ti), older NVIDIA drivers (<570),
+        // AMD, and Intel GPUs without depending on NVENC SDK 13.1!
+        if (TryInitMfHardwareEncoder(fps, bitrate_bps)) {
+            use_mf_fallback_ = true;
+            is_hevc_.store(false, std::memory_order_release);
+            is_hdr10_.store(false, std::memory_order_release);
+            initialized_ = true;
+            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[MF-HW Stream %u] Initialized Hardware Media Foundation H.264 Encoder '%s' (%ux%u @ %u fps, %u Mbps)",
+                          stream_id_, mf_encoder_name_.c_str(), enc_w_, enc_h_, fps, bitrate_bps / 1'000'000);
+            return true;
+        }
+        ReleaseMfOnlyLocked();
+
+        std::printf("[Encoder %u] Hardware encoders unavailable; falling back to CPU Media Foundation H.264 Encoder...\n",
                     stream_id_);
         if (InitMfSoftwareFallback(fps, bitrate_bps)) {
             use_mf_fallback_ = true;
+            is_hevc_.store(false, std::memory_order_release);
+            is_hdr10_.store(false, std::memory_order_release);
             initialized_ = true;
-            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[MF Stream %u] Initialized Media Foundation H.264 Encoder (%ux%u @ %u fps, %u Mbps)",
+            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[MF-SW Stream %u] Initialized Software Media Foundation H.264 Encoder (%ux%u @ %u fps, %u Mbps)",
                           stream_id_, enc_w_, enc_h_, fps, bitrate_bps / 1'000'000);
             return true;
         }
@@ -112,18 +320,35 @@ public:
         return false;
     }
 
-    bool TryInitNvenc(uint32_t fps, uint32_t bitrate_bps) {
+    bool TryInitNvenc(uint32_t fps, uint32_t bitrate_bps, bool use_hevc_hdr10 = false) {
         // 1. Dynamically load nvEncodeAPI64.dll from System32
         nvenc_dll_ = LoadLibraryA("nvEncodeAPI64.dll");
         if (!nvenc_dll_) {
             return false;
         }
 
+        using PFN_NvEncodeAPIGetMaxSupportedVersion = NVENCSTATUS(NVENCAPI*)(uint32_t*);
+        if (auto get_max_ver = reinterpret_cast<PFN_NvEncodeAPIGetMaxSupportedVersion>(
+                GetProcAddress(nvenc_dll_, "NvEncodeAPIGetMaxSupportedVersion"))) {
+            uint32_t max_ver = 0;
+            if (get_max_ver(&max_ver) == NV_ENC_SUCCESS) {
+                uint32_t drv_maj = max_ver >> 4;
+                uint32_t drv_min = max_ver & 0xF;
+                if (drv_maj < NVENCAPI_MAJOR_VERSION ||
+                    (drv_maj == NVENCAPI_MAJOR_VERSION && drv_min < NVENCAPI_MINOR_VERSION)) {
+                    OMNI_LOG_ENC(LOG_LEVEL_INFO,
+                                  "[NVENC %u] Driver max NVENC API is %u.%u (SDK requires %u.%u); will use Hardware MF H.264 MFT.",
+                                  stream_id_, drv_maj, drv_min, NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION);
+                    return false;
+                }
+            }
+        }
+
         using PFN_NvEncodeAPICreateInstance = NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*);
         auto create_instance = reinterpret_cast<PFN_NvEncodeAPICreateInstance>(
             GetProcAddress(nvenc_dll_, "NvEncodeAPICreateInstance"));
         if (!create_instance) {
-            std::printf("[NVENC %u] Failed to locate NvEncodeAPICreateInstance\n", stream_id_);
+            OMNI_LOG_ENC(LOG_LEVEL_WARN, "[NVENC %u] Failed to locate NvEncodeAPICreateInstance", stream_id_);
             return false;
         }
 
@@ -131,7 +356,7 @@ public:
         fn_.version = NV_ENCODE_API_FUNCTION_LIST_VER;
         NVENCSTATUS status = create_instance(&fn_);
         if (status != NV_ENC_SUCCESS) {
-            std::printf("[NVENC %u] NvEncodeAPICreateInstance failed: %d\n", stream_id_, status);
+            OMNI_LOG_ENC(LOG_LEVEL_WARN, "[NVENC %u] NvEncodeAPICreateInstance failed: status=%d", stream_id_, status);
             return false;
         }
 
@@ -144,9 +369,11 @@ public:
 
         status = fn_.nvEncOpenEncodeSessionEx(&session_params, &encoder_);
         if (status != NV_ENC_SUCCESS || !encoder_) {
-            std::printf("[NVENC %u] nvEncOpenEncodeSessionEx failed: %d\n", stream_id_, status);
+            OMNI_LOG_ENC(LOG_LEVEL_WARN, "[NVENC %u] nvEncOpenEncodeSessionEx failed: status=%d", stream_id_, status);
             return false;
         }
+
+        GUID codec_guid = use_hevc_hdr10 ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
 
         // 3. Query P3 (sharper desktop edges) or fallback P1 + Ultra-Low-Latency Tuning Config
         NV_ENC_PRESET_CONFIG preset_config = {};
@@ -156,7 +383,7 @@ public:
         GUID chosen_preset = NV_ENC_PRESET_P3_GUID;
         status = fn_.nvEncGetEncodePresetConfigEx(
             encoder_,
-            NV_ENC_CODEC_H264_GUID,
+            codec_guid,
             chosen_preset,
             NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
             &preset_config);
@@ -164,7 +391,7 @@ public:
             chosen_preset = NV_ENC_PRESET_P1_GUID;
             status = fn_.nvEncGetEncodePresetConfigEx(
                 encoder_,
-                NV_ENC_CODEC_H264_GUID,
+                codec_guid,
                 chosen_preset,
                 NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
                 &preset_config);
@@ -177,7 +404,9 @@ public:
 
         encode_config_ = preset_config.presetCfg;
         encode_config_.version = NV_ENC_CONFIG_VER;
-        encode_config_.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+        encode_config_.profileGUID = use_hevc_hdr10
+            ? NV_ENC_HEVC_PROFILE_MAIN10_GUID
+            : NV_ENC_H264_PROFILE_HIGH_GUID;
         encode_config_.frameIntervalP = 1; // bf = 0 (strictly zero B-frames)
         encode_config_.gopLength = NVENC_INFINITE_GOPLENGTH;
 
@@ -198,19 +427,35 @@ public:
         encode_config_.rcParams.lowDelayKeyFrameScale = 1;
         encode_config_.rcParams.zeroReorderDelay = 1;
 
-        // H.264 Specific: Repeat SPS/PPS headers on clean IDR keyframes & keep in-loop deblocking active
-        auto& h264 = encode_config_.encodeCodecConfig.h264Config;
-        h264.repeatSPSPPS = 1;
-        h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
-        h264.enableIntraRefresh = 0;
-        h264.sliceMode = 0;
-        h264.disableDeblockingFilterIDC = 0;
-        h264.chromaFormatIDC = 1;          // 4:2:0
+        if (use_hevc_hdr10) {
+            auto& hevc = encode_config_.encodeCodecConfig.hevcConfig;
+            hevc.repeatSPSPPS = 1;
+            hevc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+            hevc.chromaFormatIDC = 1; // 4:2:0
+            hevc.inputBitDepth = NV_ENC_BIT_DEPTH_10;
+            hevc.outputBitDepth = NV_ENC_BIT_DEPTH_10;
+            hevc.hevcVUIParameters.videoSignalTypePresentFlag = 1;
+            hevc.hevcVUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+            hevc.hevcVUIParameters.videoFullRangeFlag = 0; // Studio/limited range for PQ BT.2020
+            hevc.hevcVUIParameters.colourDescriptionPresentFlag = 1;
+            hevc.hevcVUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
+            hevc.hevcVUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
+            hevc.hevcVUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
+        } else {
+            // H.264 Specific: Repeat SPS/PPS headers on clean IDR keyframes & keep in-loop deblocking active
+            auto& h264 = encode_config_.encodeCodecConfig.h264Config;
+            h264.repeatSPSPPS = 1;
+            h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+            h264.enableIntraRefresh = 0;
+            h264.sliceMode = 0;
+            h264.disableDeblockingFilterIDC = 0;
+            h264.chromaFormatIDC = 1;          // 4:2:0
+        }
 
         // 4. Initialize Encoder
         ZeroMemory(&init_params_, sizeof(init_params_));
         init_params_.version = NV_ENC_INITIALIZE_PARAMS_VER;
-        init_params_.encodeGUID = NV_ENC_CODEC_H264_GUID;
+        init_params_.encodeGUID = codec_guid;
         init_params_.presetGUID = chosen_preset;
         init_params_.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         init_params_.encodeWidth = width_;
@@ -226,19 +471,30 @@ public:
 
         status = fn_.nvEncInitializeEncoder(encoder_, &init_params_);
         if (status != NV_ENC_SUCCESS) {
-            std::printf("[NVENC %u] nvEncInitializeEncoder failed: %d\n", stream_id_, status);
+            std::printf("[NVENC %u] nvEncInitializeEncoder (%s) failed: %d\n",
+                        stream_id_, use_hevc_hdr10 ? "HEVC10" : "H264", status);
             return false;
         }
 
-        // 5. Register the D3D11 Texture directly with NVENC (DXGI_FORMAT_B8G8R8A8_UNORM -> NV_ENC_BUFFER_FORMAT_ARGB)
+        // 5. Register the D3D11 Texture directly with NVENC
+        ID3D11Texture2D* reg_tex = shared_gpu_texture_.Get();
+        NV_ENC_BUFFER_FORMAT reg_fmt = NV_ENC_BUFFER_FORMAT_ARGB;
+        if (use_hevc_hdr10 && hdr_conv_tex_) {
+            reg_tex = hdr_conv_tex_.Get();
+            reg_fmt = NV_ENC_BUFFER_FORMAT_ABGR10;
+        } else if (input_is_fp16_ && hdr_conv_tex_) {
+            reg_tex = hdr_conv_tex_.Get();
+            reg_fmt = NV_ENC_BUFFER_FORMAT_ARGB;
+        }
+
         NV_ENC_REGISTER_RESOURCE reg_res = {};
         reg_res.version = NV_ENC_REGISTER_RESOURCE_VER;
         reg_res.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
-        reg_res.resourceToRegister = shared_gpu_texture_.Get();
+        reg_res.resourceToRegister = reg_tex;
         reg_res.width = width_;
         reg_res.height = height_;
         reg_res.pitch = 0;
-        reg_res.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB;
+        reg_res.bufferFormat = reg_fmt;
         reg_res.bufferUsage = NV_ENC_INPUT_IMAGE;
 
         status = fn_.nvEncRegisterResource(encoder_, &reg_res);
@@ -266,6 +522,12 @@ public:
     bool EncodeFrame(uint64_t frame_id, uint64_t capture_qpc_us) {
         std::lock_guard<std::mutex> lock(encode_mutex_);
         if (!initialized_) return false;
+
+        // If input is FP16 HDR, dispatch universal GPU pixel shader (FP16 -> PQ R10G10B10A2 or SDR BGRA8)
+        if (input_is_fp16_ && hdr_vs_ && hdr_ps_ && hdr_srv_ && hdr_rtv_) {
+            DispatchHdrConvertLocked();
+        }
+
         if (use_mf_fallback_) {
             return EncodeFrameMf(frame_id, capture_qpc_us);
         }
@@ -353,10 +615,12 @@ public:
 
     uint64_t GetEncodedFrames() const { return encoded_frames_.load(std::memory_order_relaxed); }
     uint64_t GetTotalBytes() const { return total_bytes_.load(std::memory_order_relaxed); }
-    bool IsHardwareEncoder() const { return initialized_ && !use_mf_fallback_; }
+    bool IsHardwareEncoder() const { return initialized_ && (!use_mf_fallback_ || mf_is_async_hw_); }
     const char* GetBackendName() const {
         if (!initialized_) return "none";
-        return use_mf_fallback_ ? "MF_SW_H264" : "NVENC_D3D11";
+        if (!use_mf_fallback_) return is_hevc_.load(std::memory_order_acquire) ? "NVENC_HEVC10" : "NVENC_D3D11";
+        if (mf_is_async_hw_) return mf_hw_d3d11_zero_copy_ ? "MF_HW_D3D11" : "MF_HW_H264";
+        return "MF_SW_H264";
     }
 
     void ConsumePerfWindow(uint64_t& out_frames, double& out_avg_enc_ms, double& out_avg_kb) {
@@ -483,10 +747,7 @@ public:
     }
 
 private:
-    void ShutdownLocked() {
-        initialized_ = false;
-        use_mf_fallback_ = false;
-
+    void ReleaseNvencOnlyLocked() {
         if (encoder_) {
             if (registered_resource_) {
                 fn_.nvEncUnregisterResource(encoder_, registered_resource_);
@@ -503,6 +764,163 @@ private:
             FreeLibrary(nvenc_dll_);
             nvenc_dll_ = nullptr;
         }
+    }
+
+    void ReleaseHdrComputeLocked() {
+        hdr_vs_.Reset();
+        hdr_ps_.Reset();
+        hdr_srv_.Reset();
+        hdr_rtv_.Reset();
+        hdr_conv_tex_.Reset();
+    }
+
+    // Universal D3D11 Fullscreen-Triangle Pixel Shader (D3D11_BIND_RENDER_TARGET):
+    // Works on 100% of Feature Level 10_0+ GPUs (including GTX 750 Ti / Maxwell Gen 1)
+    // for both DXGI_FORMAT_R10G10B10A2_UNORM (HDR10 PQ) and DXGI_FORMAT_B8G8R8A8_UNORM (SDR tone-map).
+    bool InitHdrComputePipeline(bool output_hdr10_pq) {
+        ReleaseHdrComputeLocked();
+        if (!d3d_device_ || !shared_gpu_texture_) return false;
+
+        HMODULE hCompiler = LoadLibraryA("d3dcompiler_47.dll");
+        if (!hCompiler) return false;
+        using PfnD3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*,
+                                               ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+        auto pCompile = reinterpret_cast<PfnD3DCompile>(GetProcAddress(hCompiler, "D3DCompile"));
+        if (!pCompile) {
+            FreeLibrary(hCompiler);
+            return false;
+        }
+
+        static const char* kHlslVs = R"HLSL(
+struct VSOut { float4 pos : SV_Position; };
+VSOut main(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((vid == 1) ? 3.0f : -1.0f, (vid == 2) ? -3.0f : 1.0f);
+    o.pos = float4(p, 0.0f, 1.0f);
+    return o;
+}
+)HLSL";
+
+        // Pixel shader: scRGB linear FP16 (1.0 = 80 nits) -> BT.2020 SMPTE 2084 PQ (R10G10B10A2_UNORM)
+        static const char* kHlslPsPq = R"HLSL(
+Texture2D<float4> srcTex : register(t0);
+float3 LinearToPQ(float3 L) {
+    float3 y = max(L * 0.008f, 0.0f);
+    const float m1 = 0.1593017578125f;
+    const float m2 = 78.84375f;
+    const float c1 = 0.8359375f;
+    const float c2 = 18.8515625f;
+    const float c3 = 18.6875f;
+    float3 ym1 = pow(y, m1);
+    return pow((c1 + c2 * ym1) / (1.0f + c3 * ym1), m2);
+}
+float4 main(float4 pos : SV_Position) : SV_Target {
+    int3 coord = int3(int(pos.x), int(pos.y), 0);
+    float3 rgb709 = max(srcTex.Load(coord).rgb, 0.0f);
+    float3 rgb2020;
+    rgb2020.r = dot(rgb709, float3(0.6274040f, 0.3292820f, 0.0433136f));
+    rgb2020.g = dot(rgb709, float3(0.0690970f, 0.9195400f, 0.0113612f));
+    rgb2020.b = dot(rgb709, float3(0.0163916f, 0.0880132f, 0.8955950f));
+    return float4(saturate(LinearToPQ(rgb2020)), 1.0f);
+}
+)HLSL";
+
+        // Pixel shader: scRGB linear FP16 -> Reinhard tone-mapped sRGB (BGRA8_UNORM)
+        static const char* kHlslPsSdr = R"HLSL(
+Texture2D<float4> srcTex : register(t0);
+float3 LinearToSRGB(float3 c) {
+    c = saturate(c);
+    float3 lo = c * 12.92f;
+    float3 hi = 1.055f * pow(c, 1.0f / 2.4f) - 0.055f;
+    return lerp(lo, hi, step(0.0031308f, c));
+}
+float4 main(float4 pos : SV_Position) : SV_Target {
+    int3 coord = int3(int(pos.x), int(pos.y), 0);
+    float3 rgb = max(srcTex.Load(coord).rgb, 0.0f);
+    float3 mapped = rgb / (1.0f + rgb * 0.35f);
+    return float4(LinearToSRGB(mapped), 1.0f);
+}
+)HLSL";
+
+        ComPtr<ID3DBlob> vs_blob, ps_blob, err_blob;
+        HRESULT hr_vs = pCompile(kHlslVs, std::strlen(kHlslVs), "hdr_vs", nullptr, nullptr, "main", "vs_4_0",
+                                 D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, vs_blob.GetAddressOf(), err_blob.GetAddressOf());
+        const char* ps_src = output_hdr10_pq ? kHlslPsPq : kHlslPsSdr;
+        HRESULT hr_ps = pCompile(ps_src, std::strlen(ps_src), "hdr_ps", nullptr, nullptr, "main", "ps_4_0",
+                                 D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, ps_blob.GetAddressOf(), err_blob.ReleaseAndGetAddressOf());
+        FreeLibrary(hCompiler);
+        if (FAILED(hr_vs) || !vs_blob || FAILED(hr_ps) || !ps_blob) return false;
+
+        if (FAILED(d3d_device_->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, hdr_vs_.GetAddressOf())) ||
+            FAILED(d3d_device_->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, hdr_ps_.GetAddressOf()))) {
+            ReleaseHdrComputeLocked();
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC out_desc = {};
+        out_desc.Width = width_;
+        out_desc.Height = height_;
+        out_desc.MipLevels = 1;
+        out_desc.ArraySize = 1;
+        out_desc.Format = output_hdr10_pq ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+        out_desc.SampleDesc.Count = 1;
+        out_desc.Usage = D3D11_USAGE_DEFAULT;
+        out_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(d3d_device_->CreateTexture2D(&out_desc, nullptr, hdr_conv_tex_.GetAddressOf()))) {
+            ReleaseHdrComputeLocked();
+            return false;
+        }
+        if (FAILED(d3d_device_->CreateShaderResourceView(shared_gpu_texture_.Get(), nullptr, hdr_srv_.GetAddressOf())) ||
+            FAILED(d3d_device_->CreateRenderTargetView(hdr_conv_tex_.Get(), nullptr, hdr_rtv_.GetAddressOf()))) {
+            ReleaseHdrComputeLocked();
+            return false;
+        }
+        return true;
+    }
+
+    void DispatchHdrConvertLocked() {
+        D3D11_VIEWPORT vp = {};
+        vp.Width = static_cast<FLOAT>(width_);
+        vp.Height = static_cast<FLOAT>(height_);
+        vp.MaxDepth = 1.0f;
+
+        ID3D11RenderTargetView* rtvs[1] = { hdr_rtv_.Get() };
+        ID3D11ShaderResourceView* srvs[1] = { hdr_srv_.Get() };
+        d3d_context_->IASetInputLayout(nullptr);
+        d3d_context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        d3d_context_->RSSetViewports(1, &vp);
+        d3d_context_->OMSetRenderTargets(1, rtvs, nullptr);
+        d3d_context_->VSSetShader(hdr_vs_.Get(), nullptr, 0);
+        d3d_context_->PSSetShader(hdr_ps_.Get(), nullptr, 0);
+        d3d_context_->PSSetShaderResources(0, 1, srvs);
+        d3d_context_->Draw(3, 0);
+
+        ID3D11ShaderResourceView* null_srv[1] = { nullptr };
+        ID3D11RenderTargetView* null_rtv[1] = { nullptr };
+        d3d_context_->PSSetShaderResources(0, 1, null_srv);
+        d3d_context_->OMSetRenderTargets(1, null_rtv, nullptr);
+    }
+
+    void ReleaseMfOnlyLocked() {
+        if (mf_async_cb_) {
+            mf_async_cb_->Close();
+            mf_async_cb_.Reset();
+        }
+        mf_event_gen_.Reset();
+        mf_is_async_hw_ = false;
+        mf_hw_d3d11_zero_copy_ = false;
+        mf_encoder_name_.clear();
+        mf_dxgi_mgr_.Reset();
+        vp_in_view_.Reset();
+        for (size_t i = 0; i < kNv12RingSize; ++i) {
+            vp_out_views_[i].Reset();
+            nv12_gpu_ring_[i].Reset();
+        }
+        nv12_ring_idx_ = 0;
+        video_proc_.Reset();
+        video_proc_enum_.Reset();
+        video_ctx_.Reset();
+        video_dev_.Reset();
         mf_codec_api_.Reset();
         mf_in_sample_.Reset();
         mf_in_buf_.Reset();
@@ -519,9 +937,171 @@ private:
         sps_pps_header_.clear();
         nv12_buf_.clear();
         staging_texture_.Reset();
+    }
+
+    void ShutdownLocked() {
+        initialized_ = false;
+        use_mf_fallback_ = false;
+        input_is_fp16_ = false;
+        is_hevc_.store(false, std::memory_order_release);
+        is_hdr10_.store(false, std::memory_order_release);
+
+        ReleaseNvencOnlyLocked();
+        ReleaseHdrComputeLocked();
+        ReleaseMfOnlyLocked();
         shared_gpu_texture_.Reset();
         d3d_context_.Reset();
         d3d_device_.Reset();
+    }
+
+    bool TryInitMfHardwareEncoder(uint32_t fps, uint32_t bitrate_bps) {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(MFStartup(MF_VERSION))) return false;
+        mf_started_ = true;
+
+        uint32_t mf_fps = std::clamp<uint32_t>(fps, 30, 60);
+        enc_w_ = width_ & ~1u;
+        enc_h_ = height_ & ~1u;
+        if (enc_w_ < 16 || enc_h_ < 16) return false;
+
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = enc_w_;
+        desc.Height = enc_h_;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(d3d_device_->CreateTexture2D(&desc, nullptr, staging_texture_.GetAddressOf()))) {
+            return false;
+        }
+
+        MFT_REGISTER_TYPE_INFO in_info  = { MFMediaType_Video, MFVideoFormat_NV12 };
+        MFT_REGISTER_TYPE_INFO out_info = { MFMediaType_Video, MFVideoFormat_H264 };
+
+        IMFActivate** activates = nullptr;
+        UINT32 count = 0;
+        HRESULT hr = MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            &in_info, &out_info, &activates, &count);
+        if (FAILED(hr) || count == 0) return false;
+
+        bool bound = false;
+        for (UINT32 i = 0; i < count && !bound; ++i) {
+            WCHAR wname[256] = {};
+            activates[i]->GetString(MFT_FRIENDLY_NAME_Attribute, wname, 256, nullptr);
+            char name_utf8[256] = {};
+            WideCharToMultiByte(CP_UTF8, 0, wname, -1, name_utf8, sizeof(name_utf8), nullptr, nullptr);
+
+            ComPtr<IMFTransform> mft;
+            if (FAILED(activates[i]->ActivateObject(IID_PPV_ARGS(mft.GetAddressOf()))) || !mft) continue;
+
+            ComPtr<IMFAttributes> attrs;
+            UINT32 d3d11_aware = 0;
+            if (SUCCEEDED(mft->GetAttributes(attrs.GetAddressOf())) && attrs) {
+                UINT32 is_async = 0;
+                if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &is_async)) && is_async) {
+                    attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+                }
+                attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+                attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_aware);
+            }
+
+            // Try binding D3D11 Device Manager + GPU VideoProcessor (BGRA->NV12 in VRAM, zero CPU copy!)
+            bool zero_copy_ready = false;
+            if (d3d11_aware && d3d_device_) {
+                ComPtr<ID3D10Multithread> mt;
+                if (SUCCEEDED(d3d_device_.As(&mt)) && mt) {
+                    mt->SetMultithreadProtected(TRUE);
+                }
+                HMODULE hMfPlat = GetModuleHandleA("mfplat.dll");
+                if (!hMfPlat) hMfPlat = LoadLibraryA("mfplat.dll");
+                using PFN_MFCreateDXGIDeviceManager = HRESULT(WINAPI*)(UINT*, IMFDXGIDeviceManager**);
+                auto pCreateMgr = hMfPlat ? reinterpret_cast<PFN_MFCreateDXGIDeviceManager>(
+                    GetProcAddress(hMfPlat, "MFCreateDXGIDeviceManager")) : nullptr;
+                ComPtr<IMFDXGIDeviceManager> mgr;
+                UINT reset_tok = 0;
+                if (pCreateMgr && SUCCEEDED(pCreateMgr(&reset_tok, mgr.GetAddressOf())) && mgr &&
+                    SUCCEEDED(mgr->ResetDevice(d3d_device_.Get(), reset_tok)) &&
+                    SUCCEEDED(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(mgr.Get())))) {
+                    if (InitGpuBgraToNv12VideoProcessor()) {
+                        mf_dxgi_mgr_ = mgr;
+                        zero_copy_ready = true;
+                    }
+                }
+            }
+
+            ComPtr<ICodecAPI> capi;
+            if (SUCCEEDED(mft.As(&capi)) && capi) {
+                VARIANT v_low = {}; v_low.vt = VT_BOOL; v_low.boolVal = VARIANT_TRUE;
+                capi->SetValue(&CODECAPI_AVLowLatencyMode, &v_low);
+                VARIANT v_bf = {}; v_bf.vt = VT_UI4; v_bf.ulVal = 0;
+                capi->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bf);
+                VARIANT v_gop = {}; v_gop.vt = VT_UI4; v_gop.ulVal = 300;
+                capi->SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
+                VARIANT v_qvs = {}; v_qvs.vt = VT_UI4; v_qvs.ulVal = 0; // Ultra-low latency speed bias
+                capi->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);
+                VARIANT v_rc = {}; v_rc.vt = VT_UI4; v_rc.ulVal = eAVEncCommonRateControlMode_CBR;
+                capi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
+                VARIANT v_br = {}; v_br.vt = VT_UI4; v_br.ulVal = bitrate_bps;
+                capi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_br);
+                VARIANT v_buf = {}; v_buf.vt = VT_UI4; v_buf.ulVal = bitrate_bps / 4;
+                capi->SetValue(&CODECAPI_AVEncCommonBufferSize, &v_buf);
+            }
+
+            ComPtr<IMFMediaType> out_type;
+            MFCreateMediaType(out_type.GetAddressOf());
+            out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+            out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_bps);
+            out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+            out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+            MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, enc_w_, enc_h_);
+            MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, mf_fps, 1);
+            MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+            if (FAILED(mft->SetOutputType(0, out_type.Get(), 0))) continue;
+
+            ComPtr<IMFMediaType> in_type;
+            MFCreateMediaType(in_type.GetAddressOf());
+            in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+            in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+            MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, enc_w_, enc_h_);
+            MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, mf_fps, 1);
+            MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+            if (FAILED(mft->SetInputType(0, in_type.Get(), 0))) continue;
+
+            ComPtr<IMFMediaEventGenerator> ev_gen;
+            if (FAILED(mft.As(&ev_gen)) || !ev_gen) continue;
+
+            ComPtr<detail::EncMftAsyncCallback> cb;
+            cb.Attach(new detail::EncMftAsyncCallback(ev_gen.Get()));
+            if (FAILED(ev_gen->BeginGetEvent(cb.Get(), nullptr))) {
+                cb->Close();
+                continue;
+            }
+
+            mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+            mf_encoder_ = mft;
+            mf_codec_api_ = capi;
+            mf_event_gen_ = ev_gen;
+            mf_async_cb_ = cb;
+            mf_is_async_hw_ = true;
+            mf_hw_d3d11_zero_copy_ = zero_copy_ready;
+            mf_encoder_name_ = name_utf8[0] ? std::string(name_utf8) : "Hardware H.264 MFT";
+            if (!zero_copy_ready) {
+                nv12_buf_.resize(static_cast<size_t>(enc_w_) * enc_h_ * 3 / 2);
+            }
+            bound = true;
+        }
+
+        for (UINT32 i = 0; i < count; ++i) activates[i]->Release();
+        CoTaskMemFree(activates);
+        return bound;
     }
 
     bool InitMfSoftwareFallback(uint32_t fps, uint32_t bitrate_bps) {
@@ -597,12 +1177,13 @@ private:
 
             VARIANT v_qvs = {};
             v_qvs.vt = VT_UI4;
-            v_qvs.ulVal = 50; // Crisp desktop text clarity while keeping vCPU encode smooth
+            v_qvs.ulVal = 30; // Low-latency speed bias so CPU fallback stays >=60 FPS at 1080p
             mf_codec_api_->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);
 
             VARIANT v_threads = {};
             v_threads.vt = VT_UI4;
-            v_threads.ulVal = 2; // Keep multi-thread throughput while minimizing multi-slice seam artifacts
+            unsigned int hw_thr = std::thread::hardware_concurrency();
+            v_threads.ulVal = std::clamp<UINT32>(hw_thr / 2u, 4u, 8u);
             mf_codec_api_->SetValue(&CODECAPI_AVEncNumWorkerThreads, &v_threads);
 
             // Peak-constrained VBR + 250ms VBV buffer: keeps static desktops low-bandwidth (<1 Mbps)
@@ -778,6 +1359,7 @@ private:
                                 }
                                 b->Unlock();
                                 if (!alloc) out_data.pSample->Release();
+                                if (mf_is_async_hw_) break;
                                 continue;
                             }
                         }
@@ -792,54 +1374,140 @@ private:
                 }
                 if (!alloc) out_data.pSample->Release();
             }
+            if (mf_is_async_hw_) break;
         }
     }
 
-    bool EncodeFrameMf(uint64_t frame_id, uint64_t capture_qpc_us) {
-        if (!mf_encoder_ || !staging_texture_ || !d3d_context_ || !shared_gpu_texture_) return false;
+    bool InitGpuBgraToNv12VideoProcessor() {
+        if (!d3d_device_ || !d3d_context_ || !shared_gpu_texture_) return false;
+        ID3D11Texture2D* src_tex = (input_is_fp16_ && hdr_conv_tex_) ? hdr_conv_tex_.Get() : shared_gpu_texture_.Get();
 
-        if (enc_w_ == width_ && enc_h_ == height_) {
-            d3d_context_->CopyResource(staging_texture_.Get(), shared_gpu_texture_.Get());
-        } else {
-            D3D11_BOX src_box = { 0, 0, 0, enc_w_, enc_h_, 1 };
-            d3d_context_->CopySubresourceRegion(staging_texture_.Get(), 0, 0, 0, 0, shared_gpu_texture_.Get(), 0, &src_box);
+        if (FAILED(d3d_device_.As(&video_dev_)) || !video_dev_) return false;
+        if (FAILED(d3d_context_.As(&video_ctx_)) || !video_ctx_) return false;
+
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc = {};
+        cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        cdesc.InputWidth = enc_w_;
+        cdesc.InputHeight = enc_h_;
+        cdesc.OutputWidth = enc_w_;
+        cdesc.OutputHeight = enc_h_;
+        cdesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+        if (FAILED(video_dev_->CreateVideoProcessorEnumerator(&cdesc, video_proc_enum_.ReleaseAndGetAddressOf())) || !video_proc_enum_) {
+            return false;
         }
-        D3D11_MAPPED_SUBRESOURCE mapped = {};
-        HRESULT hr_map = d3d_context_->Map(staging_texture_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-        if (FAILED(hr_map)) {
-            if (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000) {
-                last_mf_err_log_us_ = capture_qpc_us;
-                HRESULT rem = d3d_device_ ? d3d_device_->GetDeviceRemovedReason() : S_OK;
-                OMNI_LOG_ENC(LOG_LEVEL_ERROR, "[MF Stream %u] D3D11 Map failed: hr=0x%08X (DeviceRemovedReason=0x%08X)",
-                              stream_id_, static_cast<uint32_t>(hr_map), static_cast<uint32_t>(rem));
-            }
+        if (FAILED(video_dev_->CreateVideoProcessor(video_proc_enum_.Get(), 0, video_proc_.ReleaseAndGetAddressOf())) || !video_proc_) {
             return false;
         }
 
-        auto enc_t0 = std::chrono::steady_clock::now();
-        const size_t nv12_bytes_sz = static_cast<size_t>(enc_w_) * enc_h_ * 3 / 2;
-        DWORD nv12_bytes = static_cast<DWORD>(nv12_bytes_sz);
-        if (!mf_in_buf_ || !mf_in_sample_) {
-            MFCreateMemoryBuffer(nv12_bytes, mf_in_buf_.GetAddressOf());
-            MFCreateSample(mf_in_sample_.GetAddressOf());
-            if (mf_in_sample_ && mf_in_buf_) mf_in_sample_->AddBuffer(mf_in_buf_.Get());
+        D3D11_TEXTURE2D_DESC ndesc = {};
+        ndesc.Width = enc_w_;
+        ndesc.Height = enc_h_;
+        ndesc.MipLevels = 1;
+        ndesc.ArraySize = 1;
+        ndesc.Format = DXGI_FORMAT_NV12;
+        ndesc.SampleDesc.Count = 1;
+        ndesc.Usage = D3D11_USAGE_DEFAULT;
+        ndesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd = {};
+        ivd.FourCC = 0;
+        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ivd.Texture2D.MipSlice = 0;
+        if (FAILED(video_dev_->CreateVideoProcessorInputView(src_tex, video_proc_enum_.Get(), &ivd, vp_in_view_.ReleaseAndGetAddressOf()))) {
+            return false;
         }
 
-        // Convert BGRA32 -> NV12 via SSE2 directly into Media Foundation's sample buffer
-        // without allocating an intermediate queue copy per frame.
-        BYTE* mf_dst = nullptr;
-        bool wrote_direct = false;
-        if (mf_in_buf_ && SUCCEEDED(mf_in_buf_->Lock(&mf_dst, nullptr, nullptr)) && mf_dst) {
-            ConvertBgraToNv12Sse2(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, mf_dst, enc_w_, enc_h_);
-            mf_in_buf_->Unlock();
-            mf_in_buf_->SetCurrentLength(nv12_bytes);
-            wrote_direct = true;
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd = {};
+        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        ovd.Texture2D.MipSlice = 0;
+        for (size_t i = 0; i < kNv12RingSize; ++i) {
+            if (FAILED(d3d_device_->CreateTexture2D(&ndesc, nullptr, nv12_gpu_ring_[i].ReleaseAndGetAddressOf())) || !nv12_gpu_ring_[i]) {
+                return false;
+            }
+            if (FAILED(video_dev_->CreateVideoProcessorOutputView(nv12_gpu_ring_[i].Get(), video_proc_enum_.Get(), &ovd, vp_out_views_[i].ReleaseAndGetAddressOf()))) {
+                return false;
+            }
         }
-        d3d_context_->Unmap(staging_texture_.Get(), 0);
-        if (!wrote_direct) return false;
+        nv12_ring_idx_ = 0;
+        return true;
+    }
+
+    bool EncodeFrameMf(uint64_t frame_id, uint64_t capture_qpc_us) {
+        if (!mf_encoder_ || !d3d_context_ || !shared_gpu_texture_) return false;
+        ID3D11Texture2D* src_tex = (input_is_fp16_ && hdr_conv_tex_) ? hdr_conv_tex_.Get() : shared_gpu_texture_.Get();
+
+        auto enc_t0 = std::chrono::steady_clock::now();
+        ComPtr<IMFSample> sample_to_feed;
+
+        const size_t slot = nv12_ring_idx_ % kNv12RingSize;
+        if (mf_hw_d3d11_zero_copy_ && video_ctx_ && video_proc_ && vp_in_view_ && vp_out_views_[slot] && nv12_gpu_ring_[slot]) {
+            nv12_ring_idx_ = (slot + 1) % kNv12RingSize;
+            // Zero-copy GPU BGRA -> NV12 conversion into a 4-surface ring buffer in VRAM
+            // (prevents Async MFT from ever racing with the next frame's VideoProcessorBlt!)
+            D3D11_VIDEO_PROCESSOR_STREAM stream = {};
+            stream.Enable = TRUE;
+            stream.pInputSurface = vp_in_view_.Get();
+            if (FAILED(video_ctx_->VideoProcessorBlt(video_proc_.Get(), vp_out_views_[slot].Get(), 0, 1, &stream))) {
+                return false;
+            }
+            // Flush immediate context so the MFT's D3D11 device context sees the completed NV12 surface immediately
+            d3d_context_->Flush();
+            ComPtr<IMFMediaBuffer> dxgi_buf;
+            if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12_gpu_ring_[slot].Get(), 0, FALSE, dxgi_buf.GetAddressOf())) || !dxgi_buf) {
+                return false;
+            }
+            ComPtr<IMF2DBuffer> b2d;
+            DWORD contig_len = static_cast<DWORD>(static_cast<size_t>(enc_w_) * enc_h_ * 3 / 2);
+            if (SUCCEEDED(dxgi_buf.As(&b2d)) && b2d) {
+                b2d->GetContiguousLength(&contig_len);
+            }
+            dxgi_buf->SetCurrentLength(contig_len);
+            if (FAILED(MFCreateSample(sample_to_feed.GetAddressOf())) || !sample_to_feed) return false;
+            sample_to_feed->AddBuffer(dxgi_buf.Get());
+        } else {
+            if (!staging_texture_) return false;
+            if (enc_w_ == width_ && enc_h_ == height_) {
+                d3d_context_->CopyResource(staging_texture_.Get(), src_tex);
+            } else {
+                D3D11_BOX src_box = { 0, 0, 0, enc_w_, enc_h_, 1 };
+                d3d_context_->CopySubresourceRegion(staging_texture_.Get(), 0, 0, 0, 0, src_tex, 0, &src_box);
+            }
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            HRESULT hr_map = d3d_context_->Map(staging_texture_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+            if (FAILED(hr_map)) {
+                if (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000) {
+                    last_mf_err_log_us_ = capture_qpc_us;
+                    HRESULT rem = d3d_device_ ? d3d_device_->GetDeviceRemovedReason() : S_OK;
+                    OMNI_LOG_ENC(LOG_LEVEL_ERROR, "[MF Stream %u] D3D11 Map failed: hr=0x%08X (DeviceRemovedReason=0x%08X)",
+                                  stream_id_, static_cast<uint32_t>(hr_map), static_cast<uint32_t>(rem));
+                }
+                return false;
+            }
+
+            const size_t nv12_bytes_sz = static_cast<size_t>(enc_w_) * enc_h_ * 3 / 2;
+            DWORD nv12_bytes = static_cast<DWORD>(nv12_bytes_sz);
+            if (!mf_in_buf_ || !mf_in_sample_) {
+                MFCreateMemoryBuffer(nv12_bytes, mf_in_buf_.GetAddressOf());
+                MFCreateSample(mf_in_sample_.GetAddressOf());
+                if (mf_in_sample_ && mf_in_buf_) mf_in_sample_->AddBuffer(mf_in_buf_.Get());
+            }
+
+            BYTE* mf_dst = nullptr;
+            bool wrote_direct = false;
+            if (mf_in_buf_ && SUCCEEDED(mf_in_buf_->Lock(&mf_dst, nullptr, nullptr)) && mf_dst) {
+                ConvertBgraToNv12Sse2(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, mf_dst, enc_w_, enc_h_);
+                mf_in_buf_->Unlock();
+                mf_in_buf_->SetCurrentLength(nv12_bytes);
+                wrote_direct = true;
+            }
+            d3d_context_->Unmap(staging_texture_.Get(), 0);
+            if (!wrote_direct) return false;
+            sample_to_feed = mf_in_sample_;
+        }
 
         if (frame_id <= 2 || frame_id == 15 || frame_id == 45 || frame_id == 90 ||
-            force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 150 == 0)) {
+            force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 300 == 0)) {
             if (mf_codec_api_) {
                 VARIANT v_idr = {};
                 v_idr.vt = VT_UI4;
@@ -848,20 +1516,40 @@ private:
             }
         }
 
-        mf_in_sample_->SetSampleTime(static_cast<LONGLONG>(capture_qpc_us * 10));
-        mf_in_sample_->SetSampleDuration(166666);
+        sample_to_feed->SetSampleTime(static_cast<LONGLONG>(capture_qpc_us * 10));
+        sample_to_feed->SetSampleDuration(166666);
 
-        HRESULT hr_in = mf_encoder_->ProcessInput(0, mf_in_sample_.Get(), 0);
-        if (hr_in == MF_E_NOTACCEPTING) {
+        HRESULT hr_in = S_OK;
+        if (mf_is_async_hw_ && mf_async_cb_) {
+            while (mf_async_cb_->ConsumeHaveOutput()) {
+                DrainMfOutput(frame_id, capture_qpc_us);
+            }
+            bool cb_err = false;
+            if (!mf_async_cb_->WaitNeedInput(40, cb_err) || cb_err) {
+                return false;
+            }
+            hr_in = mf_encoder_->ProcessInput(0, sample_to_feed.Get(), 0);
+            if (SUCCEEDED(hr_in)) {
+                if (mf_async_cb_->WaitHaveOutput(40, cb_err) && !cb_err) {
+                    DrainMfOutput(frame_id, capture_qpc_us);
+                    while (mf_async_cb_->ConsumeHaveOutput()) {
+                        DrainMfOutput(frame_id, capture_qpc_us);
+                    }
+                }
+            }
+        } else {
+            hr_in = mf_encoder_->ProcessInput(0, sample_to_feed.Get(), 0);
+            if (hr_in == MF_E_NOTACCEPTING) {
+                DrainMfOutput(frame_id, capture_qpc_us);
+                hr_in = mf_encoder_->ProcessInput(0, sample_to_feed.Get(), 0);
+            }
             DrainMfOutput(frame_id, capture_qpc_us);
-            hr_in = mf_encoder_->ProcessInput(0, mf_in_sample_.Get(), 0);
         }
         if (FAILED(hr_in) && (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000)) {
             last_mf_err_log_us_ = capture_qpc_us;
             OMNI_LOG_ENC(LOG_LEVEL_WARN, "[MF Stream %u] ProcessInput failed: hr=0x%08X",
                           stream_id_, static_cast<uint32_t>(hr_in));
         }
-        DrainMfOutput(frame_id, capture_qpc_us);
         uint64_t enc_us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - enc_t0).count());
         perf_enc_us_.fetch_add(enc_us, std::memory_order_relaxed);
@@ -875,6 +1563,9 @@ private:
     uint32_t enc_h_ = 0;
     bool initialized_ = false;
     std::atomic<bool> force_idr_{false};
+    std::atomic<bool> is_hevc_{false};
+    std::atomic<bool> is_hdr10_{false};
+    bool input_is_fp16_ = false;
     bool use_mf_fallback_ = false;
     bool mf_started_ = false;
     uint64_t last_mf_err_log_us_ = 0;
@@ -882,8 +1573,28 @@ private:
     ComPtr<ID3D11Device> d3d_device_;
     ComPtr<ID3D11Texture2D> shared_gpu_texture_;
     ComPtr<ID3D11DeviceContext> d3d_context_;
+    ComPtr<ID3D11VertexShader> hdr_vs_;
+    ComPtr<ID3D11PixelShader> hdr_ps_;
+    ComPtr<ID3D11ShaderResourceView> hdr_srv_;
+    ComPtr<ID3D11RenderTargetView> hdr_rtv_;
+    ComPtr<ID3D11Texture2D> hdr_conv_tex_;
     ComPtr<ID3D11Texture2D> staging_texture_;
     ComPtr<IMFTransform> mf_encoder_;
+    ComPtr<IMFMediaEventGenerator> mf_event_gen_;
+    ComPtr<detail::EncMftAsyncCallback> mf_async_cb_;
+    ComPtr<IMFDXGIDeviceManager> mf_dxgi_mgr_;
+    ComPtr<ID3D11VideoDevice> video_dev_;
+    ComPtr<ID3D11VideoContext> video_ctx_;
+    ComPtr<ID3D11VideoProcessorEnumerator> video_proc_enum_;
+    ComPtr<ID3D11VideoProcessor> video_proc_;
+    static constexpr size_t kNv12RingSize = 4;
+    ComPtr<ID3D11VideoProcessorInputView> vp_in_view_;
+    ComPtr<ID3D11VideoProcessorOutputView> vp_out_views_[kNv12RingSize];
+    ComPtr<ID3D11Texture2D> nv12_gpu_ring_[kNv12RingSize];
+    size_t nv12_ring_idx_ = 0;
+    bool mf_is_async_hw_ = false;
+    bool mf_hw_d3d11_zero_copy_ = false;
+    std::string mf_encoder_name_;
     ComPtr<ICodecAPI> mf_codec_api_;
     ComPtr<IMFMediaBuffer> mf_in_buf_;
     ComPtr<IMFSample> mf_in_sample_;

@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -55,6 +56,10 @@ public:
 
     void SetMonitorsRequestedCallback(std::function<void(uint8_t)> cb) {
         monitors_req_cb_ = std::move(cb);
+    }
+
+    void SetHdrCapsCallback(std::function<void(bool hevc_supported, bool hdr10_display, bool hdr_requested)> cb) {
+        hdr_caps_cb_ = std::move(cb);
     }
 
     void SetSessionModeCallback(std::function<void(bool rdp_virtual_only, uint8_t monitors, bool lock_after_virtual_ready)> cb) {
@@ -550,18 +555,33 @@ public:
         }
     }
 
-    // Fragments an encoded NALU bitstream frame into MTU-sized UDP packets + 1 XOR FEC parity packet
+    // Fragments an encoded NALU bitstream frame into MTU-sized UDP packets + striped 64-bit XOR FEC parity packets.
+    // Snapshots client address & topology under send_mutex_, then runs FEC, sendto(), and pacing lock-free
+    // so large keyframes never stall mouse input, audio, or other monitor streams.
     void SendVideoFrame(uint32_t stream_id, const uint8_t* data, size_t size,
-                        uint64_t /*frame_id*/, uint64_t capture_qpc_us, bool is_keyframe) {
-        if (video_sock_ == INVALID_SOCKET || size == 0 || !data) return;
+                        uint64_t /*frame_id*/, uint64_t capture_qpc_us, bool is_keyframe,
+                        uint8_t extra_flags = 0) {
+        if (size == 0 || !data) return;
         if (!has_active_client_.load(std::memory_order_acquire)) return;
 
-        std::lock_guard<std::mutex> lock(send_mutex_);
-        if (connected_client_ip_.empty()) return;
+        SOCKET sock = INVALID_SOCKET;
+        sockaddr_in dst_addr = {};
+        bool send_topo = false;
+        TopologyPacket topo_copy = {};
+        {
+            std::lock_guard<std::mutex> lock(send_mutex_);
+            if (video_sock_ == INVALID_SOCKET || connected_client_ip_.empty()) return;
+            sock = video_sock_;
+            dst_addr = client_video_addr_;
+            if (is_keyframe && has_topology_) {
+                send_topo = true;
+                topo_copy = topology_;
+            }
+        }
 
         uint16_t wire_fid = stream_wire_seq_[stream_id & 3].fetch_add(1, std::memory_order_relaxed);
 
-        if (is_keyframe && has_topology_) {
+        if (send_topo) {
             uint8_t topo_pkt[sizeof(VideoPacketHeader) + sizeof(TopologyPacket)];
             VideoPacketHeader* thdr = reinterpret_cast<VideoPacketHeader*>(topo_pkt);
             thdr->stream_id = STREAM_ID_TOPOLOGY;
@@ -570,15 +590,15 @@ public:
             thdr->fragment_idx = 0;
             thdr->total_fragments = 1;
             thdr->capture_qpc_us = capture_qpc_us;
-            std::memcpy(topo_pkt + sizeof(VideoPacketHeader), &topology_, sizeof(TopologyPacket));
-            sendto(video_sock_, reinterpret_cast<const char*>(topo_pkt), sizeof(topo_pkt), 0,
-                   reinterpret_cast<const sockaddr*>(&client_video_addr_), sizeof(client_video_addr_));
+            std::memcpy(topo_pkt + sizeof(VideoPacketHeader), &topo_copy, sizeof(TopologyPacket));
+            sendto(sock, reinterpret_cast<const char*>(topo_pkt), sizeof(topo_pkt), 0,
+                   reinterpret_cast<const sockaddr*>(&dst_addr), sizeof(dst_addr));
         }
 
         constexpr uint16_t kFecGroupSize = 16;
         uint16_t total_fragments = static_cast<uint16_t>((size + MAX_UDP_PAYLOAD_SIZE - 1) / MAX_UDP_PAYLOAD_SIZE);
         uint8_t datagram[sizeof(VideoPacketHeader) + MAX_UDP_PAYLOAD_SIZE];
-        uint8_t fec_parity[MAX_UDP_PAYLOAD_SIZE] = {};
+        alignas(8) uint8_t fec_parity[MAX_UDP_PAYLOAD_SIZE] = {};
         uint16_t group_count = 0;
 
         LARGE_INTEGER qpc_freq = {}, burst_start = {};
@@ -587,6 +607,8 @@ public:
             QueryPerformanceFrequency(&qpc_freq);
             QueryPerformanceCounter(&burst_start);
         }
+
+        const uint8_t codec_flags = extra_flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ);
 
         for (uint16_t frag = 0; frag < total_fragments; ++frag) {
             if (group_count == 0) {
@@ -598,27 +620,38 @@ public:
 
             VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(datagram);
             hdr->stream_id = static_cast<uint8_t>(stream_id);
-            hdr->flags = (is_keyframe ? FLAG_KEYFRAME : FLAG_NONE) |
+            hdr->flags = codec_flags |
+                         (is_keyframe ? FLAG_KEYFRAME : FLAG_NONE) |
                          ((frag + 1 == total_fragments) ? FLAG_END_OF_FRAME : FLAG_NONE);
             hdr->frame_id = wire_fid;
             hdr->fragment_idx = frag;
             hdr->total_fragments = total_fragments;
             hdr->capture_qpc_us = capture_qpc_us;
 
-            std::memcpy(datagram + sizeof(VideoPacketHeader), data + offset, chunk_len);
+            const uint8_t* src_ptr = data + offset;
+            std::memcpy(datagram + sizeof(VideoPacketHeader), src_ptr, chunk_len);
 
-            for (size_t b = 0; b < chunk_len; ++b) {
-                fec_parity[b] ^= data[offset + b];
+            // 64-bit word-wide XOR FEC accumulation
+            size_t b = 0;
+            for (; b + 8 <= chunk_len; b += 8) {
+                uint64_t p_word, s_word;
+                std::memcpy(&p_word, fec_parity + b, 8);
+                std::memcpy(&s_word, src_ptr + b, 8);
+                p_word ^= s_word;
+                std::memcpy(fec_parity + b, &p_word, 8);
+            }
+            for (; b < chunk_len; ++b) {
+                fec_parity[b] ^= src_ptr[b];
             }
             group_count++;
 
             int sent = sendto(
-                video_sock_,
+                sock,
                 reinterpret_cast<const char*>(datagram),
                 static_cast<int>(sizeof(VideoPacketHeader) + chunk_len),
                 0,
-                reinterpret_cast<const sockaddr*>(&client_video_addr_),
-                sizeof(client_video_addr_));
+                reinterpret_cast<const sockaddr*>(&dst_addr),
+                sizeof(dst_addr));
 
             if (sent > 0) {
                 packets_sent_.fetch_add(1, std::memory_order_relaxed);
@@ -631,7 +664,7 @@ public:
                 uint16_t group_idx = frag / kFecGroupSize;
                 VideoPacketHeader* fec_hdr = reinterpret_cast<VideoPacketHeader*>(datagram);
                 fec_hdr->stream_id = static_cast<uint8_t>(stream_id);
-                fec_hdr->flags = FLAG_FEC_PARITY | (is_keyframe ? FLAG_KEYFRAME : FLAG_NONE);
+                fec_hdr->flags = codec_flags | FLAG_FEC_PARITY | (is_keyframe ? FLAG_KEYFRAME : FLAG_NONE);
                 fec_hdr->frame_id = wire_fid;
                 fec_hdr->fragment_idx = static_cast<uint16_t>(total_fragments + group_idx);
                 fec_hdr->total_fragments = total_fragments;
@@ -640,12 +673,12 @@ public:
                 size_t fec_payload_len = (group_count == 1) ? chunk_len : MAX_UDP_PAYLOAD_SIZE;
                 std::memcpy(datagram + sizeof(VideoPacketHeader), fec_parity, fec_payload_len);
                 int fec_sent = sendto(
-                    video_sock_,
+                    sock,
                     reinterpret_cast<const char*>(datagram),
                     static_cast<int>(sizeof(VideoPacketHeader) + fec_payload_len),
                     0,
-                    reinterpret_cast<const sockaddr*>(&client_video_addr_),
-                    sizeof(client_video_addr_));
+                    reinterpret_cast<const sockaddr*>(&dst_addr),
+                    sizeof(dst_addr));
                 if (fec_sent > 0) {
                     fec_packets_sent_.fetch_add(1, std::memory_order_relaxed);
                     bytes_sent_.fetch_add(static_cast<uint64_t>(fec_sent), std::memory_order_relaxed);
@@ -656,7 +689,6 @@ public:
             }
 
             // Sub-millisecond QPC pacing on large multi-packet IDR bursts (~25 us per 12 packets)
-            // Prevents kernel/VM/Wi-Fi RX ring exhaustion with minimal lock hold time.
             if (pace_burst && qpc_freq.QuadPart > 0 && ((frag % 12) == 11)) {
                 LARGE_INTEGER now_qpc = {};
                 do {
@@ -795,6 +827,7 @@ public:
     }
 
     void Shutdown(bool preserve_session_for_handoff = false) {
+        if (alive_token_) alive_token_->store(false, std::memory_order_release);
         if (!running_.exchange(false)) return;
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
         ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
@@ -1151,17 +1184,30 @@ private:
                                           prompt_timeout_sec,
                                           auto_approve_timeout ? 1 : 0);
 
-                            std::thread([this, prompt_sid, seq, cli_lbl, ruser, prompt_timeout_sec, auto_approve_timeout]() {
-                                std::string pipe_name = "\\\\.\\pipe\\OmniRD_AccessReq_" + std::to_string(seq) +
-                                                        "_" + std::to_string(GetCurrentProcessId());
+                            auto alive_ref = alive_token_;
+                            std::thread([this, alive_ref, prompt_sid, seq, cli_lbl, ruser, prompt_timeout_sec, auto_approve_timeout]() {
+                                uint8_t rand_bytes[16] = {};
+                                BCryptGenRandom(nullptr, rand_bytes, sizeof(rand_bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+                                char rand_hex[33] = {};
+                                for (size_t ri = 0; ri < sizeof(rand_bytes); ++ri) {
+                                    std::snprintf(rand_hex + ri * 2, 3, "%02x", rand_bytes[ri]);
+                                }
+                                std::string pipe_name = "\\\\.\\pipe\\OmniRD_AccessReq_" + std::string(rand_hex);
                                 SECURITY_ATTRIBUTES sa = {};
-                                SECURITY_DESCRIPTOR sd = {};
-                                HostStartupManager::InitPermissiveSecurityAttributes(sa, sd);
+                                sa.nLength = sizeof(sa);
+                                sa.bInheritHandle = FALSE;
+                                PSECURITY_DESCRIPTOR psd = nullptr;
+                                if (ConvertStringSecurityDescriptorToSecurityDescriptorA(
+                                        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)",
+                                        SDDL_REVISION_1, &psd, nullptr) && psd) {
+                                    sa.lpSecurityDescriptor = psd;
+                                }
                                 HANDLE hPipe = CreateNamedPipeA(
                                     pipe_name.c_str(),
                                     PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
                                     PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                                    1, 256, 256, 0, &sa);
+                                    1, 256, 256, 0, psd ? &sa : nullptr);
+                                if (psd) LocalFree(psd);
 
                                 HANDLE hProc = HostStartupManager::LaunchAccessPromptInSession(
                                     prompt_sid, pipe_name, cli_lbl, ruser, prompt_timeout_sec, auto_approve_timeout);
@@ -1175,7 +1221,7 @@ private:
                                     BOOL conn = ConnectNamedPipe(hPipe, &ov);
                                     if (!conn && GetLastError() == ERROR_IO_PENDING) {
                                         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(prompt_timeout_sec + 2);
-                                        while (std::chrono::steady_clock::now() < deadline) {
+                                        while (std::chrono::steady_clock::now() < deadline && alive_ref->load(std::memory_order_acquire)) {
                                             int64_t tnow = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                 std::chrono::steady_clock::now().time_since_epoch()).count();
                                             DWORD w = WaitForSingleObject(ov.hEvent, 200);
@@ -1186,7 +1232,8 @@ private:
                                                 }
                                                 break;
                                             }
-                                            if (!access_coordinator_.IsPromptStillPending(seq, tnow)) {
+                                            if (!alive_ref->load(std::memory_order_acquire) ||
+                                                !access_coordinator_.IsPromptStillPending(seq, tnow)) {
                                                 if (hProc) TerminateProcess(hProc, 1);
                                                 break;
                                             }
@@ -1222,6 +1269,7 @@ private:
                                     CloseHandle(hPipe);
                                 }
                                 if (hProc) CloseHandle(hProc);
+                                if (!alive_ref->load(std::memory_order_acquire)) return;
                                 if (timed_out) {
                                     access_coordinator_.SubmitTimeoutDecision(seq);
                                     OMNI_LOG_ACT("AccessRequestDecision: seq=%llu verdict=TIMEOUT",
@@ -1523,6 +1571,22 @@ private:
             }
             last_client_activity = std::chrono::steady_clock::now();
 
+            // Dispatch Client HDR & HEVC Main10 Capability Advertisement
+            if (msg_type == INPUT_MSG_HDR_CAPS) {
+                if (recvd >= static_cast<int>(sizeof(HdrCapsPacket))) {
+                    const auto& hc = *reinterpret_cast<const HdrCapsPacket*>(buf);
+                    OMNI_LOG_ACT("ClientHdrCaps: hevc=%u hdr10_disp=%u hdr_req=%u max_nits=%u",
+                                  hc.hevc_decode_supported, hc.hdr10_display_enabled,
+                                  hc.hdr_requested, hc.max_luminance_nits);
+                    if (hdr_caps_cb_) {
+                        hdr_caps_cb_(hc.hevc_decode_supported != 0,
+                                     hc.hdr10_display_enabled != 0,
+                                     hc.hdr_requested != 0);
+                    }
+                }
+                continue;
+            }
+
             // Dispatch Dynamic Host Native Resolution Matching Request
             if (msg_type == INPUT_MSG_SET_RESOLUTION) {
                 if (recvd >= static_cast<int>(sizeof(ResolutionChangePacket))) {
@@ -1733,14 +1797,10 @@ private:
                 if (!IsInputDesktopDefault()) {
                     last_winlogon_remote_input_us_.store(in_now_us, std::memory_order_release);
                 }
-                if (pkt.msg_type == INPUT_MSG_MOUSE_BUTTON ||
-                    pkt.msg_type == INPUT_MSG_MOUSE_WHEEL ||
-                    pkt.msg_type == INPUT_MSG_KEY) {
-                    // Only discrete actions (clicks/wheel/keys) wake idle capture; continuous mouse motion
-                    // already streams on the cursor channel and real hover/drag pixel updates mark DXGI dirty.
-                    uint32_t act_sid = (pkt.stream_id < 4) ? pkt.stream_id : 0;
-                    stream_input_activity_us_[act_sid].store(in_now_us, std::memory_order_relaxed);
-                }
+                // Refresh per-stream activity on ALL user interactions (including mouse motion/drags)
+                // so active window dragging, hovering, and 3D camera panning stay locked at 60+ FPS.
+                uint32_t act_sid = (pkt.stream_id < 4) ? pkt.stream_id : 0;
+                stream_input_activity_us_[act_sid].store(in_now_us, std::memory_order_relaxed);
             }
 
             // Coalesce consecutive mouse move packets queued in the UDP socket buffer
@@ -2016,8 +2076,10 @@ private:
     std::atomic<int64_t> last_idr_trigger_ms_{0};
     std::atomic<uint16_t> stream_wire_seq_[4] = {};
     std::function<void(uint8_t)> monitors_req_cb_;
+    std::function<void(bool, bool, bool)> hdr_caps_cb_;
     std::function<void(bool, uint8_t, bool)> session_mode_cb_;
     std::function<void(bool, bool)> session_ended_cb_;
+    std::shared_ptr<std::atomic<bool>> alive_token_ = std::make_shared<std::atomic<bool>>(true);
     HostPeripheralManager* peripheral_mgr_ = nullptr;
     omni::common::HostCredUnlockServer* cred_unlock_srv_ = nullptr;
     omni::common::TcpResourceHostBridge* tcp_res_bridge_ = nullptr;

@@ -9,7 +9,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi1_5.h>
+#include <dxgi1_6.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mftransform.h>
@@ -188,6 +188,8 @@ public:
     uint64_t GetFrameCount() const { return frame_counter_.load(); }
     const DisplayTargetInfo& GetInfo() const { return info_; }
     const char* GetBackendName() const { return use_gdi_ ? "GDI_D3D11" : (use_wgc_ ? "WGC_D3D11" : "DXGI_DD"); }
+    bool IsHdrActive() const { return is_hdr_active_.load(std::memory_order_acquire); }
+    DXGI_FORMAT GetTextureFormat() const { return tex_desc_.Format; }
 
     void WakeForIdr() {
         force_idr_wake_.store(true, std::memory_order_release);
@@ -218,9 +220,14 @@ private:
         if (SUCCEEDED(factory->EnumAdapters1(info_.adapter_index, adapter.GetAddressOf())) && adapter) {
             DXGI_ADAPTER_DESC1 desc = {};
             adapter->GetDesc1(&desc);
-            // Parsec Virtual Display Adapter is a display-only IddCx driver without a 3D engine;
+            // Display-only IddCx virtual adapters do not expose a 3D engine;
             // only create D3D11 directly on the adapter if it is not a display-only virtual adapter.
-            if (std::wcsstr(desc.Description, L"Parsec") == nullptr) {
+            bool is_virtual_only =
+                (std::wcsstr(desc.Description, L"Parsec") != nullptr) ||
+                (std::wcsstr(desc.Description, L"Virtual Display Driver") != nullptr) ||
+                (std::wcsstr(desc.Description, L"IddSampleDriver") != nullptr) ||
+                (std::wcsstr(desc.Description, L"MttVDD") != nullptr);
+            if (!is_virtual_only) {
                 hr = D3D11CreateDevice(
                     adapter.Get(),
                     D3D_DRIVER_TYPE_UNKNOWN,
@@ -302,14 +309,14 @@ private:
         return true;
     }
 
-    bool AllocateTargetTexture(UINT width, UINT height) {
+    bool AllocateTargetTexture(UINT width, UINT height, DXGI_FORMAT fmt = DXGI_FORMAT_B8G8R8A8_UNORM) {
         target_texture_.Reset();
         ZeroMemory(&tex_desc_, sizeof(tex_desc_));
         tex_desc_.Width = width;
         tex_desc_.Height = height;
         tex_desc_.MipLevels = 1;
         tex_desc_.ArraySize = 1;
-        tex_desc_.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        tex_desc_.Format = fmt;
         tex_desc_.SampleDesc.Count = 1;
         tex_desc_.Usage = D3D11_USAGE_DEFAULT;
         tex_desc_.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -355,14 +362,30 @@ private:
         }
         if (!output) return false;
 
+        // Query HDR10 Advanced Color state via IDXGIOutput6
+        bool output_is_hdr = false;
+        ComPtr<IDXGIOutput6> output6;
+        if (SUCCEEDED(output.As(&output6))) {
+            DXGI_OUTPUT_DESC1 desc1 = {};
+            if (SUCCEEDED(output6->GetDesc1(&desc1))) {
+                output_is_hdr = (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+            }
+        }
+
         HRESULT hr = E_FAIL;
 
-        // Try IDXGIOutput5::DuplicateOutput1 first
+        // Try IDXGIOutput5::DuplicateOutput1 first (request FP16 when output is in HDR10)
         ComPtr<IDXGIOutput5> output5;
         if (SUCCEEDED(output.As(&output5))) {
-            const DXGI_FORMAT formats[] = { DXGI_FORMAT_B8G8R8A8_UNORM };
-            hr = output5->DuplicateOutput1(
-                d3d_device_.Get(), 0, ARRAYSIZE(formats), formats, duplication_.GetAddressOf());
+            if (output_is_hdr) {
+                const DXGI_FORMAT hdr_formats[] = { DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM };
+                hr = output5->DuplicateOutput1(
+                    d3d_device_.Get(), 0, ARRAYSIZE(hdr_formats), hdr_formats, duplication_.GetAddressOf());
+            } else {
+                const DXGI_FORMAT sdr_formats[] = { DXGI_FORMAT_B8G8R8A8_UNORM };
+                hr = output5->DuplicateOutput1(
+                    d3d_device_.Get(), 0, ARRAYSIZE(sdr_formats), sdr_formats, duplication_.GetAddressOf());
+            }
         }
 
         // Fallback to IDXGIOutput1::DuplicateOutput
@@ -380,6 +403,12 @@ private:
         DXGI_OUTDUPL_DESC dupl_desc = {};
         duplication_->GetDesc(&dupl_desc);
 
+        DXGI_FORMAT target_fmt = (dupl_desc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+            ? DXGI_FORMAT_R16G16B16A16_FLOAT
+            : DXGI_FORMAT_B8G8R8A8_UNORM;
+        bool now_hdr = (target_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) && output_is_hdr;
+        bool prev_hdr = is_hdr_active_.exchange(now_hdr, std::memory_order_release);
+
         if (dupl_desc.ModeDesc.RefreshRate.Denominator > 0) {
             uint32_t hz = dupl_desc.ModeDesc.RefreshRate.Numerator / dupl_desc.ModeDesc.RefreshRate.Denominator;
             info_.refresh_hz = std::clamp<uint32_t>(hz, 60, 240);
@@ -388,14 +417,19 @@ private:
         bool res_changed = false;
         UINT prev_w = tex_desc_.Width;
         UINT prev_h = tex_desc_.Height;
+        DXGI_FORMAT prev_fmt = tex_desc_.Format;
         {
             std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-            if (tex_desc_.Width != dupl_desc.ModeDesc.Width || tex_desc_.Height != dupl_desc.ModeDesc.Height || !target_texture_) {
-                if (!AllocateTargetTexture(dupl_desc.ModeDesc.Width, dupl_desc.ModeDesc.Height)) {
+            if (tex_desc_.Width != dupl_desc.ModeDesc.Width ||
+                tex_desc_.Height != dupl_desc.ModeDesc.Height ||
+                tex_desc_.Format != target_fmt ||
+                !target_texture_) {
+                if (!AllocateTargetTexture(dupl_desc.ModeDesc.Width, dupl_desc.ModeDesc.Height, target_fmt)) {
                     return false;
                 }
                 if (prev_w > 0 && prev_h > 0 &&
-                    (prev_w != dupl_desc.ModeDesc.Width || prev_h != dupl_desc.ModeDesc.Height)) {
+                    (prev_w != dupl_desc.ModeDesc.Width || prev_h != dupl_desc.ModeDesc.Height ||
+                     prev_fmt != target_fmt || prev_hdr != now_hdr)) {
                     res_changed = true;
                     FreeGdiResources();
                 }
@@ -1011,6 +1045,7 @@ private:
     }
 
     void RunDxgiLoop(std::atomic<bool>& running_flag) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         last_capture_us_ = QpcClock::NowMicroseconds();
         last_dirty_us_ = last_capture_us_;
         last_present_qpc_ = 0;
@@ -1073,9 +1108,13 @@ private:
             DXGI_OUTDUPL_FRAME_INFO frame_info = {};
             ComPtr<IDXGIResource> desktop_resource;
 
-            // Use 8ms timeout so active frames are acquired at up to 240 FPS immediately on VSync,
-            // while static desktop state triggers the >= 60 FPS floor (16,000 us) with minimal latency and zero CPU waste.
-            HRESULT hr = duplication_->AcquireNextFrame(8, &frame_info, desktop_resource.GetAddressOf());
+            // Use tight 4ms timeout during active periods (with timeBeginPeriod(1)) so DXGI wakes
+            // immediately on VSync and hits <=16.67ms (60+ FPS) consistently instead of drifting to 20ms.
+            int64_t pre_acq_us = QpcClock::NowMicroseconds();
+            int64_t cur_act_age = omni::common::ComputeEffectiveActivityAgeUs(
+                pre_acq_us, last_dirty_us_, GetLatestInputUs());
+            UINT acq_timeout_ms = (cur_act_age < 2'000'000) ? 4u : 8u;
+            HRESULT hr = duplication_->AcquireNextFrame(acq_timeout_ms, &frame_info, desktop_resource.GetAddressOf());
 
             if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
                 consec_dxgi_errors = 0;
@@ -1179,9 +1218,9 @@ private:
                     int64_t elapsed_us = (last_dirty_dispatch_us > 0) ? (now_us - last_dirty_dispatch_us) : min_interval_us;
                     if (elapsed_us < min_interval_us) {
                         // Let initial 2 frames burst immediately from idle, then pace sustained bursts
-                        // to monitor refresh so 75+ FPS spikes don't saturate SW MFT decode/render.
+                        // accurately via QPC to monitor refresh without coarse sleep_for overshoots.
                         if (++consec_rapid_dirty >= 3) {
-                            std::this_thread::sleep_for(std::chrono::microseconds(min_interval_us - elapsed_us));
+                            SleepUntilQpcUs(last_dirty_dispatch_us + min_interval_us);
                         }
                     } else {
                         consec_rapid_dirty = 0;
@@ -1205,6 +1244,7 @@ private:
     DisplayTargetInfo info_;
     bool use_wgc_ = false;
     bool use_gdi_ = false;
+    std::atomic<bool> is_hdr_active_{false};
     ComPtr<ID3D11Device> d3d_device_;
     ComPtr<ID3D11DeviceContext> d3d_context_;
     mutable std::mutex ctx_mutex_;
@@ -1283,7 +1323,10 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
             if (pass == 1 && !is_software) continue;
 
             if (out_primary_gpu_name && out_primary_gpu_name->empty() &&
-                std::wcsstr(adapter_desc.Description, L"Parsec") == nullptr) {
+                std::wcsstr(adapter_desc.Description, L"Parsec") == nullptr &&
+                std::wcsstr(adapter_desc.Description, L"Virtual Display Driver") == nullptr &&
+                std::wcsstr(adapter_desc.Description, L"IddSampleDriver") == nullptr &&
+                std::wcsstr(adapter_desc.Description, L"MttVDD") == nullptr) {
                 char gpu_buf[128] = {};
                 WideCharToMultiByte(CP_UTF8, 0, adapter_desc.Description, -1, gpu_buf, sizeof(gpu_buf), nullptr, nullptr);
                 *out_primary_gpu_name = gpu_buf;
@@ -1429,15 +1472,22 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
     };
 
     auto is_parsec_target = [&](const DisplayTargetInfo& t) -> bool {
+        auto matches_vdd_w = [&](const wchar_t* s) -> bool {
+            return contains_ci_w(s, L"Virtual Display Driver") ||
+                   contains_ci_w(s, L"IddSampleDriver") ||
+                   contains_ci_w(s, L"MttVDD") ||
+                   contains_ci_w(s, L"VDD by MTT") ||
+                   contains_ci_w(s, L"MTT1337") ||
+                   contains_ci_w(s, L"Parsec") ||
+                   contains_ci_w(s, L"PSCCDD0");
+        };
         const DWORD probe_flags[] = { 0, EDD_GET_DEVICE_INTERFACE_NAME };
         for (DWORD flags : probe_flags) {
             for (DWORD j = 0; j < 8; ++j) {
                 DISPLAY_DEVICEW dd_mon = {};
                 dd_mon.cb = sizeof(dd_mon);
                 if (!EnumDisplayDevicesW(t.device_name.c_str(), j, &dd_mon, flags)) break;
-                if (contains_ci_w(dd_mon.DeviceString, L"Parsec") ||
-                    contains_ci_w(dd_mon.DeviceID, L"PSCCDD0") ||
-                    contains_ci_w(dd_mon.DeviceID, L"Parsec")) {
+                if (matches_vdd_w(dd_mon.DeviceString) || matches_vdd_w(dd_mon.DeviceID)) {
                     return true;
                 }
             }
@@ -1446,8 +1496,7 @@ inline std::vector<DisplayTargetInfo> EnumerateActiveOutputs(std::string* out_pr
         dd_adap.cb = sizeof(dd_adap);
         for (DWORD d = 0; EnumDisplayDevicesW(nullptr, d, &dd_adap, 0); ++d) {
             if (_wcsicmp(dd_adap.DeviceName, t.device_name.c_str()) == 0) {
-                if (contains_ci_w(dd_adap.DeviceString, L"Parsec") ||
-                    contains_ci_w(dd_adap.DeviceID, L"Parsec")) {
+                if (matches_vdd_w(dd_adap.DeviceString) || matches_vdd_w(dd_adap.DeviceID)) {
                     return true;
                 }
                 break;

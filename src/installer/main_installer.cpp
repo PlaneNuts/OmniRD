@@ -1,5 +1,8 @@
 #include <windows.h>
 #include <commctrl.h>
+#include <devguid.h>
+#include <setupapi.h>
+#include <cfgmgr32.h>
 #include <shlobj.h>
 #include <shellapi.h>
 #include <urlmon.h>
@@ -434,9 +437,13 @@ static void PerformUninstallThread(std::string install_dir) {
         RunCommandHidden("regsvr32.exe /u /s \"" + cp_dll + "\"");
     }
 
-    PostStatus(55, "Removing Parsec Virtual Display Driver node...");
-    std::string nefcon = install_dir + "\\vdd\\nefconw.exe";
+    PostStatus(55, "Removing Virtual Display Driver (MttVDD) node...");
+    std::string nefcon = install_dir + "\\mttvdd\\nefconw.exe";
+    if (GetFileAttributesA(nefcon.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        nefcon = install_dir + "\\vdd\\nefconw.exe";
+    }
     if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        RunCommandHidden("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\MttVDD --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"");
         RunCommandHidden("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\Parsec\\VDA --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"");
     }
 
@@ -681,44 +688,94 @@ static void PerformInstallationThread(InstallOptions opts) {
         ConfigureFirewallNative(opts.install_host, opts.install_client);
     }
 
-    // 3. Provision Parsec Virtual Display Driver (Host)
+    // 3. Provision Virtual Display Driver (MttVDD HDR / IddCx 1.10) (Host)
     if (opts.install_host && opts.install_vdd) {
-        PostStatus(60, "Extracting & provisioning Parsec Virtual Display Driver v0.45...");
+        PostStatus(60, "Extracting & provisioning Virtual Display Driver (MttVDD HDR)...");
 
-        // 1. Always extract and execute official Parsec VDD silent setup (installs root cert + driver package)
-        std::string vdd_installer = install_dir + "\\parsec-vdd-setup.exe";
-        ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_PARSEC_VDD, src_dir + "\\parsec-vdd-setup.exe", vdd_installer);
-        if (GetFileAttributesA(vdd_installer.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            RunCommandHidden("\"" + vdd_installer + "\" /S _?=\"" + install_dir + "\"", install_dir.c_str());
-        }
-
-        // 2. Also extract nefconw portable driver tools to .\vdd\ for direct runtime manipulation
-        std::string vdd_zip = install_dir + "\\vdd.zip";
-        std::string vdd_dir = install_dir + "\\vdd";
+        std::string vdd_zip = install_dir + "\\mtt-vdd-driver.zip";
+        std::string vdd_dir = install_dir + "\\mttvdd";
         CreateDirectoryA(vdd_dir.c_str(), nullptr);
 
-        bool zip_extracted = ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_VDD_ZIP, src_dir + "\\parsec-vdd-driver.zip", vdd_zip);
+        bool zip_extracted = ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_MTTVDD_ZIP, src_dir + "\\mtt-vdd-driver.zip", vdd_zip);
         if (zip_extracted && GetFileAttributesA(vdd_zip.c_str()) != INVALID_FILE_ATTRIBUTES) {
             RunCommandHidden("tar.exe -xf \"" + vdd_zip + "\" -C \"" + vdd_dir + "\"", install_dir.c_str());
             DeleteFileA(vdd_zip.c_str());
         }
 
-        std::string nefcon = vdd_dir + "\\nefconw.exe";
-        std::string inf_path = vdd_dir + "\\driver\\mm.inf";
-        std::string vddinstall_bat = vdd_dir + "\\vddinstall.bat";
+        std::string nefcon   = vdd_dir + "\\nefconw.exe";
+        std::string inf_path = vdd_dir + "\\driver\\MttVDD.inf";
+        std::string cat_path = vdd_dir + "\\driver\\mttvdd.cat";
+
+        // Import SignPath Foundation certificate from mttvdd.cat into LocalMachine\TrustedPublisher for silent install
+        if (GetFileAttributesA(cat_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::string cert_cmd =
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+                "$sig = Get-AuthenticodeSignature '" + cat_path + "'; "
+                "if ($sig -and $sig.SignerCertificate) { "
+                "$store = New-Object System.Security.Cryptography.X509Certificates.X509Store('TrustedPublisher','LocalMachine'); "
+                "$store.Open('ReadWrite'); $store.Add($sig.SignerCertificate); $store.Close() }\"";
+            RunCommandHidden(cert_cmd, vdd_dir.c_str());
+        }
+
+        // Clean up any legacy Parsec VDD device node if upgrading from an older Omni RD version
+        if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            RunCommandHidden("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\Parsec\\VDA --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"", vdd_dir.c_str());
+        }
 
         if (GetFileAttributesA(inf_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
             RunCommandHidden("pnputil.exe /add-driver \"" + inf_path + "\" /install", vdd_dir.c_str());
-
-            if (GetFileAttributesA(vddinstall_bat.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                RunCommandHidden("cmd.exe /c \"" + vddinstall_bat + "\"", vdd_dir.c_str());
-            } else if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                RunCommandHidden("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\Parsec\\VDA --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"", vdd_dir.c_str());
-                RunCommandHidden("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\Parsec\\VDA", vdd_dir.c_str());
-                RunCommandHidden("\"" + nefcon + "\" --install-driver --inf-path \"" + inf_path + "\"", vdd_dir.c_str());
-            }
             if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                RunCommandHidden("\"" + nefcon + "\" --enable-device-node --hardware-id Root\\Parsec\\VDA", vdd_dir.c_str());
+                RunCommandHidden("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\MttVDD --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"", vdd_dir.c_str());
+                RunCommandHidden("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\MttVDD", vdd_dir.c_str());
+                RunCommandHidden("\"" + nefcon + "\" --install-driver --inf-path \"" + inf_path + "\"", vdd_dir.c_str());
+                // Disable Root\MttVDD natively via cfgmgr32 until Omni Host starts a virtual display session
+                // (prevents ghost extra monitor on idle/Client PCs and fixes 3-monitor Windows RDP splits).
+                {
+                    HDEVINFO di = SetupDiGetClassDevsA(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, DIGCF_PRESENT);
+                    if (di != INVALID_HANDLE_VALUE) {
+                        SP_DEVINFO_DATA dd = {};
+                        dd.cbSize = sizeof(dd);
+                        for (DWORD idx = 0; SetupDiEnumDeviceInfo(di, idx, &dd); ++idx) {
+                            char hw[512] = {};
+                            if (SetupDiGetDeviceRegistryPropertyA(di, &dd, SPDRP_HARDWAREID, nullptr,
+                                                                  reinterpret_cast<PBYTE>(hw), sizeof(hw) - 1, nullptr)) {
+                                for (const char* p = hw; *p; p += std::strlen(p) + 1) {
+                                    if (_stricmp(p, "Root\\MttVDD") == 0 || _stricmp(p, "MttVDD") == 0) {
+                                        CM_Disable_DevNode(dd.DevInst, CM_DISABLE_UI_NOT_OK);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        SetupDiDestroyDeviceInfoList(di);
+                    }
+                }
+                // Pre-configure MttVDD config directory with writable ACLs for user-mode Host agents
+                // and enable HardwareCursor so DWM never bakes a duplicate trailing cursor into DXGI streams.
+                {
+                    char prog_data[MAX_PATH] = {};
+                    std::string pd = (GetEnvironmentVariableA("ProgramData", prog_data, MAX_PATH) > 0 && prog_data[0])
+                        ? std::string(prog_data) : std::string("C:\\ProgramData");
+                    std::string mtt_cfg_dir = pd + "\\Omni_RD\\MttVDD";
+                    CreateDirectoryA((pd + "\\Omni_RD").c_str(), nullptr);
+                    CreateDirectoryA(mtt_cfg_dir.c_str(), nullptr);
+                    RunCommandHidden("icacls \"" + mtt_cfg_dir + "\" /grant \"*S-1-5-4:(OI)(CI)M\" /T /C /Q");
+                    HKEY hVdd = nullptr;
+                    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\MikeTheTech\\VirtualDisplayDriver",
+                                        0, nullptr, 0, KEY_WRITE, nullptr, &hVdd, nullptr) == ERROR_SUCCESS && hVdd) {
+                        RegSetValueExA(hVdd, "VDDPATH", 0, REG_SZ,
+                                       reinterpret_cast<const BYTE*>(mtt_cfg_dir.c_str()),
+                                       static_cast<DWORD>(mtt_cfg_dir.size() + 1));
+                        DWORD one = 1u, zero = 0u;
+                        RegSetValueExA(hVdd, "HardwareCursor", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
+                        RegSetValueExA(hVdd, "HardwareCursorEnabled", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
+                        RegSetValueExA(hVdd, "HDRPlus", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+                        RegSetValueExA(hVdd, "SDR10bit", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+                        const char* fmt = "RGB";
+                        RegSetValueExA(hVdd, "ColourFormat", 0, REG_SZ, reinterpret_cast<const BYTE*>(fmt), 4);
+                        RegCloseKey(hVdd);
+                    }
+                }
             }
         }
     }
@@ -819,7 +876,7 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             omni::common::TagControlSurface(lbl_suite, 1);
 
             // Card 2: Automated Driver & System Provisioning
-            g_chk_vdd       = add_chk("Install Parsec Virtual Display Driver v0.45 (Virtual Monitors)",        36, 194, 528, IDC_CHK_VDD);
+            g_chk_vdd       = add_chk("Install Virtual Display Driver (MttVDD HDR / IddCx 1.10)",          36, 194, 528, IDC_CHK_VDD);
             g_chk_vigem     = add_chk("Install ViGEmBus Kernel Driver v1.22 (Virtual Xbox 360 Gamepads)",      36, 220, 528, IDC_CHK_VIGEM);
             g_chk_vbcable   = add_chk("Install VB-Audio Virtual Cable (Virtual Microphone Passthrough)",       36, 246, 528, IDC_CHK_VBCABLE);
             g_chk_startup   = add_chk("Launch Host at Windows Boot (Pre-logon startup before user logs in)",   36, 272, 528, IDC_CHK_STARTUP);

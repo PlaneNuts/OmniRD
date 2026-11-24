@@ -464,9 +464,12 @@ inline void DrawOwnerButton(const DRAWITEMSTRUCT* dis,
     COLORREF txt    = pal.text_primary;
 
     if (kind == ThemedBtnKind::Primary) {
-        fill   = disabled ? pal.bg_btn : (pressed ? pal.accent_dim : pal.accent);
-        border = disabled ? pal.border : pal.accent;
-        txt    = disabled ? pal.text_secondary : pal.text_on_accent;
+        COLORREF primary_fill    = pal.is_dark ? RGB(28, 128, 68) : RGB(24, 136, 70);
+        COLORREF primary_pressed = pal.is_dark ? RGB(21, 98, 52)  : RGB(18, 108, 55);
+        COLORREF primary_border  = pal.is_dark ? RGB(52, 178, 102) : RGB(20, 114, 58);
+        fill   = disabled ? pal.bg_btn : (pressed ? primary_pressed : primary_fill);
+        border = disabled ? pal.border : primary_border;
+        txt    = disabled ? pal.text_secondary : RGB(244, 252, 247);
     } else if (kind == ThemedBtnKind::Danger) {
         fill   = disabled ? pal.bg_btn : (pressed ? pal.danger_hover : pal.danger);
         border = disabled ? pal.border : pal.danger;

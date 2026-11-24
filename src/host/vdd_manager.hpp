@@ -8,6 +8,10 @@
 #endif
 
 #include <windows.h>
+#include <dxgi.h>
+#include <setupapi.h>
+#include <cfgmgr32.h>
+#include <devguid.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -16,21 +20,34 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
-// Include Parsec Virtual Display Driver core API from workspace
-#include "parsec-vdd.h"
 #include "startup_manager.hpp"
 #include "../common/display_migration.hpp"
+#include "../common/window_layout_ledger.hpp"
 #include "../common/logger.hpp"
 #include "../common/protocol.h"
+
+#pragma comment(lib, "setupapi.lib")
+#pragma comment(lib, "cfgmgr32.lib")
 
 namespace omni::host {
 
 using namespace std::chrono_literals;
+
+enum class VddDeviceStatus {
+    DEVICE_OK = 0,
+    DEVICE_DISABLED,
+    DEVICE_DRIVER_ERROR,
+    DEVICE_RESTART_REQUIRED,
+    DEVICE_NOT_INSTALLED,
+    DEVICE_UNKNOWN
+};
 
 inline bool ContainsCaseInsensitive(const char* haystack, const char* needle) {
     if (!haystack || !needle || !*needle) return false;
@@ -46,28 +63,28 @@ inline bool ContainsCaseInsensitive(const char* haystack, const char* needle) {
     return false;
 }
 
-inline const char* VddDeviceStatusToString(parsec_vdd::DeviceStatus st) {
+inline const char* VddDeviceStatusToString(VddDeviceStatus st) {
     switch (st) {
-        case parsec_vdd::DEVICE_OK:               return "DEVICE_OK";
-        case parsec_vdd::DEVICE_INACCESSIBLE:     return "DEVICE_INACCESSIBLE";
-        case parsec_vdd::DEVICE_UNKNOW:           return "DEVICE_UNKNOWN";
-        case parsec_vdd::DEVICE_UNKNOW_PROBLEM:   return "DEVICE_UNKNOWN_PROBLEM";
-        case parsec_vdd::DEVICE_DISABLED:         return "DEVICE_DISABLED";
-        case parsec_vdd::DEVICE_DRIVER_ERROR:     return "DEVICE_DRIVER_ERROR";
-        case parsec_vdd::DEVICE_RESTART_REQUIRED: return "DEVICE_RESTART_REQUIRED";
-        case parsec_vdd::DEVICE_DISABLED_SERVICE: return "DEVICE_DISABLED_SERVICE";
-        case parsec_vdd::DEVICE_NOT_INSTALLED:    return "DEVICE_NOT_INSTALLED";
-        default:                                  return "UNKNOWN";
+        case VddDeviceStatus::DEVICE_OK:               return "DEVICE_OK";
+        case VddDeviceStatus::DEVICE_DISABLED:         return "DEVICE_DISABLED";
+        case VddDeviceStatus::DEVICE_DRIVER_ERROR:     return "DEVICE_DRIVER_ERROR";
+        case VddDeviceStatus::DEVICE_RESTART_REQUIRED: return "DEVICE_RESTART_REQUIRED";
+        case VddDeviceStatus::DEVICE_NOT_INSTALLED:    return "DEVICE_NOT_INSTALLED";
+        default:                                       return "UNKNOWN";
     }
 }
 
 // ============================================================================
-// RAII Parsec Virtual Display Manager
-// Hot-plugs virtual displays, enforces Extended Desktop topology (never Clone),
-// and maintains the mandatory <100ms driver heartbeat.
+// RAII MttVDD (Virtual Display Driver / IddCx 1.10 HDR) Manager
+// Configures vdd_settings.xml + HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver,
+// manages Root\MttVDD PnP lifecycle, enforces Extended Desktop topology,
+// supports 10-bit/HDR10 Advanced Color, and preserves multi-monitor placement.
 // ============================================================================
 class ParsecVddManager {
 public:
+    static constexpr const char* kMttVddHardwareId = "Root\\MttVDD";
+    static constexpr const char* kMttVddRegPath    = "SOFTWARE\\MikeTheTech\\VirtualDisplayDriver";
+
     static ParsecVddManager& Instance() {
         static ParsecVddManager s_instance;
         return s_instance;
@@ -78,6 +95,347 @@ public:
 
     ParsecVddManager(const ParsecVddManager&) = delete;
     ParsecVddManager& operator=(const ParsecVddManager&) = delete;
+
+    static bool FindMttVddDevInst(DEVINST& out_devinst) {
+        HDEVINFO dev_info = SetupDiGetClassDevsA(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, DIGCF_PRESENT);
+        if (dev_info == INVALID_HANDLE_VALUE) {
+            dev_info = SetupDiGetClassDevsA(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, 0);
+        }
+        if (dev_info == INVALID_HANDLE_VALUE) return false;
+
+        bool found = false;
+        SP_DEVINFO_DATA dev_data = {};
+        dev_data.cbSize = sizeof(dev_data);
+        for (DWORD idx = 0; SetupDiEnumDeviceInfo(dev_info, idx, &dev_data); ++idx) {
+            char hw_buf[512] = {};
+            if (SetupDiGetDeviceRegistryPropertyA(dev_info, &dev_data, SPDRP_HARDWAREID, nullptr,
+                                                  reinterpret_cast<PBYTE>(hw_buf), sizeof(hw_buf) - 1, nullptr)) {
+                for (const char* p = hw_buf; *p; p += std::strlen(p) + 1) {
+                    if (ContainsCaseInsensitive(p, "MttVDD")) {
+                        out_devinst = dev_data.DevInst;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (found) break;
+        }
+        SetupDiDestroyDeviceInfoList(dev_info);
+        return found;
+    }
+
+    static VddDeviceStatus QueryMttDeviceStatus() {
+        DEVINST devinst = 0;
+        if (!FindMttVddDevInst(devinst)) {
+            return VddDeviceStatus::DEVICE_NOT_INSTALLED;
+        }
+        ULONG status = 0, problem = 0;
+        if (CM_Get_DevNode_Status(&status, &problem, devinst, 0) != CR_SUCCESS) {
+            return VddDeviceStatus::DEVICE_UNKNOWN;
+        }
+        if ((status & DN_HAS_PROBLEM) != 0) {
+            if (problem == CM_PROB_DISABLED) return VddDeviceStatus::DEVICE_DISABLED;
+            if (problem == CM_PROB_NEED_RESTART) return VddDeviceStatus::DEVICE_RESTART_REQUIRED;
+            return VddDeviceStatus::DEVICE_DRIVER_ERROR;
+        }
+        if ((status & DN_STARTED) != 0) {
+            return VddDeviceStatus::DEVICE_OK;
+        }
+        return VddDeviceStatus::DEVICE_DISABLED;
+    }
+
+    static bool SetMttDeviceEnabled(bool enable) {
+        DEVINST devinst = 0;
+        if (!FindMttVddDevInst(devinst)) return false;
+        CONFIGRET cr = enable
+            ? CM_Enable_DevNode(devinst, 0)
+            : CM_Disable_DevNode(devinst, CM_DISABLE_UI_NOT_OK);
+        if (cr != CR_SUCCESS) {
+            OMNI_LOG_VDD(LOG_LEVEL_WARN, "CM_%s_DevNode(Root\\MttVDD) returned 0x%08lX",
+                          enable ? "Enable" : "Disable", static_cast<unsigned long>(cr));
+            return false;
+        }
+        return true;
+    }
+
+    static bool RestartMttDevice() {
+        auto st = QueryMttDeviceStatus();
+        if (st == VddDeviceStatus::DEVICE_NOT_INSTALLED) return false;
+        if (st == VddDeviceStatus::DEVICE_OK) {
+            SetMttDeviceEnabled(false);
+            std::this_thread::sleep_for(300ms);
+        }
+        if (!SetMttDeviceEnabled(true)) {
+            return false;
+        }
+        auto deadline = std::chrono::steady_clock::now() + 2500ms;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (QueryMttDeviceStatus() == VddDeviceStatus::DEVICE_OK) {
+                return true;
+            }
+            std::this_thread::sleep_for(50ms);
+        }
+        return QueryMttDeviceStatus() == VddDeviceStatus::DEVICE_OK;
+    }
+
+    static std::string ResolveMttVddConfigDir() {
+        // Prefer existing HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver\VDDPATH if set
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, kMttVddRegPath, 0, KEY_READ, &hKey) == ERROR_SUCCESS && hKey) {
+            char buf[MAX_PATH] = {};
+            DWORD sz = sizeof(buf);
+            DWORD type = 0;
+            if (RegQueryValueExA(hKey, "VDDPATH", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS &&
+                (type == REG_SZ || type == REG_EXPAND_SZ) && buf[0] != '\0') {
+                RegCloseKey(hKey);
+                return std::string(buf);
+            }
+            RegCloseKey(hKey);
+        }
+        // Default to C:\ProgramData\Omni_RD\MttVDD and register VDDPATH so MttVDD.dll reads it
+        char prog_data[MAX_PATH] = {};
+        std::string base = "C:\\ProgramData";
+        if (GetEnvironmentVariableA("ProgramData", prog_data, MAX_PATH) > 0 && prog_data[0] != '\0') {
+            base = prog_data;
+        }
+        std::string dir = base + "\\Omni_RD\\MttVDD";
+        CreateDirectoryA((base + "\\Omni_RD").c_str(), nullptr);
+        CreateDirectoryA(dir.c_str(), nullptr);
+
+        HKEY hWrite = nullptr;
+        if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, kMttVddRegPath, 0, nullptr, 0, KEY_WRITE, nullptr, &hWrite, nullptr) == ERROR_SUCCESS && hWrite) {
+            RegSetValueExA(hWrite, "VDDPATH", 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(dir.c_str()),
+                           static_cast<DWORD>(dir.size() + 1));
+            RegCloseKey(hWrite);
+        }
+        return dir;
+    }
+
+    static std::string DetectPrimaryHardwareGpuName() {
+        IDXGIFactory1* factory = nullptr;
+        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) {
+            return "default";
+        }
+        std::string best = "default";
+        IDXGIAdapter1* ad = nullptr;
+        for (UINT idx = 0; factory->EnumAdapters1(idx, &ad) != DXGI_ERROR_NOT_FOUND; ++idx) {
+            DXGI_ADAPTER_DESC1 desc = {};
+            ad->GetDesc1(&desc);
+            bool is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+            bool is_virt = (std::wcsstr(desc.Description, L"Virtual Display Driver") != nullptr) ||
+                           (std::wcsstr(desc.Description, L"IddSampleDriver") != nullptr) ||
+                           (std::wcsstr(desc.Description, L"MttVDD") != nullptr) ||
+                           (std::wcsstr(desc.Description, L"Parsec") != nullptr) ||
+                           (std::wcsstr(desc.Description, L"Basic Render Driver") != nullptr);
+            if (!is_sw && !is_virt && desc.Description[0] != L'\0') {
+                char utf8[128] = {};
+                WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, utf8, sizeof(utf8), nullptr, nullptr);
+                if (utf8[0] != '\0') {
+                    best = utf8;
+                    ad->Release();
+                    break;
+                }
+            }
+            ad->Release();
+            ad = nullptr;
+        }
+        factory->Release();
+        return best;
+    }
+
+    static std::string BuildMttConfigSignature(int monitor_count,
+                                               bool hdr_enabled,
+                                               const std::vector<std::pair<int, int>>& extra_resolutions) {
+        std::string sig = "v3_25723_hwc1_n=" + std::to_string(std::clamp(monitor_count, 1, 4)) +
+                          "_hdr=" + std::string(hdr_enabled ? "1" : "0");
+        for (const auto& er : extra_resolutions) {
+            if (er.first >= 640 && er.second >= 480) {
+                sig += "_" + std::to_string(er.first) + "x" + std::to_string(er.second);
+            }
+        }
+        return sig;
+    }
+
+    // Generates the exact MttVDD v25.7.23-compatible vdd_settings.xml payload.
+    // Keeps total modes compact (<= 45) and max pixelRate strictly < 2.0 GHz (avoids 32-bit
+    // pixel-clock / mode-table overflow in MttVDD v25.7.23 that caused IddCxMonitorArrival to fail).
+    static std::string BuildMttSettingsXmlContent(int monitor_count,
+                                                  bool hdr_enabled,
+                                                  const std::vector<std::pair<int, int>>& extra_resolutions = {}) {
+        int clamped_count = std::clamp(monitor_count, 1, 4);
+        std::string gpu_name = DetectPrimaryHardwareGpuName();
+
+        static const std::pair<int, int> kStandardRes[] = {
+            { 1280,  720 }, { 1366,  768 }, { 1600,  900 },
+            { 1920, 1080 }, { 1920, 1200 }, { 2560, 1080 },
+            { 2560, 1440 }, { 2560, 1600 }, { 3440, 1440 },
+            { 3840, 2160 }, { 5120, 1440 }
+        };
+
+        std::vector<std::pair<int, int>> all_res;
+        for (const auto& r : kStandardRes) all_res.push_back(r);
+        for (const auto& er : extra_resolutions) {
+            // Keep pixel clock safe under 144 Hz (w*h*144 < 2^31 -> w*h <= 14.9M pixels, e.g. up to 5120x2880@120/144)
+            uint64_t px = static_cast<uint64_t>(std::max(0, er.first)) * static_cast<uint64_t>(std::max(0, er.second));
+            if (er.first >= 640 && er.second >= 480 && px <= 14'800'000ULL) {
+                bool dup = false;
+                for (const auto& existing : all_res) {
+                    if (existing.first == er.first && existing.second == er.second) { dup = true; break; }
+                }
+                if (!dup) all_res.push_back(er);
+            }
+        }
+
+        std::string xml;
+        xml.reserve(2048);
+        xml += "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
+        xml += "<vdd_settings>\n";
+        xml += "  <monitors>\n";
+        xml += "    <count>" + std::to_string(clamped_count) + "</count>\n";
+        xml += "  </monitors>\n";
+        xml += "  <gpu>\n";
+        xml += "    <friendlyname>" + gpu_name + "</friendlyname>\n";
+        xml += "  </gpu>\n";
+        xml += "  <global>\n";
+        xml += "    <g_refresh_rate>60</g_refresh_rate>\n";
+        xml += "    <g_refresh_rate>120</g_refresh_rate>\n";
+        xml += "    <g_refresh_rate>144</g_refresh_rate>\n";
+        xml += "  </global>\n";
+        xml += "  <resolutions>\n";
+        for (const auto& r : all_res) {
+            xml += "    <resolution>\n";
+            xml += "      <width>" + std::to_string(r.first) + "</width>\n";
+            xml += "      <height>" + std::to_string(r.second) + "</height>\n";
+            xml += "      <refresh_rate>60</refresh_rate>\n";
+            xml += "    </resolution>\n";
+        }
+        xml += "  </resolutions>\n";
+        // Match official MttVDD v25.7.23 <options> block (note: SDR10bit and HDRPlus are mutually exclusive!)
+        xml += "  <options>\n";
+        xml += "    <CustomEdid>false</CustomEdid>\n";
+        xml += "    <PreventSpoof>false</PreventSpoof>\n";
+        xml += "    <EdidCeaOverride>false</EdidCeaOverride>\n";
+        xml += "    <HardwareCursor>true</HardwareCursor>\n";
+        xml += "    <SDR10bit>false</SDR10bit>\n";
+        xml += std::string("    <HDRPlus>") + (hdr_enabled ? "true" : "false") + "</HDRPlus>\n";
+        xml += "    <logging>false</logging>\n";
+        xml += "    <debuglogging>false</debuglogging>\n";
+        xml += "  </options>\n";
+        xml += "</vdd_settings>\n";
+        return xml;
+    }
+
+    static bool DoesDiskMttXmlMatch(const std::string& desired_xml) {
+        std::string xml_path = ResolveMttVddConfigDir() + "\\vdd_settings.xml";
+        std::ifstream f(xml_path, std::ios::binary);
+        if (!f.is_open()) return false;
+        std::string cur((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        return cur == desired_xml;
+    }
+
+    static bool WriteMttSettingsXml(int monitor_count,
+                                    bool hdr_enabled,
+                                    const std::vector<std::pair<int, int>>& extra_resolutions = {},
+                                    const std::string& override_dir = {}) {
+        std::string dir = override_dir.empty() ? ResolveMttVddConfigDir() : override_dir;
+        CreateDirectoryA(dir.c_str(), nullptr);
+        std::string xml_path = dir + "\\vdd_settings.xml";
+        std::string xml_content = BuildMttSettingsXmlContent(monitor_count, hdr_enabled, extra_resolutions);
+
+        std::ofstream f(xml_path, std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) {
+            OMNI_LOG_VDD(LOG_LEVEL_WARN, "Failed to write MttVDD settings XML at '%s'", xml_path.c_str());
+            return false;
+        }
+        f.write(xml_content.data(), static_cast<std::streamsize>(xml_content.size()));
+        f.close();
+
+        // Mirror exact v25.7.23 registry keys (HDRPlus and SDR10bit are mutually exclusive;
+        // HardwareCursor=1 keeps the Host cursor on MttVDD's hardware plane so DXGI stays cursor-free).
+        if (!override_dir.empty()) {
+            return true;
+        }
+        HKEY hKey = nullptr;
+        if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, kMttVddRegPath, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS && hKey) {
+            DWORD hdr_dw = hdr_enabled ? 1u : 0u;
+            DWORD sdr10_dw = 0u;
+            DWORD hw_cursor_dw = 1u;
+            RegSetValueExA(hKey, "HDRPlus", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&hdr_dw), sizeof(hdr_dw));
+            RegSetValueExA(hKey, "SDR10bit", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&sdr10_dw), sizeof(sdr10_dw));
+            RegSetValueExA(hKey, "HardwareCursor", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&hw_cursor_dw), sizeof(hw_cursor_dw));
+            RegSetValueExA(hKey, "HardwareCursorEnabled", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&hw_cursor_dw), sizeof(hw_cursor_dw));
+            const char* fmt = "RGB";
+            RegSetValueExA(hKey, "ColourFormat", 0, REG_SZ, reinterpret_cast<const BYTE*>(fmt), 4);
+            RegCloseKey(hKey);
+        }
+        return true;
+    }
+
+    // Enables or disables Windows Advanced Color (HDR) on active MttVDD virtual displays via CCD API.
+    static bool SetVirtualDisplaysHdrState(bool enable_hdr) {
+        UINT32 num_paths = 0, num_modes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &num_paths, &num_modes) != ERROR_SUCCESS || num_paths == 0) {
+            return false;
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(num_paths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(num_modes);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &num_paths, paths.data(), &num_modes, modes.data(), nullptr) != ERROR_SUCCESS) {
+            return false;
+        }
+        paths.resize(num_paths);
+
+        auto vdd_names = FindAllParsecDisplayNames(true);
+        if (vdd_names.empty()) return false;
+
+        bool any_changed = false;
+        for (const auto& p : paths) {
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name = {};
+            src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            src_name.header.size = sizeof(src_name);
+            src_name.header.adapterId = p.sourceInfo.adapterId;
+            src_name.header.id = p.sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS) continue;
+
+            char narrow[64] = {};
+            WideCharToMultiByte(CP_ACP, 0, src_name.viewGdiDeviceName, -1, narrow, sizeof(narrow), nullptr, nullptr);
+            bool is_vdd = false;
+            for (const auto& vn : vdd_names) {
+                if (_stricmp(vn.c_str(), narrow) == 0) { is_vdd = true; break; }
+            }
+            if (!is_vdd) continue;
+
+            DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO get_ac = {};
+            get_ac.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+            get_ac.header.size = sizeof(get_ac);
+            get_ac.header.adapterId = p.targetInfo.adapterId;
+            get_ac.header.id = p.targetInfo.id;
+            if (DisplayConfigGetDeviceInfo(&get_ac.header) != ERROR_SUCCESS) continue;
+            if (!get_ac.advancedColorSupported) continue;
+            if (static_cast<bool>(get_ac.advancedColorEnabled) == enable_hdr) continue;
+
+            DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE set_ac = {};
+            set_ac.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
+            set_ac.header.size = sizeof(set_ac);
+            set_ac.header.adapterId = p.targetInfo.adapterId;
+            set_ac.header.id = p.targetInfo.id;
+            set_ac.enableAdvancedColor = enable_hdr ? 1u : 0u;
+            LONG rc = DisplayConfigSetDeviceInfo(&set_ac.header);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "SetAdvancedColor(%s, enable=%d) -> rc=%ld", narrow, enable_hdr ? 1 : 0, rc);
+            if (rc == ERROR_SUCCESS) any_changed = true;
+        }
+        return any_changed;
+    }
+
+    void SetHdrDesired(bool enable_hdr) {
+        std::lock_guard<std::mutex> lock(vdd_mutex_);
+        hdr_desired_ = enable_hdr;
+        SetVirtualDisplaysHdrState(enable_hdr);
+    }
+
+    bool IsHdrDesired() const {
+        return hdr_desired_;
+    }
 
     static bool IsRemoteRdpSessionActive() {
         if (GetSystemMetrics(SM_REMOTESESSION) != 0) {
@@ -97,15 +455,12 @@ public:
     }
 
     void LogDiagnostics(const char* context, omni::common::LogLevel level = omni::common::LogLevel::Info) {
-        auto dev_status = parsec_vdd::QueryDeviceStatus(&parsec_vdd::VDD_CLASS_GUID, parsec_vdd::VDD_HARDWARE_ID);
-        bool handle_ok = (vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE);
-        int vdd_ver = handle_ok ? parsec_vdd::VddVersion(vdd_handle_) : -1;
-        OMNI_LOG_VDD(level, "[%s] VDD status=%s, handle=%s, ver=0.%d, tracked_displays=%zu",
+        auto dev_status = QueryMttDeviceStatus();
+        OMNI_LOG_VDD(level, "[%s] MttVDD status=%s, configured_count=%d, hdr_desired=%d",
                       context ? context : "Diag",
                       VddDeviceStatusToString(dev_status),
-                      handle_ok ? "OPEN" : "INVALID",
-                      vdd_ver,
-                      added_displays_.size());
+                      configured_monitor_count_,
+                      hdr_desired_ ? 1 : 0);
 
         DISPLAY_DEVICEA dd = {};
         dd.cb = sizeof(dd);
@@ -359,8 +714,42 @@ public:
         ApplyPrivacyCurtainForNativeRectsLocked(remaining_native);
     }
 
+    // Executes Win32 display topology calls (ChangeDisplaySettingsExA / SetDisplayConfig) on a fresh
+    // thread bound to the live interactive desktop so post-tscon RDP->Console transitions never fail with rc=-1.
+    template <typename Fn>
+    static void RunOnInteractiveDesktop(Fn&& fn) {
+        std::thread worker([&]() {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            HDESK hDesk = OpenInputDesktop(0, FALSE,
+                                           DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS |
+                                           DESKTOP_ENUMERATE | DESKTOP_SWITCHDESKTOP);
+            if (!hDesk) {
+                hDesk = OpenDesktopA("Default", 0, FALSE,
+                                     DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS |
+                                     DESKTOP_ENUMERATE | DESKTOP_SWITCHDESKTOP);
+            }
+            if (hDesk) {
+                SetThreadDesktop(hDesk);
+            }
+            fn();
+            if (hDesk) {
+                CloseDesktop(hDesk);
+            }
+        });
+        if (worker.joinable()) worker.join();
+    }
+
+    static std::atomic<bool>& SuppressLedgerSweep() {
+        static std::atomic<bool> s_suppress{false};
+        return s_suppress;
+    }
+
     bool RestorePhysicalDisplays(bool remove_virtual_after = true) {
         std::lock_guard<std::mutex> lock(vdd_mutex_);
+        struct SweepGuard {
+            SweepGuard() { SuppressLedgerSweep().store(true, std::memory_order_release); }
+            ~SweepGuard() { SuppressLedgerSweep().store(false, std::memory_order_release); }
+        } sweep_guard;
         local_curtain_.SetLocalInputBlocked(false);
         local_curtain_.Clear();
         LoadPhysicalSnapshotFromRegistryLocked();
@@ -397,48 +786,50 @@ public:
         }
 
         if (needs_restore_layout) {
-            if (!saved_physical_displays_.empty()) {
-                for (const auto& spd : saved_physical_displays_) {
-                    DEVMODEA dm = {};
-                    int w = std::max<int>(640, static_cast<int>(spd.rect.right - spd.rect.left));
-                    int h = std::max<int>(480, static_cast<int>(spd.rect.bottom - spd.rect.top));
-                    BuildTargetDevMode(spd.device_name.c_str(), w, h, static_cast<int>(spd.hz),
-                                       spd.rect.left, spd.rect.top, dm);
-                    DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (spd.is_primary ? CDS_SET_PRIMARY : 0);
-                    LONG rc = ChangeDisplaySettingsExA(spd.device_name.c_str(), &dm, nullptr, flags, nullptr);
-                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "Restore physical '%s' (%dx%d@%lu pos=%ld,%ld pri=%d) rc=%ld",
-                                  spd.device_name.c_str(), w, h, spd.hz, spd.rect.left, spd.rect.top,
-                                  spd.is_primary ? 1 : 0, rc);
-                }
-                // Always park any still-attached Parsec displays off to the right in the same batch so (0,0) vacates cleanly
-                // for the restored physical Primary monitor (even when remove_virtual_after == true).
-                {
-                    LONG park_x = 0;
-                    for (const auto& spd : saved_physical_displays_) park_x = std::max(park_x, spd.rect.right);
-                    for (const auto& pd : FindAllParsecDisplayNames(true)) {
+            RunOnInteractiveDesktop([&]() {
+                if (!saved_physical_displays_.empty()) {
+                    for (const auto& spd : saved_physical_displays_) {
                         DEVMODEA dm = {};
-                        BuildTargetDevMode(pd.c_str(), 1920, 1080, 60, park_x, 0, dm);
-                        ChangeDisplaySettingsExA(pd.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
-                        park_x += 1920;
+                        int w = std::max<int>(640, static_cast<int>(spd.rect.right - spd.rect.left));
+                        int h = std::max<int>(480, static_cast<int>(spd.rect.bottom - spd.rect.top));
+                        BuildTargetDevMode(spd.device_name.c_str(), w, h, static_cast<int>(spd.hz),
+                                           spd.rect.left, spd.rect.top, dm);
+                        DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (spd.is_primary ? CDS_SET_PRIMARY : 0);
+                        LONG rc = ChangeDisplaySettingsExA(spd.device_name.c_str(), &dm, nullptr, flags, nullptr);
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Restore physical '%s' (%dx%d@%lu pos=%ld,%ld pri=%d) rc=%ld",
+                                      spd.device_name.c_str(), w, h, spd.hz, spd.rect.left, spd.rect.top,
+                                      spd.is_primary ? 1 : 0, rc);
+                    }
+                    // Always park any still-attached Parsec displays off to the right in the same batch so (0,0) vacates cleanly
+                    // for the restored physical Primary monitor (even when remove_virtual_after == true).
+                    {
+                        LONG park_x = 0;
+                        for (const auto& spd : saved_physical_displays_) park_x = std::max(park_x, spd.rect.right);
+                        for (const auto& pd : FindAllParsecDisplayNames(true)) {
+                            DEVMODEA dm = {};
+                            BuildTargetDevMode(pd.c_str(), 1920, 1080, 60, park_x, 0, dm);
+                            ChangeDisplaySettingsExA(pd.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+                            park_x += 1920;
+                        }
+                    }
+                    LONG commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
+                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "Commit RestorePhysicalDisplays ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
+                    std::this_thread::sleep_for(250ms);
+                }
+
+                if (FindNativeAttachedDisplayRects().empty()) {
+                    if (saved_physical_displays_.size() != 1) {
+                        LONG sdc_ext = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Fallback SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY) rc=%ld", sdc_ext);
+                        std::this_thread::sleep_for(250ms);
+                    }
+                    if (FindNativeAttachedDisplayRects().empty()) {
+                        LONG sdc_int = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_INTERNAL | SDC_APPLY);
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Fallback SetDisplayConfig(SDC_TOPOLOGY_INTERNAL | SDC_APPLY) rc=%ld", sdc_int);
+                        std::this_thread::sleep_for(250ms);
                     }
                 }
-                LONG commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
-                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Commit RestorePhysicalDisplays ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
-                std::this_thread::sleep_for(250ms);
-            }
-
-            if (FindNativeAttachedDisplayRects().empty()) {
-                if (saved_physical_displays_.size() != 1) {
-                    LONG sdc_ext = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "Fallback SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY) rc=%ld", sdc_ext);
-                    std::this_thread::sleep_for(250ms);
-                }
-                if (FindNativeAttachedDisplayRects().empty()) {
-                    LONG sdc_int = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_INTERNAL | SDC_APPLY);
-                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "Fallback SetDisplayConfig(SDC_TOPOLOGY_INTERNAL | SDC_APPLY) rc=%ld", sdc_int);
-                    std::this_thread::sleep_for(250ms);
-                }
-            }
+            });
         }
 
         // Wait briefly until all expected physical monitors report as attached before restoring taskbars & migrating windows
@@ -462,11 +853,10 @@ public:
 
         // Only remove virtual displays once Windows confirms at least one physical display is attached again!
         if (remove_virtual_after && !FindNativeAttachedDisplayRects().empty()) {
-            while (!added_displays_.empty()) {
-                int idx = added_displays_.back();
-                added_displays_.pop_back();
-                parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
-                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Removed temporary RDP virtual display index %d after physical restore", idx);
+            if (QueryMttDeviceStatus() == VddDeviceStatus::DEVICE_OK) {
+                SetMttDeviceEnabled(false);
+                configured_monitor_count_ = 0;
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Disabled MttVDD virtual display adapter after physical restore.");
             }
             if (!virtual_win_snaps.empty()) {
                 std::this_thread::sleep_for(150ms);
@@ -478,6 +868,7 @@ public:
         }
 
         ++settle_generation_;
+        ResetOffstreamWindowTracker();
         physical_displays_detached_.store(false, std::memory_order_release);
         saved_physical_displays_.clear();
         saved_virtual_specs_.clear();
@@ -491,24 +882,25 @@ public:
     void RemoveAllVirtualDisplays() {
         std::lock_guard<std::mutex> lock(vdd_mutex_);
         if (FindNativeAttachedDisplayRects().empty()) {
-            // Headless host: never remove the last display
-            while (added_displays_.size() > 1) {
-                int idx = added_displays_.back();
-                added_displays_.pop_back();
-                parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
+            // Headless host: never remove the last virtual display
+            if (configured_monitor_count_ > 1) {
+                WriteMttSettingsXml(1, hdr_desired_);
+                RestartMttDevice();
+                configured_monitor_count_ = 1;
             }
             return;
         }
-        while (!added_displays_.empty()) {
-            int idx = added_displays_.back();
-            added_displays_.pop_back();
-            parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
+        if (QueryMttDeviceStatus() == VddDeviceStatus::DEVICE_OK) {
+            SetMttDeviceEnabled(false);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Disabled MttVDD virtual displays (physical displays active).");
         }
+        configured_monitor_count_ = 0;
+        ResetOffstreamWindowTracker();
     }
 
     bool EnsureDisplays(int target_total, int width = 1920, int height = 1080, int hz = 60, bool virtual_only = false) {
         std::lock_guard<std::mutex> lock(vdd_mutex_);
-        int needed_total = std::clamp(target_total, 1, 3);
+        int needed_total = std::clamp(target_total, 1, 4);
         if (!virtual_only && (physical_displays_detached_.load() || HasDetachedPhysicalDisplaysInRegistry())) {
             local_curtain_.SetLocalInputBlocked(false);
             local_curtain_.Clear();
@@ -535,16 +927,15 @@ public:
 
         auto native_rects = FindNativeAttachedDisplayRects();
         int native_count = static_cast<int>(native_rects.size());
-        int needed_parsec = virtual_only ? needed_total : std::max(0, needed_total - native_count);
+        int needed_virtual = virtual_only ? needed_total : std::max(0, needed_total - native_count);
 
-        if (needed_parsec == 0) {
+        if (needed_virtual == 0) {
             bool removed_any = false;
-            while (!added_displays_.empty()) {
-                int idx = added_displays_.back();
-                added_displays_.pop_back();
-                parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
-                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Removed unneeded virtual display index %d (native_count=%d, target_total=%d)",
-                              idx, native_count, needed_total);
+            if (QueryMttDeviceStatus() == VddDeviceStatus::DEVICE_OK) {
+                SetMttDeviceEnabled(false);
+                configured_monitor_count_ = 0;
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Disabled unneeded MttVDD virtual displays (native_count=%d, target_total=%d)",
+                              native_count, needed_total);
                 removed_any = true;
             }
             if (native_count > 1) {
@@ -558,7 +949,7 @@ public:
             if (!logged_rdp_warn.exchange(true)) {
                 OMNI_LOG_VDD(LOG_LEVEL_WARN,
                               "Host session is running under Microsoft Remote Display Adapter (RDP / Hyper-V Enhanced Session), "
-                              "which prevents Windows from exposing Parsec Virtual Displays. Switch Host VM to Basic Session / Local Console "
+                              "which prevents Windows from exposing MttVDD Virtual Displays. Switch Host VM to Basic Session / Local Console "
                               "to enable multi-monitor virtual displays.");
             }
             return false;
@@ -566,80 +957,113 @@ public:
 
         if (!running_.load()) {
             if (!Initialize()) {
-                OMNI_LOG_VDD(LOG_LEVEL_WARN, "Parsec VDD unavailable for target_total=%d (needed_parsec=%d); keeping native layout.",
-                              needed_total, needed_parsec);
+                OMNI_LOG_VDD(LOG_LEVEL_WARN, "MttVDD unavailable for target_total=%d (needed_virtual=%d); keeping native layout.",
+                              needed_total, needed_virtual);
                 if (!virtual_only) {
-                    EnsureExtendedDesktopLayout(width, height, hz, needed_parsec, false);
+                    EnsureExtendedDesktopLayout(width, height, hz, needed_virtual, false);
                 }
                 return false;
             }
         }
         bool changed = false;
 
-        while (static_cast<int>(added_displays_.size()) < needed_parsec) {
-            int idx = AddVirtualDisplay();
-            if (idx < 0) break;
-            changed = true;
+        int ready_now = CountReadyParsecDisplays();
+        auto cur_dev_status = QueryMttDeviceStatus();
+        std::vector<std::pair<int, int>> extra_res;
+        if (width >= 640 && height >= 480) {
+            extra_res.emplace_back(width, height);
         }
-        while (static_cast<int>(added_displays_.size()) > needed_parsec) {
-            int idx = added_displays_.back();
-            added_displays_.pop_back();
-            parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
-            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Removed virtual display index %d (needed_parsec=%d)", idx, needed_parsec);
-            changed = true;
+        for (const auto& nr : native_rects) {
+            int nw = static_cast<int>(nr.rect.right - nr.rect.left);
+            int nh = static_cast<int>(nr.rect.bottom - nr.rect.top);
+            if (nw >= 640 && nh >= 480) extra_res.emplace_back(nw, nh);
+        }
+        std::string desired_sig = BuildMttConfigSignature(needed_virtual, hdr_desired_, extra_res);
+        std::string desired_xml = BuildMttSettingsXmlContent(needed_virtual, hdr_desired_, extra_res);
+        auto now_cfg_tp = std::chrono::steady_clock::now();
+
+        // Fast-path: if MttVDD is ALREADY running with the exact requested count & XML (e.g. after
+        // Winlogon -> User session handoff), adopt it immediately in 0ms without any PnP restart!
+        if (cur_dev_status == VddDeviceStatus::DEVICE_OK &&
+            ready_now == needed_virtual &&
+            DoesDiskMttXmlMatch(desired_xml)) {
+            configured_monitor_count_ = needed_virtual;
+            last_mtt_config_sig_ = desired_sig;
         }
 
-        // Wait up to 2.5s for Windows PnP to expose real hot-plugged Parsec monitors (ignore dormant 48 slots!)
+        bool recent_same_sig_restart =
+            (cur_dev_status == VddDeviceStatus::DEVICE_OK) &&
+            (last_mtt_config_sig_ == desired_sig) &&
+            (last_mtt_restart_tp_.time_since_epoch().count() != 0) &&
+            (std::chrono::duration_cast<std::chrono::seconds>(now_cfg_tp - last_mtt_restart_tp_).count() < 15);
+
+        bool need_reconfigure = (cur_dev_status != VddDeviceStatus::DEVICE_OK) ||
+                                (configured_monitor_count_ != needed_virtual) ||
+                                (last_mtt_config_sig_ != desired_sig) ||
+                                (ready_now != needed_virtual && !recent_same_sig_restart);
+        if (need_reconfigure) {
+            WriteMttSettingsXml(needed_virtual, hdr_desired_, extra_res);
+            last_mtt_restart_tp_ = now_cfg_tp;
+            if (RestartMttDevice()) {
+                configured_monitor_count_ = needed_virtual;
+                last_mtt_config_sig_ = desired_sig;
+                changed = true;
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Configured & started MttVDD for %d virtual display(s) (hdr=%d, hw_cursor=1).",
+                              needed_virtual, hdr_desired_ ? 1 : 0);
+            } else {
+                OMNI_LOG_VDD(LOG_LEVEL_WARN, "RestartMttDevice failed for %d virtual display(s).", needed_virtual);
+            }
+        }
+
+        // Wait up to 2.5s (polling every 50ms) for Windows PnP to expose all configured MttVDD monitors
         int ready_count = CountReadyParsecDisplays();
         auto deadline = std::chrono::steady_clock::now() + 2500ms;
-        while (ready_count < needed_parsec && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(100ms);
+        while (ready_count < needed_virtual && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(50ms);
             ready_count = CountReadyParsecDisplays();
         }
         int exposed_count = ready_count;
 
         int attached_before = static_cast<int>(FindAllParsecDisplayNames(true).size());
-        OMNI_LOG_VDD(LOG_LEVEL_INFO, "EnsureDisplays(target=%d, virtual_only=%d, native=%d, needed_parsec=%d): tracked=%zu, ready_parsec=%d, attached_parsec=%d, changed=%d",
-                      needed_total, virtual_only ? 1 : 0, native_count, needed_parsec, added_displays_.size(),
+        OMNI_LOG_VDD(LOG_LEVEL_INFO, "EnsureDisplays(target=%d, virtual_only=%d, native=%d, needed_virtual=%d): configured=%d, ready_vdd=%d, attached_vdd=%d, changed=%d",
+                      needed_total, virtual_only ? 1 : 0, native_count, needed_virtual, configured_monitor_count_,
                       exposed_count, attached_before, changed ? 1 : 0);
 
         bool already_detached = physical_displays_detached_.load(std::memory_order_acquire);
+        auto now_tp = std::chrono::steady_clock::now();
+        bool stray_native_retry = (virtual_only && native_count > 0 && already_detached &&
+                                   std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_detach_attempt_tp_).count() >= 3000);
         bool need_detach = (virtual_only && native_count > 0 && (exposed_count > 0 || attached_before > 0) &&
-                            (!already_detached || attached_before < needed_parsec));
-        if (changed || attached_before < needed_parsec || need_detach) {
+                            (!already_detached || attached_before != needed_virtual || stray_native_retry));
+        if (changed || attached_before != needed_virtual || need_detach) {
+            ResetOffstreamWindowTracker();
             if (need_detach) {
-                DetachPhysicalDisplaysLocked(width, height, hz, needed_parsec);
+                last_detach_attempt_tp_ = now_tp;
+                DetachPhysicalDisplaysLocked(width, height, hz, needed_virtual);
             } else {
                 ConsumeFreshPreHandoverIfNeededLocked();
                 const auto& tb_specs = !saved_virtual_specs_.empty() ? saved_virtual_specs_ : saved_physical_displays_;
                 const auto* spec_ptr = (virtual_only && !tb_specs.empty()) ? &tb_specs : nullptr;
-                EnsureExtendedDesktopLayout(width, height, hz, needed_parsec, virtual_only, saved_primary_dpi_, spec_ptr);
+                EnsureExtendedDesktopLayout(width, height, hz, needed_virtual, virtual_only, saved_primary_dpi_, spec_ptr);
                 if (virtual_only && already_detached) {
                     auto cur_nat = FindNativeAttachedDisplayRects();
                     ApplyPrivacyCurtainForNativeRectsLocked(cur_nat);
                 }
                 if (virtual_only && (!tb_specs.empty() || !saved_pre_detach_snaps_.empty())) {
-                    auto dst_virtual = GetAttachedMonitorAreas(true, false);
-                    if (!dst_virtual.empty()) {
-                        if (!tb_specs.empty()) {
-                            ApplyMonitorTaskbarDimensions(dst_virtual, tb_specs);
-                            dst_virtual = GetAttachedMonitorAreas(true, false);
-                        }
-                        if (!saved_pre_detach_snaps_.empty()) {
-                            MigrateSnapshotsToMonitors(saved_pre_detach_snaps_, dst_virtual, true);
-                        }
-                        ScheduleDelayedVirtualSettleLocked(tb_specs, saved_pre_detach_snaps_);
-                    }
+                    ScheduleDelayedVirtualSettleLocked(tb_specs, saved_pre_detach_snaps_);
                 }
             }
-            // Poll briefly for DWM/CCD mode switch to finish attaching displays
-            auto attach_deadline = std::chrono::steady_clock::now() + 1800ms;
+            // Poll swiftly (50ms) for DWM/CCD mode switch to finish attaching displays
+            auto attach_deadline = std::chrono::steady_clock::now() + 1500ms;
             int attached_after = static_cast<int>(FindAllParsecDisplayNames(true).size());
-            while (attached_after < needed_parsec && std::chrono::steady_clock::now() < attach_deadline) {
-                std::this_thread::sleep_for(150ms);
+            while (attached_after < needed_virtual && std::chrono::steady_clock::now() < attach_deadline) {
+                std::this_thread::sleep_for(50ms);
                 attached_after = static_cast<int>(FindAllParsecDisplayNames(true).size());
             }
-            if (attached_after < needed_parsec) {
+            if (attached_after > 0) {
+                SetVirtualDisplaysHdrState(hdr_desired_);
+            }
+            if (attached_after < needed_virtual) {
                 LogDiagnostics("EnsureDisplays Incomplete", LOG_LEVEL_INFO);
             } else {
                 LogDiagnostics("EnsureDisplays Attached", LOG_LEVEL_DEBUG);
@@ -652,134 +1076,81 @@ public:
     }
 
     bool Initialize() {
-        auto dev_status = parsec_vdd::QueryDeviceStatus(&parsec_vdd::VDD_CLASS_GUID, parsec_vdd::VDD_HARDWARE_ID);
-        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Initializing Parsec VDD (pre-open QueryDeviceStatus=%s)",
+        auto dev_status = QueryMttDeviceStatus();
+        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Initializing MttVDD (pre-check status=%s)",
                       VddDeviceStatusToString(dev_status));
 
-        // 1. Try opening device handle directly first
-        SetLastError(0);
-        vdd_handle_ = parsec_vdd::OpenDeviceHandle(&parsec_vdd::VDD_ADAPTER_GUID);
-        if (vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE) {
-            int version = parsec_vdd::VddVersion(vdd_handle_);
-            std::printf("[VDD] Connected to Parsec VDD (v0.%d)\n", version);
-            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Connected to Parsec VDD directly (v0.%d)", version);
-            StartHeartbeat();
+        if (dev_status == VddDeviceStatus::DEVICE_OK || dev_status == VddDeviceStatus::DEVICE_DISABLED) {
+            running_.store(true, std::memory_order_release);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "MttVDD device node present (status=%s).", VddDeviceStatusToString(dev_status));
             return true;
         }
-        DWORD first_err = GetLastError();
-        OMNI_LOG_VDD(LOG_LEVEL_WARN, "Initial OpenDeviceHandle failed (err=%lu, status=%s). Trying auto-provisioning...",
-                      first_err, VddDeviceStatusToString(dev_status));
 
-        // 2. If handle could not be opened, check if parsec-vdd-setup.exe / nefconw / mm.inf can install it
+        // Auto-provision MttVDD from local .\mttvdd\ payload if present
         char exe_path[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
         char* last_slash = std::strrchr(exe_path, '\\');
         if (last_slash) *last_slash = '\0';
         std::string dir(exe_path);
 
-        std::string setup_exe = dir + "\\parsec-vdd-setup.exe";
-        bool has_setup_exe = (GetFileAttributesA(setup_exe.c_str()) != INVALID_FILE_ATTRIBUTES);
-        if (has_setup_exe) {
-            std::printf("[VDD] Auto-installing Parsec VDD via parsec-vdd-setup.exe /S...\n");
-            DWORD rc = 0;
-            bool ok = RunSilentCommand("\"" + setup_exe + "\" /S _?=\"" + dir + "\"", dir.c_str(), &rc);
-            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Ran parsec-vdd-setup.exe /S (ok=%d, exit=%lu)", ok ? 1 : 0, rc);
-            std::this_thread::sleep_for(1500ms);
-        }
-
-        std::string vdd_work_dir = dir + "\\vdd";
+        std::string vdd_work_dir = dir + "\\mttvdd";
         std::string nefcon = vdd_work_dir + "\\nefconw.exe";
-        std::string inf = vdd_work_dir + "\\driver\\mm.inf";
-        std::string vddinstall_bat = vdd_work_dir + "\\vddinstall.bat";
+        std::string inf = vdd_work_dir + "\\driver\\MttVDD.inf";
+        std::string cat = vdd_work_dir + "\\driver\\mttvdd.cat";
 
         bool has_inf = (GetFileAttributesA(inf.c_str()) != INVALID_FILE_ATTRIBUTES);
         if (has_inf) {
-            std::printf("[VDD] Auto-provisioning Parsec VDD driver into DriverStore...\n");
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Auto-provisioning MttVDD driver from '%s'...", inf.c_str());
+            if (GetFileAttributesA(cat.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                std::string cert_cmd =
+                    "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+                    "$sig = Get-AuthenticodeSignature '" + cat + "'; "
+                    "if ($sig -and $sig.SignerCertificate) { "
+                    "$store = New-Object System.Security.Cryptography.X509Certificates.X509Store('TrustedPublisher','LocalMachine'); "
+                    "$store.Open('ReadWrite'); $store.Add($sig.SignerCertificate); $store.Close() }\"";
+                RunSilentCommand(cert_cmd, vdd_work_dir.c_str());
+            }
             DWORD rc_pnp = 0;
-            bool ok_pnp = RunSilentCommand("pnputil.exe /add-driver \"" + inf + "\" /install", vdd_work_dir.c_str(), &rc_pnp);
-            OMNI_LOG_VDD(LOG_LEVEL_INFO, "pnputil /add-driver '%s' (ok=%d, exit=%lu)", inf.c_str(), ok_pnp ? 1 : 0, rc_pnp);
-
-            if (GetFileAttributesA(vddinstall_bat.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                DWORD rc_bat = 0;
-                bool ok_bat = RunSilentCommand("cmd.exe /c \"" + vddinstall_bat + "\"", vdd_work_dir.c_str(), &rc_bat);
-                OMNI_LOG_VDD(LOG_LEVEL_INFO, "vddinstall.bat (ok=%d, exit=%lu)", ok_bat ? 1 : 0, rc_bat);
-            } else if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                DWORD rc1 = 0, rc2 = 0, rc3 = 0;
-                RunSilentCommand("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\Parsec\\VDA --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"", vdd_work_dir.c_str(), &rc1);
-                RunSilentCommand("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\Parsec\\VDA", vdd_work_dir.c_str(), &rc2);
-                RunSilentCommand("\"" + nefcon + "\" --install-driver --inf-path \"" + inf + "\"", vdd_work_dir.c_str(), &rc3);
-                OMNI_LOG_VDD(LOG_LEVEL_INFO, "nefconw remove=%lu, create=%lu, install=%lu", rc1, rc2, rc3);
-            }
+            RunSilentCommand("pnputil.exe /add-driver \"" + inf + "\" /install", vdd_work_dir.c_str(), &rc_pnp);
             if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                DWORD rc_en = 0;
-                RunSilentCommand("\"" + nefcon + "\" --enable-device-node --hardware-id Root\\Parsec\\VDA", vdd_work_dir.c_str(), &rc_en);
-                OMNI_LOG_VDD(LOG_LEVEL_INFO, "nefconw --enable-device-node exit=%lu", rc_en);
+                DWORD rc1 = 0, rc2 = 0, rc3 = 0;
+                RunSilentCommand("\"" + nefcon + "\" --remove-device-node --hardware-id Root\\MttVDD --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\"", vdd_work_dir.c_str(), &rc1);
+                RunSilentCommand("\"" + nefcon + "\" --create-device-node --class-name Display --class-guid \"4D36E968-E325-11CE-BFC1-08002BE10318\" --hardware-id Root\\MttVDD", vdd_work_dir.c_str(), &rc2);
+                RunSilentCommand("\"" + nefcon + "\" --install-driver --inf-path \"" + inf + "\"", vdd_work_dir.c_str(), &rc3);
+                RunSilentCommand("\"" + nefcon + "\" --enable-device-node --hardware-id Root\\MttVDD", vdd_work_dir.c_str());
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "MttVDD nefconw provision: pnp=%lu remove=%lu create=%lu install=%lu",
+                              rc_pnp, rc1, rc2, rc3);
             }
-            std::this_thread::sleep_for(1500ms);
+            std::this_thread::sleep_for(1200ms);
         } else {
-            OMNI_LOG_VDD(LOG_LEVEL_WARN, "Driver INF not found at '%s' (dir='%s')", inf.c_str(), dir.c_str());
+            OMNI_LOG_VDD(LOG_LEVEL_WARN, "MttVDD INF not found at '%s' (dir='%s')", inf.c_str(), dir.c_str());
         }
 
-        SetLastError(0);
-        vdd_handle_ = parsec_vdd::OpenDeviceHandle(&parsec_vdd::VDD_ADAPTER_GUID);
-        dev_status = parsec_vdd::QueryDeviceStatus(&parsec_vdd::VDD_CLASS_GUID, parsec_vdd::VDD_HARDWARE_ID);
-        if (!vdd_handle_ || vdd_handle_ == INVALID_HANDLE_VALUE) {
-            DWORD final_err = GetLastError();
-            std::printf("[VDD] Parsec VDD handle unavailable (error %lu). Continuing with physical displays only.\n", final_err);
-            if (has_setup_exe || has_inf) {
-                OMNI_LOG_VDD(LOG_LEVEL_ERROR, "Parsec VDD handle unavailable after setup (err=%lu, status=%s). Multi-monitor virtual displays cannot be created!",
-                              final_err, VddDeviceStatusToString(dev_status));
-            } else {
-                OMNI_LOG_VDD(LOG_LEVEL_WARN, "Parsec VDD not installed (status=%s) and no driver payload in '%s'; continuing with physical displays.",
-                              VddDeviceStatusToString(dev_status), dir.c_str());
-            }
-            LogDiagnostics("VDD Init Fallback", LOG_LEVEL_INFO);
-            return false;
+        dev_status = QueryMttDeviceStatus();
+        if (dev_status == VddDeviceStatus::DEVICE_OK || dev_status == VddDeviceStatus::DEVICE_DISABLED) {
+            running_.store(true, std::memory_order_release);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "MttVDD ready after provisioning (status=%s).", VddDeviceStatusToString(dev_status));
+            return true;
         }
 
-        int version = parsec_vdd::VddVersion(vdd_handle_);
-        std::printf("[VDD] Connected to Parsec VDD (v0.%d)\n", version);
-        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Connected to Parsec VDD after provisioning (v0.%d, status=%s)",
-                      version, VddDeviceStatusToString(dev_status));
-        StartHeartbeat();
-        return true;
-    }
-
-    void StartHeartbeat() {
-        if (running_.exchange(true)) return;
-        heartbeat_thread_ = std::thread([this]() {
-            while (running_.load(std::memory_order_relaxed)) {
-                if (vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE) {
-                    parsec_vdd::VddUpdate(vdd_handle_);
-                }
-                std::this_thread::sleep_for(80ms);
-            }
-        });
-    }
-
-    int AddVirtualDisplay(int /*width*/ = 1920, int /*height*/ = 1080, int /*hz*/ = 60) {
-        if (!vdd_handle_ || vdd_handle_ == INVALID_HANDLE_VALUE) return -1;
-
-        SetLastError(0);
-        int idx = parsec_vdd::VddAddDisplay(vdd_handle_);
-        if (idx >= 0) {
-            added_displays_.push_back(idx);
-            std::printf("[VDD] Hot-plugged virtual display index %d.\n", idx);
-            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Hot-plugged virtual display index %d (total tracked=%zu)",
-                          idx, added_displays_.size());
-            std::this_thread::sleep_for(200ms);
-        } else {
-            OMNI_LOG_VDD(LOG_LEVEL_ERROR, "VddAddDisplay failed (rc=%d, err=%lu, total tracked=%zu)",
-                          idx, GetLastError(), added_displays_.size());
-        }
-        return idx;
+        OMNI_LOG_VDD(LOG_LEVEL_WARN, "MttVDD unavailable (status=%s); continuing with physical displays.",
+                      VddDeviceStatusToString(dev_status));
+        LogDiagnostics("MttVDD Init Fallback", LOG_LEVEL_INFO);
+        return false;
     }
 
     static bool IsParsecDisplayDevice(const DISPLAY_DEVICEA& dd) {
         if (dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) return false;
-        if (ContainsCaseInsensitive(dd.DeviceString, "Parsec") ||
-            ContainsCaseInsensitive(dd.DeviceID, "Parsec") ||
-            ContainsCaseInsensitive(dd.DeviceID, "PSCCDD0")) {
+        auto matches_vdd = [](const char* s) -> bool {
+            return ContainsCaseInsensitive(s, "Virtual Display Driver") ||
+                   ContainsCaseInsensitive(s, "IddSampleDriver") ||
+                   ContainsCaseInsensitive(s, "MttVDD") ||
+                   ContainsCaseInsensitive(s, "VDD by MTT") ||
+                   ContainsCaseInsensitive(s, "MTT1337") ||
+                   ContainsCaseInsensitive(s, "Parsec") ||
+                   ContainsCaseInsensitive(s, "PSCCDD0");
+        };
+        if (matches_vdd(dd.DeviceString) || matches_vdd(dd.DeviceID)) {
             return true;
         }
         const DWORD probe_flags[] = { 0, EDD_GET_DEVICE_INTERFACE_NAME };
@@ -788,9 +1159,7 @@ public:
                 DISPLAY_DEVICEA dd_mon = {};
                 dd_mon.cb = sizeof(dd_mon);
                 if (!EnumDisplayDevicesA(dd.DeviceName, j, &dd_mon, flags)) break;
-                if (ContainsCaseInsensitive(dd_mon.DeviceString, "Parsec") ||
-                    ContainsCaseInsensitive(dd_mon.DeviceID, "PSCCDD0") ||
-                    ContainsCaseInsensitive(dd_mon.DeviceID, "Parsec")) {
+                if (matches_vdd(dd_mon.DeviceString) || matches_vdd(dd_mon.DeviceID)) {
                     return true;
                 }
             }
@@ -985,7 +1354,8 @@ public:
                     out_h = static_cast<int>(sh);
                 }
                 if (sp.hz >= 30) {
-                    out_hz = static_cast<int>(sp.hz);
+                    // Never downgrade virtual displays below requested high refresh (e.g. keep 120Hz for smooth DWM pacing)
+                    out_hz = virtual_only ? std::max<int>(hz, static_cast<int>(sp.hz)) : static_cast<int>(sp.hz);
                 }
             }
         };
@@ -997,171 +1367,183 @@ public:
                       target_parsec_count, virtual_only ? 1 : 0);
 
         // Detach any extra attached Parsec displays beyond target_parsec_count so Windows never keeps unstreamed displays active
-        if (target_parsec_count >= 0 && attached_devs.size() > parsec_devs.size()) {
-            for (const auto& adev : attached_devs) {
-                bool keep = false;
-                for (const auto& pdev : parsec_devs) {
-                    if (_stricmp(adev.c_str(), pdev.c_str()) == 0) {
-                        keep = true;
-                        break;
-                    }
-                }
-                if (!keep) {
-                    DEVMODEA off_dm = {};
-                    off_dm.dmSize = sizeof(off_dm);
-                    off_dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
-                    LONG drc = ChangeDisplaySettingsExA(adev.c_str(), &off_dm, nullptr,
-                                                        CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
-                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "Detached extra Parsec display '%s' beyond target=%d rc=%ld",
-                                  adev.c_str(), target_parsec_count, drc);
-                }
-            }
-        }
-
-        if (!parsec_devs.empty()) {
-            // Wake any newly hot-plugged virtual outputs first if Windows left them unattached
-            if (attached_devs.size() < parsec_devs.size()) {
-                LONG sdc_rc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Pre-layout SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY) rc=%ld", sdc_rc);
-                std::this_thread::sleep_for(300ms);
-            }
-
-            std::printf("[VDD] Configuring %zu Parsec Virtual Display(s) (%dx%d @ %dHz) (%zu native display(s) %s)...\n",
-                        parsec_devs.size(), width, height, hz, native_rects.size(),
-                        virtual_only ? "to detach" : "preserved");
-
-            auto apply_mode_size = [&](const char* dev_name, LONG req_w, LONG req_h, int req_hz, LONG pos_x, LONG pos_y, bool is_primary) -> LONG {
-                DEVMODEA dm = {};
-                BuildTargetDevMode(dev_name, static_cast<int>(req_w), static_cast<int>(req_h), req_hz, pos_x, pos_y, dm);
-                DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (is_primary ? CDS_SET_PRIMARY : 0);
-                LONG rc = ChangeDisplaySettingsExA(dev_name, &dm, nullptr, flags, nullptr);
-                OMNI_LOG_VDD(LOG_LEVEL_INFO, "ChangeDisplaySettingsExA('%s', %lux%lu@%lu, pos=(%ld,%ld), pri=%d) rc=%ld",
-                              dev_name, dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency, pos_x, pos_y,
-                              is_primary ? 1 : 0, rc);
-                if (rc != DISP_CHANGE_SUCCESSFUL) {
-                    // Fallback: seed purely from enumerated mode 0 + position so driver-preferred timing attaches cleanly
-                    DEVMODEA fb = {};
-                    fb.dmSize = sizeof(fb);
-                    if (EnumDisplaySettingsA(dev_name, 0, &fb)) {
-                        fb.dmPosition.x = pos_x;
-                        fb.dmPosition.y = pos_y;
-                        fb.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
-                        LONG rc2 = ChangeDisplaySettingsExA(dev_name, &fb, nullptr, flags, nullptr);
-                        OMNI_LOG_VDD(LOG_LEVEL_WARN, "Fallback ChangeDisplaySettingsExA('%s', %lux%lu) rc=%ld",
-                                      dev_name, fb.dmPelsWidth, fb.dmPelsHeight, rc2);
-                        return rc2;
-                    }
-                }
-                return rc;
-            };
-            auto apply_mode_for_index = [&](size_t idx, const char* dev_name, LONG pos_x, LONG pos_y, bool is_primary, LONG& out_applied_w) -> LONG {
-                int pw = width, ph = height, phz = hz;
-                resolve_spec_mode(idx, pw, ph, phz);
-                out_applied_w = static_cast<LONG>(pw);
-                return apply_mode_size(dev_name, pw, ph, phz, pos_x, pos_y, is_primary);
-            };
-
-            if (native_rects.empty() || virtual_only) {
-                // Headless or RDP Virtual-Only mode: Parsec Display 0 becomes Primary at (0,0), extras extend right
-                // matching each physical monitor's resolution & vertical alignment when available;
-                // park any attached native displays cleanly to the right in the same batch so (0,0) vacates atomically.
-                LONG p0_w = static_cast<LONG>(width);
-                apply_mode_for_index(0, parsec_devs[0].c_str(), 0, 0, true, p0_w);
-                LONG pri_top = (target_specs && !target_specs->empty()) ? (*target_specs)[0].rect.top : 0;
-                LONG next_x = p0_w;
-                for (size_t p = 1; p < parsec_devs.size(); ++p) {
-                    LONG py = (target_specs && p < target_specs->size())
-                        ? ((*target_specs)[p].rect.top - pri_top) : 0;
-                    LONG pw_applied = static_cast<LONG>(width);
-                    apply_mode_for_index(p, parsec_devs[p].c_str(), next_x, py, false, pw_applied);
-                    next_x += pw_applied;
-                }
-                for (const auto& nr : native_rects) {
-                    LONG nw = std::max<LONG>(640, nr.rect.right - nr.rect.left);
-                    LONG nh = std::max<LONG>(480, nr.rect.bottom - nr.rect.top);
-                    int nhz = static_cast<int>(nr.hz > 0 ? nr.hz : hz);
-                    apply_mode_size(nr.device_name.c_str(), nw, nh, nhz, next_x, 0, false);
-                    next_x += nw;
-                }
-            } else {
-                // Mirror Mode: preserve native Host desktop/Primary display untouched! Extend Parsec displays to its right.
-                LONG next_x = 0;
-                LONG base_y = 0;
-                for (const auto& nr : native_rects) {
-                    next_x = std::max(next_x, nr.rect.right);
-                    if (nr.is_primary) base_y = nr.rect.top;
-                }
-                for (size_t p = 0; p < parsec_devs.size(); ++p) {
-                    LONG pw_applied = static_cast<LONG>(width);
-                    apply_mode_for_index(p, parsec_devs[p].c_str(), next_x, base_y, false, pw_applied);
-                    next_x += pw_applied;
-                }
-            }
-
-            // Commit desktop layout cleanly
-            LONG commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
-            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Commit ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
-
-            // If an adapter refused Primary migration and stayed anchored at (0,0) colliding with Parsec Display 0,
-            // fall back cleanly to extending Parsec displays to the right of the remaining native display(s).
-            if (virtual_only && !native_rects.empty()) {
-                auto post_nat = FindNativeAttachedDisplayRects();
-                DEVMODEA p0_dm = {};
-                p0_dm.dmSize = sizeof(p0_dm);
-                bool p0_ok = EnumDisplaySettingsA(parsec_devs[0].c_str(), ENUM_CURRENT_SETTINGS, &p0_dm);
-                bool overlaps_native = false;
-                if (p0_ok) {
-                    for (const auto& nr : post_nat) {
-                        if (nr.rect.left == p0_dm.dmPosition.x && nr.rect.top == p0_dm.dmPosition.y) {
-                            overlaps_native = true;
+        RunOnInteractiveDesktop([&]() {
+            if (target_parsec_count >= 0 && attached_devs.size() > parsec_devs.size()) {
+                for (const auto& adev : attached_devs) {
+                    bool keep = false;
+                    for (const auto& pdev : parsec_devs) {
+                        if (_stricmp(adev.c_str(), pdev.c_str()) == 0) {
+                            keep = true;
                             break;
                         }
                     }
-                }
-                if (overlaps_native) {
-                    LONG fallback_x = 0;
-                    for (const auto& nr : post_nat) {
-                        fallback_x = std::max(fallback_x, nr.rect.right);
+                    if (!keep) {
+                        DEVMODEA off_dm = {};
+                        off_dm.dmSize = sizeof(off_dm);
+                        off_dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+                        LONG drc = ChangeDisplaySettingsExA(adev.c_str(), &off_dm, nullptr,
+                                                            CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Detached extra Parsec display '%s' beyond target=%d rc=%ld",
+                                      adev.c_str(), target_parsec_count, drc);
                     }
-                    OMNI_LOG_VDD(LOG_LEVEL_WARN, "Adapter kept native display at (%ld,%ld); parking %zu Parsec display(s) non-overlapping at x=%ld...",
-                                  p0_dm.dmPosition.x, p0_dm.dmPosition.y, parsec_devs.size(), fallback_x);
+                }
+            }
+
+            if (!parsec_devs.empty()) {
+                // Wake any newly hot-plugged virtual outputs first if Windows left them unattached
+                if (attached_devs.size() < parsec_devs.size()) {
+                    LONG sdc_rc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "Pre-layout SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY) rc=%ld", sdc_rc);
+                    std::this_thread::sleep_for(120ms);
+                }
+
+                std::printf("[VDD] Configuring %zu Parsec Virtual Display(s) (%dx%d @ %dHz) (%zu native display(s) %s)...\n",
+                            parsec_devs.size(), width, height, hz, native_rects.size(),
+                            virtual_only ? "to detach" : "preserved");
+
+                auto apply_mode_size = [&](const char* dev_name, LONG req_w, LONG req_h, int req_hz, LONG pos_x, LONG pos_y, bool is_primary) -> LONG {
+                    DEVMODEA dm = {};
+                    BuildTargetDevMode(dev_name, static_cast<int>(req_w), static_cast<int>(req_h), req_hz, pos_x, pos_y, dm);
+                    DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (is_primary ? CDS_SET_PRIMARY : 0);
+                    LONG rc = ChangeDisplaySettingsExA(dev_name, &dm, nullptr, flags, nullptr);
+                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "ChangeDisplaySettingsExA('%s', %lux%lu@%lu, pos=(%ld,%ld), pri=%d) rc=%ld",
+                                  dev_name, dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency, pos_x, pos_y,
+                                  is_primary ? 1 : 0, rc);
+                    if (rc != DISP_CHANGE_SUCCESSFUL) {
+                        // Fallback: seed purely from enumerated mode 0 + position so driver-preferred timing attaches cleanly
+                        DEVMODEA fb = {};
+                        fb.dmSize = sizeof(fb);
+                        if (EnumDisplaySettingsA(dev_name, 0, &fb)) {
+                            fb.dmPosition.x = pos_x;
+                            fb.dmPosition.y = pos_y;
+                            fb.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+                            LONG rc2 = ChangeDisplaySettingsExA(dev_name, &fb, nullptr, flags, nullptr);
+                            OMNI_LOG_VDD(LOG_LEVEL_WARN, "Fallback ChangeDisplaySettingsExA('%s', %lux%lu) rc=%ld",
+                                          dev_name, fb.dmPelsWidth, fb.dmPelsHeight, rc2);
+                            return rc2;
+                        }
+                    }
+                    return rc;
+                };
+                auto apply_mode_for_index = [&](size_t idx, const char* dev_name, LONG pos_x, LONG pos_y, bool is_primary, LONG& out_applied_w) -> LONG {
+                    int pw = width, ph = height, phz = hz;
+                    resolve_spec_mode(idx, pw, ph, phz);
+                    out_applied_w = static_cast<LONG>(pw);
+                    return apply_mode_size(dev_name, pw, ph, phz, pos_x, pos_y, is_primary);
+                };
+
+                if (native_rects.empty() || virtual_only) {
+                    // Headless or RDP Virtual-Only mode: Parsec Display 0 becomes Primary at (0,0), extras extend right
+                    // matching each physical monitor's resolution & vertical alignment when available;
+                    // park any attached native displays cleanly to the right in the same batch so (0,0) vacates atomically.
+                    LONG p0_w = static_cast<LONG>(width);
+                    apply_mode_for_index(0, parsec_devs[0].c_str(), 0, 0, true, p0_w);
+                    LONG pri_top = (target_specs && !target_specs->empty()) ? (*target_specs)[0].rect.top : 0;
+                    LONG next_x = p0_w;
+                    for (size_t p = 1; p < parsec_devs.size(); ++p) {
+                        LONG py = (target_specs && p < target_specs->size())
+                            ? ((*target_specs)[p].rect.top - pri_top) : 0;
+                        LONG pw_applied = static_cast<LONG>(width);
+                        apply_mode_for_index(p, parsec_devs[p].c_str(), next_x, py, false, pw_applied);
+                        next_x += pw_applied;
+                    }
+                    for (const auto& nr : native_rects) {
+                        LONG nw = std::max<LONG>(640, nr.rect.right - nr.rect.left);
+                        LONG nh = std::max<LONG>(480, nr.rect.bottom - nr.rect.top);
+                        int nhz = static_cast<int>(nr.hz > 0 ? nr.hz : hz);
+                        apply_mode_size(nr.device_name.c_str(), nw, nh, nhz, next_x, 0, false);
+                        next_x += nw;
+                    }
+                } else {
+                    // Mirror Mode: preserve native Host desktop/Primary display untouched! Extend Parsec displays to its right.
+                    LONG next_x = 0;
+                    LONG base_y = 0;
+                    for (const auto& nr : native_rects) {
+                        next_x = std::max(next_x, nr.rect.right);
+                        if (nr.is_primary) base_y = nr.rect.top;
+                    }
                     for (size_t p = 0; p < parsec_devs.size(); ++p) {
                         LONG pw_applied = static_cast<LONG>(width);
-                        apply_mode_for_index(p, parsec_devs[p].c_str(), fallback_x, 0, false, pw_applied);
-                        fallback_x += pw_applied;
+                        apply_mode_for_index(p, parsec_devs[p].c_str(), next_x, base_y, false, pw_applied);
+                        next_x += pw_applied;
                     }
-                    ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
                 }
+
+                // Commit desktop layout cleanly
+                LONG commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Commit ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
+
+                // If an adapter refused Primary migration and stayed anchored at (0,0) colliding with Parsec Display 0,
+                // fall back cleanly to extending Parsec displays to the right of the remaining native display(s).
+                if (virtual_only && !native_rects.empty()) {
+                    auto post_nat = FindNativeAttachedDisplayRects();
+                    DEVMODEA p0_dm = {};
+                    p0_dm.dmSize = sizeof(p0_dm);
+                    bool p0_ok = EnumDisplaySettingsA(parsec_devs[0].c_str(), ENUM_CURRENT_SETTINGS, &p0_dm);
+                    bool overlaps_native = false;
+                    if (p0_ok) {
+                        for (const auto& nr : post_nat) {
+                            if (nr.rect.left == p0_dm.dmPosition.x && nr.rect.top == p0_dm.dmPosition.y) {
+                                overlaps_native = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (overlaps_native) {
+                        LONG fallback_x = 0;
+                        for (const auto& nr : post_nat) {
+                            fallback_x = std::max(fallback_x, nr.rect.right);
+                        }
+                        OMNI_LOG_VDD(LOG_LEVEL_WARN, "Adapter kept native display at (%ld,%ld); parking %zu Parsec display(s) non-overlapping at x=%ld...",
+                                      p0_dm.dmPosition.x, p0_dm.dmPosition.y, parsec_devs.size(), fallback_x);
+                        for (size_t p = 0; p < parsec_devs.size(); ++p) {
+                            LONG pw_applied = static_cast<LONG>(width);
+                            apply_mode_for_index(p, parsec_devs[p].c_str(), fallback_x, 0, false, pw_applied);
+                            fallback_x += pw_applied;
+                        }
+                        ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
+                    }
+                }
+
+                auto post_attached = FindAllParsecDisplayNames(true);
+                if (post_attached.size() < parsec_devs.size()) {
+                    OMNI_LOG_VDD(LOG_LEVEL_WARN, "Only %zu/%zu Parsec displays attached after commit; retrying SetDisplayConfig(EXTEND)...",
+                                  post_attached.size(), parsec_devs.size());
+                    LONG retry_sdc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+                    std::this_thread::sleep_for(300ms);
+                    post_attached = FindAllParsecDisplayNames(true);
+                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "Retry SetDisplayConfig rc=%ld -> %zu/%zu attached",
+                                  retry_sdc, post_attached.size(), parsec_devs.size());
+                } else {
+                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied cleanly with %zu attached Parsec Virtual Display(s)",
+                                  post_attached.size());
+                }
+                if (target_specs && !target_specs->empty()) {
+                    SyncVirtualDisplaysDpiScalesLocked(*target_specs, target_virtual_dpi);
+                } else if (target_virtual_dpi >= 96) {
+                    SyncVirtualDisplaysDpiScaleLocked(target_virtual_dpi);
+                }
+                return;
             }
 
-            auto post_attached = FindAllParsecDisplayNames(true);
-            if (post_attached.size() < parsec_devs.size()) {
-                OMNI_LOG_VDD(LOG_LEVEL_WARN, "Only %zu/%zu Parsec displays attached after commit; retrying SetDisplayConfig(EXTEND)...",
-                              post_attached.size(), parsec_devs.size());
-                LONG retry_sdc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-                std::this_thread::sleep_for(300ms);
-                post_attached = FindAllParsecDisplayNames(true);
-                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Retry SetDisplayConfig rc=%ld -> %zu/%zu attached",
-                              retry_sdc, post_attached.size(), parsec_devs.size());
-            } else {
-                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied cleanly with %zu attached Parsec Virtual Display(s)",
-                              post_attached.size());
-            }
-            if (target_specs && !target_specs->empty()) {
-                SyncVirtualDisplaysDpiScalesLocked(*target_specs, target_virtual_dpi);
-            } else if (target_virtual_dpi >= 96) {
-                SyncVirtualDisplaysDpiScaleLocked(target_virtual_dpi);
-            }
-            return;
-        }
+            // Fallback: If Parsec VDD is unavailable, arrange whatever native displays exist
+            LONG native_rc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied to native displays (rc=%ld)", native_rc);
+        });
+    }
 
-        // Fallback: If Parsec VDD is unavailable, arrange whatever native displays exist
-        LONG native_rc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Extended desktop topology applied to native displays (rc=%ld)", native_rc);
+    void StartWindowLayoutTracker() {
+        win_event_tracker_.Start();
     }
 
     void Shutdown(bool preserve_detached_for_handoff = false) {
+        win_event_tracker_.Stop();
         local_curtain_.Shutdown();
+        StopEnforceWorker();
+        ++settle_generation_;
+        if (settle_thread_.joinable()) {
+            settle_thread_.join();
+        }
         if (!running_.exchange(false)) return;
 
         if (!preserve_detached_for_handoff) {
@@ -1170,19 +1552,12 @@ public:
 
         {
             std::lock_guard<std::mutex> lock(vdd_mutex_);
-            for (int idx : added_displays_) {
-                std::printf("[VDD] Removing virtual display index %d...\n", idx);
-                parsec_vdd::VddRemoveDisplay(vdd_handle_, idx);
+            if (!preserve_detached_for_handoff && !FindNativeAttachedDisplayRects().empty()) {
+                if (QueryMttDeviceStatus() == VddDeviceStatus::DEVICE_OK) {
+                    SetMttDeviceEnabled(false);
+                }
             }
-            added_displays_.clear();
-        }
-
-        if (heartbeat_thread_.joinable()) {
-            heartbeat_thread_.join();
-        }
-        if (vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE) {
-            parsec_vdd::CloseDeviceHandle(vdd_handle_);
-            vdd_handle_ = INVALID_HANDLE_VALUE;
+            configured_monitor_count_ = 0;
         }
     }
 
@@ -1660,12 +2035,229 @@ private:
 
     struct OpenWindowSnapshot {
         HWND hwnd = nullptr;
+        std::string app_key;
         size_t src_ordinal = 0;
         RECT src_work{};
         RECT win_rect{};
         bool is_maximized = false;
         bool is_minimized = false;
         WINDOWPLACEMENT wp{};
+    };
+
+    static std::string GetWindowLayoutLedgerPath() {
+        char prog_data[MAX_PATH] = {};
+        std::string base = "C:\\ProgramData";
+        if (GetEnvironmentVariableA("ProgramData", prog_data, MAX_PATH) > 0 && prog_data[0] != '\0') {
+            base = prog_data;
+        }
+        std::string dir = base + "\\Omni_RD";
+        CreateDirectoryA(dir.c_str(), nullptr);
+        return dir + "\\window_layout.ini";
+    }
+
+    static omni::common::WindowLayoutLedger& LayoutLedger() {
+        static omni::common::WindowLayoutLedger s_ledger;
+        static std::once_flag s_load_once;
+        std::call_once(s_load_once, []() {
+            s_ledger.LoadFromFile(GetWindowLayoutLedgerPath());
+        });
+        return s_ledger;
+    }
+
+    static std::string BuildWindowAppKey(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return {};
+        char cls[128] = {};
+        GetClassNameA(hwnd, cls, sizeof(cls));
+        std::string exe_base;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid != 0) {
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (hProc) {
+                char path_buf[MAX_PATH] = {};
+                DWORD sz = MAX_PATH;
+                if (QueryFullProcessImageNameA(hProc, 0, path_buf, &sz) && sz > 0) {
+                    const char* slash = std::strrchr(path_buf, '\\');
+                    exe_base = slash ? (slash + 1) : path_buf;
+                }
+                CloseHandle(hProc);
+            }
+        }
+        return omni::common::WindowLayoutLedger::BuildAppKey(exe_base, cls);
+    }
+
+    // Real-time lightweight SetWinEventHook tracker that continuously records every user window move/resize
+    // into WindowLayoutLedger and immediately corrects minimized taskbar-restore jumps from Monitor 2 -> Monitor 1.
+    class WindowPlacementEventTracker {
+    public:
+        ~WindowPlacementEventTracker() { Stop(); }
+
+        void Start() {
+            if (running_.exchange(true)) return;
+            worker_ = std::thread([this]() { ThreadMain(); });
+        }
+
+        void Stop() {
+            if (!running_.exchange(false)) return;
+            DWORD t = tid_.load(std::memory_order_acquire);
+            if (t != 0) {
+                PostThreadMessageA(t, WM_QUIT, 0, 0);
+            }
+            if (worker_.joinable()) {
+                worker_.join();
+            }
+            tid_.store(0, std::memory_order_release);
+            if (LayoutLedger().IsDirty()) {
+                LayoutLedger().SaveToFile(GetWindowLayoutLedgerPath());
+            }
+        }
+
+    private:
+        static void CALLBACK WinEventProc(
+            HWINEVENTHOOK /*hook*/,
+            DWORD event,
+            HWND hwnd,
+            LONG idObject,
+            LONG idChild,
+            DWORD /*idEventThread*/,
+            DWORD /*dwmsEventTime*/) {
+            if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
+            if (!ParsecVddManager::ShouldMigrateWindow(hwnd)) return;
+
+            auto mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
+            if (mons.empty()) return;
+
+            auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            std::string app_key = ParsecVddManager::BuildWindowAppKey(hwnd);
+            uint64_t hid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+
+            if (event == EVENT_SYSTEM_MINIMIZEEND && mons.size() > 1) {
+                // Check if user un-minimized a window from Monitor 2+ taskbar or a remembered Monitor 2+ app
+                // and Windows mistakenly restored it onto Monitor 0.
+                HMONITOR cur_hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                size_t cur_ord = 0;
+                for (size_t i = 0; i < mons.size(); ++i) {
+                    if (mons[i].hmon == cur_hm) { cur_ord = i; break; }
+                }
+
+                POINT pt{};
+                bool has_cur = false;
+                size_t cur_mon_ord = 0;
+                if (GetCursorPos(&pt)) {
+                    for (size_t i = 0; i < mons.size(); ++i) {
+                        const RECT& mr = mons[i].rc_monitor;
+                        if (pt.x >= mr.left && pt.x < mr.right && pt.y >= mr.top && pt.y < mr.bottom) {
+                            has_cur = true;
+                            cur_mon_ord = i;
+                            break;
+                        }
+                    }
+                }
+
+                size_t desired_ord = LayoutLedger().ResolveTargetMonitorOrdinal(
+                    hid, app_key, cur_ord, mons.size(), true, has_cur, cur_mon_ord, true);
+                if (desired_ord != cur_ord && desired_ord < mons.size()) {
+                    const auto& dst_mon = mons[desired_ord];
+                    omni::common::DisplayWorkRect dw{
+                        dst_mon.rc_work.left, dst_mon.rc_work.top,
+                        dst_mon.rc_work.right, dst_mon.rc_work.bottom
+                    };
+                    omni::common::WindowPlacementRecord rec{};
+                    omni::common::MigratedWindowRect target{};
+                    if (LayoutLedger().LookupBest(hid, app_key, rec)) {
+                        target = omni::common::WindowLayoutLedger::ResolveRectForTargetMonitor(rec, dw);
+                    } else {
+                        RECT wr{};
+                        GetWindowRect(hwnd, &wr);
+                        target = omni::common::SnapOffstreamWindowToWorkRect(
+                            { wr.left, wr.top, wr.right, wr.bottom }, dw);
+                    }
+                    bool was_max = IsZoomed(hwnd) != FALSE;
+                    if (was_max) ShowWindow(hwnd, SW_SHOWNORMAL);
+                    SetWindowPos(hwnd, nullptr, static_cast<int>(target.x), static_cast<int>(target.y),
+                                 static_cast<int>(target.w), static_cast<int>(target.h),
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                    if (was_max) ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "WinEvent(MinimizeEnd) restored '%s' onto Monitor %zu (was Monitor %zu).",
+                                  app_key.c_str(), desired_ord, cur_ord);
+                    return;
+                }
+            }
+
+            if (event == EVENT_SYSTEM_MOVESIZEEND || event == EVENT_SYSTEM_MINIMIZEEND) {
+                if (IsIconic(hwnd) || mons.size() < 2) return;
+                if (ParsecVddManager::SuppressLedgerSweep().load(std::memory_order_acquire)) return;
+                RECT wr{};
+                if (!GetWindowRect(hwnd, &wr)) return;
+                HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                size_t ord = 0;
+                for (size_t i = 0; i < mons.size(); ++i) {
+                    if (mons[i].hmon == hm) { ord = i; break; }
+                }
+                const RECT& mw = mons[ord].rc_work;
+                auto rec = omni::common::WindowLayoutLedger::MakeRecordFromRects(
+                    ord,
+                    { mw.left, mw.top, mw.right, mw.bottom },
+                    { wr.left, wr.top, wr.right, wr.bottom },
+                    IsZoomed(hwnd) != FALSE,
+                    false,
+                    now_ms);
+                LayoutLedger().RecordWindow(hid, app_key, rec);
+            }
+        }
+
+        void ThreadMain() {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            HDESK hDesk = OpenDesktopA("Default", 0, FALSE,
+                                       DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE | DESKTOP_HOOKCONTROL);
+            if (hDesk) SetThreadDesktop(hDesk);
+
+            tid_.store(GetCurrentThreadId(), std::memory_order_release);
+            MSG msg = {};
+            PeekMessageA(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
+            HWINEVENTHOOK hMove = SetWinEventHook(
+                EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND,
+                nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            HWINEVENTHOOK hMin = SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND,
+                nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
+            UINT_PTR save_timer = SetTimer(nullptr, 0, 5000, nullptr);
+            uint32_t tick_count = 0;
+            while (running_.load(std::memory_order_acquire)) {
+                BOOL gm = GetMessageA(&msg, nullptr, 0, 0);
+                if (gm <= 0) break;
+                if (msg.message == WM_TIMER) {
+                    ++tick_count;
+                    // Continuously snapshot multi-monitor window & taskbar layouts (Windows RDP, Physical,
+                    // or Omni RD) so disconnecting RDP into a 1-monitor physical fallback never loses Monitor 2 state.
+                    if ((tick_count == 1 || (tick_count % 2) == 0) &&
+                        !ParsecVddManager::SuppressLedgerSweep().load(std::memory_order_acquire)) {
+                        auto mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
+                        if (mons.size() >= 2) {
+                            std::vector<NativeDisplayRect> sweep_specs;
+                            ParsecVddManager::CaptureMonitorTaskbarGeometry(mons, sweep_specs, true);
+                            ParsecVddManager::CaptureOpenWindowsOnMonitors(mons);
+                        }
+                    }
+                    if (LayoutLedger().IsDirty()) {
+                        LayoutLedger().SaveToFile(GetWindowLayoutLedgerPath());
+                    }
+                }
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
+            if (save_timer) KillTimer(nullptr, save_timer);
+            if (hMove) UnhookWinEvent(hMove);
+            if (hMin) UnhookWinEvent(hMin);
+            if (hDesk) CloseDesktop(hDesk);
+        }
+
+        std::atomic<bool> running_{false};
+        std::atomic<DWORD> tid_{0};
+        std::thread worker_;
     };
 
     static std::vector<AttachedMonitorArea> GetAttachedMonitorAreas(bool parsec_only, bool native_only) {
@@ -1842,10 +2434,35 @@ private:
 
                 s.src_ordinal = ord;
                 s.src_work = (*c->mons)[ord].rc_work;
+                s.app_key = BuildWindowAppKey(hwnd);
+                auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                if (c->mons->size() > 1) {
+                    // Multi-monitor layout is authoritative: record into persistent ledger!
+                    auto rec = omni::common::WindowLayoutLedger::MakeRecordFromRects(
+                        ord,
+                        { s.src_work.left, s.src_work.top, s.src_work.right, s.src_work.bottom },
+                        { ref_rect.left, ref_rect.top, ref_rect.right, ref_rect.bottom },
+                        s.is_maximized,
+                        s.is_minimized,
+                        now_ms);
+                    LayoutLedger().RecordWindow(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd)), s.app_key, rec);
+                } else {
+                    // Single-monitor capture (e.g. Windows collapsed windows onto Monitor 0 during RDP/sleep):
+                    // recover the remembered monitor ordinal from the persistent ledger so apps return to Monitor 2!
+                    omni::common::WindowPlacementRecord remembered{};
+                    if (LayoutLedger().LookupBest(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd)), s.app_key, remembered) &&
+                        remembered.monitor_ordinal > 0) {
+                        s.src_ordinal = remembered.monitor_ordinal;
+                    }
+                }
                 c->snaps->push_back(s);
                 return TRUE;
             };
             EnumWindows(cb, reinterpret_cast<LPARAM>(&ctx));
+            if (LayoutLedger().IsDirty()) {
+                LayoutLedger().SaveToFile(GetWindowLayoutLedgerPath());
+            }
             if (hDesk) CloseDesktop(hDesk);
         });
         if (worker.joinable()) worker.join();
@@ -1869,15 +2486,31 @@ private:
             for (const auto& s : snaps) {
                 if (!IsWindow(s.hwnd) || IsHungAppWindow(s.hwnd)) continue;
                 DWORD_PTR ping_res = 0;
-                if (!SendMessageTimeoutA(s.hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 400, &ping_res)) {
+                if (!SendMessageTimeoutA(s.hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &ping_res)) {
                     continue;
                 }
 
-                size_t dst_idx = omni::common::SelectTargetMonitorOrdinal(s.src_ordinal, dst_monitors.size());
+                size_t dst_idx = LayoutLedger().ResolveTargetMonitorOrdinal(
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s.hwnd)),
+                    s.app_key,
+                    s.src_ordinal,
+                    dst_monitors.size(),
+                    true);
                 const AttachedMonitorArea& dst_mon = dst_monitors[dst_idx];
                 if (only_drifted) {
-                    HMONITOR cur_hm = MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONEAREST);
-                    if (cur_hm == dst_mon.hmon) {
+                    // Never pull back a window that is ALREADY placed on any valid target virtual monitor
+                    // (e.g. if the user already moved a window to Monitor 2 before the settle timer fired).
+                    HMONITOR cur_hm = MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONULL);
+                    bool already_on_valid_dst = false;
+                    if (cur_hm) {
+                        for (const auto& dm : dst_monitors) {
+                            if (dm.hmon == cur_hm) {
+                                already_on_valid_dst = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (already_on_valid_dst) {
                         continue;
                     }
                 }
@@ -1896,10 +2529,17 @@ private:
                     sw, dw, wr, nr, s.is_maximized, has_nr, s.is_minimized);
 
                 if (s.is_minimized && has_nr) {
+                    // SetWindowPlacement expects workspace coordinates relative to the primary monitor's work area origin
+                    omni::common::DisplayWorkRect primary_work{
+                        dst_monitors[0].rc_work.left, dst_monitors[0].rc_work.top,
+                        dst_monitors[0].rc_work.right, dst_monitors[0].rc_work.bottom
+                    };
+                    auto ws_rc = omni::common::ConvertScreenRectToWorkspaceRect(
+                        omni::common::DisplayWorkRect{ m.x, m.y, m.x + m.w, m.y + m.h }, primary_work);
                     WINDOWPLACEMENT wp = s.wp;
                     wp.flags &= ~WPF_SETMINPOSITION;
                     wp.ptMaxPosition = { -1, -1 };
-                    wp.rcNormalPosition = { m.x, m.y, m.x + m.w, m.y + m.h };
+                    wp.rcNormalPosition = { ws_rc.left, ws_rc.top, ws_rc.right, ws_rc.bottom };
                     SetWindowPlacement(s.hwnd, &wp);
                     ++moved_count;
                     continue;
@@ -1933,48 +2573,76 @@ private:
     }
 
 public:
-    // Relocates any visible non-minimized window that lands outside all currently streamed displays
-    // (e.g., when clicking a taskbar item restores a window onto an un-detached physical monitor or
-    // off-screen multi-monitor coordinate) onto the primary streamed monitor's work area.
+    static std::mutex& OffstreamGuardMutex() {
+        static std::mutex s_guard_mtx;
+        return s_guard_mtx;
+    }
+
+    static omni::common::OffstreamWindowRetryTracker& OffstreamRetryTracker() {
+        static omni::common::OffstreamWindowRetryTracker s_retry_tracker;
+        return s_retry_tracker;
+    }
+
+    static void ResetOffstreamWindowTracker() {
+        std::lock_guard<std::mutex> glk(OffstreamGuardMutex());
+        OffstreamRetryTracker().Clear();
+    }
+
+    static std::mutex& EnforceThreadMutex() {
+        static std::mutex s_thr_mtx;
+        return s_thr_mtx;
+    }
+
+    static std::thread& EnforceWorkerThread() {
+        static std::thread s_worker;
+        return s_worker;
+    }
+
+    static std::atomic<bool>& EnforceShuttingDown() {
+        static std::atomic<bool> s_shutting_down{false};
+        return s_shutting_down;
+    }
+
+    static void StopEnforceWorker() {
+        EnforceShuttingDown().store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(EnforceThreadMutex());
+        if (EnforceWorkerThread().joinable()) {
+            EnforceWorkerThread().join();
+        }
+    }
+
+    // Non-blocking guard: relocates any visible non-minimized window that lands outside all
+    // currently streamed displays onto the cursor's streamed monitor (e.g., when clicking a
+    // minimized taskbar item on Monitor 2) or the nearest streamed monitor (never blindly Monitor 1).
     static void EnforceWindowsInsideStreamedMonitors(const std::vector<RECT>& streamed_rects) {
         if (streamed_rects.empty()) return;
+        if (EnforceShuttingDown().load(std::memory_order_acquire)) return;
         // Skip while primary mouse button is held down so interactive cross-edge dragging is never interrupted.
         if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
 
-        std::vector<omni::common::DisplayWorkRect> allowed;
-        std::vector<HMONITOR> allowed_hmons;
-        allowed.reserve(streamed_rects.size());
-        allowed_hmons.reserve(streamed_rects.size());
-        for (const auto& r : streamed_rects) {
-            allowed.push_back({ r.left, r.top, r.right, r.bottom });
-            if (HMONITOR hm = MonitorFromRect(&r, MONITOR_DEFAULTTONULL)) {
-                allowed_hmons.push_back(hm);
-            }
+        static std::atomic<bool> s_in_flight{false};
+        if (s_in_flight.exchange(true, std::memory_order_acq_rel)) {
+            return;
         }
 
-        // Resolve work area of Stream 0 cleanly
-        POINT dst_pt = {
-            (streamed_rects[0].left + streamed_rects[0].right) / 2,
-            (streamed_rects[0].top + streamed_rects[0].bottom) / 2
-        };
-        HMONITOR dst_hm = MonitorFromPoint(dst_pt, MONITOR_DEFAULTTONEAREST);
-        RECT dst_work_rc = streamed_rects[0];
-        if (dst_hm) {
-            MONITORINFO mi = { sizeof(mi) };
-            if (GetMonitorInfoA(dst_hm, &mi)) {
-                dst_work_rc = mi.rcWork;
-            }
+        std::lock_guard<std::mutex> tlk(EnforceThreadMutex());
+        if (EnforceShuttingDown().load(std::memory_order_acquire)) {
+            s_in_flight.store(false, std::memory_order_release);
+            return;
         }
-        omni::common::DisplayWorkRect dst_work{
-            dst_work_rc.left, dst_work_rc.top, dst_work_rc.right, dst_work_rc.bottom
-        };
+        if (EnforceWorkerThread().joinable()) {
+            EnforceWorkerThread().join();
+        }
 
-        static std::mutex s_guard_mtx;
-        static omni::common::OffstreamWindowRetryTracker s_retry_tracker;
+        std::vector<RECT> rects_copy = streamed_rects;
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
 
-        std::thread worker([&]() {
+        EnforceWorkerThread() = std::thread([rects_copy = std::move(rects_copy), now_ms]() {
+            struct GuardRelease {
+                ~GuardRelease() { s_in_flight.store(false, std::memory_order_release); }
+            } release_guard;
+
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             HDESK hDesk = OpenDesktopA("Default", 0, FALSE,
                                        DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE);
@@ -1982,26 +2650,66 @@ public:
                 SetThreadDesktop(hDesk);
             }
 
+            // Resolve HMONITORs and work areas on the SAME desktop & Per-Monitor-V2 DPI context as EnumWindows!
+            std::vector<omni::common::DisplayWorkRect> allowed;
+            std::vector<omni::common::DisplayWorkRect> work_rects;
+            std::vector<HMONITOR> allowed_hmons;
+            allowed.reserve(rects_copy.size());
+            work_rects.reserve(rects_copy.size());
+            allowed_hmons.reserve(rects_copy.size());
+
+            for (const auto& r : rects_copy) {
+                allowed.push_back({ r.left, r.top, r.right, r.bottom });
+                POINT mid = { (r.left + r.right) / 2, (r.top + r.bottom) / 2 };
+                HMONITOR hm = MonitorFromPoint(mid, MONITOR_DEFAULTTONULL);
+                if (!hm) hm = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+                allowed_hmons.push_back(hm);
+                RECT wr = r;
+                if (hm) {
+                    MONITORINFO mi = { sizeof(mi) };
+                    if (GetMonitorInfoA(hm, &mi)) {
+                        wr = mi.rcWork;
+                    }
+                }
+                work_rects.push_back({ wr.left, wr.top, wr.right, wr.bottom });
+            }
+
+            // Detect which streamed monitor currently holds the cursor (for taskbar-click restores on Monitor 2!)
+            POINT cur_pt = {};
+            bool has_cursor_on_stream = false;
+            size_t cursor_stream_idx = 0;
+            if (GetCursorPos(&cur_pt)) {
+                for (size_t i = 0; i < allowed.size(); ++i) {
+                    if (cur_pt.x >= allowed[i].left && cur_pt.x < allowed[i].right &&
+                        cur_pt.y >= allowed[i].top  && cur_pt.y < allowed[i].bottom) {
+                        has_cursor_on_stream = true;
+                        cursor_stream_idx = i;
+                        break;
+                    }
+                }
+            }
+            HWND fg_hwnd = GetForegroundWindow();
+
             struct Ctx {
                 const std::vector<omni::common::DisplayWorkRect>* allowed;
+                const std::vector<omni::common::DisplayWorkRect>* work_rects;
                 const std::vector<HMONITOR>* allowed_hmons;
-                omni::common::DisplayWorkRect dst_work;
-                HMONITOR dst_hm;
+                bool has_cursor_on_stream;
+                size_t cursor_stream_idx;
+                HWND fg_hwnd;
                 int64_t now_ms;
                 size_t moved = 0;
-            } ctx{ &allowed, &allowed_hmons, dst_work, dst_hm, now_ms, 0 };
+            } ctx{ &allowed, &work_rects, &allowed_hmons, has_cursor_on_stream, cursor_stream_idx, fg_hwnd, now_ms, 0 };
 
             auto cb = [](HWND hwnd, LPARAM lp) -> BOOL {
                 auto* c = reinterpret_cast<Ctx*>(lp);
                 if (!ShouldMigrateWindow(hwnd)) return TRUE;
                 if (IsIconic(hwnd)) return TRUE;
 
-                if (!c->allowed_hmons->empty()) {
-                    HMONITOR win_hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
-                    if (win_hm) {
-                        for (HMONITOR shm : *c->allowed_hmons) {
-                            if (shm == win_hm) return TRUE;
-                        }
+                HMONITOR win_hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+                if (win_hm) {
+                    for (HMONITOR shm : *c->allowed_hmons) {
+                        if (shm && shm == win_hm) return TRUE;
                     }
                 }
 
@@ -2013,8 +2721,8 @@ public:
                 }
 
                 {
-                    std::lock_guard<std::mutex> glk(s_guard_mtx);
-                    if (!s_retry_tracker.TryAcquire(reinterpret_cast<uintptr_t>(hwnd), c->now_ms)) {
+                    std::lock_guard<std::mutex> glk(OffstreamGuardMutex());
+                    if (!OffstreamRetryTracker().TryAcquire(reinterpret_cast<uintptr_t>(hwnd), c->now_ms)) {
                         return TRUE;
                     }
                 }
@@ -2024,14 +2732,20 @@ public:
                     return TRUE;
                 }
 
+                size_t target_idx = omni::common::SelectBestStreamedMonitorIndexForOffstreamWindow(
+                    dwr, c->allowed->data(), c->allowed->size(),
+                    c->has_cursor_on_stream, c->cursor_stream_idx, (hwnd == c->fg_hwnd));
+                const auto& dst_work = (*c->work_rects)[target_idx];
+                HMONITOR dst_hm = (*c->allowed_hmons)[target_idx];
+
                 bool was_max = IsZoomed(hwnd) != FALSE;
-                auto target = omni::common::SnapOffstreamWindowToWorkRect(dwr, c->dst_work);
+                auto target = omni::common::SnapOffstreamWindowToWorkRect(dwr, dst_work);
                 if (was_max) {
                     ShowWindow(hwnd, SW_SHOWNORMAL);
                     SetWindowPos(hwnd, nullptr, static_cast<int>(target.x), static_cast<int>(target.y),
                                  static_cast<int>(target.w), static_cast<int>(target.h),
                                  SWP_NOZORDER | SWP_NOACTIVATE);
-                    if (c->dst_hm && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != c->dst_hm) {
+                    if (dst_hm && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != dst_hm) {
                         Sleep(15);
                         SetWindowPos(hwnd, nullptr, static_cast<int>(target.x), static_cast<int>(target.y),
                                      static_cast<int>(target.w), static_cast<int>(target.h),
@@ -2049,12 +2763,10 @@ public:
 
             EnumWindows(cb, reinterpret_cast<LPARAM>(&ctx));
             if (ctx.moved > 0) {
-                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Relocated %zu off-stream window(s) onto active streamed display (%ld,%ld-%ld,%ld).",
-                              ctx.moved, dst_work.left, dst_work.top, dst_work.right, dst_work.bottom);
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Relocated %zu off-stream window(s) onto appropriate streamed monitor.", ctx.moved);
             }
             if (hDesk) CloseDesktop(hDesk);
         });
-        if (worker.joinable()) worker.join();
     }
 
 private:
@@ -2081,39 +2793,81 @@ private:
 
     void ScheduleDelayedVirtualSettleLocked(const std::vector<NativeDisplayRect>& specs,
                                             const std::vector<OpenWindowSnapshot>& snaps) {
-        if (specs.empty() && snaps.empty()) return;
+        bool has_ledger_tb = !LayoutLedger().GetTaskbarSpecs().empty();
+        if (specs.empty() && snaps.empty() && !has_ledger_tb) return;
         uint64_t gen = ++settle_generation_;
+        if (settle_thread_.joinable()) {
+            settle_thread_.join();
+        }
         auto specs_copy = specs;
         auto snaps_copy = snaps;
-        std::thread([this, gen, specs_copy, snaps_copy]() {
-            for (int i = 0; i < 12; ++i) {
-                if (settle_generation_.load(std::memory_order_acquire) != gen ||
-                    !physical_displays_detached_.load(std::memory_order_acquire)) {
-                    return;
+        uint32_t dpi_copy = saved_primary_dpi_;
+        settle_thread_ = std::thread([this, gen, specs_copy, snaps_copy, dpi_copy]() mutable {
+            struct SweepGuard {
+                SweepGuard() { SuppressLedgerSweep().store(true, std::memory_order_release); }
+                ~SweepGuard() { SuppressLedgerSweep().store(false, std::memory_order_release); }
+            } sweep_guard;
+
+            auto wait_cancelled = [&](int total_ms) -> bool {
+                int waited = 0;
+                while (waited < total_ms) {
+                    if (settle_generation_.load(std::memory_order_acquire) != gen ||
+                        !physical_displays_detached_.load(std::memory_order_acquire)) {
+                        return true;
+                    }
+                    std::this_thread::sleep_for(50ms);
+                    waited += 50;
                 }
-                std::this_thread::sleep_for(150ms);
-            }
-            if (settle_generation_.load(std::memory_order_acquire) != gen ||
-                !physical_displays_detached_.load(std::memory_order_acquire)) {
-                return;
-            }
+                return (settle_generation_.load(std::memory_order_acquire) != gen ||
+                        !physical_displays_detached_.load(std::memory_order_acquire));
+            };
+
+            // Pass 1 (fast async ~150ms): restore DPI, taskbars, and open window monitor placement
+            // immediately in parallel with video streaming so connection startup is never blocked!
+            if (wait_cancelled(150)) return;
             auto cur_virtual = GetAttachedMonitorAreas(true, false);
-            if (cur_virtual.empty()) {
-                cur_virtual = GetAttachedMonitorAreas(false, false);
+            for (int w = 0; w < 10 && cur_virtual.empty(); ++w) {
+                if (wait_cancelled(50)) return;
+                cur_virtual = GetAttachedMonitorAreas(true, false);
             }
-            if (cur_virtual.empty()) return;
-            if (!specs_copy.empty()) {
+            if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
+            if (!cur_virtual.empty()) {
+                if (!specs_copy.empty()) {
+                    SyncVirtualDisplaysDpiScalesLocked(specs_copy, dpi_copy);
+                    cur_virtual = GetAttachedMonitorAreas(true, false);
+                    if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
+                }
                 ApplyMonitorTaskbarDimensions(cur_virtual, specs_copy);
                 cur_virtual = GetAttachedMonitorAreas(true, false);
                 if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
+                if (snaps_copy.empty() && !cur_virtual.empty()) {
+                    snaps_copy = CaptureOpenWindowsOnMonitors(cur_virtual);
+                }
+                if (!snaps_copy.empty() && !cur_virtual.empty()) {
+                    MigrateSnapshotsToMonitors(snaps_copy, cur_virtual, false);
+                }
             }
+
+            // Pass 2 (reconcile ~1200ms): re-apply taskbar & catch any Explorer WM_DISPLAYCHANGE drift
+            if (wait_cancelled(1200)) return;
+            cur_virtual = GetAttachedMonitorAreas(true, false);
+            if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
+            if (cur_virtual.empty()) return;
+            ApplyMonitorTaskbarDimensions(cur_virtual, specs_copy);
+            cur_virtual = GetAttachedMonitorAreas(true, false);
+            if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
             if (!snaps_copy.empty() && !cur_virtual.empty()) {
                 MigrateSnapshotsToMonitors(snaps_copy, cur_virtual, true);
             }
-        }).detach();
+        });
     }
 
     bool DetachPhysicalDisplaysLocked(int width, int height, int hz, int target_parsec_count) {
+        struct SweepGuard {
+            SweepGuard() { SuppressLedgerSweep().store(true, std::memory_order_release); }
+            ~SweepGuard() { SuppressLedgerSweep().store(false, std::memory_order_release); }
+        } sweep_guard;
+
         std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false, true);
         if (parsec_devs.empty()) {
             parsec_devs = FindAllParsecDisplayNames(false, false);
@@ -2153,8 +2907,9 @@ private:
             EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_, spec_ptr);
             auto dst_virtual = GetAttachedMonitorAreas(true, false);
             if (dst_virtual.empty()) dst_virtual = GetAttachedMonitorAreas(false, false);
-            if (!dst_virtual.empty() && spec_ptr) {
-                ApplyMonitorTaskbarDimensions(dst_virtual, *spec_ptr);
+            if (!dst_virtual.empty()) {
+                std::vector<NativeDisplayRect> empty_specs;
+                ApplyMonitorTaskbarDimensions(dst_virtual, spec_ptr ? *spec_ptr : empty_specs);
                 std::this_thread::sleep_for(120ms);
                 dst_virtual = GetAttachedMonitorAreas(true, false);
                 if (dst_virtual.empty()) dst_virtual = GetAttachedMonitorAreas(false, false);
@@ -2164,8 +2919,9 @@ private:
             }
             local_curtain_.Clear();
             physical_displays_detached_.store(true, std::memory_order_release);
-            if (spec_ptr) {
-                ScheduleDelayedVirtualSettleLocked(*spec_ptr, pre_snaps);
+            {
+                std::vector<NativeDisplayRect> empty_specs;
+                ScheduleDelayedVirtualSettleLocked(spec_ptr ? *spec_ptr : empty_specs, pre_snaps);
             }
             return true;
         }
@@ -2178,26 +2934,33 @@ private:
         }
         SavePhysicalSnapshotToRegistryLocked();
 
-        // Attach Parsec displays first (matching monitor resolutions, taskbar sizes & DPI) and promote Parsec 0 to Primary at (0,0) before detaching native displays
+        // Attach MttVDD displays first (matching monitor resolutions, taskbar sizes & DPI) and promote Virtual 0 to Primary at (0,0) before detaching native displays
         EnsureExtendedDesktopLayout(width, height, hz, target_parsec_count, true, saved_primary_dpi_, &saved_virtual_specs_);
-        std::this_thread::sleep_for(250ms);
+        std::this_thread::sleep_for(120ms);
 
-        for (const auto& spd : saved_physical_displays_) {
-            DEVMODEA off_dm = {};
-            off_dm.dmSize = sizeof(off_dm);
-            off_dm.dmPelsWidth = 0;
-            off_dm.dmPelsHeight = 0;
-            off_dm.dmPosition.x = 0;
-            off_dm.dmPosition.y = 0;
-            off_dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
-            LONG rc = ChangeDisplaySettingsExA(spd.device_name.c_str(), &off_dm, nullptr,
-                                               CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
-            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Detach native display '%s' ChangeDisplaySettingsExA rc=%ld",
-                          spd.device_name.c_str(), rc);
+        // Detach ALL currently attached native displays on the live interactive desktop
+        auto cur_native_to_detach = FindNativeAttachedDisplayRects();
+        if (cur_native_to_detach.empty()) {
+            cur_native_to_detach = saved_physical_displays_;
         }
-        LONG commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
-        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Commit detach native displays ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
-        std::this_thread::sleep_for(250ms);
+        RunOnInteractiveDesktop([&]() {
+            for (const auto& spd : cur_native_to_detach) {
+                DEVMODEA off_dm = {};
+                off_dm.dmSize = sizeof(off_dm);
+                off_dm.dmPelsWidth = 0;
+                off_dm.dmPelsHeight = 0;
+                off_dm.dmPosition.x = 0;
+                off_dm.dmPosition.y = 0;
+                off_dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+                LONG rc = ChangeDisplaySettingsExA(spd.device_name.c_str(), &off_dm, nullptr,
+                                                   CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+                OMNI_LOG_VDD(LOG_LEVEL_INFO, "Detach native display '%s' ChangeDisplaySettingsExA rc=%ld",
+                              spd.device_name.c_str(), rc);
+            }
+            LONG commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Commit detach native displays ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
+            std::this_thread::sleep_for(120ms);
+        });
 
         auto all_parsec_devs = FindAllParsecDisplayNames(false, true);
         auto is_parsec_gdi = [&](const wchar_t* gdi_name) -> bool {
@@ -2215,82 +2978,160 @@ private:
 
         auto remaining_native = FindNativeAttachedDisplayRects();
         if (!remaining_native.empty()) {
-            // Try WDDM CCD on QDC_ONLY_ACTIVE_PATHS first (avoids duplicate clone/candidate paths)
-            UINT32 num_paths = 0, num_modes = 0;
-            if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &num_paths, &num_modes) == ERROR_SUCCESS && num_paths > 0) {
-                std::vector<DISPLAYCONFIG_PATH_INFO> paths(num_paths);
-                std::vector<DISPLAYCONFIG_MODE_INFO> modes(num_modes);
-                if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &num_paths, paths.data(), &num_modes, modes.data(), nullptr) == ERROR_SUCCESS) {
-                    paths.resize(num_paths);
-                    bool saw_parsec_path = false;
-                    for (auto& p : paths) {
-                        DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name = {};
-                        src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-                        src_name.header.size = sizeof(src_name);
-                        src_name.header.adapterId = p.sourceInfo.adapterId;
-                        src_name.header.id = p.sourceInfo.id;
-                        if (DisplayConfigGetDeviceInfo(&src_name.header) == ERROR_SUCCESS &&
-                            is_parsec_gdi(src_name.viewGdiDeviceName)) {
-                            saw_parsec_path = true;
-                        } else {
-                            p.flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
+            // WDDM CCD virtual-only switch on the live interactive desktop:
+            // Collect ONLY active MttVDD paths, sort left-to-right, rebuild a clean compact modes array
+            // (eliminating unreferenced physical modes that triggered ERROR_INVALID_PARAMETER=87),
+            // and place Virtual 0 strictly at (0,0) Primary so Windows cleanly detaches the physical display.
+            RunOnInteractiveDesktop([&]() {
+                UINT32 num_paths = 0, num_modes = 0;
+                if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &num_paths, &num_modes) == ERROR_SUCCESS && num_paths > 0) {
+                    std::vector<DISPLAYCONFIG_PATH_INFO> paths(num_paths);
+                    std::vector<DISPLAYCONFIG_MODE_INFO> modes(num_modes);
+                    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &num_paths, paths.data(), &num_modes, modes.data(), nullptr) == ERROR_SUCCESS) {
+                        paths.resize(num_paths);
+                        modes.resize(num_modes);
+                        struct VirtPath {
+                            DISPLAYCONFIG_PATH_INFO path;
+                            std::string gdi_name;
+                            LONG orig_x = 0;
+                        };
+                        std::vector<VirtPath> vpaths;
+                        for (const auto& p : paths) {
+                            DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name = {};
+                            src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                            src_name.header.size = sizeof(src_name);
+                            src_name.header.adapterId = p.sourceInfo.adapterId;
+                            src_name.header.id = p.sourceInfo.id;
+                            if (DisplayConfigGetDeviceInfo(&src_name.header) == ERROR_SUCCESS &&
+                                is_parsec_gdi(src_name.viewGdiDeviceName)) {
+                                char narrow[64] = {};
+                                WideCharToMultiByte(CP_ACP, 0, src_name.viewGdiDeviceName, -1, narrow, sizeof(narrow), nullptr, nullptr);
+                                bool dup = false;
+                                for (const auto& existing : vpaths) {
+                                    if (_stricmp(existing.gdi_name.c_str(), narrow) == 0) { dup = true; break; }
+                                }
+                                if (!dup) {
+                                    LONG ox = 0;
+                                    if (p.sourceInfo.modeInfoIdx < modes.size() &&
+                                        modes[p.sourceInfo.modeInfoIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                                        ox = modes[p.sourceInfo.modeInfoIdx].sourceMode.position.x;
+                                    }
+                                    vpaths.push_back({ p, narrow, ox });
+                                }
+                            }
+                        }
+                        std::sort(vpaths.begin(), vpaths.end(), [](const VirtPath& a, const VirtPath& b) {
+                            if (a.orig_x != b.orig_x) return a.orig_x < b.orig_x;
+                            return _stricmp(a.gdi_name.c_str(), b.gdi_name.c_str()) < 0;
+                        });
+                        if (target_parsec_count > 0 && static_cast<int>(vpaths.size()) > target_parsec_count) {
+                            vpaths.resize(static_cast<size_t>(target_parsec_count));
+                        }
+                        if (!vpaths.empty()) {
+                            auto try_apply_compact_ccd = [&](bool include_target_modes) -> LONG {
+                                std::vector<DISPLAYCONFIG_PATH_INFO> out_paths;
+                                std::vector<DISPLAYCONFIG_MODE_INFO> out_modes;
+                                out_paths.reserve(vpaths.size());
+                                out_modes.reserve(vpaths.size() * 2);
+                                LONG next_x = 0;
+                                for (size_t i = 0; i < vpaths.size(); ++i) {
+                                    DISPLAYCONFIG_PATH_INFO p = vpaths[i].path;
+                                    p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+
+                                    if (p.sourceInfo.modeInfoIdx < modes.size() &&
+                                        modes[p.sourceInfo.modeInfoIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                                        DISPLAYCONFIG_MODE_INFO sm = modes[p.sourceInfo.modeInfoIdx];
+                                        sm.sourceMode.position.x = next_x;
+                                        sm.sourceMode.position.y = 0;
+                                        LONG sw = static_cast<LONG>(sm.sourceMode.width >= 640 ? sm.sourceMode.width : static_cast<UINT32>(width));
+                                        next_x += sw;
+                                        p.sourceInfo.modeInfoIdx = static_cast<UINT32>(out_modes.size());
+                                        out_modes.push_back(sm);
+                                    } else {
+                                        p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                                    }
+
+                                    if (include_target_modes &&
+                                        p.targetInfo.modeInfoIdx < modes.size() &&
+                                        modes[p.targetInfo.modeInfoIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+                                        DISPLAYCONFIG_MODE_INFO tm = modes[p.targetInfo.modeInfoIdx];
+                                        p.targetInfo.modeInfoIdx = static_cast<UINT32>(out_modes.size());
+                                        out_modes.push_back(tm);
+                                    } else {
+                                        p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                                    }
+                                    out_paths.push_back(p);
+                                }
+                                return SetDisplayConfig(
+                                    static_cast<UINT32>(out_paths.size()),
+                                    out_paths.data(),
+                                    static_cast<UINT32>(out_modes.size()),
+                                    out_modes.data(),
+                                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+                            };
+
+                            LONG ccd_rc = try_apply_compact_ccd(true);
+                            OMNI_LOG_VDD(LOG_LEVEL_INFO, "WDDM CCD compact(virtual-only, kept=%zu, with_target=1) rc=%ld",
+                                          vpaths.size(), ccd_rc);
+                            if (ccd_rc != ERROR_SUCCESS) {
+                                ccd_rc = try_apply_compact_ccd(false);
+                                OMNI_LOG_VDD(LOG_LEVEL_INFO, "WDDM CCD compact(virtual-only, kept=%zu, source_only=1) rc=%ld",
+                                              vpaths.size(), ccd_rc);
+                            }
+                            std::this_thread::sleep_for(150ms);
                         }
                     }
-                    if (saw_parsec_path) {
-                        LONG ccd_rc = SetDisplayConfig(num_paths, paths.data(), num_modes, modes.data(),
-                                                       SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
-                        OMNI_LOG_VDD(LOG_LEVEL_INFO, "WDDM CCD QDC_ONLY_ACTIVE_PATHS(virtual-only) rc=%ld", ccd_rc);
-                        std::this_thread::sleep_for(250ms);
-                    }
                 }
-            }
+            });
             remaining_native = FindNativeAttachedDisplayRects();
         }
 
         if (!remaining_native.empty() &&
             static_cast<int>(FindAllParsecDisplayNames(true).size()) < static_cast<int>(parsec_devs.size())) {
             // Fallback to QDC_ALL_PATHS only when some Parsec displays are still not attached
-            UINT32 num_paths = 0, num_modes = 0;
-            if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &num_paths, &num_modes) == ERROR_SUCCESS && num_paths > 0) {
-                std::vector<DISPLAYCONFIG_PATH_INFO> paths(num_paths);
-                std::vector<DISPLAYCONFIG_MODE_INFO> modes(num_modes);
-                if (QueryDisplayConfig(QDC_ALL_PATHS, &num_paths, paths.data(), &num_modes, modes.data(), nullptr) == ERROR_SUCCESS) {
-                    paths.resize(num_paths);
-                    std::vector<std::string> claimed_parsec_sources;
-                    bool saw_parsec_path = false;
-                    for (auto& p : paths) {
-                        DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name = {};
-                        src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-                        src_name.header.size = sizeof(src_name);
-                        src_name.header.adapterId = p.sourceInfo.adapterId;
-                        src_name.header.id = p.sourceInfo.id;
-                        if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) || p.targetInfo.targetAvailable) {
-                            if (DisplayConfigGetDeviceInfo(&src_name.header) == ERROR_SUCCESS &&
-                                is_parsec_gdi(src_name.viewGdiDeviceName)) {
-                                char narrow[64] = {};
-                                WideCharToMultiByte(CP_ACP, 0, src_name.viewGdiDeviceName, -1, narrow, sizeof(narrow), nullptr, nullptr);
-                                bool already = false;
-                                for (const auto& c : claimed_parsec_sources) {
-                                    if (_stricmp(c.c_str(), narrow) == 0) { already = true; break; }
-                                }
-                                if (!already) {
-                                    p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-                                    claimed_parsec_sources.emplace_back(narrow);
-                                    saw_parsec_path = true;
-                                    continue;
+            RunOnInteractiveDesktop([&]() {
+                UINT32 num_paths = 0, num_modes = 0;
+                if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &num_paths, &num_modes) == ERROR_SUCCESS && num_paths > 0) {
+                    std::vector<DISPLAYCONFIG_PATH_INFO> paths(num_paths);
+                    std::vector<DISPLAYCONFIG_MODE_INFO> modes(num_modes);
+                    if (QueryDisplayConfig(QDC_ALL_PATHS, &num_paths, paths.data(), &num_modes, modes.data(), nullptr) == ERROR_SUCCESS) {
+                        paths.resize(num_paths);
+                        std::vector<std::string> claimed_parsec_sources;
+                        bool saw_parsec_path = false;
+                        for (auto& p : paths) {
+                            DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name = {};
+                            src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                            src_name.header.size = sizeof(src_name);
+                            src_name.header.adapterId = p.sourceInfo.adapterId;
+                            src_name.header.id = p.sourceInfo.id;
+                            if ((p.flags & DISPLAYCONFIG_PATH_ACTIVE) || p.targetInfo.targetAvailable) {
+                                if (DisplayConfigGetDeviceInfo(&src_name.header) == ERROR_SUCCESS &&
+                                    is_parsec_gdi(src_name.viewGdiDeviceName)) {
+                                    char narrow[64] = {};
+                                    WideCharToMultiByte(CP_ACP, 0, src_name.viewGdiDeviceName, -1, narrow, sizeof(narrow), nullptr, nullptr);
+                                    bool already = false;
+                                    for (const auto& c : claimed_parsec_sources) {
+                                        if (_stricmp(c.c_str(), narrow) == 0) { already = true; break; }
+                                    }
+                                    if (!already) {
+                                        p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+                                        claimed_parsec_sources.emplace_back(narrow);
+                                        saw_parsec_path = true;
+                                        continue;
+                                    }
                                 }
                             }
+                            p.flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
                         }
-                        p.flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
-                    }
-                    if (saw_parsec_path) {
-                        LONG ccd_rc = SetDisplayConfig(num_paths, paths.data(), num_modes, modes.data(),
-                                                       SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
-                        OMNI_LOG_VDD(LOG_LEVEL_INFO, "WDDM CCD QDC_ALL_PATHS(virtual-only) rc=%ld", ccd_rc);
-                        std::this_thread::sleep_for(250ms);
+                        if (saw_parsec_path) {
+                            LONG ccd_rc = SetDisplayConfig(num_paths, paths.data(), num_modes, modes.data(),
+                                                           SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+                            OMNI_LOG_VDD(LOG_LEVEL_INFO, "WDDM CCD QDC_ALL_PATHS(virtual-only) rc=%ld", ccd_rc);
+                            std::this_thread::sleep_for(250ms);
+                        }
                     }
                 }
-            }
+            });
             remaining_native = FindNativeAttachedDisplayRects();
         }
 
@@ -2336,67 +3177,25 @@ private:
             }
         }
 
-        // Wait until all requested Parsec Virtual Displays appear in EnumDisplayMonitors before restoring taskbars or moving windows
-        // so Monitor 1 apps are never collapsed onto Monitor 0 while Monitor 1 is still PnP-attaching.
-        const size_t expected_virtual = std::max<size_t>(1, parsec_devs.size());
-        auto dst_virtual = GetAttachedMonitorAreas(true, false);
-        for (int wait_i = 0; wait_i < 12 && dst_virtual.size() < expected_virtual; ++wait_i) {
-            std::this_thread::sleep_for(150ms);
-            dst_virtual = GetAttachedMonitorAreas(true, false);
-        }
-        if (dst_virtual.empty()) {
-            dst_virtual = GetAttachedMonitorAreas(false, false);
-        }
-
         const auto& tb_specs = !saved_virtual_specs_.empty() ? saved_virtual_specs_ : saved_physical_displays_;
 
-        // Re-sync per-monitor DPI & carry over captured taskbar dimensions before migrating open windows
-        if (!dst_virtual.empty() && !tb_specs.empty()) {
-            SyncVirtualDisplaysDpiScalesLocked(tb_specs, saved_primary_dpi_);
-            dst_virtual = GetAttachedMonitorAreas(true, false);
-            if (dst_virtual.empty()) dst_virtual = GetAttachedMonitorAreas(false, false);
-            ApplyMonitorTaskbarDimensions(dst_virtual, tb_specs);
-            std::this_thread::sleep_for(120ms);
-            auto refreshed_virtual = GetAttachedMonitorAreas(true, false);
-            if (!refreshed_virtual.empty()) {
-                dst_virtual = std::move(refreshed_virtual);
-            }
-        }
-
-        // Move open Host windows to matching Virtual Monitor(s), then run a settle reconcile pass
-        // after Explorer finishes processing WM_DISPLAYCHANGE so secondary-monitor apps stay pinned.
-        if (!pre_snaps.empty() && !dst_virtual.empty()) {
-            MigrateSnapshotsToMonitors(pre_snaps, dst_virtual, false);
-            std::this_thread::sleep_for(650ms);
-            if (!tb_specs.empty()) {
-                auto final_virtual = GetAttachedMonitorAreas(true, false);
-                if (!final_virtual.empty()) {
-                    dst_virtual = std::move(final_virtual);
-                }
-                ApplyMonitorTaskbarDimensions(dst_virtual, tb_specs);
-                final_virtual = GetAttachedMonitorAreas(true, false);
-                if (!final_virtual.empty()) {
-                    dst_virtual = std::move(final_virtual);
-                }
-            }
-            MigrateSnapshotsToMonitors(pre_snaps, dst_virtual, true);
-        }
-
+        // Defer taskbar resizing & window migration to the async settle worker so DXGI capture and
+        // video streaming begin immediately (~2s connect instead of blocking 10+ seconds in Explorer)!
         if (remaining_native.empty()) {
             local_curtain_.Clear();
             physical_displays_detached_.store(true, std::memory_order_release);
             ScheduleDelayedVirtualSettleLocked(tb_specs, pre_snaps);
-            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Physical Host displays detached cleanly; running in pure Parsec Virtual-Only mode.");
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Physical Host displays detached cleanly; running in pure MttVDD Virtual-Only mode.");
             return true;
         }
 
         // Hypervisor / console adapters (such as Microsoft Hyper-V Video) often refuse OS-level detach;
         // shield any non-overlapping local outputs with a capture-excluded, input-transparent privacy curtain
-        // while HostStreamPipeline streams exclusively from Parsec Virtual Displays to the Client.
+        // while HostStreamPipeline streams exclusively from MttVDD Virtual Displays to the Client.
         ApplyPrivacyCurtainForNativeRectsLocked(remaining_native);
         physical_displays_detached_.store(true, std::memory_order_release);
         ScheduleDelayedVirtualSettleLocked(tb_specs, pre_snaps);
-        OMNI_LOG_VDD(LOG_LEVEL_WARN, "Host display adapter kept %zu native output(s) attached; activated local privacy curtain and streaming ONLY Parsec Virtual Displays.",
+        OMNI_LOG_VDD(LOG_LEVEL_WARN, "Host display adapter kept %zu native output(s) attached; activated local privacy curtain and streaming ONLY MttVDD Virtual Displays.",
                       remaining_native.size());
         return true;
     }
@@ -2421,7 +3220,8 @@ private:
     }
 
     static void CaptureMonitorTaskbarGeometry(const std::vector<AttachedMonitorArea>& monitors,
-                                            std::vector<NativeDisplayRect>& specs) {
+                                              std::vector<NativeDisplayRect>& specs,
+                                              bool quiet = false) {
         specs.clear();
         if (monitors.empty()) return;
         specs.reserve(monitors.size());
@@ -2445,13 +3245,14 @@ private:
 
             auto cb = [](HWND hwnd, LPARAM lp) -> BOOL {
                 auto* c = reinterpret_cast<Ctx*>(lp);
+                if (!IsWindowVisible(hwnd)) return TRUE;
                 char cls[64] = {};
                 if (!GetClassNameA(hwnd, cls, sizeof(cls))) return TRUE;
                 if (_stricmp(cls, "Shell_TrayWnd") != 0 && _stricmp(cls, "Shell_SecondaryTrayWnd") != 0) {
                     return TRUE;
                 }
                 RECT tr = {};
-                if (!GetWindowRect(hwnd, &tr) || tr.right <= tr.left || tr.bottom <= tr.top) {
+                if (!GetWindowRect(hwnd, &tr) || (tr.right - tr.left) < 24 || (tr.bottom - tr.top) < 24) {
                     return TRUE;
                 }
                 HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -2500,20 +3301,76 @@ private:
                 mon_r, wrk_r, trays[i].found ? &trays[i].rect : nullptr,
                 nd.taskbar_edge, nd.taskbar_thickness);
             specs.push_back(nd);
-            OMNI_LOG_VDD(LOG_LEVEL_INFO,
-                          "Captured Host Monitor[%zu] '%s': %ldx%ld@%lu dpi=%u taskbar=(edge=%u, thick=%ldpx)",
-                          i, nd.device_name.c_str(),
-                          nd.rect.right - nd.rect.left, nd.rect.bottom - nd.rect.top,
-                          nd.hz, nd.dpi, nd.taskbar_edge, nd.taskbar_thickness);
+            if (!quiet) {
+                OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                              "Captured Host Monitor[%zu] '%s': %ldx%ld@%lu dpi=%u taskbar=(edge=%u, thick=%ldpx)",
+                              i, nd.device_name.c_str(),
+                              nd.rect.right - nd.rect.left, nd.rect.bottom - nd.rect.top,
+                              nd.hz, nd.dpi, nd.taskbar_edge, nd.taskbar_thickness);
+            }
+        }
+        if (!specs.empty()) {
+            std::vector<omni::common::PersistedTaskbarSpec> tb_list;
+            tb_list.reserve(specs.size());
+            for (size_t i = 0; i < specs.size(); ++i) {
+                if (specs[i].taskbar_thickness >= 24) {
+                    tb_list.push_back({
+                        i,
+                        specs[i].taskbar_edge,
+                        specs[i].taskbar_thickness,
+                        specs[i].rect.right - specs[i].rect.left,
+                        specs[i].rect.bottom - specs[i].rect.top
+                    });
+                }
+            }
+            if (!tb_list.empty()) {
+                LayoutLedger().RecordTaskbarSpecs(tb_list);
+            }
         }
     }
 
+    static bool ReadTaskbarUnlockedRegistry(bool& out_unlocked) {
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExA(HKEY_CURRENT_USER,
+                          "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                          0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+            return false;
+        }
+        DWORD val = 0, sz = sizeof(val), type = 0;
+        LONG rc = RegQueryValueExA(hKey, "TaskbarSizeMove", nullptr, &type,
+                                   reinterpret_cast<LPBYTE>(&val), &sz);
+        RegCloseKey(hKey);
+        if (rc != ERROR_SUCCESS || type != REG_DWORD) return false;
+        out_unlocked = (val != 0);
+        return true;
+    }
+
     static void ApplyMonitorTaskbarDimensions(const std::vector<AttachedMonitorArea>& dst_monitors,
-                                            const std::vector<NativeDisplayRect>& src_specs) {
-        if (dst_monitors.empty() || src_specs.empty()) return;
+                                              const std::vector<NativeDisplayRect>& src_specs) {
+        if (dst_monitors.empty()) return;
+
+        // Build per-monitor target specs by merging live src_specs with persisted WindowLayoutLedger specs
+        // so a 1-monitor physical gap (e.g. after RDP disconnect) STILL restores Monitor 1's 2-row height!
+        std::vector<omni::common::PersistedTaskbarSpec> live_tb;
+        live_tb.reserve(src_specs.size());
+        for (size_t i = 0; i < src_specs.size(); ++i) {
+            live_tb.push_back({
+                i,
+                src_specs[i].taskbar_edge,
+                src_specs[i].taskbar_thickness,
+                src_specs[i].rect.right - src_specs[i].rect.left,
+                src_specs[i].rect.bottom - src_specs[i].rect.top
+            });
+        }
+        std::vector<omni::common::PersistedTaskbarSpec> resolved_tb(dst_monitors.size());
+        std::vector<bool> has_resolved(dst_monitors.size(), false);
         bool any_tb = false;
-        for (const auto& sp : src_specs) {
-            if (sp.taskbar_thickness > 0) { any_tb = true; break; }
+        for (size_t i = 0; i < dst_monitors.size(); ++i) {
+            if (LayoutLedger().ResolveMergedTaskbarSpec(
+                    i, live_tb.empty() ? nullptr : live_tb.data(), live_tb.size(), resolved_tb[i])) {
+                has_resolved[i] = true;
+                any_tb = true;
+            }
         }
         if (!any_tb) return;
 
@@ -2523,17 +3380,29 @@ private:
                                        DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE);
             if (hDesk) SetThreadDesktop(hDesk);
 
+            std::unique_ptr<bool[]> dst_is_pri(new bool[dst_monitors.size()]());
+            for (size_t i = 0; i < dst_monitors.size(); ++i) {
+                dst_is_pri[i] = dst_monitors[i].is_primary;
+            }
+
             struct FoundTray {
                 HWND hwnd = nullptr;
                 size_t mon_idx = 0;
+                bool is_primary_tray = false;
             };
             std::vector<FoundTray> found_trays;
+            HWND primary_shell_tray = nullptr;
+
             auto scan_trays = [&]() {
                 found_trays.clear();
+                primary_shell_tray = nullptr;
                 struct Ctx {
                     const std::vector<AttachedMonitorArea>* mons;
+                    const bool* dst_is_pri;
+                    size_t dst_count;
                     std::vector<FoundTray>* out;
-                } ctx{ &dst_monitors, &found_trays };
+                    HWND* pri_tray;
+                } ctx{ &dst_monitors, dst_is_pri.get(), dst_monitors.size(), &found_trays, &primary_shell_tray };
                 auto cb = [](HWND hwnd, LPARAM lp) -> BOOL {
                     auto* c = reinterpret_cast<Ctx*>(lp);
                     char cls[64] = {};
@@ -2541,9 +3410,8 @@ private:
                     bool is_pri = (_stricmp(cls, "Shell_TrayWnd") == 0);
                     bool is_sec = (_stricmp(cls, "Shell_SecondaryTrayWnd") == 0);
                     if (!is_pri && !is_sec) return TRUE;
-                    if (is_pri) {
-                        c->out->push_back({ hwnd, 0 });
-                        return TRUE;
+                    if (is_pri && !(*c->pri_tray)) {
+                        *c->pri_tray = hwnd;
                     }
                     HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                     size_t matched_idx = SIZE_MAX;
@@ -2565,8 +3433,25 @@ private:
                             matched_idx = omni::common::FindBestMonitorIndexForTrayRect(tr_d, mrects.data(), mrects.size());
                         }
                     }
-                    if (matched_idx != SIZE_MAX) {
-                        c->out->push_back({ hwnd, matched_idx });
+                    size_t target_idx = omni::common::SelectTrayTargetMonitorIndex(
+                        is_pri, matched_idx, c->dst_is_pri, c->dst_count);
+                    if (target_idx != SIZE_MAX) {
+                        // Deduplicate by target_idx so two tray windows NEVER collide on the same monitor!
+                        bool replaced = false;
+                        for (auto& existing : *c->out) {
+                            if (existing.mon_idx == target_idx) {
+                                // Prefer Shell_TrayWnd on a primary monitor; prefer Shell_SecondaryTrayWnd on non-primary.
+                                bool prefer_new = c->dst_is_pri[target_idx] ? is_pri : is_sec;
+                                if (prefer_new) {
+                                    existing = { hwnd, target_idx, is_pri };
+                                }
+                                replaced = true;
+                                break;
+                            }
+                        }
+                        if (!replaced) {
+                            c->out->push_back({ hwnd, target_idx, is_pri });
+                        }
                     }
                     return TRUE;
                 };
@@ -2576,66 +3461,160 @@ private:
             for (int attempt = 0; attempt < 16; ++attempt) {
                 scan_trays();
                 if (found_trays.size() >= dst_monitors.size()) break;
-                std::this_thread::sleep_for(150ms);
+                std::this_thread::sleep_for(50ms);
+            }
+
+            if (found_trays.empty()) {
+                if (hDesk) CloseDesktop(hDesk);
+                return;
+            }
+
+            auto matches_target = [](const RECT& r, const omni::common::DisplayWorkRect& target) -> bool {
+                return (r.right - r.left) >= 200 &&
+                       (r.bottom - r.top) >= 24 &&
+                       std::abs(r.left - target.left) <= 3 &&
+                       std::abs(r.top - target.top) <= 3 &&
+                       std::abs(r.right - target.right) <= 3 &&
+                       std::abs(r.bottom - target.bottom) <= 3;
+            };
+
+            // Determine whether any taskbar actually needs resizing or visibility recovery
+            bool any_needs_resize = false;
+            for (const auto& ft : found_trays) {
+                if (!IsWindow(ft.hwnd) || !has_resolved[ft.mon_idx]) continue;
+                const auto& dm = dst_monitors[ft.mon_idx];
+                const auto& sp = resolved_tb[ft.mon_idx];
+                omni::common::DisplayWorkRect dst_r{ dm.rc_monitor.left, dm.rc_monitor.top, dm.rc_monitor.right, dm.rc_monitor.bottom };
+                auto target = omni::common::ComputeTargetTaskbarRect(dst_r, sp.edge, sp.thickness, sp.ref_mon_w, sp.ref_mon_h);
+                RECT cur = {};
+                if (!GetWindowRect(ft.hwnd, &cur) || !IsWindowVisible(ft.hwnd) || !matches_target(cur, target)) {
+                    any_needs_resize = true;
+                    break;
+                }
+            }
+            if (!any_needs_resize) {
+                if (hDesk) CloseDesktop(hDesk);
+                return;
+            }
+
+            // Temporarily unlock Windows 10/ExplorerPatcher taskbar if locked (TaskbarSizeMove == 0),
+            // because Explorer silently rejects programmatic multi-row taskbar resizes while locked.
+            bool unlocked_now = false;
+            bool had_reg = ReadTaskbarUnlockedRegistry(unlocked_now);
+            bool toggled_unlock = false;
+            if ((!had_reg || !unlocked_now) && primary_shell_tray && IsWindow(primary_shell_tray)) {
+                DWORD_PTR cmd_res = 0;
+                SendMessageTimeoutA(primary_shell_tray, WM_COMMAND, 424 /* IDM_LOCKTASKBAR */, 0,
+                                    SMTO_ABORTIFHUNG | SMTO_NORMAL, 300, &cmd_res);
+                std::this_thread::sleep_for(80ms);
+                bool after_unlocked = false;
+                if (ReadTaskbarUnlockedRegistry(after_unlocked) && after_unlocked) {
+                    toggled_unlock = true;
+                    unlocked_now = true;
+                }
             }
 
             size_t updated = 0;
-            auto apply_tray_rect = [&](HWND tray_hwnd, const omni::common::DisplayWorkRect& target) -> bool {
-                auto matches_target = [&](const RECT& r) -> bool {
-                    return std::abs(r.left - target.left) <= 2 &&
-                           std::abs(r.top - target.top) <= 2 &&
-                           std::abs(r.right - target.right) <= 2 &&
-                           std::abs(r.bottom - target.bottom) <= 2;
-                };
-                RECT cur = {};
-                if (GetWindowRect(tray_hwnd, &cur) && matches_target(cur)) {
+            auto apply_tray_rect = [&](HWND tray_hwnd, uint32_t edge, const RECT& mon_rc,
+                                       const omni::common::DisplayWorkRect& target, RECT& out_before) -> bool {
+                out_before = {};
+                bool has_before = (GetWindowRect(tray_hwnd, &out_before) != FALSE);
+                bool was_visible = (IsWindowVisible(tray_hwnd) != FALSE);
+                if (has_before && was_visible && matches_target(out_before, target)) {
                     return false;
                 }
+                if (!was_visible) {
+                    ShowWindow(tray_hwnd, SW_SHOWNOACTIVATE);
+                }
+
+                WPARAM wmsz = WMSZ_TOP;
+                if (edge == omni::common::kTaskbarEdgeTop) wmsz = WMSZ_BOTTOM;
+                else if (edge == omni::common::kTaskbarEdgeLeft) wmsz = WMSZ_RIGHT;
+                else if (edge == omni::common::kTaskbarEdgeRight) wmsz = WMSZ_LEFT;
+
+                auto is_valid_tray_rect = [](const RECT& r) -> bool {
+                    return (r.right - r.left) >= 200 && (r.bottom - r.top) >= 24;
+                };
+
                 for (int pass = 0; pass < 2; ++pass) {
                     DWORD_PTR msg_res = 0;
                     SendMessageTimeoutA(tray_hwnd, WM_ENTERSIZEMOVE, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 150, &msg_res);
+                    RECT sizing_rc = { target.left, target.top, target.right, target.bottom };
+                    SendMessageTimeoutA(tray_hwnd, WM_SIZING, wmsz, reinterpret_cast<LPARAM>(&sizing_rc),
+                                        SMTO_ABORTIFHUNG | SMTO_NORMAL, 150, &msg_res);
+                    if (!is_valid_tray_rect(sizing_rc)) {
+                        sizing_rc = { target.left, target.top, target.right, target.bottom };
+                    }
                     SetWindowPos(tray_hwnd, nullptr,
-                                 static_cast<int>(target.left), static_cast<int>(target.top),
-                                 static_cast<int>(target.right - target.left),
-                                 static_cast<int>(target.bottom - target.top),
-                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                                 static_cast<int>(sizing_rc.left), static_cast<int>(sizing_rc.top),
+                                 static_cast<int>(sizing_rc.right - sizing_rc.left),
+                                 static_cast<int>(sizing_rc.bottom - sizing_rc.top),
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
                     SendMessageTimeoutA(tray_hwnd, WM_EXITSIZEMOVE, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 150, &msg_res);
                     std::this_thread::sleep_for(90ms);
+
                     RECT after = {};
-                    if (GetWindowRect(tray_hwnd, &after) && matches_target(after)) {
-                        return true;
+                    if (GetWindowRect(tray_hwnd, &after)) {
+                        // Anti-Collapse Safety Guard: NEVER allow Explorer to leave a 0px/invisible taskbar!
+                        if (!is_valid_tray_rect(after) || !IsWindowVisible(tray_hwnd)) {
+                            RECT recover = (has_before && is_valid_tray_rect(out_before))
+                                ? out_before
+                                : RECT{ mon_rc.left, mon_rc.bottom - 36, mon_rc.right, mon_rc.bottom };
+                            ShowWindow(tray_hwnd, SW_SHOWNOACTIVATE);
+                            SetWindowPos(tray_hwnd, nullptr,
+                                         static_cast<int>(recover.left), static_cast<int>(recover.top),
+                                         static_cast<int>(recover.right - recover.left),
+                                         static_cast<int>(recover.bottom - recover.top),
+                                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+                            OMNI_LOG_VDD(LOG_LEVEL_WARN,
+                                          "Recovered collapsed/hidden taskbar (was %ld,%ld-%ld,%ld -> restored %ld,%ld-%ld,%ld)",
+                                          after.left, after.top, after.right, after.bottom,
+                                          recover.left, recover.top, recover.right, recover.bottom);
+                            return true;
+                        }
+                        if (matches_target(after, target)) {
+                            return true;
+                        }
                     }
                 }
                 return true;
             };
 
             for (const auto& ft : found_trays) {
-                if (!IsWindow(ft.hwnd)) continue;
-                size_t sp_idx = std::min(ft.mon_idx, src_specs.size() - 1);
-                const auto& sp = src_specs[sp_idx];
-                if (sp.taskbar_thickness <= 0) continue;
+                if (!IsWindow(ft.hwnd) || !has_resolved[ft.mon_idx]) continue;
+                const auto& sp = resolved_tb[ft.mon_idx];
+                if (sp.thickness <= 0) continue;
 
                 const auto& dm = dst_monitors[ft.mon_idx];
                 omni::common::DisplayWorkRect dst_r{ dm.rc_monitor.left, dm.rc_monitor.top, dm.rc_monitor.right, dm.rc_monitor.bottom };
                 auto target = omni::common::ComputeTargetTaskbarRect(
-                    dst_r,
-                    sp.taskbar_edge,
-                    sp.taskbar_thickness,
-                    sp.rect.right - sp.rect.left,
-                    sp.rect.bottom - sp.rect.top);
+                    dst_r, sp.edge, sp.thickness, sp.ref_mon_w, sp.ref_mon_h);
                 if (target.right <= target.left || target.bottom <= target.top) continue;
 
-                if (apply_tray_rect(ft.hwnd, target)) {
+                RECT before_rc = {};
+                if (apply_tray_rect(ft.hwnd, sp.edge, dm.rc_monitor, target, before_rc)) {
                     ++updated;
                     RECT final_rc = {};
                     if (GetWindowRect(ft.hwnd, &final_rc)) {
                         OMNI_LOG_VDD(LOG_LEVEL_INFO,
-                                      "Taskbar[%zu] synced: target=(%ld,%ld-%ld,%ld) actual=(%ld,%ld-%ld,%ld)",
-                                      ft.mon_idx, target.left, target.top, target.right, target.bottom,
-                                      final_rc.left, final_rc.top, final_rc.right, final_rc.bottom);
+                                      "Taskbar[%zu] (%s, pri_mon=%d, unlocked=%d) synced: before=(%ld,%ld-%ld,%ld) target=(%ld,%ld-%ld,%ld) actual=(%ld,%ld-%ld,%ld) vis=%d",
+                                      ft.mon_idx, ft.is_primary_tray ? "Primary" : "Secondary",
+                                      dm.is_primary ? 1 : 0, unlocked_now ? 1 : 0,
+                                      before_rc.left, before_rc.top, before_rc.right, before_rc.bottom,
+                                      target.left, target.top, target.right, target.bottom,
+                                      final_rc.left, final_rc.top, final_rc.right, final_rc.bottom,
+                                      IsWindowVisible(ft.hwnd) ? 1 : 0);
                     }
                 }
             }
+
+            // Re-lock taskbar cleanly if we temporarily unlocked it
+            if (toggled_unlock && primary_shell_tray && IsWindow(primary_shell_tray)) {
+                DWORD_PTR cmd_res = 0;
+                SendMessageTimeoutA(primary_shell_tray, WM_COMMAND, 424 /* IDM_LOCKTASKBAR */, 0,
+                                    SMTO_ABORTIFHUNG | SMTO_NORMAL, 300, &cmd_res);
+            }
+
             if (updated > 0) {
                 OMNI_LOG_VDD(LOG_LEVEL_INFO, "Synced taskbar dimensions on %zu monitor(s) to match Host layout.", updated);
             }
@@ -2755,11 +3734,14 @@ private:
     }
 
     std::mutex vdd_mutex_;
-    HANDLE vdd_handle_ = INVALID_HANDLE_VALUE;
     std::atomic<bool> running_{false};
     std::atomic<bool> physical_displays_detached_{false};
-    std::thread heartbeat_thread_;
-    std::vector<int> added_displays_;
+    int configured_monitor_count_ = 0;
+    bool hdr_desired_ = false;
+    std::string last_mtt_config_sig_;
+    std::chrono::steady_clock::time_point last_mtt_restart_tp_{};
+    std::chrono::steady_clock::time_point last_detach_attempt_tp_{};
+    std::thread settle_thread_;
     std::vector<NativeDisplayRect> saved_physical_displays_;
     std::vector<NativeDisplayRect> saved_virtual_specs_;
     std::vector<OpenWindowSnapshot> saved_pre_detach_snaps_;
@@ -2769,6 +3751,9 @@ private:
     std::atomic<uint64_t> settle_generation_{0};
     uint32_t saved_primary_dpi_ = 96;
     LocalPrivacyCurtain local_curtain_;
+    WindowPlacementEventTracker win_event_tracker_;
 };
+
+using MttVddManager = ParsecVddManager;
 
 } // namespace omni::host
