@@ -808,48 +808,56 @@ public:
 
     void SendClipboardPayload(const std::string& payload, uint8_t format = omni::CLIPBOARD_FORMAT_TEXT) {
         if (!has_active_client_.load(std::memory_order_acquire) || payload.empty()) return;
-        uint32_t tid = clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
-        auto pkts = omni::common::BuildClipboardFragments(payload, 0, tid, format);
-        if (pkts.empty()) return;
+        int passes = (payload.size() <= 8192) ? 2 : 1;
+        size_t frag_count = 0;
+        for (int pass = 0; pass < passes; ++pass) {
+            uint32_t tid = clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
+            auto pkts = omni::common::BuildClipboardFragments(payload, 0, tid, format);
+            if (pkts.empty()) return;
+            frag_count = pkts.size();
 
-        sockaddr_in dst = {};
-        SOCKET sock = INVALID_SOCKET;
-        {
-            std::lock_guard<std::mutex> lock(send_mutex_);
-            if (video_sock_ == INVALID_SOCKET || connected_client_ip_.empty()) return;
-            dst = client_video_addr_;
-            sock = video_sock_;
-        }
-
-        uint8_t wire[sizeof(VideoPacketHeader) + sizeof(ClipboardFragmentPacket)] = {};
-        VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(wire);
-        hdr->stream_id = STREAM_ID_CLIPBOARD;
-        hdr->frame_id = static_cast<uint16_t>(tid & 0xFFFFu);
-        hdr->total_fragments = static_cast<uint16_t>(pkts.size());
-        hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
-
-        for (size_t i = 0; i < pkts.size(); ++i) {
-            hdr->fragment_idx = static_cast<uint16_t>(i);
-            hdr->flags = (i + 1 == pkts.size()) ? FLAG_END_OF_FRAME : FLAG_NONE;
-            std::memcpy(wire + sizeof(VideoPacketHeader), pkts[i].data(), pkts[i].size());
-            int sent = 0;
+            sockaddr_in dst = {};
+            SOCKET sock = INVALID_SOCKET;
             {
                 std::lock_guard<std::mutex> lock(send_mutex_);
-                if (video_sock_ == INVALID_SOCKET || connected_client_ip_.empty()) break;
-                sent = sendto(sock, reinterpret_cast<const char*>(wire),
-                              static_cast<int>(sizeof(VideoPacketHeader) + pkts[i].size()), 0,
-                              reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+                if (video_sock_ == INVALID_SOCKET || connected_client_ip_.empty()) return;
+                dst = client_video_addr_;
+                sock = video_sock_;
             }
-            if (sent > 0) {
-                packets_sent_.fetch_add(1, std::memory_order_relaxed);
-                bytes_sent_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
+
+            uint8_t wire[sizeof(VideoPacketHeader) + sizeof(ClipboardFragmentPacket)] = {};
+            VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(wire);
+            hdr->stream_id = STREAM_ID_CLIPBOARD;
+            hdr->frame_id = static_cast<uint16_t>(tid & 0xFFFFu);
+            hdr->total_fragments = static_cast<uint16_t>(pkts.size());
+            hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+
+            for (size_t i = 0; i < pkts.size(); ++i) {
+                hdr->fragment_idx = static_cast<uint16_t>(i);
+                hdr->flags = (i + 1 == pkts.size()) ? FLAG_END_OF_FRAME : FLAG_NONE;
+                std::memcpy(wire + sizeof(VideoPacketHeader), pkts[i].data(), pkts[i].size());
+                int sent = 0;
+                {
+                    std::lock_guard<std::mutex> lock(send_mutex_);
+                    if (video_sock_ == INVALID_SOCKET || connected_client_ip_.empty()) break;
+                    sent = sendto(sock, reinterpret_cast<const char*>(wire),
+                                  static_cast<int>(sizeof(VideoPacketHeader) + pkts[i].size()), 0,
+                                  reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+                }
+                if (sent > 0) {
+                    packets_sent_.fetch_add(1, std::memory_order_relaxed);
+                    bytes_sent_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
+                }
+                if ((i & 31) == 31 && i + 1 < pkts.size()) {
+                    Sleep(1);
+                }
             }
-            if ((i & 31) == 31 && i + 1 < pkts.size()) {
-                Sleep(1);
+            if (pass + 1 < passes) {
+                Sleep(4);
             }
         }
         OMNI_LOG_ACT("ClipboardSentHostToClient: fmt=%u bytes=%zu frags=%zu",
-                      static_cast<unsigned>(format), payload.size(), pkts.size());
+                      static_cast<unsigned>(format), payload.size(), frag_count);
     }
 
     void SendClipboardText(const std::string& utf8) {
@@ -1640,6 +1648,9 @@ private:
 
             // Dispatch Clean Client Disconnect (Restore physical displays & Lock Workstation natively if RDP session)
             if (msg_type == INPUT_MSG_CLIENT_DISCONNECT) {
+                if (!has_active_client_.load(std::memory_order_acquire)) {
+                    continue; // Ignore duplicate UDP disconnect retries
+                }
                 OMNI_LOG_NET(LOG_LEVEL_INFO, "Client disconnected cleanly; pausing stream & restoring host state");
                 OMNI_LOG_ACT("ClientDisconnected: clean_disconnect=1");
                 has_active_client_.store(false, std::memory_order_release);

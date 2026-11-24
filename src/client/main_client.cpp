@@ -3053,18 +3053,12 @@ int main(int argc, char* argv[]) {
                 }
                 if (std::chrono::duration_cast<std::chrono::milliseconds>(clip_now_tp - last_clipboard_poll).count() >= 120) {
                     last_clipboard_poll = clip_now_tp;
-                    bool any_unlocked = false;
-                    for (const auto& s : streams) {
-                        if (!s->input_locked) { any_unlocked = true; break; }
-                    }
-                    if (any_unlocked) {
-                        std::string local_clip;
-                        uint8_t local_fmt = omni::CLIPBOARD_FORMAT_TEXT;
-                        if (clipboard_sync.PollLocalPayload(local_clip, local_fmt, clip_now_ms)) {
-                            net_engine.SendClipboardPayload(local_clip, local_fmt);
-                            OMNI_LOG_ACT("ClipboardSentClientToHost: fmt=%u bytes=%zu",
-                                          static_cast<unsigned>(local_fmt), local_clip.size());
-                        }
+                    std::string local_clip;
+                    uint8_t local_fmt = omni::CLIPBOARD_FORMAT_TEXT;
+                    if (clipboard_sync.PollLocalPayload(local_clip, local_fmt, clip_now_ms)) {
+                        net_engine.SendClipboardPayload(local_clip, local_fmt);
+                        OMNI_LOG_ACT("ClipboardSentClientToHost: fmt=%u bytes=%zu",
+                                      static_cast<unsigned>(local_fmt), local_clip.size());
                     }
                 }
             }
@@ -3400,6 +3394,7 @@ int main(int argc, char* argv[]) {
                                       "Omni RD v%s Monitor %zu - Waiting for Host (%s:%u)...",
                                       OMNI_RD_VERSION_STR, i, host_ip.c_str(), input_port);
                         SDL_SetWindowTitle(streams[i]->window, wait_title);
+                        streams[i]->last_title_fw = 0;
                     }
                 }
             }

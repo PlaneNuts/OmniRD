@@ -152,12 +152,18 @@ public:
 
     void SendClipboardPayload(const std::string& payload, uint8_t format = omni::CLIPBOARD_FORMAT_TEXT) {
         if (input_sock_ == INVALID_SOCKET || payload.empty()) return;
-        uint32_t tid = clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
-        auto pkts = omni::common::BuildClipboardFragments(payload, INPUT_MSG_CLIPBOARD, tid, format);
-        for (size_t i = 0; i < pkts.size(); ++i) {
-            SendRawPeripheralPacket(pkts[i].data(), pkts[i].size());
-            if ((i & 31) == 31 && i + 1 < pkts.size()) {
-                Sleep(1);
+        int passes = (payload.size() <= 8192) ? 2 : 1;
+        for (int pass = 0; pass < passes; ++pass) {
+            uint32_t tid = clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
+            auto pkts = omni::common::BuildClipboardFragments(payload, INPUT_MSG_CLIPBOARD, tid, format);
+            for (size_t i = 0; i < pkts.size(); ++i) {
+                SendRawPeripheralPacket(pkts[i].data(), pkts[i].size());
+                if ((i & 31) == 31 && i + 1 < pkts.size()) {
+                    Sleep(1);
+                }
+            }
+            if (pass + 1 < passes) {
+                Sleep(4);
             }
         }
     }

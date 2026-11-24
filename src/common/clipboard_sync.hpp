@@ -258,12 +258,12 @@ inline bool Win32SetClipboardTextUtf8(const std::string& utf8) {
     GlobalUnlock(hmem);
 
     bool opened = false;
-    for (int attempt = 0; attempt < 6; ++attempt) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
         if (OpenClipboard(nullptr)) {
             opened = true;
             break;
         }
-        Sleep(4);
+        Sleep(5);
     }
     if (!opened) {
         GlobalFree(hmem);
@@ -786,12 +786,12 @@ inline bool Win32SetClipboardImagePng(const std::string& png) {
     if (!hDib) return false;
 
     bool opened = false;
-    for (int attempt = 0; attempt < 6; ++attempt) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
         if (OpenClipboard(nullptr)) {
             opened = true;
             break;
         }
-        Sleep(4);
+        Sleep(5);
     }
     if (!opened) {
         GlobalFree(hDib);
@@ -888,20 +888,50 @@ public:
         out_payload.clear();
         out_format = CLIPBOARD_FORMAT_TEXT;
         DWORD seq = GetClipboardSequenceNumber();
-        if (!ShouldReadLocalOnSequence(seq)) {
+        if (!has_seq_) {
+            has_seq_ = true;
+            last_seq_ = seq;
+            pending_retry_seq_ = 0;
+            pending_retry_count_ = 0;
+            return false; // Seed initial baseline on first poll without clobbering peer
+        }
+        if (seq == last_seq_) {
             return false;
         }
+        // Prefer Files -> Text -> Image so rich apps (Excel, Teams, Word, Edge) that put BOTH
+        // CF_UNICODETEXT and a bitmap preview on the clipboard sync as clean pasteable text!
         std::string payload;
         uint8_t fmt = CLIPBOARD_FORMAT_TEXT;
+        bool read_ok = false;
         if (Win32GetClipboardFilesPayload(payload)) {
             fmt = CLIPBOARD_FORMAT_FILES;
-        } else if (Win32GetClipboardImagePng(payload)) {
-            fmt = CLIPBOARD_FORMAT_IMAGE;
+            read_ok = true;
         } else if (Win32GetClipboardTextUtf8(payload)) {
             fmt = CLIPBOARD_FORMAT_TEXT;
-        } else {
+            read_ok = true;
+        } else if (Win32GetClipboardImagePng(payload)) {
+            fmt = CLIPBOARD_FORMAT_IMAGE;
+            read_ok = true;
+        }
+        if (!read_ok) {
+            // Do NOT permanently consume `seq` on the first failed read: apps often hold OpenClipboard
+            // open for 20-100ms right after Ctrl+C. Retry up to 5 polls (~600ms) before skipping.
+            if (pending_retry_seq_ != seq) {
+                pending_retry_seq_ = seq;
+                pending_retry_count_ = 1;
+                return false;
+            }
+            if (++pending_retry_count_ < 5) {
+                return false;
+            }
+            last_seq_ = seq;
+            pending_retry_seq_ = 0;
+            pending_retry_count_ = 0;
             return false;
         }
+        last_seq_ = seq;
+        pending_retry_seq_ = 0;
+        pending_retry_count_ = 0;
         uint64_t h = 0;
         if (!ShouldSendReadPayload(payload, now_ms, h)) {
             return false;
@@ -924,6 +954,8 @@ public:
 private:
     bool has_seq_ = false;
     DWORD last_seq_ = 0;
+    DWORD pending_retry_seq_ = 0;
+    int pending_retry_count_ = 0;
     bool has_suppressed_remote_ = false;
     uint64_t suppressed_remote_hash_ = 0;
     int64_t suppressed_until_ms_ = 0;

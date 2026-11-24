@@ -341,7 +341,7 @@ struct HostStreamPipeline {
                 SwitchThreadToInputDesktop();
             }
         }
-        ParsecVddManager::Instance().RestorePhysicalDisplays(true);
+        ParsecVddManager::Instance().RestorePhysicalDisplays(true, /*skip_window_migration=*/lock_workstation_after);
         ParsecVddManager::Instance().RemoveAllVirtualDisplays();
         current_virtual_only_.store(false, std::memory_order_release);
         streams_running_.store(true, std::memory_order_release);
@@ -356,10 +356,20 @@ struct HostStreamPipeline {
                        target_count, virtual_only ? 1 : 0, lock_workstation_after ? 1 : 0);
         StopStreamsOnlyLocked();
         if (!virtual_only) {
-            ParsecVddManager::Instance().RestorePhysicalDisplays(true);
             if (lock_workstation_after) {
-                HostStartupManager::LockConsoleWorkStation();
+                bool lock_ok = HostStartupManager::LockConsoleWorkStation();
+                OMNI_LOG_ACT("HostSessionLockOnDisconnect: locked=%d", lock_ok ? 1 : 0);
+                if (lock_ok) {
+                    auto lock_deadline = std::chrono::steady_clock::now() + 450ms;
+                    while (IsInputDesktopDefault() && std::chrono::steady_clock::now() < lock_deadline) {
+                        std::this_thread::sleep_for(25ms);
+                    }
+                    SwitchThreadToInputDesktop();
+                }
             }
+            ParsecVddManager::Instance().RestorePhysicalDisplays(true, /*skip_window_migration=*/lock_workstation_after);
+            ParsecVddManager::Instance().RemoveAllVirtualDisplays();
+            current_virtual_only_.store(false, std::memory_order_release);
         }
         streams_running_.store(true, std::memory_order_release);
         last_ensure_attempt_ = std::chrono::steady_clock::time_point{};
@@ -1814,7 +1824,8 @@ int main(int argc, char* argv[]) {
 
     net_engine.SetSessionEndedCallback([&pipeline](bool was_rdp, bool lock_ws) {
         if (was_rdp) {
-            pipeline.StopAndRestoreForDisconnect(lock_ws);
+            // Dispatch asynchronously so the UDP auth/input receiver thread NEVER blocks during physical restore!
+            pipeline.RequestModeAndMonitorsAsync(1, false, lock_ws);
         }
     });
 

@@ -745,7 +745,7 @@ public:
         return s_suppress;
     }
 
-    bool RestorePhysicalDisplays(bool remove_virtual_after = true) {
+    bool RestorePhysicalDisplays(bool remove_virtual_after = true, bool skip_window_migration = false) {
         std::lock_guard<std::mutex> lock(vdd_mutex_);
         struct SweepGuard {
             SweepGuard() { SuppressLedgerSweep().store(true, std::memory_order_release); }
@@ -760,9 +760,11 @@ public:
             return true;
         }
 
-        // Snapshot open windows on virtual displays before restoring physical monitors
-        auto pre_restore_virtual = GetAttachedMonitorAreas(true, false);
-        auto virtual_win_snaps = !pre_restore_virtual.empty()
+        // Snapshot open windows on virtual displays before restoring physical monitors (skip when locking on disconnect)
+        auto pre_restore_virtual = skip_window_migration
+            ? std::vector<AttachedMonitorArea>{}
+            : GetAttachedMonitorAreas(true, false);
+        auto virtual_win_snaps = (!skip_window_migration && !pre_restore_virtual.empty())
             ? CaptureOpenWindowsOnMonitors(pre_restore_virtual)
             : std::vector<OpenWindowSnapshot>{};
 
@@ -841,13 +843,13 @@ public:
             restored_native_monitors = GetAttachedMonitorAreas(false, true);
         }
 
-        if (!restored_native_monitors.empty() && !saved_physical_displays_.empty()) {
+        if (!skip_window_migration && !restored_native_monitors.empty() && !saved_physical_displays_.empty()) {
             ApplyMonitorTaskbarDimensions(restored_native_monitors, saved_physical_displays_);
             restored_native_monitors = GetAttachedMonitorAreas(false, true);
         }
 
         // Synchronously move open windows back onto the restored physical monitor(s) BEFORE unplugging virtual displays
-        if (!virtual_win_snaps.empty() && !restored_native_monitors.empty()) {
+        if (!skip_window_migration && !virtual_win_snaps.empty() && !restored_native_monitors.empty()) {
             MigrateSnapshotsToMonitors(virtual_win_snaps, restored_native_monitors, false);
             std::this_thread::sleep_for(120ms);
         }
@@ -859,7 +861,7 @@ public:
                 configured_monitor_count_ = 0;
                 OMNI_LOG_VDD(LOG_LEVEL_INFO, "Disabled MttVDD virtual display adapter after physical restore.");
             }
-            if (!virtual_win_snaps.empty()) {
+            if (!skip_window_migration && !virtual_win_snaps.empty()) {
                 std::this_thread::sleep_for(150ms);
                 auto final_native_monitors = GetAttachedMonitorAreas(false, true);
                 if (!final_native_monitors.empty()) {
@@ -2141,6 +2143,7 @@ private:
             DWORD /*idEventThread*/,
             DWORD /*dwmsEventTime*/) {
             if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
+            if (ParsecVddManager::SuppressLedgerSweep().load(std::memory_order_acquire)) return;
             if (!ParsecVddManager::ShouldMigrateWindow(hwnd)) return;
 
             auto mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
@@ -2152,6 +2155,13 @@ private:
             uint64_t hid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
 
             if (event == EVENT_SYSTEM_MINIMIZEEND && mons.size() > 1) {
+                // Per-HWND 2-second cooldown prevents fighting apps (like Excel) that emit bursts of MinimizeEnd events
+                static std::unordered_map<uint64_t, int64_t> s_min_cooldown;
+                auto it_cd = s_min_cooldown.find(hid);
+                if (it_cd != s_min_cooldown.end() && (now_ms - it_cd->second) < 2000) {
+                    return;
+                }
+                if (s_min_cooldown.size() > 256) s_min_cooldown.clear();
                 // Check if user un-minimized a window from Monitor 2+ taskbar or a remembered Monitor 2+ app
                 // and Windows mistakenly restored it onto Monitor 0.
                 HMONITOR cur_hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -2177,6 +2187,7 @@ private:
                 size_t desired_ord = LayoutLedger().ResolveTargetMonitorOrdinal(
                     hid, app_key, cur_ord, mons.size(), true, has_cur, cur_mon_ord, true);
                 if (desired_ord != cur_ord && desired_ord < mons.size()) {
+                    s_min_cooldown[hid] = now_ms;
                     const auto& dst_mon = mons[desired_ord];
                     omni::common::DisplayWorkRect dw{
                         dst_mon.rc_work.left, dst_mon.rc_work.top,
