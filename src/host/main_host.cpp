@@ -500,6 +500,11 @@ struct HostStreamPipeline {
 
             auto cap = std::make_unique<DxgiDisplayCapturer>(outputs[i]);
             cap->SetDisplayAwakeFlag(&g_host_displays_awake);
+            // In multi-monitor mode, pace each stream cleanly to 60 FPS so Stream 0 never bursts to 120 FPS
+            // and starves Stream 1/2 on single-NVENC GPUs (e.g. GTX 750 Ti).
+            if (target_count >= 2) {
+                cap->SetMaxCaptureFps(60);
+            }
             if (net_engine) {
                 cap->SetActiveClientFlag(net_engine->ActiveClientFlag());
                 cap->SetSharedInputActivityFlag(net_engine->InputActivityTimestampPtr(sid));

@@ -3385,10 +3385,27 @@ private:
     }
 
     static bool ReadTaskbarUnlockedRegistry(bool& out_unlocked) {
+        // When omni_host runs as SYSTEM, HKEY_CURRENT_USER points to HKU\.DEFAULT instead of the logged-in
+        // user's hive. Open the active console session user's HKCU via WTSQueryUserToken -> RegOpenCurrentUser!
+        HKEY hUserRoot = nullptr;
+        DWORD sid = WTSGetActiveConsoleSessionId();
+        if (sid != 0xFFFFFFFF) {
+            HANDLE hTok = nullptr;
+            if (WTSQueryUserToken(sid, &hTok) && hTok) {
+                if (ImpersonateLoggedOnUser(hTok)) {
+                    RegOpenCurrentUser(KEY_READ, &hUserRoot);
+                    RevertToSelf();
+                }
+                CloseHandle(hTok);
+            }
+        }
+        HKEY root = hUserRoot ? hUserRoot : HKEY_CURRENT_USER;
         HKEY hKey = nullptr;
-        if (RegOpenKeyExA(HKEY_CURRENT_USER,
-                          "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
-                          0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        LONG open_rc = RegOpenKeyExA(root,
+                                     "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                                     0, KEY_READ, &hKey);
+        if (hUserRoot) RegCloseKey(hUserRoot);
+        if (open_rc != ERROR_SUCCESS) {
             return false;
         }
         DWORD val = 0, sz = sizeof(val), type = 0;

@@ -154,6 +154,7 @@ public:
     void SetActiveClientFlag(const std::atomic<bool>* flag) { active_client_flag_ = flag; }
     void SetDisplayAwakeFlag(const std::atomic<bool>* flag) { display_awake_flag_ = flag; }
     void SetSharedInputActivityFlag(const std::atomic<int64_t>* flag) { shared_input_us_ = flag; }
+    void SetMaxCaptureFps(uint32_t max_fps) { max_capture_fps_ = std::clamp<uint32_t>(max_fps, 30u, 240u); }
     void NotifyUserInput() {
         last_input_us_.store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
     }
@@ -1214,7 +1215,8 @@ private:
             if (has_desktop_image) {
                 if (desktop_pixels_updated) {
                     int64_t now_us = QpcClock::NowMicroseconds();
-                    int64_t min_interval_us = omni::common::ComputeCaptureMinIntervalUs(info_.refresh_hz);
+                    uint32_t eff_hz = std::min<uint32_t>(std::max<uint32_t>(60u, info_.refresh_hz), max_capture_fps_);
+                    int64_t min_interval_us = omni::common::ComputeCaptureMinIntervalUs(eff_hz);
                     int64_t elapsed_us = (last_dirty_dispatch_us > 0) ? (now_us - last_dirty_dispatch_us) : min_interval_us;
                     if (elapsed_us < min_interval_us) {
                         // Let initial 2 frames burst immediately from idle, then pace sustained bursts
@@ -1273,6 +1275,7 @@ private:
 
     int64_t last_capture_us_ = 0;
     int64_t last_dirty_us_ = 0;
+    uint32_t max_capture_fps_ = 120;
     std::atomic<int64_t> last_input_us_{0};
     const std::atomic<int64_t>* shared_input_us_ = nullptr;
     uint64_t last_mode_check_us_ = 0;

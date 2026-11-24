@@ -1840,8 +1840,11 @@ private:
                 }
                 // Refresh per-stream activity on ALL user interactions (including mouse motion/drags)
                 // so active window dragging, hovering, and 3D camera panning stay locked at 60+ FPS.
-                uint32_t act_sid = (pkt.stream_id < 4) ? pkt.stream_id : 0;
-                stream_input_activity_us_[act_sid].store(in_now_us, std::memory_order_relaxed);
+                // Wake ALL active streams on any user input so Monitor 2 never drops into 8 FPS (125ms)
+                // idle pacing while the user is typing, dragging across displays, or interacting on Monitor 1!
+                for (uint32_t s = 0; s < 4; ++s) {
+                    stream_input_activity_us_[s].store(in_now_us, std::memory_order_relaxed);
+                }
             }
 
             // Coalesce consecutive mouse move packets queued in the UDP socket buffer
