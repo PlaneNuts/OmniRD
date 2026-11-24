@@ -129,6 +129,8 @@ struct StreamRenderState {
     int last_title_w = 0;
     int last_title_h = 0;
     bool ui_dirty = false;
+    bool host_layout_settling = false;
+    std::string host_layout_status;
     int64_t connecting_anim_target_ms = 5000;
     std::chrono::steady_clock::time_point connect_start_tp = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_ui_motion_tp = std::chrono::steady_clock::now();
@@ -148,10 +150,17 @@ static bool IsStreamInConnectingStage(const StreamRenderState* s,
                                       std::chrono::steady_clock::time_point now) {
     if (!s) return false;
     if (!s->nv12_texture) return true;
+    int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - s->connect_start_tp).count();
     int64_t target_ms = std::clamp<int64_t>(s->connecting_anim_target_ms,
                                             omni::common::kConnectAnimMinMs,
                                             omni::common::kConnectAnimMaxMs);
-    return std::chrono::duration_cast<std::chrono::milliseconds>(now - s->connect_start_tp).count() < target_ms;
+    if (elapsed_ms < target_ms) return true;
+    // Keep the connecting laser animation smoothly active while the Host finishes setting up
+    // virtual displays, resizing multi-row taskbars, and placing open windows (4.5s hard safety ceiling).
+    if (s->host_layout_settling && elapsed_ms < 4500) {
+        return true;
+    }
+    return false;
 }
 
 static void UpdateStreamWindowTitle(StreamRenderState* s, const std::string& host_ip) {
@@ -427,7 +436,9 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
                                        int64_t elapsed_ms,
                                        int64_t target_anim_ms,
                                        bool stream_ready,
-                                       const omni::common::ThemePalette& pal) {
+                                       const omni::common::ThemePalette& pal,
+                                       bool host_layout_settling = false,
+                                       const std::string& host_layout_status = "") {
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     SetSdlColor(ren, pal.bg_window, 255);
     SDL_RenderClear(ren);
@@ -605,11 +616,18 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
 
     int dots = static_cast<int>(t_sec * 3.0) % 4;
     std::string dot_str(static_cast<size_t>(dots), '.');
-    double denom_ms = static_cast<double>(std::max<int64_t>(1000, target_anim_ms));
-    double pct = std::clamp(static_cast<double>(std::max<int64_t>(0, elapsed_ms)) / denom_ms, 0.0, 1.0);
+    double denom_ms = static_cast<double>(std::max<int64_t>(1000, host_layout_settling ? 2400 : target_anim_ms));
+    double pct = std::clamp(static_cast<double>(std::max<int64_t>(0, elapsed_ms)) / denom_ms, 0.0, host_layout_settling ? 0.96 : 1.0);
     int pct_int = static_cast<int>(pct * 100.0 + 0.5);
     char wait_msg[192];
-    if (stream_ready) {
+    if (host_layout_settling) {
+        const char* status_txt = !host_layout_status.empty()
+            ? host_layout_status.c_str()
+            : "Syncing virtual displays, taskbars & app layout";
+        std::snprintf(wait_msg, sizeof(wait_msg),
+                      "Source: %s | %s (%d%%)%s",
+                      host_label.c_str(), status_txt, pct_int, dot_str.c_str());
+    } else if (stream_ready) {
         std::snprintf(wait_msg, sizeof(wait_msg),
                       "Source: %s | Stream Locked (%d%%) - Engaging Display%s",
                       host_label.c_str(), pct_int, dot_str.c_str());
@@ -626,11 +644,13 @@ static void RenderConnectingLaserStage(SDL_Renderer* ren,
     SDL_RenderDebugText(ren, sx + 28.0f, sy + stage_h - 86.0f, fit_line(wait_msg).c_str());
 
     SetSdlColor(ren, pal.text_secondary, 255);
-    const char* tip = stream_ready
-                          ? "Encrypted video stream stabilized; warming up frame buffers..."
-                          : ((stream_id > 0)
-                                 ? "Establishing multi-monitor channel (Host must be on Local Console / Winlogon)."
-                                 : "Authenticating encrypted UDP telemetry, audio/mic, and input channels...");
+    const char* tip = host_layout_settling
+                          ? "Restoring multi-row taskbars and application monitor positions in the background..."
+                          : (stream_ready
+                                 ? "Encrypted video stream stabilized; warming up frame buffers..."
+                                 : ((stream_id > 0)
+                                        ? "Establishing multi-monitor channel (Host must be on Local Console / Winlogon)."
+                                        : "Authenticating encrypted UDP telemetry, audio/mic, and input channels..."));
     SDL_RenderDebugText(ren, sx + 28.0f, sy + stage_h - 62.0f, fit_line(tip).c_str());
 
     // Uplink handshake neon progress bar (5.0s - 7.0s randomized showcase)
@@ -688,7 +708,8 @@ static void RenderStreamWindow(StreamRenderState* s,
         RenderConnectingLaserStage(s->renderer, win_w, win_h, s->stream_id, host_label,
                                    host_node_name, client_node_name,
                                    conn_elapsed_ms, s->connecting_anim_target_ms,
-                                   s->nv12_texture != nullptr, pal);
+                                   s->nv12_texture != nullptr, pal,
+                                   s->host_layout_settling, s->host_layout_status);
     }
     s->ui_dirty = false;
 
@@ -1370,11 +1391,26 @@ int main(int argc, char* argv[]) {
         std::string remote_disconnect_notice;
         std::atomic<bool> remote_disconnect_triggered{false};
         std::atomic<bool> remote_disconnect_rejected{false};
+        std::atomic<bool> host_layout_settling_flag{false};
+        std::string host_layout_status_text;
         std::atomic<uint8_t> any_new_frame_ready{0};
         net_engine.SetSessionNoticeCallback([&notice_mutex, &remote_disconnect_notice,
                                              &remote_disconnect_triggered, &remote_disconnect_rejected,
+                                             &host_layout_settling_flag, &host_layout_status_text,
                                              &any_new_frame_ready](
                                                 const SessionNoticePacket& notice) {
+            if (notice.notice_type == SESSION_NOTICE_LAYOUT_SETTLING ||
+                notice.notice_type == SESSION_NOTICE_LAYOUT_READY) {
+                bool settling = (notice.notice_type == SESSION_NOTICE_LAYOUT_SETTLING);
+                {
+                    std::lock_guard<std::mutex> lock(notice_mutex);
+                    host_layout_status_text = notice.message;
+                }
+                host_layout_settling_flag.store(settling, std::memory_order_release);
+                any_new_frame_ready.store(1, std::memory_order_release);
+                WakeByAddressSingle(&any_new_frame_ready);
+                return;
+            }
             if (notice.notice_type == SESSION_NOTICE_DISCONNECTED_OTHER_USER ||
                 notice.notice_type == SESSION_NOTICE_DISCONNECTED_BY_HOST ||
                 notice.notice_type == SESSION_NOTICE_CLIENT_REJECTED) {
@@ -3124,6 +3160,27 @@ int main(int argc, char* argv[]) {
             // Clear wakeup flag BEFORE inspecting queues so frames arriving mid-loop never lose a wakeup
             any_new_frame_ready.store(0, std::memory_order_release);
 
+            // Sync Host layout-settling state onto all stream windows BEFORE rendering any frames
+            // so the connecting laser animation stays up seamlessly until taskbars & apps finish arranging.
+            {
+                bool cur_layout_settling = host_layout_settling_flag.load(std::memory_order_acquire);
+                std::string cur_layout_status;
+                if (cur_layout_settling) {
+                    std::lock_guard<std::mutex> lock(notice_mutex);
+                    cur_layout_status = host_layout_status_text;
+                }
+                for (auto& s : streams) {
+                    if (s->host_layout_settling != cur_layout_settling) {
+                        s->host_layout_settling = cur_layout_settling;
+                        s->ui_dirty = true;
+                    }
+                    if (cur_layout_settling && s->host_layout_status != cur_layout_status) {
+                        s->host_layout_status = cur_layout_status;
+                        s->ui_dirty = true;
+                    }
+                }
+            }
+
             // Render any newly decoded NV12 frames across all monitor windows
             bool rendered_any = false;
             for (auto& s : streams) {
@@ -3308,7 +3365,7 @@ int main(int argc, char* argv[]) {
             }
 
             auto now = std::chrono::steady_clock::now();
-            // Drive smooth ~60 FPS laser/pulse connecting animation for the randomized 5.0s - 7.0s showcase;
+            // Drive smooth ~60 FPS laser/pulse connecting animation while connecting or Host layout settles;
             // keep already-streaming idle windows on a lightweight 250ms UI redraw budget.
             bool any_connecting = false;
             for (const auto& s : streams) {
@@ -3320,8 +3377,8 @@ int main(int argc, char* argv[]) {
                 for (auto& s : streams) {
                     bool conn_active = IsStreamInConnectingStage(s.get(), now);
                     int64_t per_stream_ms = conn_active ? 16 : 250;
-                    if ((s->toolbar_open || conn_active || show_fps_hud) &&
-                        std::chrono::duration_cast<std::chrono::milliseconds>(now - s->last_present_time).count() >= per_stream_ms) {
+                    if ((s->toolbar_open || conn_active || show_fps_hud || s->ui_dirty) &&
+                        (s->ui_dirty || std::chrono::duration_cast<std::chrono::milliseconds>(now - s->last_present_time).count() >= per_stream_ms)) {
                         s->current_bitrate_mbps = measured_bitrate_mbps;
                         s->current_audio_latency_ms = peripherals.GetEstimatedAudioLatencyMs();
                         s->session_uptime_sec = std::chrono::duration_cast<std::chrono::seconds>(now - start_time).count();

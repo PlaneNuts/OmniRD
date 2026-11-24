@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -1536,6 +1537,24 @@ public:
         win_event_tracker_.Start();
     }
 
+    using LayoutStatusCallback = std::function<void(bool ready, const char* stage_msg)>;
+
+    void SetLayoutStatusCallback(LayoutStatusCallback cb) {
+        std::lock_guard<std::mutex> lk(layout_cb_mutex_);
+        layout_status_cb_ = std::move(cb);
+    }
+
+    void NotifyLayoutStatus(bool ready, const char* stage_msg) {
+        LayoutStatusCallback cb;
+        {
+            std::lock_guard<std::mutex> lk(layout_cb_mutex_);
+            cb = layout_status_cb_;
+        }
+        if (cb) {
+            cb(ready, stage_msg ? stage_msg : "");
+        }
+    }
+
     void Shutdown(bool preserve_detached_for_handoff = false) {
         win_event_tracker_.Stop();
         local_curtain_.Shutdown();
@@ -2224,6 +2243,20 @@ private:
                 EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND,
                 nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
+            // Immediately snapshot current multi-monitor windows & taskbars on startup so no manual wait
+            // is needed after installing or logging into Windows RDP / Physical sessions!
+            if (!ParsecVddManager::SuppressLedgerSweep().load(std::memory_order_acquire)) {
+                auto init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
+                if (init_mons.size() >= 2) {
+                    std::vector<NativeDisplayRect> init_specs;
+                    ParsecVddManager::CaptureMonitorTaskbarGeometry(init_mons, init_specs, true);
+                    ParsecVddManager::CaptureOpenWindowsOnMonitors(init_mons);
+                    if (LayoutLedger().IsDirty()) {
+                        LayoutLedger().SaveToFile(GetWindowLayoutLedgerPath());
+                    }
+                }
+            }
+
             UINT_PTR save_timer = SetTimer(nullptr, 0, 5000, nullptr);
             uint32_t tick_count = 0;
             while (running_.load(std::memory_order_acquire)) {
@@ -2233,7 +2266,7 @@ private:
                     ++tick_count;
                     // Continuously snapshot multi-monitor window & taskbar layouts (Windows RDP, Physical,
                     // or Omni RD) so disconnecting RDP into a 1-monitor physical fallback never loses Monitor 2 state.
-                    if ((tick_count == 1 || (tick_count % 2) == 0) &&
+                    if ((tick_count % 2) == 0 &&
                         !ParsecVddManager::SuppressLedgerSweep().load(std::memory_order_acquire)) {
                         auto mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
                         if (mons.size() >= 2) {
@@ -2794,7 +2827,10 @@ private:
     void ScheduleDelayedVirtualSettleLocked(const std::vector<NativeDisplayRect>& specs,
                                             const std::vector<OpenWindowSnapshot>& snaps) {
         bool has_ledger_tb = !LayoutLedger().GetTaskbarSpecs().empty();
-        if (specs.empty() && snaps.empty() && !has_ledger_tb) return;
+        if (specs.empty() && snaps.empty() && !has_ledger_tb) {
+            NotifyLayoutStatus(true, "Desktop layout synchronized.");
+            return;
+        }
         uint64_t gen = ++settle_generation_;
         if (settle_thread_.joinable()) {
             settle_thread_.join();
@@ -2802,11 +2838,18 @@ private:
         auto specs_copy = specs;
         auto snaps_copy = snaps;
         uint32_t dpi_copy = saved_primary_dpi_;
+        NotifyLayoutStatus(false, "Syncing virtual displays, taskbars & app layout...");
         settle_thread_ = std::thread([this, gen, specs_copy, snaps_copy, dpi_copy]() mutable {
-            struct SweepGuard {
-                SweepGuard() { SuppressLedgerSweep().store(true, std::memory_order_release); }
-                ~SweepGuard() { SuppressLedgerSweep().store(false, std::memory_order_release); }
-            } sweep_guard;
+            struct SweepAndReadyGuard {
+                ParsecVddManager* self;
+                SweepAndReadyGuard(ParsecVddManager* s) : self(s) {
+                    SuppressLedgerSweep().store(true, std::memory_order_release);
+                }
+                ~SweepAndReadyGuard() {
+                    SuppressLedgerSweep().store(false, std::memory_order_release);
+                    self->NotifyLayoutStatus(true, "Desktop layout synchronized.");
+                }
+            } sweep_guard(this);
 
             auto wait_cancelled = [&](int total_ms) -> bool {
                 int waited = 0;
@@ -2823,7 +2866,7 @@ private:
             };
 
             // Pass 1 (fast async ~150ms): restore DPI, taskbars, and open window monitor placement
-            // immediately in parallel with video streaming so connection startup is never blocked!
+            // while Client holds the sleek Connecting Laser Stage animation!
             if (wait_cancelled(150)) return;
             auto cur_virtual = GetAttachedMonitorAreas(true, false);
             for (int w = 0; w < 10 && cur_virtual.empty(); ++w) {
@@ -2848,8 +2891,8 @@ private:
                 }
             }
 
-            // Pass 2 (reconcile ~1200ms): re-apply taskbar & catch any Explorer WM_DISPLAYCHANGE drift
-            if (wait_cancelled(1200)) return;
+            // Pass 2 (reconcile ~750ms): catch any Explorer WM_DISPLAYCHANGE drift before revealing desktop
+            if (wait_cancelled(750)) return;
             cur_virtual = GetAttachedMonitorAreas(true, false);
             if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
             if (cur_virtual.empty()) return;
@@ -2867,6 +2910,7 @@ private:
             SweepGuard() { SuppressLedgerSweep().store(true, std::memory_order_release); }
             ~SweepGuard() { SuppressLedgerSweep().store(false, std::memory_order_release); }
         } sweep_guard;
+        NotifyLayoutStatus(false, "Syncing virtual displays, taskbars & app layout...");
 
         std::vector<std::string> parsec_devs = FindAllParsecDisplayNames(false, true);
         if (parsec_devs.empty()) {
@@ -3752,6 +3796,8 @@ private:
     uint32_t saved_primary_dpi_ = 96;
     LocalPrivacyCurtain local_curtain_;
     WindowPlacementEventTracker win_event_tracker_;
+    std::mutex layout_cb_mutex_;
+    LayoutStatusCallback layout_status_cb_;
 };
 
 using MttVddManager = ParsecVddManager;

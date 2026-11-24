@@ -2262,6 +2262,10 @@ void TestTaskbarMergeAndTrayMonitorMapping() {
                 "Shell_TrayWnd must map to Primary Virtual 0 when Virtual 0 is Windows Primary");
     OMNI_CHECK(SelectTrayTargetMonitorIndex(false, 1, pure_virtual_pri, 2) == 1,
                 "Shell_SecondaryTrayWnd on Virtual 1 must map to Virtual 1 in pure virtual mode");
+
+    // 5. Verify layout-settling session notice wire constants stay distinct and backward-compatible
+    OMNI_CHECK(omni::SESSION_NOTICE_LAYOUT_SETTLING == 5 && omni::SESSION_NOTICE_LAYOUT_READY == 6,
+                "Layout settling/ready SessionNoticeType wire IDs must match protocol contract");
 }
 
 } // namespace

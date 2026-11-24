@@ -108,6 +108,36 @@ public:
         }
     }
 
+    void SendSessionNoticeToActiveClient(SessionNoticeType notice_type, const std::string& msg) {
+        sockaddr_in dst = {};
+        {
+            std::lock_guard<std::mutex> lock(send_mutex_);
+            if (video_sock_ == INVALID_SOCKET || !has_active_client_.load(std::memory_order_acquire)) {
+                return;
+            }
+            dst = client_video_addr_;
+        }
+        if (dst.sin_port == 0) return;
+
+        uint8_t packet[sizeof(VideoPacketHeader) + sizeof(SessionNoticePacket)] = {};
+        VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(packet);
+        hdr->stream_id = STREAM_ID_SESSION_NOTICE;
+        hdr->flags = FLAG_END_OF_FRAME;
+        hdr->total_fragments = 1;
+        hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+
+        SessionNoticePacket np = {};
+        np.notice_type = static_cast<uint8_t>(notice_type);
+        strncpy_s(np.message, sizeof(np.message), msg.c_str(), _TRUNCATE);
+        std::memcpy(packet + sizeof(VideoPacketHeader), &np, sizeof(np));
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            sendto(video_sock_, reinterpret_cast<const char*>(packet), sizeof(packet), 0,
+                   reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+            if (attempt == 0) Sleep(4);
+        }
+    }
+
     static bool IsLoopbackClientIp(const std::string& ip) {
         return ip.empty() || ip == "127.0.0.1" || ip == "::1" || ip.rfind("127.", 0) == 0;
     }

@@ -1713,6 +1713,11 @@ int main(int argc, char* argv[]) {
         std::printf("[Error] Failed to initialize UDP Network Engine.\n");
         return 1;
     }
+    ParsecVddManager::Instance().SetLayoutStatusCallback([&net_engine](bool ready, const char* stage_msg) {
+        net_engine.SendSessionNoticeToActiveClient(
+            ready ? SESSION_NOTICE_LAYOUT_READY : SESSION_NOTICE_LAYOUT_SETTLING,
+            stage_msg ? stage_msg : "");
+    });
     if (duration_seconds > 0 && omni::host::HostNetworkEngine::IsLoopbackClientIp(client_ip)) {
         net_engine.SetLoopbackTestMode(true);
     }
@@ -2265,6 +2270,7 @@ int main(int argc, char* argv[]) {
     }
 
     g_running.store(false);
+    ParsecVddManager::Instance().SetLayoutStatusCallback(nullptr);
     power_monitor.Stop();
     audio_capturer.Shutdown();
     tcp_res_bridge.Stop();

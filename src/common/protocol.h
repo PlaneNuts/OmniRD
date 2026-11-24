@@ -163,6 +163,8 @@ enum SessionNoticeType : uint8_t {
     SESSION_NOTICE_INFO                    = 2,
     SESSION_NOTICE_DISCONNECTED_BY_HOST    = 3,
     SESSION_NOTICE_CLIENT_REJECTED         = 4,
+    SESSION_NOTICE_LAYOUT_SETTLING         = 5,
+    SESSION_NOTICE_LAYOUT_READY            = 6,
 };
 
 struct SessionNoticePacket {
