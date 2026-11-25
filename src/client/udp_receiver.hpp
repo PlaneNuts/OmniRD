@@ -152,18 +152,37 @@ public:
 
     void SendClipboardPayload(const std::string& payload, uint8_t format = omni::CLIPBOARD_FORMAT_TEXT) {
         if (input_sock_ == INVALID_SOCKET || payload.empty()) return;
-        int passes = (payload.size() <= 8192) ? 2 : 1;
+        uint32_t first_tid = clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
+        auto pkts = omni::common::BuildClipboardFragments(payload, INPUT_MSG_CLIPBOARD, first_tid, format);
+        if (pkts.empty()) return;
+        size_t wire_bytes = pkts.size() * CLIPBOARD_CHUNK_BYTES;
+        int passes = (wire_bytes <= 65536) ? 2 : 1;
+
+        LARGE_INTEGER qpc_freq = {}, pace_t0 = {};
+        QueryPerformanceFrequency(&qpc_freq);
         for (int pass = 0; pass < passes; ++pass) {
-            uint32_t tid = clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
-            auto pkts = omni::common::BuildClipboardFragments(payload, INPUT_MSG_CLIPBOARD, tid, format);
+            if (pass > 0) {
+                uint32_t next_tid = clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
+                for (auto& pkt_bytes : pkts) {
+                    if (pkt_bytes.size() >= CLIPBOARD_FRAGMENT_HEADER_SIZE) {
+                        reinterpret_cast<ClipboardFragmentPacket*>(pkt_bytes.data())->transfer_id = next_tid;
+                    }
+                }
+            }
+            QueryPerformanceCounter(&pace_t0);
             for (size_t i = 0; i < pkts.size(); ++i) {
                 SendRawPeripheralPacket(pkts[i].data(), pkts[i].size());
-                if ((i & 31) == 31 && i + 1 < pkts.size()) {
-                    Sleep(1);
+                if (qpc_freq.QuadPart > 0 && ((i & 7) == 7) && (i + 1 < pkts.size())) {
+                    LARGE_INTEGER now_qpc = {};
+                    do {
+                        YieldProcessor();
+                        QueryPerformanceCounter(&now_qpc);
+                    } while (((now_qpc.QuadPart - pace_t0.QuadPart) * 1'000'000LL) / qpc_freq.QuadPart < 40);
+                    pace_t0 = now_qpc;
                 }
             }
             if (pass + 1 < passes) {
-                Sleep(4);
+                Sleep(3);
             }
         }
     }
@@ -209,6 +228,8 @@ public:
         // 2. Create UDP Input / Control Transmit Socket
         input_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (input_sock_ == INVALID_SOCKET) return false;
+        int input_send_buf = 4 * 1024 * 1024;
+        setsockopt(input_sock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&input_send_buf), sizeof(input_send_buf));
 
         ZeroMemory(&host_input_addr_, sizeof(host_input_addr_));
         host_input_addr_.sin_family = AF_INET;

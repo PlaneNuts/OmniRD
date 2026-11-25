@@ -905,13 +905,30 @@ public:
 
         // Only remove virtual displays once Windows confirms at least one physical display is attached again!
         if (remove_virtual_after && !FindNativeAttachedDisplayRects().empty()) {
-            if (QueryMttDeviceStatus() == VddDeviceStatus::DEVICE_OK) {
+            // Detach virtual displays via ChangeDisplaySettingsExA first (<100ms) so DWM releases
+            // composition surfaces immediately without blocking 7.5s in CM_Disable_DevNode (0x17).
+            auto still_attached_parsec = FindAllParsecDisplayNames(true);
+            if (!still_attached_parsec.empty()) {
+                RunOnInteractiveDesktop([&]() {
+                    for (const auto& pd : still_attached_parsec) {
+                        DEVMODEA off_dm = {};
+                        off_dm.dmSize = sizeof(off_dm);
+                        off_dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+                        ChangeDisplaySettingsExA(pd.c_str(), &off_dm, nullptr,
+                                                 CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+                    }
+                    ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
+                });
+                std::this_thread::sleep_for(80ms);
+            }
+            // Only fall back to CM_Disable_DevNode if a virtual display stubbornly remained attached to desktop
+            if (!FindAllParsecDisplayNames(true).empty() && QueryMttDeviceStatus() == VddDeviceStatus::DEVICE_OK) {
                 SetMttDeviceEnabled(false);
                 configured_monitor_count_ = 0;
                 OMNI_LOG_VDD(LOG_LEVEL_INFO, "Disabled MttVDD virtual display adapter after physical restore.");
             }
             if (!skip_window_migration && !virtual_win_snaps.empty()) {
-                std::this_thread::sleep_for(150ms);
+                std::this_thread::sleep_for(120ms);
                 auto final_native_monitors = GetAttachedMonitorAreas(false, true);
                 if (!final_native_monitors.empty()) {
                     MigrateSnapshotsToMonitors(virtual_win_snaps, final_native_monitors, true);
@@ -942,7 +959,21 @@ public:
             }
             return;
         }
-        if (QueryMttDeviceStatus() == VddDeviceStatus::DEVICE_OK) {
+        auto attached_parsec = FindAllParsecDisplayNames(true);
+        if (!attached_parsec.empty()) {
+            RunOnInteractiveDesktop([&]() {
+                for (const auto& pd : attached_parsec) {
+                    DEVMODEA off_dm = {};
+                    off_dm.dmSize = sizeof(off_dm);
+                    off_dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+                    ChangeDisplaySettingsExA(pd.c_str(), &off_dm, nullptr,
+                                             CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+                }
+                ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
+            });
+            std::this_thread::sleep_for(60ms);
+        }
+        if (!FindAllParsecDisplayNames(true).empty() && QueryMttDeviceStatus() == VddDeviceStatus::DEVICE_OK) {
             SetMttDeviceEnabled(false);
             OMNI_LOG_VDD(LOG_LEVEL_INFO, "Disabled MttVDD virtual displays (physical displays active).");
         }
@@ -1406,8 +1437,9 @@ public:
                     out_h = static_cast<int>(sh);
                 }
                 if (sp.hz >= 30) {
-                    // Never downgrade virtual displays below requested high refresh (e.g. keep 120Hz for smooth DWM pacing)
-                    out_hz = virtual_only ? std::max<int>(hz, static_cast<int>(sp.hz)) : static_cast<int>(sp.hz);
+                    // Match captured monitor refresh (e.g. 60Hz physical -> 60Hz virtual) so DWM,
+                    // multi-stream GPU encode, and Client pacing lock 1:1 without 120->60 beat/drop spikes.
+                    out_hz = static_cast<int>(sp.hz);
                 }
             }
         };
@@ -2564,7 +2596,6 @@ private:
 
     static bool ShouldMigrateWindow(HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
-        if (IsHungAppWindow(hwnd)) return false;
         LONG_PTR style = GetWindowLongPtrA(hwnd, GWL_STYLE);
         LONG_PTR ex_style = GetWindowLongPtrA(hwnd, GWL_EXSTYLE);
         // Honor official Windows Shell taskbar rule: owned windows with WS_EX_APPWINDOW (e.g. ShareX editors) DO appear on taskbar.
@@ -2757,17 +2788,13 @@ private:
                 dst_monitors[0].rc_work.right, dst_monitors[0].rc_work.bottom
             };
             for (const auto& s : snaps) {
-                if (!IsWindow(s.hwnd) || IsHungAppWindow(s.hwnd)) {
+                if (!IsWindow(s.hwnd)) {
                     ++skipped_hung_count;
                     continue;
                 }
                 DWORD_PTR ping_res = 0;
-                // Use a 250ms ping timeout so heavy Chromium/Edge/Excel windows repainting during
-                // WM_DISPLAYCHANGE are never falsely skipped.
-                if (!SendMessageTimeoutA(s.hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 250, &ping_res)) {
-                    ++skipped_hung_count;
-                    continue;
-                }
+                bool is_responsive = !IsHungAppWindow(s.hwnd) &&
+                    (SendMessageTimeoutA(s.hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 120, &ping_res) != 0);
 
                 size_t dst_idx = LayoutLedger().ResolveTargetMonitorOrdinal(
                     static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s.hwnd)),
@@ -2779,15 +2806,16 @@ private:
 
                 WINDOWPLACEMENT cur_wp = {};
                 cur_wp.length = sizeof(WINDOWPLACEMENT);
-                bool has_cur_wp = (GetWindowPlacement(s.hwnd, &cur_wp) != FALSE);
+                bool has_cur_wp = is_responsive && (GetWindowPlacement(s.hwnd, &cur_wp) != FALSE);
                 bool is_min = s.is_minimized || (IsIconic(s.hwnd) != FALSE);
                 bool is_max = !is_min && (s.is_maximized || (IsZoomed(s.hwnd) != FALSE));
 
                 auto get_live_minimized_hmon = [&]() -> HMONITOR {
-                    if (!has_cur_wp) return nullptr;
+                    const WINDOWPLACEMENT& ref_wp = has_cur_wp ? cur_wp : s.wp;
+                    if (ref_wp.length != sizeof(WINDOWPLACEMENT)) return nullptr;
                     auto scr = omni::common::ConvertWorkspaceRectToScreenRect(
-                        { cur_wp.rcNormalPosition.left, cur_wp.rcNormalPosition.top,
-                          cur_wp.rcNormalPosition.right, cur_wp.rcNormalPosition.bottom },
+                        { ref_wp.rcNormalPosition.left, ref_wp.rcNormalPosition.top,
+                          ref_wp.rcNormalPosition.right, ref_wp.rcNormalPosition.bottom },
                         primary_work);
                     RECT r{ scr.left, scr.top, scr.right, scr.bottom };
                     return MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
@@ -2815,6 +2843,20 @@ private:
                     sw, dw, wr, nr, is_max, has_nr, is_min);
                 auto ws_rc = omni::common::ConvertScreenRectToWorkspaceRect(
                     omni::common::DisplayWorkRect{ m.x, m.y, m.x + m.w, m.y + m.h }, primary_work);
+
+                if (!is_responsive) {
+                    // Never abandon heavy/slow-repainting windows (Chromium, Edge, Teams, Outlook) on the wrong
+                    // monitor: issue non-blocking SWP_ASYNCWINDOWPOS so the owning queue applies the move safely.
+                    if (!is_min) {
+                        SetWindowPos(s.hwnd, nullptr, static_cast<int>(m.x), static_cast<int>(m.y),
+                                     static_cast<int>(m.w), static_cast<int>(m.h),
+                                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                        ++moved_count;
+                    } else {
+                        ++skipped_hung_count;
+                    }
+                    continue;
+                }
 
                 if (is_min) {
                     WINDOWPLACEMENT wp = has_cur_wp ? cur_wp : s.wp;
@@ -2953,6 +2995,7 @@ public:
     static void EnforceWindowsInsideStreamedMonitors(const std::vector<RECT>& streamed_rects) {
         if (streamed_rects.empty()) return;
         if (EnforceShuttingDown().load(std::memory_order_acquire)) return;
+        if (IsLedgerSweepSuppressed()) return;
         // Skip while primary mouse button is held down so interactive cross-edge dragging is never interrupted.
         if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
 
@@ -3127,10 +3170,31 @@ private:
         }
     }
 
+    static std::vector<OpenWindowSnapshot> MergeLiveWindowsIntoSnapshots(
+        const std::vector<OpenWindowSnapshot>& base_snaps,
+        const std::vector<AttachedMonitorArea>& monitors) {
+        std::vector<OpenWindowSnapshot> merged = base_snaps;
+        auto live = CaptureOpenWindowsOnMonitors(monitors, false);
+        for (const auto& ls : live) {
+            bool found = false;
+            for (const auto& bs : merged) {
+                if (bs.hwnd == ls.hwnd) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                merged.push_back(ls);
+            }
+        }
+        return merged;
+    }
+
     void ScheduleDelayedVirtualSettleLocked(const std::vector<NativeDisplayRect>& specs,
                                             const std::vector<OpenWindowSnapshot>& snaps) {
         bool has_ledger_tb = !LayoutLedger().GetTaskbarSpecs().empty();
-        if (specs.empty() && snaps.empty() && !has_ledger_tb) {
+        bool has_ledger_wins = true; // Re-enumerate live windows & resolve via persisted WindowLayoutLedger
+        if (specs.empty() && snaps.empty() && !has_ledger_tb && !has_ledger_wins) {
             NotifyLayoutStatus(true, "Desktop layout synchronized.");
             return;
         }
@@ -3169,13 +3233,15 @@ private:
                         !physical_displays_detached_.load(std::memory_order_acquire));
             };
 
-            // If workstation is currently unlocking (Winlogon -> Default via CredProv), wait up to 2.5s
-            // so Explorer & windows are live on Default desktop before applying taskbar & window layout.
-            for (int uw = 0; uw < 50 && !IsDefaultDesktopActiveNow(); ++uw) {
+            // Wait up to 4.5s for CredProv unlock (Winlogon -> Default) so all user windows on
+            // Desktop\Default have un-cloaked before capturing & applying monitor placement.
+            bool waited_for_unlock = !IsDefaultDesktopActiveNow();
+            for (int uw = 0; uw < 90 && !IsDefaultDesktopActiveNow(); ++uw) {
                 if (wait_cancelled(50)) return;
             }
+            if (waited_for_unlock && wait_cancelled(250)) return;
 
-            // Pass 1 (fast async ~150ms): restore DPI, taskbars, and open window monitor placement
+            // Pass 1 (fast async ~150ms): restore DPI, taskbars, and ALL open window placements
             // while Client holds the sleek Connecting Laser Stage animation!
             if (wait_cancelled(150)) return;
             auto cur_virtual = GetAttachedMonitorAreas(true, false);
@@ -3184,6 +3250,7 @@ private:
                 cur_virtual = GetAttachedMonitorAreas(true, false);
             }
             if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
+            std::vector<OpenWindowSnapshot> combined_snaps = snaps_copy;
             if (!cur_virtual.empty()) {
                 if (!specs_copy.empty()) {
                     SyncVirtualDisplaysDpiScalesLocked(specs_copy, dpi_copy);
@@ -3193,15 +3260,15 @@ private:
                 ApplyMonitorTaskbarDimensions(cur_virtual, specs_copy);
                 cur_virtual = GetAttachedMonitorAreas(true, false);
                 if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
-                if (snaps_copy.empty() && !cur_virtual.empty()) {
-                    snaps_copy = CaptureOpenWindowsOnMonitors(cur_virtual, false);
-                }
-                if (!snaps_copy.empty() && !cur_virtual.empty()) {
-                    MigrateSnapshotsToMonitors(snaps_copy, cur_virtual, false);
+                if (!cur_virtual.empty()) {
+                    combined_snaps = MergeLiveWindowsIntoSnapshots(combined_snaps, cur_virtual);
+                    if (!combined_snaps.empty()) {
+                        MigrateSnapshotsToMonitors(combined_snaps, cur_virtual, false);
+                    }
                 }
             }
 
-            // Pass 2 (reconcile ~750ms): catch any Explorer WM_DISPLAYCHANGE drift before revealing desktop
+            // Pass 2 (reconcile ~750ms): re-merge any newly unlocked/uncloaked windows & fix Explorer drift
             if (wait_cancelled(750)) return;
             cur_virtual = GetAttachedMonitorAreas(true, false);
             if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
@@ -3209,8 +3276,22 @@ private:
             ApplyMonitorTaskbarDimensions(cur_virtual, specs_copy);
             cur_virtual = GetAttachedMonitorAreas(true, false);
             if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
-            if (!snaps_copy.empty() && !cur_virtual.empty()) {
-                MigrateSnapshotsToMonitors(snaps_copy, cur_virtual, true);
+            combined_snaps = MergeLiveWindowsIntoSnapshots(combined_snaps, cur_virtual);
+            if (!combined_snaps.empty() && !cur_virtual.empty()) {
+                MigrateSnapshotsToMonitors(combined_snaps, cur_virtual, true);
+            }
+
+            // Reveal Client desktop cleanly right after Pass 2, then run one quiet Pass 3 safety sweep
+            // 800ms later to catch slow-repainting/late-uncloaking Electron/Edge windows before sweep unlocks.
+            NotifyLayoutStatus(true, "Desktop layout synchronized.");
+            if (wait_cancelled(800)) return;
+            cur_virtual = GetAttachedMonitorAreas(true, false);
+            if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
+            if (!cur_virtual.empty()) {
+                combined_snaps = MergeLiveWindowsIntoSnapshots(combined_snaps, cur_virtual);
+                if (!combined_snaps.empty()) {
+                    MigrateSnapshotsToMonitors(combined_snaps, cur_virtual, true);
+                }
             }
         });
     }

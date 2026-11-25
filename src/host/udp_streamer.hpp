@@ -432,6 +432,7 @@ public:
         });
         input_thread_ = std::thread([this]() { InputReceiveLoop(); });
         disc_thread_  = std::thread([this]() { DiscoveryBeaconLoop(); });
+        clipboard_thread_ = std::thread([this]() { ClipboardPollLoop(); });
 
         std::printf("[Net] Multiplexed UDP Streamer targeting %s:%u | Input & Peripherals listening on UDP :%u\n",
                     target_client_ip.c_str(), video_port, input_port);
@@ -808,13 +809,18 @@ public:
 
     void SendClipboardPayload(const std::string& payload, uint8_t format = omni::CLIPBOARD_FORMAT_TEXT) {
         if (!has_active_client_.load(std::memory_order_acquire) || payload.empty()) return;
-        int passes = (payload.size() <= 8192) ? 2 : 1;
-        size_t frag_count = 0;
+        uint32_t first_tid = clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
+        auto pkts = omni::common::BuildClipboardFragments(payload, 0, first_tid, format);
+        if (pkts.empty()) return;
+        size_t frag_count = pkts.size();
+        size_t wire_bytes = frag_count * CLIPBOARD_CHUNK_BYTES;
+        int passes = (wire_bytes <= 65536) ? 2 : 1;
+
+        LARGE_INTEGER qpc_freq = {}, pace_t0 = {};
+        QueryPerformanceFrequency(&qpc_freq);
+
         for (int pass = 0; pass < passes; ++pass) {
-            uint32_t tid = clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
-            auto pkts = omni::common::BuildClipboardFragments(payload, 0, tid, format);
-            if (pkts.empty()) return;
-            frag_count = pkts.size();
+            uint32_t tid = (pass == 0) ? first_tid : clipboard_tx_id_.fetch_add(1, std::memory_order_relaxed);
 
             sockaddr_in dst = {};
             SOCKET sock = INVALID_SOCKET;
@@ -829,10 +835,14 @@ public:
             VideoPacketHeader* hdr = reinterpret_cast<VideoPacketHeader*>(wire);
             hdr->stream_id = STREAM_ID_CLIPBOARD;
             hdr->frame_id = static_cast<uint16_t>(tid & 0xFFFFu);
-            hdr->total_fragments = static_cast<uint16_t>(pkts.size());
+            hdr->total_fragments = static_cast<uint16_t>(frag_count);
             hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
 
+            QueryPerformanceCounter(&pace_t0);
             for (size_t i = 0; i < pkts.size(); ++i) {
+                if (pass > 0 && pkts[i].size() >= CLIPBOARD_FRAGMENT_HEADER_SIZE) {
+                    reinterpret_cast<ClipboardFragmentPacket*>(pkts[i].data())->transfer_id = tid;
+                }
                 hdr->fragment_idx = static_cast<uint16_t>(i);
                 hdr->flags = (i + 1 == pkts.size()) ? FLAG_END_OF_FRAME : FLAG_NONE;
                 std::memcpy(wire + sizeof(VideoPacketHeader), pkts[i].data(), pkts[i].size());
@@ -848,16 +858,21 @@ public:
                     packets_sent_.fetch_add(1, std::memory_order_relaxed);
                     bytes_sent_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
                 }
-                if ((i & 31) == 31 && i + 1 < pkts.size()) {
-                    Sleep(1);
+                if (qpc_freq.QuadPart > 0 && ((i & 7) == 7) && (i + 1 < pkts.size())) {
+                    LARGE_INTEGER now_qpc = {};
+                    do {
+                        YieldProcessor();
+                        QueryPerformanceCounter(&now_qpc);
+                    } while (((now_qpc.QuadPart - pace_t0.QuadPart) * 1'000'000LL) / qpc_freq.QuadPart < 40);
+                    pace_t0 = now_qpc;
                 }
             }
             if (pass + 1 < passes) {
-                Sleep(4);
+                Sleep(3);
             }
         }
-        OMNI_LOG_ACT("ClipboardSentHostToClient: fmt=%u bytes=%zu frags=%zu",
-                      static_cast<unsigned>(format), payload.size(), frag_count);
+        OMNI_LOG_ACT("ClipboardSentHostToClient: fmt=%u raw_bytes=%zu frags=%zu passes=%d",
+                      static_cast<unsigned>(format), payload.size(), frag_count, passes);
     }
 
     void SendClipboardText(const std::string& utf8) {
@@ -879,6 +894,9 @@ public:
 
         if (input_thread_.joinable()) {
             input_thread_.join();
+        }
+        if (clipboard_thread_.joinable()) {
+            clipboard_thread_.join();
         }
         if (disc_thread_.joinable()) {
             disc_thread_.join();
@@ -909,10 +927,8 @@ private:
         sockaddr_in sender_addr = {};
         int sender_len = sizeof(sender_addr);
         auto last_cursor_poll = std::chrono::steady_clock::now();
-        auto last_clipboard_poll = std::chrono::steady_clock::now();
         auto last_webcam_ctrl_poll = std::chrono::steady_clock::now();
         auto last_client_activity = std::chrono::steady_clock::now();
-        bool was_client_active_for_clip = false;
         bool last_webcam_want_ = false;
         auto last_webcam_ctrl_sent = std::chrono::steady_clock::time_point{};
 
@@ -947,7 +963,6 @@ private:
             }
             bool clip_active_now = has_active_client_.load(std::memory_order_relaxed);
             if (!clip_active_now) {
-                was_client_active_for_clip = false;
                 last_webcam_want_ = false;
                 last_webcam_ctrl_sent = std::chrono::steady_clock::time_point{};
             } else {
@@ -962,24 +977,8 @@ private:
                         SendWebcamControl(want_cam);
                     }
                 }
-                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_clipboard_poll).count() >= 120) {
-                    last_clipboard_poll = now;
-                    if (IsInputDesktopDefault()) {
-                        SwitchThreadToInputDesktop();
-                        if (!was_client_active_for_clip) {
-                            was_client_active_for_clip = true;
-                            clipboard_sync_.SeedSequence(GetClipboardSequenceNumber());
-                        } else {
-                            std::string local_clip;
-                            uint8_t local_fmt = omni::CLIPBOARD_FORMAT_TEXT;
-                            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-                            if (clipboard_sync_.PollLocalPayload(local_clip, local_fmt, now_ms)) {
-                                SendClipboardPayload(local_clip, local_fmt);
-                            }
-                        }
-                    }
-                }
             }
+            // Clipboard polling runs on ClipboardPollLoop so OpenClipboard/compression never stalls input.
 
             // Inactivity watchdog: if client drops without clean disconnect, pause streaming (restore displays & lock if RDP)
             if (has_active_client_.load(std::memory_order_relaxed) &&
@@ -1746,7 +1745,12 @@ private:
                         SwitchThreadToInputDesktop();
                         int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
-                        if (clipboard_sync_.ApplyRemotePayload(clip_payload, clip_fmt, now_ms)) {
+                        bool applied = false;
+                        {
+                            std::lock_guard<std::mutex> clk(clipboard_sync_mutex_);
+                            applied = clipboard_sync_.ApplyRemotePayload(clip_payload, clip_fmt, now_ms);
+                        }
+                        if (applied) {
                             OMNI_LOG_ACT("ClipboardAppliedHostFromClient: fmt=%u bytes=%zu",
                                           static_cast<unsigned>(clip_fmt), clip_payload.size());
                         } else {
@@ -2056,6 +2060,38 @@ private:
         }
     }
 
+    void ClipboardPollLoop() {
+        bool was_client_active_for_clip = false;
+        while (running_.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            if (!running_.load(std::memory_order_relaxed)) break;
+            if (!has_active_client_.load(std::memory_order_relaxed)) {
+                was_client_active_for_clip = false;
+                continue;
+            }
+            if (!IsInputDesktopDefault()) continue;
+            SwitchThreadToInputDesktop();
+
+            std::string local_clip;
+            uint8_t local_fmt = omni::CLIPBOARD_FORMAT_TEXT;
+            bool should_send = false;
+            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            {
+                std::lock_guard<std::mutex> clk(clipboard_sync_mutex_);
+                if (!was_client_active_for_clip) {
+                    was_client_active_for_clip = true;
+                    clipboard_sync_.SeedSequence(GetClipboardSequenceNumber());
+                } else {
+                    should_send = clipboard_sync_.PollLocalPayload(local_clip, local_fmt, now_ms);
+                }
+            }
+            if (should_send) {
+                SendClipboardPayload(local_clip, local_fmt);
+            }
+        }
+    }
+
     void DiscoveryBeaconLoop() {
         auto last_bcast = std::chrono::steady_clock::now();
         sockaddr_in bcast_addr = {};
@@ -2117,6 +2153,7 @@ private:
 
     std::atomic<bool> running_{false};
     std::thread input_thread_;
+    std::thread clipboard_thread_;
     std::thread disc_thread_;
     std::function<void()> force_idr_cb_;
     std::atomic<int64_t> last_idr_trigger_ms_{0};
@@ -2148,6 +2185,7 @@ private:
 
     std::atomic<uint32_t> clipboard_tx_id_{1};
     omni::common::ClipboardReassembler clipboard_reassembler_;
+    std::mutex clipboard_sync_mutex_;
     omni::common::ClipboardSyncState clipboard_sync_;
 };
 

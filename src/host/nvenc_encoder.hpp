@@ -1039,7 +1039,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 capi->SetValue(&CODECAPI_AVLowLatencyMode, &v_low);
                 VARIANT v_bf = {}; v_bf.vt = VT_UI4; v_bf.ulVal = 0;
                 capi->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bf);
-                VARIANT v_gop = {}; v_gop.vt = VT_UI4; v_gop.ulVal = 300;
+                VARIANT v_gop = {}; v_gop.vt = VT_UI4; v_gop.ulVal = 180;
                 capi->SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
                 VARIANT v_qvs = {}; v_qvs.vt = VT_UI4; v_qvs.ulVal = 0; // Ultra-low latency speed bias
                 capi->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);

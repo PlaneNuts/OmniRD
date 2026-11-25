@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <emmintrin.h>
@@ -1431,14 +1432,20 @@ int main(int argc, char* argv[]) {
         std::vector<std::unique_ptr<AsyncStreamDecoder>> decoders;
 
         std::mutex remote_clip_mutex;
+        std::condition_variable clip_cv;
         std::string pending_remote_clip;
         uint8_t pending_remote_clip_format = omni::CLIPBOARD_FORMAT_TEXT;
         bool has_pending_remote_clip = false;
-        net_engine.SetClipboardCallback([&remote_clip_mutex, &pending_remote_clip, &pending_remote_clip_format, &has_pending_remote_clip](const std::string& payload, uint8_t format) {
-            std::lock_guard<std::mutex> lock(remote_clip_mutex);
-            pending_remote_clip = payload;
-            pending_remote_clip_format = format;
-            has_pending_remote_clip = true;
+        std::atomic<bool> clip_enabled_flag{enable_clipboard};
+        std::atomic<bool> clip_worker_running{false};
+        net_engine.SetClipboardCallback([&remote_clip_mutex, &clip_cv, &pending_remote_clip, &pending_remote_clip_format, &has_pending_remote_clip](const std::string& payload, uint8_t format) {
+            {
+                std::lock_guard<std::mutex> lock(remote_clip_mutex);
+                pending_remote_clip = payload;
+                pending_remote_clip_format = format;
+                has_pending_remote_clip = true;
+            }
+            clip_cv.notify_one();
         });
 
         net_engine.SetFrameCallback([&decoders, &net_engine](
@@ -2307,9 +2314,45 @@ int main(int argc, char* argv[]) {
         std::vector<uint8_t> sharpen_scratch;
         auto start_time = std::chrono::steady_clock::now();
         auto last_hello_time = start_time;
-        auto last_clipboard_poll = start_time;
-        omni::common::ClipboardSyncState clipboard_sync;
-        clipboard_sync.SeedSequence(GetClipboardSequenceNumber());
+        clip_worker_running.store(true, std::memory_order_release);
+        std::thread clip_worker_thread([&]() {
+            omni::common::ClipboardSyncState clipboard_sync;
+            clipboard_sync.SeedSequence(GetClipboardSequenceNumber());
+            while (clip_worker_running.load(std::memory_order_acquire)) {
+                std::string to_apply;
+                uint8_t apply_fmt = omni::CLIPBOARD_FORMAT_TEXT;
+                bool do_apply = false;
+                {
+                    std::unique_lock<std::mutex> lk(remote_clip_mutex);
+                    clip_cv.wait_for(lk, std::chrono::milliseconds(120), [&]() {
+                        return !clip_worker_running.load(std::memory_order_acquire) || has_pending_remote_clip;
+                    });
+                    if (!clip_worker_running.load(std::memory_order_acquire)) break;
+                    if (has_pending_remote_clip) {
+                        to_apply.swap(pending_remote_clip);
+                        apply_fmt = pending_remote_clip_format;
+                        has_pending_remote_clip = false;
+                        do_apply = clip_enabled_flag.load(std::memory_order_acquire);
+                    }
+                }
+                if (!clip_enabled_flag.load(std::memory_order_acquire)) continue;
+
+                int64_t clip_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                if (do_apply && clipboard_sync.ApplyRemotePayload(to_apply, apply_fmt, clip_now_ms)) {
+                    OMNI_LOG_ACT("ClipboardAppliedClientFromHost: fmt=%u bytes=%zu",
+                                  static_cast<unsigned>(apply_fmt), to_apply.size());
+                }
+
+                std::string local_clip;
+                uint8_t local_fmt = omni::CLIPBOARD_FORMAT_TEXT;
+                if (clipboard_sync.PollLocalPayload(local_clip, local_fmt, clip_now_ms)) {
+                    net_engine.SendClipboardPayload(local_clip, local_fmt);
+                    OMNI_LOG_ACT("ClipboardSentClientToHost: fmt=%u bytes=%zu",
+                                  static_cast<unsigned>(local_fmt), local_clip.size());
+                }
+            }
+        });
         auto last_ui_redraw = start_time;
         auto last_bitrate_time = start_time;
         uint64_t last_bytes_received = net_engine.GetBytesReceived();
@@ -2893,11 +2936,13 @@ int main(int argc, char* argv[]) {
                                     OMNI_LOG_ACT("WebcamToggle: %s (trigger=options stream=%d)", on ? "ON" : "OFF", stream_idx);
                                 } else if (oid == OptId::Clipboard) {
                                     enable_clipboard = !enable_clipboard;
+                                    clip_enabled_flag.store(enable_clipboard, std::memory_order_release);
                                     if (!enable_clipboard) {
                                         std::lock_guard<std::mutex> lk(remote_clip_mutex);
                                         pending_remote_clip.clear();
                                         has_pending_remote_clip = false;
                                     }
+                                    clip_cv.notify_one();
                                     for (auto& s : streams) { s->clipboard_enabled = enable_clipboard; s->ui_dirty = true; }
                                     OMNI_LOG_ACT("ClipboardToggle: %s (trigger=options stream=%d)", enable_clipboard ? "ON" : "OFF", stream_idx);
                                 } else if (oid == OptId::Printers) {
@@ -3028,40 +3073,6 @@ int main(int argc, char* argv[]) {
 
             pump_sdl_events();
             if (!running) break;
-
-            // Bidirectional Client <-> Host Clipboard Sync (Text, Images & Files) on UI thread
-            auto clip_now_tp = std::chrono::steady_clock::now();
-            if (enable_clipboard) {
-                int64_t clip_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(clip_now_tp.time_since_epoch()).count();
-                {
-                    std::string to_apply;
-                    uint8_t apply_fmt = omni::CLIPBOARD_FORMAT_TEXT;
-                    bool do_apply = false;
-                    {
-                        std::lock_guard<std::mutex> lock(remote_clip_mutex);
-                        if (has_pending_remote_clip) {
-                            to_apply.swap(pending_remote_clip);
-                            apply_fmt = pending_remote_clip_format;
-                            has_pending_remote_clip = false;
-                            do_apply = true;
-                        }
-                    }
-                    if (do_apply && clipboard_sync.ApplyRemotePayload(to_apply, apply_fmt, clip_now_ms)) {
-                        OMNI_LOG_ACT("ClipboardAppliedClientFromHost: fmt=%u bytes=%zu",
-                                      static_cast<unsigned>(apply_fmt), to_apply.size());
-                    }
-                }
-                if (std::chrono::duration_cast<std::chrono::milliseconds>(clip_now_tp - last_clipboard_poll).count() >= 120) {
-                    last_clipboard_poll = clip_now_tp;
-                    std::string local_clip;
-                    uint8_t local_fmt = omni::CLIPBOARD_FORMAT_TEXT;
-                    if (clipboard_sync.PollLocalPayload(local_clip, local_fmt, clip_now_ms)) {
-                        net_engine.SendClipboardPayload(local_clip, local_fmt);
-                        OMNI_LOG_ACT("ClipboardSentClientToHost: fmt=%u bytes=%zu",
-                                      static_cast<unsigned>(local_fmt), local_clip.size());
-                    }
-                }
-            }
 
             // Update network bitrate & ping host every 500ms for Developer HUD true latency calculation
             auto now_tp = std::chrono::steady_clock::now();
@@ -3411,6 +3422,11 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        clip_worker_running.store(false, std::memory_order_release);
+        clip_cv.notify_all();
+        if (clip_worker_thread.joinable()) {
+            clip_worker_thread.join();
+        }
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         tcp_res_client.Stop();
         net_engine.Shutdown();

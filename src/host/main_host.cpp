@@ -2192,6 +2192,7 @@ int main(int argc, char* argv[]) {
                     g_high_res_timer.SetActive(is_connected && displays_awake);
                     if (is_connected && displays_awake && active_mons > 0 &&
                         !pipeline.IsEnsureWorkerActive() &&
+                        !ParsecVddManager::IsLedgerSweepSuppressed() &&
                         active_mons >= pipeline.GetDesiredMonitors() &&
                         IsInputDesktopDefault()) {
                         static auto s_last_win_guard = std::chrono::steady_clock::time_point{};

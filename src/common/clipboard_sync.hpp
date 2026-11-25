@@ -25,7 +25,124 @@
 
 namespace omni::common {
 
-constexpr size_t CLIPBOARD_TEXT_MAX_BYTES = 65536;
+constexpr size_t CLIPBOARD_TEXT_MAX_BYTES = 4 * 1024 * 1024;
+constexpr uint8_t CLIPBOARD_FORMAT_COMPRESSED_BIT = 0x80;
+
+// Fast lossless LZ77-style byte compressor tailored for clipboard UTF-8 text / file blobs.
+// Wire format: uint32_t LE raw_size + token stream:
+//   tag < 0x80 : (tag + 1) raw literal bytes follow
+//   tag >= 0x80: backref length = (tag & 0x7F) + 3, followed by uint16_t LE distance (1..65535)
+inline bool CompressClipboardPayload(const std::string& raw, std::string& out_compressed) {
+    out_compressed.clear();
+    if (raw.size() < 128 || raw.size() > CLIPBOARD_MAX_BYTES) return false;
+
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(raw.data());
+    const size_t n = raw.size();
+    std::string out;
+    out.reserve(4 + n / 2);
+    uint32_t raw_sz = static_cast<uint32_t>(n);
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((raw_sz >> (i * 8)) & 0xFFu));
+
+    std::vector<int32_t> head(4096, -1);
+    auto hash3 = [&](size_t p) -> uint32_t {
+        uint32_t v = static_cast<uint32_t>(src[p]) |
+                     (static_cast<uint32_t>(src[p + 1]) << 8) |
+                     (static_cast<uint32_t>(src[p + 2]) << 16);
+        return ((v * 2654435761u) >> 20) & 0xFFFu;
+    };
+
+    size_t pos = 0;
+    size_t lit_start = 0;
+    auto flush_literals = [&](size_t end_pos) {
+        size_t i = lit_start;
+        while (i < end_pos) {
+            size_t chunk = std::min<size_t>(128, end_pos - i);
+            out.push_back(static_cast<char>(chunk - 1));
+            out.append(reinterpret_cast<const char*>(src + i), chunk);
+            i += chunk;
+        }
+        lit_start = end_pos;
+    };
+
+    while (pos + 3 <= n) {
+        uint32_t h = hash3(pos);
+        int32_t prev = head[h];
+        head[h] = static_cast<int32_t>(pos);
+
+        size_t best_len = 0;
+        size_t best_dist = 0;
+        if (prev >= 0) {
+            size_t p = static_cast<size_t>(prev);
+            size_t dist = pos - p;
+            if (dist >= 1 && dist <= 65535 &&
+                src[p] == src[pos] && src[p + 1] == src[pos + 1] && src[p + 2] == src[pos + 2]) {
+                size_t max_l = std::min<size_t>(130, n - pos);
+                size_t l = 3;
+                while (l < max_l && src[p + l] == src[pos + l]) {
+                    ++l;
+                }
+                if (l >= 4 || dist < 4096) {
+                    best_len = l;
+                    best_dist = dist;
+                }
+            }
+        }
+
+        if (best_len >= 3) {
+            if (pos > lit_start) flush_literals(pos);
+            out.push_back(static_cast<char>(0x80u | ((best_len - 3) & 0x7Fu)));
+            out.push_back(static_cast<char>(best_dist & 0xFFu));
+            out.push_back(static_cast<char>((best_dist >> 8) & 0xFFu));
+            for (size_t k = 1; k < best_len && (pos + k + 3) <= n; ++k) {
+                head[hash3(pos + k)] = static_cast<int32_t>(pos + k);
+            }
+            pos += best_len;
+            lit_start = pos;
+            if (out.size() >= n) return false;
+        } else {
+            ++pos;
+            if (out.size() + (pos - lit_start) >= n) return false;
+        }
+    }
+    if (lit_start < n) flush_literals(n);
+    if (out.size() >= n) return false;
+    out_compressed = std::move(out);
+    return true;
+}
+
+inline bool DecompressClipboardPayload(const std::string& comp, std::string& out_raw) {
+    out_raw.clear();
+    if (comp.size() < 4) return false;
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(comp.data());
+    uint32_t raw_sz = static_cast<uint32_t>(src[0]) |
+                      (static_cast<uint32_t>(src[1]) << 8) |
+                      (static_cast<uint32_t>(src[2]) << 16) |
+                      (static_cast<uint32_t>(src[3]) << 24);
+    if (raw_sz == 0 || raw_sz > CLIPBOARD_MAX_BYTES) return false;
+
+    out_raw.reserve(raw_sz);
+    size_t i = 4;
+    while (i < comp.size()) {
+        uint8_t tag = src[i++];
+        if ((tag & 0x80u) == 0) {
+            size_t lit_len = static_cast<size_t>(tag) + 1;
+            if (i + lit_len > comp.size() || out_raw.size() + lit_len > raw_sz) return false;
+            out_raw.append(reinterpret_cast<const char*>(src + i), lit_len);
+            i += lit_len;
+        } else {
+            if (i + 2 > comp.size()) return false;
+            size_t match_len = static_cast<size_t>(tag & 0x7Fu) + 3;
+            size_t dist = static_cast<size_t>(src[i]) | (static_cast<size_t>(src[i + 1]) << 8);
+            i += 2;
+            if (dist == 0 || dist > out_raw.size() || out_raw.size() + match_len > raw_sz) return false;
+            for (size_t k = 0; k < match_len; ++k) {
+                char ch = out_raw[out_raw.size() - dist];
+                out_raw.push_back(ch);
+            }
+        }
+    }
+    return out_raw.size() == raw_sz;
+}
 
 struct ClipboardFileEntry {
     std::string rel_path_utf8;
@@ -523,31 +640,40 @@ inline std::vector<std::vector<uint8_t>> BuildClipboardFragments(
     uint32_t transfer_id,
     uint8_t format = CLIPBOARD_FORMAT_TEXT) {
     std::vector<std::vector<uint8_t>> packets;
-    size_t max_allowed = (format == CLIPBOARD_FORMAT_TEXT) ? CLIPBOARD_TEXT_MAX_BYTES : CLIPBOARD_MAX_BYTES;
+    uint8_t base_format = format & 0x7Fu;
+    size_t max_allowed = (base_format == CLIPBOARD_FORMAT_TEXT) ? CLIPBOARD_TEXT_MAX_BYTES : CLIPBOARD_MAX_BYTES;
     if (payload.empty() || payload.size() > max_allowed) {
         return packets;
     }
 
-    uint16_t total_frags = static_cast<uint16_t>((payload.size() + CLIPBOARD_CHUNK_BYTES - 1) / CLIPBOARD_CHUNK_BYTES);
-    uint64_t hash = ComputeClipboardFnv1a64(payload);
-    uint32_t total_bytes = static_cast<uint32_t>(payload.size());
+    uint8_t wire_format = base_format;
+    std::string compressed;
+    const std::string* wire_ptr = &payload;
+    if (base_format != CLIPBOARD_FORMAT_IMAGE && CompressClipboardPayload(payload, compressed)) {
+        wire_ptr = &compressed;
+        wire_format |= CLIPBOARD_FORMAT_COMPRESSED_BIT;
+    }
+
+    uint16_t total_frags = static_cast<uint16_t>((wire_ptr->size() + CLIPBOARD_CHUNK_BYTES - 1) / CLIPBOARD_CHUNK_BYTES);
+    uint64_t hash = ComputeClipboardFnv1a64(*wire_ptr);
+    uint32_t total_bytes = static_cast<uint32_t>(wire_ptr->size());
     packets.reserve(total_frags);
 
     for (uint16_t i = 0; i < total_frags; ++i) {
         size_t offset = static_cast<size_t>(i) * CLIPBOARD_CHUNK_BYTES;
-        uint16_t chunk_len = static_cast<uint16_t>(std::min<size_t>(CLIPBOARD_CHUNK_BYTES, payload.size() - offset));
+        uint16_t chunk_len = static_cast<uint16_t>(std::min<size_t>(CLIPBOARD_CHUNK_BYTES, wire_ptr->size() - offset));
 
         std::vector<uint8_t> pkt_bytes(CLIPBOARD_FRAGMENT_HEADER_SIZE + chunk_len, 0);
         auto* pkt = reinterpret_cast<ClipboardFragmentPacket*>(pkt_bytes.data());
         pkt->msg_type = msg_type;
-        pkt->format = format;
+        pkt->format = wire_format;
         pkt->fragment_idx = i;
         pkt->total_fragments = total_frags;
         pkt->chunk_len = chunk_len;
         pkt->transfer_id = transfer_id;
         pkt->total_bytes = total_bytes;
         pkt->content_hash = hash;
-        std::memcpy(pkt_bytes.data() + CLIPBOARD_FRAGMENT_HEADER_SIZE, payload.data() + offset, chunk_len);
+        std::memcpy(pkt_bytes.data() + CLIPBOARD_FRAGMENT_HEADER_SIZE, wire_ptr->data() + offset, chunk_len);
         packets.push_back(std::move(pkt_bytes));
     }
     return packets;
@@ -562,9 +688,10 @@ public:
         ClipboardFragmentPacket hdr = {};
         std::memcpy(&hdr, raw, CLIPBOARD_FRAGMENT_HEADER_SIZE);
 
-        if ((hdr.format != CLIPBOARD_FORMAT_TEXT &&
-             hdr.format != CLIPBOARD_FORMAT_FILES &&
-             hdr.format != CLIPBOARD_FORMAT_IMAGE) ||
+        uint8_t base_fmt = hdr.format & 0x7Fu;
+        if ((base_fmt != CLIPBOARD_FORMAT_TEXT &&
+             base_fmt != CLIPBOARD_FORMAT_FILES &&
+             base_fmt != CLIPBOARD_FORMAT_IMAGE) ||
             hdr.total_fragments == 0 ||
             hdr.fragment_idx >= hdr.total_fragments ||
             hdr.total_bytes == 0 || hdr.total_bytes > CLIPBOARD_MAX_BYTES ||
@@ -609,8 +736,21 @@ public:
         if (ComputeClipboardFnv1a64(buffer_) != expected_hash_) {
             return false;
         }
-        if (out_format) *out_format = active_format_;
-        out_complete_payload.swap(buffer_);
+        bool is_compressed = (active_format_ & CLIPBOARD_FORMAT_COMPRESSED_BIT) != 0;
+        uint8_t clean_fmt = active_format_ & 0x7Fu;
+        if (is_compressed) {
+            std::string decompressed;
+            if (!DecompressClipboardPayload(buffer_, decompressed)) {
+                return false;
+            }
+            if (clean_fmt == CLIPBOARD_FORMAT_TEXT && decompressed.size() > CLIPBOARD_TEXT_MAX_BYTES) {
+                return false;
+            }
+            out_complete_payload.swap(decompressed);
+        } else {
+            out_complete_payload.swap(buffer_);
+        }
+        if (out_format) *out_format = clean_fmt;
         return true;
     }
 

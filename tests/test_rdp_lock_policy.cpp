@@ -218,13 +218,13 @@ void TestCapturePacingIntervals() {
 
     OMNI_CHECK(ComputeIdleFloorIntervalUs(20'000) == 16'000, "Recent activity (<2s) keeps 60 Hz floor");
     OMNI_CHECK(ComputeIdleFloorIntervalUs(1'500'000) == 16'000, "Active tail (1.5s) keeps 60 Hz across window drags & animation gaps");
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(2'500'000) == 33'000, "Settling desktop (2-5s) glides smoothly to 30 FPS (33ms)");
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(6'000'000) == 125'000, "Deep idle desktop (>=5s) relaxes to 8 FPS (125ms, no harsh 250ms freeze)");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(2'500'000) == 33'000, "Settling desktop (2-5s) holds smooth 30 FPS (33ms)");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(6'000'000) == 33'000, "Idle desktop (>=2s) holds smooth 30 FPS floor (prevents Freeze50ms & VEnc downclocking)");
 
     // Remote mouse/key input wakes capture out of idle floor immediately even before dirty pixels appear
     int64_t no_input_age = ComputeEffectiveActivityAgeUs(8'000'000, 1'000'000, 0);
-    OMNI_CHECK(no_input_age == 7'000'000 && ComputeIdleFloorIntervalUs(no_input_age) == 125'000,
-                "Without input boost, stale dirty frame remains idle");
+    OMNI_CHECK(no_input_age == 7'000'000 && ComputeIdleFloorIntervalUs(no_input_age) == 33'000,
+                "Without input boost, stale dirty frame remains at smooth 30 FPS floor");
 
     int64_t input_boosted_age = ComputeEffectiveActivityAgeUs(8'000'000, 1'000'000, 7'980'000);
     OMNI_CHECK(input_boosted_age == 20'000 && ComputeIdleFloorIntervalUs(input_boosted_age) == 16'000,
@@ -441,20 +441,23 @@ void TestConnectingAnimRandomRange() {
 void TestClipboardSyncProtocolAndLoopPrevention() {
     using namespace omni::common;
 
-    // 1. Multi-fragment reassembly (125 * 28 = 3500B payload -> 3 fragments: 1200 + 1200 + 1100)
+    // 1. Multi-fragment reassembly (varied non-trivial payload -> multiple fragments: out-of-order delivery)
     std::string big_text;
-    big_text.reserve(3500);
-    for (int i = 0; i < 125; ++i) {
-        big_text += "Omni_RD clipboard <-> sync\n";
+    big_text.reserve(4500);
+    uint32_t prng = 0x13572468u;
+    for (int i = 0; i < 4500; ++i) {
+        prng = prng * 1664525u + 1013904223u;
+        big_text.push_back(static_cast<char>(' ' + ((prng >> 16) % 95)));
     }
     auto frags = BuildClipboardFragments(big_text, omni::INPUT_MSG_CLIPBOARD, 42);
-    OMNI_CHECK(frags.size() == 3, "3500B payload splits cleanly into 3 fragments");
+    OMNI_CHECK(frags.size() == 4, "4500B high-entropy payload splits cleanly into 4 fragments");
 
     ClipboardReassembler reasm;
     std::string out;
-    // Out-of-order fragment delivery (2, 0, 1)
-    OMNI_CHECK(!reasm.AcceptFragment(frags[2].data(), frags[2].size(), out), "Wait until all 3 fragments arrive");
-    OMNI_CHECK(!reasm.AcceptFragment(frags[0].data(), frags[0].size(), out), "Still missing fragment 1");
+    // Out-of-order fragment delivery (3, 0, 2, 1)
+    OMNI_CHECK(!reasm.AcceptFragment(frags[3].data(), frags[3].size(), out), "Wait until all 4 fragments arrive");
+    OMNI_CHECK(!reasm.AcceptFragment(frags[0].data(), frags[0].size(), out), "Still missing fragments 1 and 2");
+    OMNI_CHECK(!reasm.AcceptFragment(frags[2].data(), frags[2].size(), out), "Still missing fragment 1");
     OMNI_CHECK(reasm.AcceptFragment(frags[1].data(), frags[1].size(), out), "Completes on last missing fragment");
     OMNI_CHECK(out == big_text, "Reassembled UTF-8 text must match original byte-for-byte");
 
@@ -486,9 +489,14 @@ void TestClipboardSyncProtocolAndLoopPrevention() {
     OMNI_CHECK(IsSafeRelativeClipboardPath("Docs/report_final.pdf"), "Accept clean relative subpath");
 
     std::vector<std::string> tx_roots = { "hello.txt", "SubDir" };
+    std::string rand_blob_a(1800, '\0');
+    std::string rand_blob_b(2400, '\0');
+    uint32_t f_prng = 0x2468ACE1u;
+    for (char& ch : rand_blob_a) { f_prng = f_prng * 1664525u + 1013904223u; ch = static_cast<char>(f_prng >> 24); }
+    for (char& ch : rand_blob_b) { f_prng = f_prng * 1664525u + 1013904223u; ch = static_cast<char>(f_prng >> 24); }
     std::vector<ClipboardFileEntry> tx_files = {
-        { "hello.txt", std::string(1800, 'H') },
-        { "SubDir/nested.bin", std::string(2400, 'N') }
+        { "hello.txt", rand_blob_a },
+        { "SubDir/nested.bin", rand_blob_b }
     };
     std::string file_blob;
     OMNI_CHECK(SerializeClipboardFiles(tx_roots, tx_files, file_blob), "Serialize files for CF_HDROP sync");
@@ -2309,6 +2317,93 @@ void TestTaskbarMergeAndTrayMonitorMapping() {
                 "Layout settling/ready SessionNoticeType wire IDs must match protocol contract");
 }
 
+void TestLargeClipboardAndMultiLaunchContinuity() {
+    using namespace omni::common;
+
+    // 1. Large UTF-8 clipboard text (> 64 KB) must NOT be truncated and must compress & reassemble cleanly
+    OMNI_CHECK(CLIPBOARD_TEXT_MAX_BYTES >= 1024 * 1024,
+                "CLIPBOARD_TEXT_MAX_BYTES must allow multi-megabyte text pastes (>= 1 MB)");
+
+    std::string large_text;
+    large_text.reserve(520000);
+    for (int i = 0; i < 8000; ++i) {
+        large_text += "Line " + std::to_string(i) + ": Omni RD seamless multi-monitor clipboard transfer test payload.\n";
+    }
+    OMNI_CHECK(large_text.size() > 65536 && large_text.size() <= CLIPBOARD_TEXT_MAX_BYTES,
+                "Test text exceeds legacy 64 KB limit cleanly");
+
+    std::string comp_blob;
+    OMNI_CHECK(CompressClipboardPayload(large_text, comp_blob) && comp_blob.size() * 2 < large_text.size(),
+                "Structured large text must compress >2x via LZ77");
+    std::string decomp_blob;
+    OMNI_CHECK(DecompressClipboardPayload(comp_blob, decomp_blob) && decomp_blob == large_text,
+                "DecompressClipboardPayload must recover >500 KB text byte-for-byte");
+
+    auto large_frags = BuildClipboardFragments(large_text, omni::INPUT_MSG_CLIPBOARD, 777, omni::CLIPBOARD_FORMAT_TEXT);
+    OMNI_CHECK(!large_frags.empty() && large_frags.size() < 200,
+                ">500 KB text must compactly fragment via wire compression");
+
+    ClipboardReassembler large_reasm;
+    std::string reasm_large;
+    uint8_t reasm_fmt = 255;
+    bool done_large = false;
+    // Reverse order delivery tests out-of-order + compressed flag stripping
+    for (size_t i = large_frags.size(); i > 0; --i) {
+        done_large = large_reasm.AcceptFragment(large_frags[i - 1].data(), large_frags[i - 1].size(), reasm_large, &reasm_fmt);
+    }
+    OMNI_CHECK(done_large && reasm_fmt == omni::CLIPBOARD_FORMAT_TEXT && reasm_large == large_text,
+                "Reassembled >500 KB text must match byte-for-byte with clean TEXT format ID");
+
+    // 2. High-entropy >64 KB incompressible text must fall back cleanly to raw wire without truncation
+    std::string rand_large(260000, '\0');
+    uint32_t rng = 0x9E3779B9u;
+    for (size_t i = 0; i < rand_large.size(); ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        rand_large[i] = static_cast<char>('A' + ((rng >> 20) % 26));
+    }
+    auto rand_frags = BuildClipboardFragments(rand_large, omni::INPUT_MSG_CLIPBOARD, 778, omni::CLIPBOARD_FORMAT_TEXT);
+    OMNI_CHECK(rand_frags.size() > 180, "Incompressible 260 KB text stays within UDP fragment protocol bounds");
+    ClipboardReassembler rand_reasm;
+    std::string rx_rand;
+    uint8_t rx_rand_fmt = 255;
+    bool done_rand = false;
+    for (size_t i = 0; i < rand_frags.size(); ++i) {
+        done_rand = rand_reasm.AcceptFragment(rand_frags[i].data(), rand_frags[i].size(), rx_rand, &rx_rand_fmt);
+    }
+    OMNI_CHECK(done_rand && rx_rand_fmt == omni::CLIPBOARD_FORMAT_TEXT && rx_rand == rand_large,
+                "Incompressible >250 KB text must round-trip cleanly");
+
+    // 3. Multi-launch window placement continuity: simulate Launch 1 recording 25+ Monitor 2 windows,
+    //    then Launch 2/3/4 enumerating live windows after unlock and resolving back to Monitor 2.
+    WindowLayoutLedger ledger;
+    const DisplayWorkRect mon0{ 0, 0, 1920, 1019 };
+    const DisplayWorkRect mon1{ 1920, 0, 3840, 1019 };
+    for (uint64_t i = 1; i <= 30; ++i) {
+        size_t mon_ord = (i % 2 == 0) ? 1 : 0;
+        const DisplayWorkRect& mr = (mon_ord == 1) ? mon1 : mon0;
+        std::string key = WindowLayoutLedger::BuildAppKey("app" + std::to_string(i) + ".exe", "WinClass");
+        auto rec = WindowLayoutLedger::MakeRecordFromRects(
+            mon_ord, mr, DisplayWorkRect{ mr.left + 80, mr.top + 60, mr.left + 900, mr.top + 700 },
+            (i % 3 == 0), false, 1000 + static_cast<int64_t>(i));
+        ledger.RecordWindow(0xABC000ULL + i, key, rec);
+    }
+    // Even if Launch 2->3->4 momentarily starts collapsed on Monitor 0 (live src_ordinal=0),
+    // every single HWND resolves back to its original Launch 1 monitor ordinal without scrambling.
+    int m0_cnt = 0, m1_cnt = 0;
+    for (uint64_t i = 1; i <= 30; ++i) {
+        std::string key = WindowLayoutLedger::BuildAppKey("app" + std::to_string(i) + ".exe", "WinClass");
+        size_t resolved = ledger.ResolveTargetMonitorOrdinal(0xABC000ULL + i, key, 0, 2, true);
+        if (resolved == 0) ++m0_cnt;
+        else if (resolved == 1) ++m1_cnt;
+    }
+    OMNI_CHECK(m0_cnt == 15 && m1_cnt == 15,
+                "All 30 windows across Launches 2..4 must resolve deterministically back to original monitors");
+
+    // 4. Verify idle frame floor never regresses into >50ms Freeze territory
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(60'000'000) <= 33'000,
+                "Even after 60s static idle, stream floor stays <=33ms (zero Freeze50ms & steady VEnc clock)");
+}
+
 } // namespace
 
 int main() {
@@ -2345,6 +2440,7 @@ int main() {
     TestWindowLayoutLedgerAndMultiMonitorContinuity();
     TestMttVddConfigAndAllResolutions();
     TestTaskbarMergeAndTrayMonitorMapping();
+    TestLargeClipboardAndMultiLaunchContinuity();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

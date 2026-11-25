@@ -117,8 +117,8 @@ public:
         std::lock_guard<std::mutex> lock(playback_mutex_);
         if (!playback_stream_) return;
 
-        // Keep jitter buffer tight (<60ms) so remote audio stays synchronized with 60-240 FPS video
-        constexpr int kMaxQueuedBytes = static_cast<int>(HOST_AUDIO_SAMPLE_RATE * HOST_AUDIO_CHANNELS * sizeof(int16_t) * 60 / 1000);
+        // Keep jitter buffer tight (<25ms) so remote audio stays synchronized with 60 FPS video
+        constexpr int kMaxQueuedBytes = static_cast<int>(HOST_AUDIO_SAMPLE_RATE * HOST_AUDIO_CHANNELS * sizeof(int16_t) * 25 / 1000);
         int queued = SDL_GetAudioStreamQueued(playback_stream_);
         if (queued > kMaxQueuedBytes) {
             SDL_ClearAudioStream(playback_stream_);
@@ -134,6 +134,10 @@ public:
             int prev_x10 = audio_latency_ms_x10_.load(std::memory_order_relaxed);
             double smoothed = (prev_x10 >= 0) ? (static_cast<double>(prev_x10) * 0.1 * 0.8 + inst_ms * 0.2) : inst_ms;
             audio_latency_ms_x10_.store(static_cast<int>(smoothed * 10.0 + 0.5), std::memory_order_relaxed);
+            last_audio_pkt_ms_.store(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count(),
+                std::memory_order_relaxed);
 
             uint64_t cnt = host_audio_packets_received_.fetch_add(1, std::memory_order_relaxed) + 1;
             if (cnt == 1) {
@@ -282,7 +286,15 @@ public:
     uint64_t GetHostAudioPacketsReceived() const { return host_audio_packets_received_.load(std::memory_order_relaxed); }
     double GetEstimatedAudioLatencyMs() const {
         int v = audio_latency_ms_x10_.load(std::memory_order_relaxed);
-        if (v >= 0) return static_cast<double>(v) * 0.1;
+        if (v >= 0) {
+            int64_t last_ms = last_audio_pkt_ms_.load(std::memory_order_relaxed);
+            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            // Do not keep an old transient buffer spike frozen on the HUD when Host audio goes silent
+            if (last_ms == 0 || (now_ms - last_ms) <= 450) {
+                return static_cast<double>(v) * 0.1;
+            }
+        }
         // Fallback baseline when remote audio is silent: 5ms WASAPI frame + one-way network latency
         double one_way = net_.GetOneWayLatencyMs();
         return (one_way > 0.0 || net_.GetRttMs() >= 0.0) ? (5.0 + one_way) : -1.0;
@@ -933,6 +945,7 @@ private:
     std::atomic<bool> host_audio_playback_enabled_{true};
     std::atomic<uint64_t> host_audio_packets_received_{0};
     std::atomic<int> audio_latency_ms_x10_{-1};
+    std::atomic<int64_t> last_audio_pkt_ms_{0};
 
     SDL_Camera* camera_ = nullptr;
     std::string preferred_webcam_name_;
