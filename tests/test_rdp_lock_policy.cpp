@@ -2238,6 +2238,13 @@ void TestTaskbarMergeAndTrayMonitorMapping() {
     OMNI_CHECK(ledger.ResolveMergedTaskbarSpec(1, live_one, 1, out1) && out1.thickness == 61,
                 "Merged Monitor 1 taskbar spec must recover persisted 61px height after 1-monitor gap");
 
+    // 2b. If Monitor 1 has NO persisted spec yet, NEVER copy Monitor 0's 3-row (92px) height onto Monitor 1!
+    WindowLayoutLedger single_mon_ledger;
+    single_mon_ledger.RecordTaskbarSpecs({ { 0, kTaskbarEdgeBottom, 92, 1920, 1080 } });
+    PersistedTaskbarSpec out_missing{};
+    OMNI_CHECK(!single_mon_ledger.ResolveMergedTaskbarSpec(1, live_one, 1, out_missing),
+                "Unknown Monitor 1 taskbar height must NEVER inherit Monitor 0's 3-row 92px height");
+
     // 3. Per-HWND persistence in window_layout.ini distinguishes two separate Edge windows
     //    (one on Monitor 0, one on Monitor 1) even across Host agent restarts!
     DisplayWorkRect mon0_work = { 0, 0, 1920, 988 };

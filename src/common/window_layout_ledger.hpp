@@ -242,8 +242,9 @@ public:
     }
 
     // Resolves the authoritative taskbar spec for monitor `monitor_ordinal` when targeting `dst_monitor_count`
-    // displays: uses live captured spec when available for that ordinal, and falls back to the persistent
-    // ledger when live capture had fewer monitors (e.g. 1-monitor physical gap after RDP disconnect).
+    // displays: uses live captured spec when available for that exact ordinal, and falls back ONLY to the
+    // persistent ledger entry for that exact ordinal. NEVER copies Monitor 0's height (e.g. 3-row 92px) onto
+    // Monitor 1+ when Monitor 1's own height is unknown.
     bool ResolveMergedTaskbarSpec(
         size_t monitor_ordinal,
         const PersistedTaskbarSpec* live_specs,
@@ -255,18 +256,6 @@ public:
         }
         if (GetTaskbarSpecForOrdinal(monitor_ordinal, out)) {
             return true;
-        }
-        if (live_specs && live_count > 0) {
-            size_t fb_idx = std::min(monitor_ordinal, live_count - 1);
-            if (live_specs[fb_idx].thickness > 0) {
-                out = live_specs[fb_idx];
-                return true;
-            }
-        }
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!taskbars_.empty()) {
-            out = taskbars_[std::min(monitor_ordinal, taskbars_.size() - 1)];
-            return out.thickness > 0;
         }
         return false;
     }
