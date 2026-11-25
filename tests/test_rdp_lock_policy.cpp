@@ -2245,6 +2245,24 @@ void TestTaskbarMergeAndTrayMonitorMapping() {
     OMNI_CHECK(!single_mon_ledger.ResolveMergedTaskbarSpec(1, live_one, 1, out_missing),
                 "Unknown Monitor 1 taskbar height must NEVER inherit Monitor 0's 3-row 92px height");
 
+    // 2c. A collapsed 1-monitor fallback taskbar (e.g. 40px after MttVDD disconnect) must NEVER
+    //     override Monitor 0's persisted multi-monitor 92px taskbar height!
+    PersistedTaskbarSpec live_one_shrunk[1] = { { 0, kTaskbarEdgeBottom, 40, 1920, 1080 } };
+    PersistedTaskbarSpec out0_persisted{};
+    OMNI_CHECK(ledger.ResolveMergedTaskbarSpec(0, live_one_shrunk, 1, out0_persisted) && out0_persisted.thickness == 92,
+                "1-monitor shrunk fallback height must NEVER override persisted 92px Monitor 0 height");
+
+    // 2d. Cursor resting on Monitor 1 desktop (cursor_in_taskbar=false) must NEVER drag a remembered
+    //     Monitor 0 window onto Monitor 1 during MinimizeEnd / unlock!
+    WindowLayoutLedger cur_ledger;
+    std::string putty_key = WindowLayoutLedger::BuildAppKey("putty.exe", "PuTTY");
+    cur_ledger.RecordWindow(0x333300ULL, putty_key,
+                            WindowLayoutLedger::MakeRecordFromRects(0, {0,0,1920,988}, {100,100,900,700}, false, false, 1000));
+    OMNI_CHECK(cur_ledger.ResolveTargetMonitorOrdinal(0x333300ULL, putty_key, 0, 2, true, true, 1, true, false) == 0,
+                "Cursor sitting on Monitor 1 outside taskbar must NEVER move Monitor 0 window to Monitor 1");
+    OMNI_CHECK(cur_ledger.ResolveTargetMonitorOrdinal(0x333300ULL, putty_key, 0, 2, true, true, 1, true, true) == 0,
+                "Remembered Monitor 0 HWND must stay on Monitor 0 unless live_detected collapsed without match");
+
     // 3. Per-HWND persistence in window_layout.ini distinguishes two separate Edge windows
     //    (one on Monitor 0, one on Monitor 1) even across Host agent restarts!
     DisplayWorkRect mon0_work = { 0, 0, 1920, 988 };

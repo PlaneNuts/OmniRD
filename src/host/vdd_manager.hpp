@@ -742,16 +742,60 @@ public:
         if (worker.joinable()) worker.join();
     }
 
-    static std::atomic<bool>& SuppressLedgerSweep() {
-        static std::atomic<bool> s_suppress{false};
-        return s_suppress;
+    static std::atomic<int>& SweepSuppressCount() {
+        static std::atomic<int> s_count{0};
+        return s_count;
+    }
+
+    static std::atomic<int64_t>& SweepSuppressUntilMs() {
+        static std::atomic<int64_t> s_until{0};
+        return s_until;
+    }
+
+    static int64_t SteadyNowMs() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    static void PushSweepSuppress() {
+        SweepSuppressCount().fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    static void PopSweepSuppress(int64_t cooldown_ms = 2000) {
+        if (cooldown_ms > 0) {
+            int64_t target = SteadyNowMs() + cooldown_ms;
+            int64_t prev = SweepSuppressUntilMs().load(std::memory_order_acquire);
+            while (target > prev &&
+                   !SweepSuppressUntilMs().compare_exchange_weak(prev, target, std::memory_order_acq_rel)) {}
+        }
+        int prev_cnt = SweepSuppressCount().fetch_sub(1, std::memory_order_acq_rel);
+        if (prev_cnt <= 0) {
+            SweepSuppressCount().store(0, std::memory_order_release);
+        }
+    }
+
+    static bool IsLedgerSweepSuppressed() {
+        if (SweepSuppressCount().load(std::memory_order_acquire) > 0) return true;
+        int64_t until = SweepSuppressUntilMs().load(std::memory_order_acquire);
+        return (until > 0 && SteadyNowMs() < until);
+    }
+
+    static bool IsDefaultDesktopActiveNow() {
+        HDESK hIn = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        if (!hIn) return false;
+        char name[64] = {};
+        DWORD needed = 0;
+        bool ok = (GetUserObjectInformationA(hIn, UOI_NAME, name, sizeof(name), &needed) != FALSE) &&
+                  (_stricmp(name, "Default") == 0);
+        CloseDesktop(hIn);
+        return ok;
     }
 
     bool RestorePhysicalDisplays(bool remove_virtual_after = true, bool skip_window_migration = false) {
         std::lock_guard<std::mutex> lock(vdd_mutex_);
         struct SweepGuard {
-            SweepGuard() { SuppressLedgerSweep().store(true, std::memory_order_release); }
-            ~SweepGuard() { SuppressLedgerSweep().store(false, std::memory_order_release); }
+            SweepGuard() { PushSweepSuppress(); }
+            ~SweepGuard() { PopSweepSuppress(2000); }
         } sweep_guard;
         local_curtain_.SetLocalInputBlocked(false);
         local_curtain_.Clear();
@@ -2238,7 +2282,8 @@ private:
             DWORD /*idEventThread*/,
             DWORD /*dwmsEventTime*/) {
             if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
-            if (ParsecVddManager::SuppressLedgerSweep().load(std::memory_order_acquire)) return;
+            if (ParsecVddManager::IsLedgerSweepSuppressed()) return;
+            if (!ParsecVddManager::IsDefaultDesktopActiveNow()) return;
             if (!ParsecVddManager::ShouldMigrateWindow(hwnd)) return;
 
             auto mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
@@ -2268,6 +2313,7 @@ private:
                 POINT pt{};
                 bool has_cur = false;
                 size_t cur_mon_ord = 0;
+                bool cursor_in_tb = false;
                 if (GetCursorPos(&pt)) {
                     for (size_t i = 0; i < mons.size(); ++i) {
                         const RECT& mr = mons[i].rc_monitor;
@@ -2277,10 +2323,27 @@ private:
                             break;
                         }
                     }
+                    struct TbHit { POINT pt; bool hit = false; } tb_hit{ pt, false };
+                    EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
+                        auto* th = reinterpret_cast<TbHit*>(lp);
+                        if (!IsWindowVisible(hw)) return TRUE;
+                        char cls[64] = {};
+                        if (!GetClassNameA(hw, cls, sizeof(cls))) return TRUE;
+                        if (_stricmp(cls, "Shell_TrayWnd") != 0 && _stricmp(cls, "Shell_SecondaryTrayWnd") != 0) {
+                            return TRUE;
+                        }
+                        RECT tr = {};
+                        if (GetWindowRect(hw, &tr) && PtInRect(&tr, th->pt)) {
+                            th->hit = true;
+                            return FALSE;
+                        }
+                        return TRUE;
+                    }, reinterpret_cast<LPARAM>(&tb_hit));
+                    cursor_in_tb = tb_hit.hit;
                 }
 
                 size_t desired_ord = LayoutLedger().ResolveTargetMonitorOrdinal(
-                    hid, app_key, cur_ord, mons.size(), true, has_cur, cur_mon_ord, true);
+                    hid, app_key, cur_ord, mons.size(), true, has_cur, cur_mon_ord, true, cursor_in_tb);
                 if (desired_ord != cur_ord && desired_ord < mons.size()) {
                     s_min_cooldown[hid] = now_ms;
                     const auto& dst_mon = mons[desired_ord];
@@ -2312,7 +2375,7 @@ private:
 
             if (event == EVENT_SYSTEM_MOVESIZEEND || event == EVENT_SYSTEM_MINIMIZEEND) {
                 if (IsIconic(hwnd) || mons.size() < 2) return;
-                if (ParsecVddManager::SuppressLedgerSweep().load(std::memory_order_acquire)) return;
+                if (ParsecVddManager::IsLedgerSweepSuppressed()) return;
                 RECT wr{};
                 if (!GetWindowRect(hwnd, &wr)) return;
                 HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -2353,24 +2416,14 @@ private:
             // is needed after installing or logging into Windows RDP / Physical sessions!
             size_t last_mon_count = 0;
             bool last_any_parsec = false;
-            auto is_default_desktop_active = []() -> bool {
-                HDESK hIn = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
-                if (!hIn) return false;
-                char name[64] = {};
-                DWORD needed = 0;
-                bool ok = (GetUserObjectInformationA(hIn, UOI_NAME, name, sizeof(name), &needed) != FALSE) &&
-                          (_stricmp(name, "Default") == 0);
-                CloseDesktop(hIn);
-                return ok;
-            };
 
-            if (!ParsecVddManager::SuppressLedgerSweep().load(std::memory_order_acquire)) {
+            if (!ParsecVddManager::IsLedgerSweepSuppressed()) {
                 auto init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
                 last_mon_count = init_mons.size();
                 for (const auto& m : init_mons) { if (m.is_parsec) { last_any_parsec = true; break; } }
-                if (init_mons.size() >= 2 && is_default_desktop_active()) {
+                if (init_mons.size() >= 2 && ParsecVddManager::IsDefaultDesktopActiveNow()) {
                     std::vector<NativeDisplayRect> init_specs;
-                    ParsecVddManager::CaptureMonitorTaskbarGeometry(init_mons, init_specs, true);
+                    ParsecVddManager::CaptureMonitorTaskbarGeometry(init_mons, init_specs, true, true);
                     ParsecVddManager::CaptureOpenWindowsOnMonitors(init_mons, true);
                     if (LayoutLedger().IsDirty()) {
                         LayoutLedger().SaveToFile(GetWindowLayoutLedgerPath());
@@ -2385,8 +2438,8 @@ private:
                 if (gm <= 0) break;
                 if (msg.message == WM_TIMER) {
                     ++tick_count;
-                    if (!ParsecVddManager::SuppressLedgerSweep().load(std::memory_order_acquire) &&
-                        is_default_desktop_active()) {
+                    if (!ParsecVddManager::IsLedgerSweepSuppressed() &&
+                        ParsecVddManager::IsDefaultDesktopActiveNow()) {
                         auto mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
                         bool any_parsec = false;
                         for (const auto& m : mons) { if (m.is_parsec) { any_parsec = true; break; } }
@@ -2399,8 +2452,8 @@ private:
                             (mons.size() >= 2) && !any_parsec &&
                             (last_mon_count <= 1 || last_any_parsec);
                         if (expanded_to_external_multi) {
-                            ParsecVddManager::SuppressLedgerSweep().store(true, std::memory_order_release);
-                            std::this_thread::sleep_for(300ms);
+                            ParsecVddManager::PushSweepSuppress();
+                            std::this_thread::sleep_for(350ms);
                             mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
                             any_parsec = false;
                             for (const auto& m : mons) { if (m.is_parsec) { any_parsec = true; break; } }
@@ -2425,7 +2478,7 @@ private:
                             }
                             last_mon_count = mons.size();
                             last_any_parsec = any_parsec;
-                            ParsecVddManager::SuppressLedgerSweep().store(false, std::memory_order_release);
+                            ParsecVddManager::PopSweepSuppress(2000);
                         } else {
                             last_mon_count = mons.size();
                             last_any_parsec = any_parsec;
@@ -2433,10 +2486,17 @@ private:
                             // so disconnecting RDP or Omni RD into a 1-monitor fallback never loses Monitor 2 state.
                             if ((tick_count % 7) == 0 && mons.size() >= 2) {
                                 std::vector<NativeDisplayRect> sweep_specs;
-                                ParsecVddManager::CaptureMonitorTaskbarGeometry(mons, sweep_specs, true);
+                                ParsecVddManager::CaptureMonitorTaskbarGeometry(mons, sweep_specs, true, true);
                                 ParsecVddManager::CaptureOpenWindowsOnMonitors(mons, true);
                             }
                         }
+                    } else if (!ParsecVddManager::IsDefaultDesktopActiveNow()) {
+                        // Track physical/virtual state across Winlogon so external multi-mon expand still fires after unlock
+                        auto mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
+                        bool any_parsec = false;
+                        for (const auto& m : mons) { if (m.is_parsec) { any_parsec = true; break; } }
+                        last_mon_count = mons.size();
+                        last_any_parsec = any_parsec;
                     }
                     if (LayoutLedger().IsDirty()) {
                         LayoutLedger().SaveToFile(GetWindowLayoutLedgerPath());
@@ -3082,14 +3142,15 @@ private:
         auto snaps_copy = snaps;
         uint32_t dpi_copy = saved_primary_dpi_;
         NotifyLayoutStatus(false, "Syncing virtual displays, taskbars & app layout...");
+        // Increment sweep suppress BEFORE spawning thread so DetachPhysicalDisplaysLocked returning
+        // never opens a race window before settle_thread_ starts or before CredProv finishes unlocking!
+        PushSweepSuppress();
         settle_thread_ = std::thread([this, gen, specs_copy, snaps_copy, dpi_copy]() mutable {
             struct SweepAndReadyGuard {
                 ParsecVddManager* self;
-                SweepAndReadyGuard(ParsecVddManager* s) : self(s) {
-                    SuppressLedgerSweep().store(true, std::memory_order_release);
-                }
+                SweepAndReadyGuard(ParsecVddManager* s) : self(s) {}
                 ~SweepAndReadyGuard() {
-                    SuppressLedgerSweep().store(false, std::memory_order_release);
+                    PopSweepSuppress(2000);
                     self->NotifyLayoutStatus(true, "Desktop layout synchronized.");
                 }
             } sweep_guard(this);
@@ -3107,6 +3168,12 @@ private:
                 return (settle_generation_.load(std::memory_order_acquire) != gen ||
                         !physical_displays_detached_.load(std::memory_order_acquire));
             };
+
+            // If workstation is currently unlocking (Winlogon -> Default via CredProv), wait up to 2.5s
+            // so Explorer & windows are live on Default desktop before applying taskbar & window layout.
+            for (int uw = 0; uw < 50 && !IsDefaultDesktopActiveNow(); ++uw) {
+                if (wait_cancelled(50)) return;
+            }
 
             // Pass 1 (fast async ~150ms): restore DPI, taskbars, and open window monitor placement
             // while Client holds the sleek Connecting Laser Stage animation!
@@ -3127,7 +3194,7 @@ private:
                 cur_virtual = GetAttachedMonitorAreas(true, false);
                 if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
                 if (snaps_copy.empty() && !cur_virtual.empty()) {
-                    snaps_copy = CaptureOpenWindowsOnMonitors(cur_virtual);
+                    snaps_copy = CaptureOpenWindowsOnMonitors(cur_virtual, false);
                 }
                 if (!snaps_copy.empty() && !cur_virtual.empty()) {
                     MigrateSnapshotsToMonitors(snaps_copy, cur_virtual, false);
@@ -3150,8 +3217,8 @@ private:
 
     bool DetachPhysicalDisplaysLocked(int width, int height, int hz, int target_parsec_count) {
         struct SweepGuard {
-            SweepGuard() { SuppressLedgerSweep().store(true, std::memory_order_release); }
-            ~SweepGuard() { SuppressLedgerSweep().store(false, std::memory_order_release); }
+            SweepGuard() { PushSweepSuppress(); }
+            ~SweepGuard() { PopSweepSuppress(2000); }
         } sweep_guard;
         NotifyLayoutStatus(false, "Syncing virtual displays, taskbars & app layout...");
 
@@ -3170,17 +3237,19 @@ private:
         ConsumeFreshPreHandoverIfNeededLocked();
 
         // Capture open windows, per-monitor geometry, DPI & taskbar dimensions BEFORE detaching physical displays
+        // Only overwrite LayoutLedger when we actually see >= 2 live monitors on unlocked Default desktop!
         auto pre_native_monitors = GetAttachedMonitorAreas(false, true);
+        bool authoritative_pre_multi = (pre_native_monitors.size() >= 2) && IsDefaultDesktopActiveNow();
         std::vector<NativeDisplayRect> captured_specs;
         if (!pre_native_monitors.empty()) {
-            CaptureMonitorTaskbarGeometry(pre_native_monitors, captured_specs);
+            CaptureMonitorTaskbarGeometry(pre_native_monitors, captured_specs, false, authoritative_pre_multi);
             if (!captured_specs.empty() && captured_specs[0].dpi >= 96 && saved_virtual_specs_.empty()) {
                 saved_primary_dpi_ = captured_specs[0].dpi;
             }
         }
         auto pre_snaps = !saved_pre_detach_snaps_.empty()
             ? saved_pre_detach_snaps_
-            : CaptureOpenWindowsOnMonitors(pre_native_monitors);
+            : CaptureOpenWindowsOnMonitors(pre_native_monitors, authoritative_pre_multi);
         if (!pre_snaps.empty()) {
             saved_pre_detach_snaps_ = pre_snaps;
         }
@@ -3508,7 +3577,8 @@ private:
 
     static void CaptureMonitorTaskbarGeometry(const std::vector<AttachedMonitorArea>& monitors,
                                               std::vector<NativeDisplayRect>& specs,
-                                              bool quiet = false) {
+                                              bool quiet = false,
+                                              bool update_ledger = true) {
         specs.clear();
         if (monitors.empty()) return;
         specs.reserve(monitors.size());
@@ -3596,7 +3666,7 @@ private:
                               nd.hz, nd.dpi, nd.taskbar_edge, nd.taskbar_thickness);
             }
         }
-        if (!specs.empty()) {
+        if (update_ledger && monitors.size() >= 2 && !specs.empty()) {
             std::vector<omni::common::PersistedTaskbarSpec> tb_list;
             tb_list.reserve(specs.size());
             for (size_t i = 0; i < specs.size(); ++i) {

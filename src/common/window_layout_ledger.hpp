@@ -163,29 +163,30 @@ public:
         bool prefer_ledger_over_collapse,
         bool has_cursor_monitor = false,
         size_t cursor_monitor_ordinal = 0,
-        bool is_restoring_from_taskbar = false) const {
+        bool is_restoring_from_taskbar = false,
+        bool cursor_in_taskbar = true) const {
         if (dst_monitor_count <= 1) return 0;
 
-        if (is_restoring_from_taskbar && has_cursor_monitor && cursor_monitor_ordinal < dst_monitor_count) {
-            // If user explicitly clicked a taskbar item on Monitor 2, honor Monitor 2 unless ledger disagrees
-            // with a different non-zero monitor.
-            WindowPlacementRecord rec;
-            if (LookupBest(hwnd_id, app_key, rec) && rec.monitor_ordinal == cursor_monitor_ordinal) {
-                return SelectTargetMonitorOrdinal(rec.monitor_ordinal, dst_monitor_count);
-            }
-            if (cursor_monitor_ordinal > 0) {
-                return cursor_monitor_ordinal;
-            }
-        }
-
         WindowPlacementRecord rec;
-        if (LookupBest(hwnd_id, app_key, rec)) {
+        bool has_rec = LookupBest(hwnd_id, app_key, rec);
+
+        // If the ledger ALREADY knows this window belongs on `rec.monitor_ordinal`, honor it cleanly
+        // (never let a stray cursor position on another monitor yank a Monitor 0 window onto Monitor 1!).
+        if (has_rec) {
             if (prefer_ledger_over_collapse && live_detected_ordinal == 0 && rec.monitor_ordinal > 0) {
                 return SelectTargetMonitorOrdinal(rec.monitor_ordinal, dst_monitor_count);
             }
             if (live_detected_ordinal >= dst_monitor_count) {
                 return SelectTargetMonitorOrdinal(rec.monitor_ordinal, dst_monitor_count);
             }
+            return SelectTargetMonitorOrdinal(live_detected_ordinal, dst_monitor_count);
+        }
+
+        // Only for unknown windows (!has_rec): if the user clicked a taskbar button on Monitor 2+,
+        // keep the restored window on that taskbar's monitor.
+        if (is_restoring_from_taskbar && has_cursor_monitor && cursor_in_taskbar &&
+            cursor_monitor_ordinal > 0 && cursor_monitor_ordinal < dst_monitor_count) {
+            return cursor_monitor_ordinal;
         }
         return SelectTargetMonitorOrdinal(live_detected_ordinal, dst_monitor_count);
     }
@@ -242,19 +243,24 @@ public:
     }
 
     // Resolves the authoritative taskbar spec for monitor `monitor_ordinal` when targeting `dst_monitor_count`
-    // displays: uses live captured spec when available for that exact ordinal, and falls back ONLY to the
-    // persistent ledger entry for that exact ordinal. NEVER copies Monitor 0's height (e.g. 3-row 92px) onto
-    // Monitor 1+ when Monitor 1's own height is unknown.
+    // displays: when live capture has >= 2 monitors, prefer live captured spec for that ordinal; when live
+    // capture only saw 1 monitor (collapsed physical/Winlogon fallback), prefer the persisted multi-monitor
+    // ledger spec first so a temporarily shrunk 1-monitor taskbar never overrides the user's real height.
     bool ResolveMergedTaskbarSpec(
         size_t monitor_ordinal,
         const PersistedTaskbarSpec* live_specs,
         size_t live_count,
         PersistedTaskbarSpec& out) const {
-        if (live_specs && monitor_ordinal < live_count && live_specs[monitor_ordinal].thickness > 0) {
+        if (live_count >= 2 && live_specs && monitor_ordinal < live_count &&
+            live_specs[monitor_ordinal].thickness > 0) {
             out = live_specs[monitor_ordinal];
             return true;
         }
         if (GetTaskbarSpecForOrdinal(monitor_ordinal, out)) {
+            return true;
+        }
+        if (live_specs && monitor_ordinal < live_count && live_specs[monitor_ordinal].thickness > 0) {
+            out = live_specs[monitor_ordinal];
             return true;
         }
         return false;
