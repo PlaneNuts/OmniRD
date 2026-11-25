@@ -1631,7 +1631,9 @@ private:
                     const auto& res_pkt = *reinterpret_cast<const ResolutionChangePacket*>(buf);
                     OMNI_LOG_ACT("ClientResolutionRequest: stream=%u requested=%ux%u",
                                   res_pkt.stream_id, res_pkt.width, res_pkt.height);
-                    HostSessionManager::TryMatchClientResolution(res_pkt.width, res_pkt.height, res_pkt.stream_id);
+                    if (!ParsecVddManager::Instance().SetDisplayResolution(res_pkt.stream_id, res_pkt.width, res_pkt.height)) {
+                        HostSessionManager::TryMatchClientResolution(res_pkt.width, res_pkt.height, res_pkt.stream_id);
+                    }
                     if (force_idr_cb_) force_idr_cb_();
                 }
                 continue;

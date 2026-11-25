@@ -248,7 +248,7 @@ public:
     static std::string BuildMttConfigSignature(int monitor_count,
                                                bool hdr_enabled,
                                                const std::vector<std::pair<int, int>>& extra_resolutions) {
-        std::string sig = "v3_25723_hwc1_n=" + std::to_string(std::clamp(monitor_count, 1, 4)) +
+        std::string sig = "v4_25723_hwc1_1080p_n=" + std::to_string(std::clamp(monitor_count, 1, 4)) +
                           "_hdr=" + std::string(hdr_enabled ? "1" : "0");
         for (const auto& er : extra_resolutions) {
             if (er.first >= 640 && er.second >= 480) {
@@ -267,11 +267,13 @@ public:
         int clamped_count = std::clamp(monitor_count, 1, 4);
         std::string gpu_name = DetectPrimaryHardwareGpuName();
 
+        // Keep 1920x1080 FIRST so MttVDD reports 1920x1080 as its native Mode 0 preferred resolution
+        // (previously 1280x720 was first, causing newly attached virtual displays to boot at 720p).
         static const std::pair<int, int> kStandardRes[] = {
-            { 1280,  720 }, { 1366,  768 }, { 1600,  900 },
-            { 1920, 1080 }, { 1920, 1200 }, { 2560, 1080 },
-            { 2560, 1440 }, { 2560, 1600 }, { 3440, 1440 },
-            { 3840, 2160 }, { 5120, 1440 }
+            { 1920, 1080 }, { 2560, 1440 }, { 3840, 2160 },
+            { 1920, 1200 }, { 2560, 1080 }, { 2560, 1600 },
+            { 3440, 1440 }, { 5120, 1440 }, { 1600,  900 },
+            { 1366,  768 }, { 1280,  720 }
         };
 
         std::vector<std::pair<int, int>> all_res;
@@ -1415,6 +1417,14 @@ public:
                     OMNI_LOG_VDD(LOG_LEVEL_INFO, "ChangeDisplaySettingsExA('%s', %lux%lu@%lu, pos=(%ld,%ld), pri=%d) rc=%ld",
                                   dev_name, dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency, pos_x, pos_y,
                                   is_primary ? 1 : 0, rc);
+                    if (rc != DISP_CHANGE_SUCCESSFUL && req_hz != 60) {
+                        // Retry exact requested resolution at 60 Hz before falling back to mode 0
+                        DEVMODEA dm60 = {};
+                        BuildTargetDevMode(dev_name, static_cast<int>(req_w), static_cast<int>(req_h), 60, pos_x, pos_y, dm60);
+                        rc = ChangeDisplaySettingsExA(dev_name, &dm60, nullptr, flags, nullptr);
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Retry60Hz ChangeDisplaySettingsExA('%s', %lux%lu@%lu) rc=%ld",
+                                      dev_name, dm60.dmPelsWidth, dm60.dmPelsHeight, dm60.dmDisplayFrequency, rc);
+                    }
                     if (rc != DISP_CHANGE_SUCCESSFUL) {
                         // Fallback: seed purely from enumerated mode 0 + position so driver-preferred timing attaches cleanly
                         DEVMODEA fb = {};
@@ -1540,6 +1550,88 @@ public:
 
     void StartWindowLayoutTracker() {
         win_event_tracker_.Start();
+    }
+
+    // Dynamically switches the target streamed monitor's resolution on the live interactive desktop
+    // (works post-tscon & on MttVDD) while keeping adjacent monitors cleanly packed without overlap.
+    bool SetDisplayResolution(uint8_t stream_id, uint32_t target_w, uint32_t target_h) {
+        if (target_w < 640 || target_h < 480) return false;
+        bool ok = false;
+        RunOnInteractiveDesktop([&]() {
+            struct MonItem {
+                std::string dev;
+                RECT rc{};
+                DWORD hz = 60;
+                bool pri = false;
+                bool is_parsec = false;
+            };
+            std::vector<MonItem> mons;
+            bool vonly = physical_displays_detached_.load(std::memory_order_acquire);
+            DISPLAY_DEVICEA dd = {};
+            dd.cb = sizeof(dd);
+            for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
+                if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0) continue;
+                bool is_p = IsParsecDisplayDevice(dd);
+                if (vonly && !is_p) continue;
+                DEVMODEA adm = {};
+                adm.dmSize = sizeof(adm);
+                if (EnumDisplaySettingsA(dd.DeviceName, ENUM_CURRENT_SETTINGS, &adm)) {
+                    MonItem mi;
+                    mi.dev = dd.DeviceName;
+                    mi.pri = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+                    mi.is_parsec = is_p;
+                    mi.hz = adm.dmDisplayFrequency > 0 ? adm.dmDisplayFrequency : 60;
+                    mi.rc = { adm.dmPosition.x, adm.dmPosition.y,
+                              adm.dmPosition.x + static_cast<LONG>(adm.dmPelsWidth),
+                              adm.dmPosition.y + static_cast<LONG>(adm.dmPelsHeight) };
+                    mons.push_back(std::move(mi));
+                }
+            }
+            if (mons.empty()) return;
+            std::sort(mons.begin(), mons.end(), [](const MonItem& a, const MonItem& b) {
+                if (a.pri != b.pri) return a.pri > b.pri;
+                if (a.rc.left != b.rc.left) return a.rc.left < b.rc.left;
+                return a.rc.top < b.rc.top;
+            });
+            size_t idx = (stream_id < mons.size()) ? static_cast<size_t>(stream_id) : 0;
+            LONG cur_w = mons[idx].rc.right - mons[idx].rc.left;
+            LONG cur_h = mons[idx].rc.bottom - mons[idx].rc.top;
+            if (cur_w == static_cast<LONG>(target_w) && cur_h == static_cast<LONG>(target_h)) {
+                OMNI_LOG_ACT("ResolutionMatch: device='%s' stream=%u already=%ux%u",
+                              mons[idx].dev.c_str(), stream_id, target_w, target_h);
+                ok = true;
+                return;
+            }
+
+            // Stage target resolution + re-pack all monitors horizontally so no gap/overlap breaks commit
+            LONG next_x = 0;
+            bool all_staged = true;
+            for (size_t i = 0; i < mons.size(); ++i) {
+                int w = (i == idx) ? static_cast<int>(target_w) : static_cast<int>(mons[i].rc.right - mons[i].rc.left);
+                int h = (i == idx) ? static_cast<int>(target_h) : static_cast<int>(mons[i].rc.bottom - mons[i].rc.top);
+                int hz = static_cast<int>(mons[i].hz);
+                DEVMODEA dm = {};
+                BuildTargetDevMode(mons[i].dev.c_str(), w, h, hz, next_x, 0, dm);
+                DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (mons[i].pri ? CDS_SET_PRIMARY : 0);
+                LONG rc = ChangeDisplaySettingsExA(mons[i].dev.c_str(), &dm, nullptr, flags, nullptr);
+                if (rc != DISP_CHANGE_SUCCESSFUL && hz != 60) {
+                    BuildTargetDevMode(mons[i].dev.c_str(), w, h, 60, next_x, 0, dm);
+                    rc = ChangeDisplaySettingsExA(mons[i].dev.c_str(), &dm, nullptr, flags, nullptr);
+                }
+                if (rc != DISP_CHANGE_SUCCESSFUL) {
+                    all_staged = false;
+                }
+                next_x += static_cast<LONG>(w);
+            }
+            LONG commit_rc = all_staged
+                ? ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr)
+                : DISP_CHANGE_FAILED;
+            OMNI_LOG_ACT("ResolutionMatch: device='%s' stream=%u from=%ldx%ld to=%ux%u rc=%ld (%s)",
+                          mons[idx].dev.c_str(), stream_id, cur_w, cur_h, target_w, target_h,
+                          commit_rc, (commit_rc == DISP_CHANGE_SUCCESSFUL) ? "OK" : "FAILED");
+            ok = (commit_rc == DISP_CHANGE_SUCCESSFUL);
+        });
+        return ok;
     }
 
     using LayoutStatusCallback = std::function<void(bool ready, const char* stage_msg)>;
@@ -3526,9 +3618,24 @@ private:
 
     static bool ReadTaskbarUnlockedRegistry(bool& out_unlocked) {
         // When omni_host runs as SYSTEM, HKEY_CURRENT_USER points to HKU\.DEFAULT instead of the logged-in
-        // user's hive. Open the active console session user's HKCU via WTSQueryUserToken -> RegOpenCurrentUser!
+        // user's hive. Find the active interactive user session (works for BOTH Windows RDP mstsc AND Console/Omni RD)
+        // via WTSEnumerateSessionsA(WTSActive), falling back to WTSGetActiveConsoleSessionId().
         HKEY hUserRoot = nullptr;
-        DWORD sid = WTSGetActiveConsoleSessionId();
+        DWORD sid = 0xFFFFFFFF;
+        PWTS_SESSION_INFOA pSessions = nullptr;
+        DWORD session_count = 0;
+        if (WTSEnumerateSessionsA(WTS_CURRENT_SERVER_HANDLE, 0, 1, &pSessions, &session_count) && pSessions) {
+            for (DWORD i = 0; i < session_count; ++i) {
+                if (pSessions[i].State == WTSActive && pSessions[i].SessionId != 0) {
+                    sid = pSessions[i].SessionId;
+                    break;
+                }
+            }
+            WTSFreeMemory(pSessions);
+        }
+        if (sid == 0xFFFFFFFF) {
+            sid = WTSGetActiveConsoleSessionId();
+        }
         if (sid != 0xFFFFFFFF) {
             HANDLE hTok = nullptr;
             if (WTSQueryUserToken(sid, &hTok) && hTok) {
