@@ -169,6 +169,25 @@ inline DisplayWorkRect ConvertScreenRectToWorkspaceRect(
     };
 }
 
+// Converts Win32 WINDOWPLACEMENT workspace coordinates back into screen coordinates.
+inline DisplayWorkRect ConvertWorkspaceRectToScreenRect(
+    const DisplayWorkRect& workspace_rect,
+    const DisplayWorkRect& primary_work_rect) {
+    return DisplayWorkRect{
+        workspace_rect.left + primary_work_rect.left,
+        workspace_rect.top + primary_work_rect.top,
+        workspace_rect.right + primary_work_rect.left,
+        workspace_rect.bottom + primary_work_rect.top
+    };
+}
+
+// Returns true when a reconcile pass (only_drifted=true) should skip moving a window.
+// Only skips if the window is ALREADY on its exact intended target monitor (never skips
+// a Monitor 2 window that drifted onto Monitor 1).
+inline bool ShouldSkipDriftedMigration(bool only_drifted, bool already_on_target_monitor) {
+    return only_drifted && already_on_target_monitor;
+}
+
 // Converts effective Windows monitor DPI (96=100%, 120=125%, 144=150%, etc.) to 25% step units
 inline int32_t DpiToQuarterStepIndex(uint32_t dpi) {
     if (dpi < 96) dpi = 96;

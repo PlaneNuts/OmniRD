@@ -760,13 +760,16 @@ public:
             return true;
         }
 
-        // Snapshot open windows on virtual displays before restoring physical monitors (skip when locking on disconnect)
-        auto pre_restore_virtual = skip_window_migration
-            ? std::vector<AttachedMonitorArea>{}
-            : GetAttachedMonitorAreas(true, false);
-        auto virtual_win_snaps = (!skip_window_migration && !pre_restore_virtual.empty())
-            ? CaptureOpenWindowsOnMonitors(pre_restore_virtual)
+        // Snapshot open windows on virtual displays into the persistent ledger BEFORE tearing down MttVDD
+        // (even when skip_window_migration=true on disconnect-lock, this ~5ms read-only capture ensures
+        // reconnecting later via Windows RDP or Physical multi-monitor restores every window accurately).
+        auto pre_restore_virtual = GetAttachedMonitorAreas(true, false);
+        auto virtual_win_snaps = (!pre_restore_virtual.empty() && (!skip_window_migration || pre_restore_virtual.size() >= 2))
+            ? CaptureOpenWindowsOnMonitors(pre_restore_virtual, true)
             : std::vector<OpenWindowSnapshot>{};
+        if (skip_window_migration) {
+            virtual_win_snaps.clear();
+        }
 
         auto existing_native = FindNativeAttachedDisplayRects();
         bool needs_restore_layout = existing_native.empty();
@@ -2256,34 +2259,91 @@ private:
 
             // Immediately snapshot current multi-monitor windows & taskbars on startup so no manual wait
             // is needed after installing or logging into Windows RDP / Physical sessions!
+            size_t last_mon_count = 0;
+            bool last_any_parsec = false;
+            auto is_default_desktop_active = []() -> bool {
+                HDESK hIn = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+                if (!hIn) return false;
+                char name[64] = {};
+                DWORD needed = 0;
+                bool ok = (GetUserObjectInformationA(hIn, UOI_NAME, name, sizeof(name), &needed) != FALSE) &&
+                          (_stricmp(name, "Default") == 0);
+                CloseDesktop(hIn);
+                return ok;
+            };
+
             if (!ParsecVddManager::SuppressLedgerSweep().load(std::memory_order_acquire)) {
                 auto init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
-                if (init_mons.size() >= 2) {
+                last_mon_count = init_mons.size();
+                for (const auto& m : init_mons) { if (m.is_parsec) { last_any_parsec = true; break; } }
+                if (init_mons.size() >= 2 && is_default_desktop_active()) {
                     std::vector<NativeDisplayRect> init_specs;
                     ParsecVddManager::CaptureMonitorTaskbarGeometry(init_mons, init_specs, true);
-                    ParsecVddManager::CaptureOpenWindowsOnMonitors(init_mons);
+                    ParsecVddManager::CaptureOpenWindowsOnMonitors(init_mons, true);
                     if (LayoutLedger().IsDirty()) {
                         LayoutLedger().SaveToFile(GetWindowLayoutLedgerPath());
                     }
                 }
             }
 
-            UINT_PTR save_timer = SetTimer(nullptr, 0, 5000, nullptr);
+            UINT_PTR save_timer = SetTimer(nullptr, 0, 1500, nullptr);
             uint32_t tick_count = 0;
             while (running_.load(std::memory_order_acquire)) {
                 BOOL gm = GetMessageA(&msg, nullptr, 0, 0);
                 if (gm <= 0) break;
                 if (msg.message == WM_TIMER) {
                     ++tick_count;
-                    // Continuously snapshot multi-monitor window & taskbar layouts (Windows RDP, Physical,
-                    // or Omni RD) so disconnecting RDP into a 1-monitor physical fallback never loses Monitor 2 state.
-                    if ((tick_count % 2) == 0 &&
-                        !ParsecVddManager::SuppressLedgerSweep().load(std::memory_order_acquire)) {
+                    if (!ParsecVddManager::SuppressLedgerSweep().load(std::memory_order_acquire) &&
+                        is_default_desktop_active()) {
                         auto mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
-                        if (mons.size() >= 2) {
-                            std::vector<NativeDisplayRect> sweep_specs;
-                            ParsecVddManager::CaptureMonitorTaskbarGeometry(mons, sweep_specs, true);
-                            ParsecVddManager::CaptureOpenWindowsOnMonitors(mons);
+                        bool any_parsec = false;
+                        for (const auto& m : mons) { if (m.is_parsec) { any_parsec = true; break; } }
+
+                        // Detect external multi-monitor reconnect/expansion (e.g., Omni RD disconnected to 1 physical
+                        // monitor -> user reconnects via Windows RDP mstsc with 2 monitors, or plugs in Monitor 2).
+                        // Restore remembered taskbars & window monitor assignments from WindowLayoutLedger BEFORE
+                        // any periodic sweep can overwrite the ledger with Windows' collapsed Monitor 1 layout!
+                        bool expanded_to_external_multi =
+                            (mons.size() >= 2) && !any_parsec &&
+                            (last_mon_count <= 1 || last_any_parsec);
+                        if (expanded_to_external_multi) {
+                            ParsecVddManager::SuppressLedgerSweep().store(true, std::memory_order_release);
+                            std::this_thread::sleep_for(300ms);
+                            mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
+                            any_parsec = false;
+                            for (const auto& m : mons) { if (m.is_parsec) { any_parsec = true; break; } }
+                            if (mons.size() >= 2 && !any_parsec) {
+                                std::vector<NativeDisplayRect> empty_specs;
+                                ParsecVddManager::ApplyMonitorTaskbarDimensions(mons, empty_specs);
+                                mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
+                                auto snaps = ParsecVddManager::CaptureOpenWindowsOnMonitors(mons, false);
+                                if (!snaps.empty() && mons.size() >= 2) {
+                                    ParsecVddManager::MigrateSnapshotsToMonitors(snaps, mons, false);
+                                    std::this_thread::sleep_for(750ms);
+                                    mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
+                                    if (mons.size() >= 2) {
+                                        ParsecVddManager::ApplyMonitorTaskbarDimensions(mons, empty_specs);
+                                        mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
+                                        ParsecVddManager::MigrateSnapshotsToMonitors(snaps, mons, true);
+                                    }
+                                }
+                                OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                                              "Detected external multi-monitor reconnect (%zu -> %zu, virtual=%d->%d); restored %zu window(s) & taskbars from ledger.",
+                                              last_mon_count, mons.size(), last_any_parsec ? 1 : 0, any_parsec ? 1 : 0, snaps.size());
+                            }
+                            last_mon_count = mons.size();
+                            last_any_parsec = any_parsec;
+                            ParsecVddManager::SuppressLedgerSweep().store(false, std::memory_order_release);
+                        } else {
+                            last_mon_count = mons.size();
+                            last_any_parsec = any_parsec;
+                            // Continuously snapshot multi-monitor window & taskbar layouts (~10.5s cadence)
+                            // so disconnecting RDP or Omni RD into a 1-monitor fallback never loses Monitor 2 state.
+                            if ((tick_count % 7) == 0 && mons.size() >= 2) {
+                                std::vector<NativeDisplayRect> sweep_specs;
+                                ParsecVddManager::CaptureMonitorTaskbarGeometry(mons, sweep_specs, true);
+                                ParsecVddManager::CaptureOpenWindowsOnMonitors(mons, true);
+                            }
                         }
                     }
                     if (LayoutLedger().IsDirty()) {
@@ -2353,9 +2413,10 @@ private:
     static bool ShouldMigrateWindow(HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
         if (IsHungAppWindow(hwnd)) return false;
-        if (GetWindow(hwnd, GW_OWNER) != nullptr) return false;
         LONG_PTR style = GetWindowLongPtrA(hwnd, GWL_STYLE);
         LONG_PTR ex_style = GetWindowLongPtrA(hwnd, GWL_EXSTYLE);
+        // Honor official Windows Shell taskbar rule: owned windows with WS_EX_APPWINDOW (e.g. ShareX editors) DO appear on taskbar.
+        if (GetWindow(hwnd, GW_OWNER) != nullptr && (ex_style & WS_EX_APPWINDOW) == 0) return false;
         if ((style & WS_CHILD) != 0) return false;
         if ((ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) return false;
         if ((ex_style & WS_EX_LAYERED) != 0) {
@@ -2414,7 +2475,9 @@ private:
         return true;
     }
 
-    static std::vector<OpenWindowSnapshot> CaptureOpenWindowsOnMonitors(const std::vector<AttachedMonitorArea>& src_monitors) {
+    static std::vector<OpenWindowSnapshot> CaptureOpenWindowsOnMonitors(
+        const std::vector<AttachedMonitorArea>& src_monitors,
+        bool update_ledger = true) {
         std::vector<OpenWindowSnapshot> snaps;
         if (src_monitors.empty()) return snaps;
 
@@ -2429,7 +2492,8 @@ private:
             struct EnumCtx {
                 const std::vector<AttachedMonitorArea>* mons;
                 std::vector<OpenWindowSnapshot>* snaps;
-            } ctx{ &src_monitors, &snaps };
+                bool update_ledger;
+            } ctx{ &src_monitors, &snaps, update_ledger };
 
             auto cb = [](HWND hwnd, LPARAM lp) -> BOOL {
                 auto* c = reinterpret_cast<EnumCtx*>(lp);
@@ -2447,12 +2511,18 @@ private:
                     s.win_rect = s.wp.rcNormalPosition;
                 }
 
-                // For minimized windows, GetWindowRect is (-32000,-32000); inspect rcNormalPosition instead
+                // For minimized windows, GetWindowRect is (-32000,-32000); inspect rcNormalPosition
+                // (converted from WINDOWPLACEMENT workspace coordinates back to screen coordinates).
                 RECT ref_rect = s.win_rect;
                 if (s.is_minimized && s.wp.length == sizeof(WINDOWPLACEMENT) &&
                     (s.wp.rcNormalPosition.right - s.wp.rcNormalPosition.left) >= 100 &&
                     (s.wp.rcNormalPosition.bottom - s.wp.rcNormalPosition.top) >= 80) {
-                    ref_rect = s.wp.rcNormalPosition;
+                    const RECT& pw = (*c->mons)[0].rc_work;
+                    auto scr = omni::common::ConvertWorkspaceRectToScreenRect(
+                        { s.wp.rcNormalPosition.left, s.wp.rcNormalPosition.top,
+                          s.wp.rcNormalPosition.right, s.wp.rcNormalPosition.bottom },
+                        { pw.left, pw.top, pw.right, pw.bottom });
+                    ref_rect = { scr.left, scr.top, scr.right, scr.bottom };
                 }
 
                 HMONITOR hm = MonitorFromRect(&ref_rect, MONITOR_DEFAULTTONEAREST);
@@ -2481,7 +2551,7 @@ private:
                 s.app_key = BuildWindowAppKey(hwnd);
                 auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count();
-                if (c->mons->size() > 1) {
+                if (c->update_ledger && c->mons->size() > 1) {
                     // Multi-monitor layout is authoritative: record into persistent ledger!
                     auto rec = omni::common::WindowLayoutLedger::MakeRecordFromRects(
                         ord,
@@ -2492,7 +2562,7 @@ private:
                         now_ms);
                     LayoutLedger().RecordWindow(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd)), s.app_key, rec);
                 } else {
-                    // Single-monitor capture (e.g. Windows collapsed windows onto Monitor 0 during RDP/sleep):
+                    // Single-monitor capture OR external multi-monitor reconnect (e.g. Windows RDP after 1-mon collapse):
                     // recover the remembered monitor ordinal from the persistent ledger so apps return to Monitor 2!
                     omni::common::WindowPlacementRecord remembered{};
                     if (LayoutLedger().LookupBest(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd)), s.app_key, remembered) &&
@@ -2527,10 +2597,23 @@ private:
             }
 
             size_t moved_count = 0;
+            size_t already_ok_count = 0;
+            size_t skipped_hung_count = 0;
+            size_t still_wrong_count = 0;
+            omni::common::DisplayWorkRect primary_work{
+                dst_monitors[0].rc_work.left, dst_monitors[0].rc_work.top,
+                dst_monitors[0].rc_work.right, dst_monitors[0].rc_work.bottom
+            };
             for (const auto& s : snaps) {
-                if (!IsWindow(s.hwnd) || IsHungAppWindow(s.hwnd)) continue;
+                if (!IsWindow(s.hwnd) || IsHungAppWindow(s.hwnd)) {
+                    ++skipped_hung_count;
+                    continue;
+                }
                 DWORD_PTR ping_res = 0;
-                if (!SendMessageTimeoutA(s.hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &ping_res)) {
+                // Use a 250ms ping timeout so heavy Chromium/Edge/Excel windows repainting during
+                // WM_DISPLAYCHANGE are never falsely skipped.
+                if (!SendMessageTimeoutA(s.hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 250, &ping_res)) {
+                    ++skipped_hung_count;
                     continue;
                 }
 
@@ -2541,22 +2624,29 @@ private:
                     dst_monitors.size(),
                     true);
                 const AttachedMonitorArea& dst_mon = dst_monitors[dst_idx];
-                if (only_drifted) {
-                    // Never pull back a window that is ALREADY placed on any valid target virtual monitor
-                    // (e.g. if the user already moved a window to Monitor 2 before the settle timer fired).
-                    HMONITOR cur_hm = MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONULL);
-                    bool already_on_valid_dst = false;
-                    if (cur_hm) {
-                        for (const auto& dm : dst_monitors) {
-                            if (dm.hmon == cur_hm) {
-                                already_on_valid_dst = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (already_on_valid_dst) {
-                        continue;
-                    }
+
+                WINDOWPLACEMENT cur_wp = {};
+                cur_wp.length = sizeof(WINDOWPLACEMENT);
+                bool has_cur_wp = (GetWindowPlacement(s.hwnd, &cur_wp) != FALSE);
+                bool is_min = s.is_minimized || (IsIconic(s.hwnd) != FALSE);
+                bool is_max = !is_min && (s.is_maximized || (IsZoomed(s.hwnd) != FALSE));
+
+                auto get_live_minimized_hmon = [&]() -> HMONITOR {
+                    if (!has_cur_wp) return nullptr;
+                    auto scr = omni::common::ConvertWorkspaceRectToScreenRect(
+                        { cur_wp.rcNormalPosition.left, cur_wp.rcNormalPosition.top,
+                          cur_wp.rcNormalPosition.right, cur_wp.rcNormalPosition.bottom },
+                        primary_work);
+                    RECT r{ scr.left, scr.top, scr.right, scr.bottom };
+                    return MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+                };
+
+                HMONITOR live_hm = is_min ? get_live_minimized_hmon()
+                                          : MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONULL);
+                bool already_on_target = (dst_mon.hmon != nullptr && live_hm == dst_mon.hmon);
+                if (omni::common::ShouldSkipDriftedMigration(only_drifted, already_on_target)) {
+                    ++already_ok_count;
+                    continue;
                 }
 
                 omni::common::DisplayWorkRect sw{ s.src_work.left, s.src_work.top, s.src_work.right, s.src_work.bottom };
@@ -2570,28 +2660,78 @@ private:
                 }
 
                 auto m = omni::common::ComputeMigratedWindowPlacement(
-                    sw, dw, wr, nr, s.is_maximized, has_nr, s.is_minimized);
+                    sw, dw, wr, nr, is_max, has_nr, is_min);
+                auto ws_rc = omni::common::ConvertScreenRectToWorkspaceRect(
+                    omni::common::DisplayWorkRect{ m.x, m.y, m.x + m.w, m.y + m.h }, primary_work);
 
-                if (s.is_minimized && has_nr) {
-                    // SetWindowPlacement expects workspace coordinates relative to the primary monitor's work area origin
-                    omni::common::DisplayWorkRect primary_work{
-                        dst_monitors[0].rc_work.left, dst_monitors[0].rc_work.top,
-                        dst_monitors[0].rc_work.right, dst_monitors[0].rc_work.bottom
-                    };
-                    auto ws_rc = omni::common::ConvertScreenRectToWorkspaceRect(
-                        omni::common::DisplayWorkRect{ m.x, m.y, m.x + m.w, m.y + m.h }, primary_work);
-                    WINDOWPLACEMENT wp = s.wp;
+                if (is_min) {
+                    WINDOWPLACEMENT wp = has_cur_wp ? cur_wp : s.wp;
+                    wp.length = sizeof(WINDOWPLACEMENT);
+                    bool restore_to_max = ((wp.flags & WPF_RESTORETOMAXIMIZED) != 0) || s.is_maximized;
                     wp.flags &= ~WPF_SETMINPOSITION;
                     wp.ptMaxPosition = { -1, -1 };
                     wp.rcNormalPosition = { ws_rc.left, ws_rc.top, ws_rc.right, ws_rc.bottom };
+
+                    // Windows 10 Explorer's multi-monitor taskbar (Shell_TrayWnd vs Shell_SecondaryTrayWnd)
+                    // does NOT move a minimized window's taskbar button when SetWindowPlacement is called
+                    // with SW_SHOWMINIMIZED alone. A brief non-activating bounce on dst_mon (hidden behind
+                    // the Connecting Laser Stage) forces Explorer to reassign the taskbar button to dst_mon!
+                    bool need_taskbar_bounce = (dst_monitors.size() > 1) && (!already_on_target || (!only_drifted && dst_idx > 0));
+                    if (need_taskbar_bounce) {
+                        wp.showCmd = SW_SHOWNOACTIVATE;
+                        SetWindowPlacement(s.hwnd, &wp);
+                        SetWindowPos(s.hwnd, nullptr, static_cast<int>(m.x), static_cast<int>(m.y),
+                                     static_cast<int>(m.w), static_cast<int>(m.h),
+                                     SWP_NOZORDER | SWP_NOACTIVATE);
+                        ShowWindow(s.hwnd, SW_SHOWMINNOACTIVE);
+                    }
+                    wp.showCmd = SW_SHOWMINNOACTIVE;
+                    if (restore_to_max) {
+                        wp.flags |= WPF_RESTORETOMAXIMIZED;
+                    }
                     SetWindowPlacement(s.hwnd, &wp);
                     ++moved_count;
                     continue;
                 }
 
-                if (s.is_maximized) {
-                    // Synchronously restore -> position on target monitor -> verify monitor -> re-maximize.
-                    ShowWindow(s.hwnd, SW_SHOWNORMAL);
+                if (is_max) {
+                    // Atomically update rcNormalPosition onto dst_mon BEFORE restoring & re-maximizing so
+                    // Chromium/Edge/Explorer never re-maximize back onto Monitor 1 using stale normal coords!
+                    WINDOWPLACEMENT wp = has_cur_wp ? cur_wp : s.wp;
+                    wp.length = sizeof(WINDOWPLACEMENT);
+                    wp.flags &= ~WPF_SETMINPOSITION;
+                    wp.ptMaxPosition = { -1, -1 };
+                    wp.rcNormalPosition = { ws_rc.left, ws_rc.top, ws_rc.right, ws_rc.bottom };
+                    wp.showCmd = SW_SHOWNORMAL;
+                    SetWindowPlacement(s.hwnd, &wp);
+                    SetWindowPos(s.hwnd, nullptr, static_cast<int>(m.x), static_cast<int>(m.y),
+                                 static_cast<int>(m.w), static_cast<int>(m.h),
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                    if (dst_mon.hmon && MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONEAREST) != dst_mon.hmon) {
+                        Sleep(25);
+                        SetWindowPos(s.hwnd, nullptr, static_cast<int>(m.x), static_cast<int>(m.y),
+                                     static_cast<int>(m.w), static_cast<int>(m.h),
+                                     SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                    wp.showCmd = SW_SHOWMAXIMIZED;
+                    SetWindowPlacement(s.hwnd, &wp);
+                    if (!IsZoomed(s.hwnd)) {
+                        ShowWindow(s.hwnd, SW_SHOWMAXIMIZED);
+                    }
+                    // Verify post-maximize monitor (some Chromium/Edge windows snap back on first maximize)
+                    if (dst_mon.hmon && MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONEAREST) != dst_mon.hmon) {
+                        ShowWindow(s.hwnd, SW_SHOWNORMAL);
+                        Sleep(30);
+                        SetWindowPos(s.hwnd, nullptr, static_cast<int>(m.x), static_cast<int>(m.y),
+                                     static_cast<int>(m.w), static_cast<int>(m.h),
+                                     SWP_NOZORDER | SWP_NOACTIVATE);
+                        wp.showCmd = SW_SHOWMAXIMIZED;
+                        SetWindowPlacement(s.hwnd, &wp);
+                    }
+                    if (dst_mon.hmon && MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONEAREST) != dst_mon.hmon) {
+                        ++still_wrong_count;
+                    }
+                } else {
                     SetWindowPos(s.hwnd, nullptr, static_cast<int>(m.x), static_cast<int>(m.y),
                                  static_cast<int>(m.w), static_cast<int>(m.h),
                                  SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2601,16 +2741,16 @@ private:
                                      static_cast<int>(m.w), static_cast<int>(m.h),
                                      SWP_NOZORDER | SWP_NOACTIVATE);
                     }
-                    ShowWindow(s.hwnd, SW_SHOWMAXIMIZED);
-                } else {
-                    SetWindowPos(s.hwnd, nullptr, static_cast<int>(m.x), static_cast<int>(m.y),
-                                 static_cast<int>(m.w), static_cast<int>(m.h),
-                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                    if (dst_mon.hmon && MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONEAREST) != dst_mon.hmon) {
+                        ++still_wrong_count;
+                    }
                 }
                 ++moved_count;
             }
-            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Migrated(%s) %zu/%zu open window(s) onto %zu target monitor(s).",
-                          only_drifted ? "reconcile" : "primary", moved_count, snaps.size(), dst_monitors.size());
+            OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                          "Migrated(%s) %zu/%zu open window(s) onto %zu target monitor(s) (already_ok=%zu, skipped_hung=%zu, still_wrong_mon=%zu).",
+                          only_drifted ? "reconcile" : "primary", moved_count, snaps.size(), dst_monitors.size(),
+                          already_ok_count, skipped_hung_count, still_wrong_count);
             if (hDesk) CloseDesktop(hDesk);
         });
         if (worker.joinable()) worker.join();

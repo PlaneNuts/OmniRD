@@ -1150,6 +1150,22 @@ void TestDisplayMigrationMapping() {
         auto tl = ComputeTargetTaskbarRect(vmon0, edge_l, thick_l, 1920, 1080);
         OMNI_CHECK(tl.left == 0 && tl.top == 0 && tl.right == 72 && tl.bottom == 1080,
                     "Vertical left taskbar rect must carry over cleanly");
+
+        // 8) Reconcile drift guard & workspace <-> screen round-trip for minimized windows
+        OMNI_CHECK(!ShouldSkipDriftedMigration(true, false),
+                    "Reconcile pass MUST NOT skip a Monitor 2 window that drifted onto Monitor 1");
+        OMNI_CHECK(ShouldSkipDriftedMigration(true, true),
+                    "Reconcile pass skips windows already verified on their exact target monitor");
+        OMNI_CHECK(!ShouldSkipDriftedMigration(false, true),
+                    "Primary migration pass must never skip");
+
+        DisplayWorkRect top_tb_work{ 0, 60, 1920, 1080 };
+        DisplayWorkRect mon2_scr{ 2020, 120, 3220, 920 };
+        auto mon2_ws = ConvertScreenRectToWorkspaceRect(mon2_scr, top_tb_work);
+        auto mon2_rt = ConvertWorkspaceRectToScreenRect(mon2_ws, top_tb_work);
+        OMNI_CHECK(mon2_rt.left == mon2_scr.left && mon2_rt.top == mon2_scr.top &&
+                    mon2_rt.right == mon2_scr.right && mon2_rt.bottom == mon2_scr.bottom,
+                    "Workspace <-> screen coordinate round-trip must preserve Monitor 2 coordinates exactly");
     }
 }
 
