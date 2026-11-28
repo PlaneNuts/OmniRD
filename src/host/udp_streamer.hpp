@@ -1044,10 +1044,37 @@ private:
             }
             // Clipboard polling runs on ClipboardPollLoop so OpenClipboard/compression never stalls input.
 
+            // Fallback trigger if CredProv auto-unlock stayed on Winlogon >= 2.2s (e.g. bad password),
+            // or transitioned to Default desktop inside this process without a separate process handoff.
+            if (has_active_client_.load(std::memory_order_acquire) &&
+                deferred_winlogon_pending_.load(std::memory_order_acquire)) {
+                int64_t arm_us = deferred_winlogon_arm_us_.load(std::memory_order_acquire);
+                int64_t elapsed_us = QpcClock::NowMicroseconds() - arm_us;
+                bool now_default = IsInputDesktopDefault();
+                if ((now_default || elapsed_us >= 2'200'000) &&
+                    deferred_winlogon_pending_.exchange(false, std::memory_order_acq_rel)) {
+                    uint8_t mons = deferred_winlogon_mons_.load(std::memory_order_acquire);
+                    bool allow_vonly = now_default
+                        ? deferred_winlogon_allow_vonly_.load(std::memory_order_acquire)
+                        : false;
+                    bool lock_after = deferred_winlogon_lock_after_.load(std::memory_order_acquire);
+                    OMNI_LOG_ACT("HostSessionDeferredWinlogonFallback: elapsed_ms=%lld default_desk=%d allow_vonly=%d mons=%u",
+                                  static_cast<long long>(elapsed_us / 1000),
+                                  now_default ? 1 : 0, allow_vonly ? 1 : 0, static_cast<unsigned>(mons));
+                    if (session_mode_cb_) {
+                        session_mode_cb_(allow_vonly, mons, lock_after);
+                    }
+                    BroadcastTopology();
+                    CheckAndSendCursorUpdate(true);
+                    if (force_idr_cb_) force_idr_cb_();
+                }
+            }
+
             // Inactivity watchdog: if client drops without clean disconnect, pause streaming (restore displays & lock if RDP)
             if (has_active_client_.load(std::memory_order_relaxed) &&
                 std::chrono::duration_cast<std::chrono::seconds>(now - last_client_activity).count() >= 20) {
                 has_active_client_.store(false, std::memory_order_release);
+                deferred_winlogon_pending_.store(false, std::memory_order_release);
                 last_paired_invite_id_.clear();
                 last_paired_client_id_.clear();
                 last_paired_trust_token_.clear();
@@ -1625,26 +1652,37 @@ private:
                             if (lock_policy.enable_privacy_curtain) {
                                 ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
                             }
-                            // If CredProv auto-unlock was just armed in Winlogon, defer RestartMttDevice() until
-                            // the unlocked desktop host starts (~1s) instead of restarting MttVDD twice on connect.
-                            bool allow_vonly_now = lock_policy.allow_virtual_only_now &&
-                                                   !(session_locked && need_unlock_arm && !is_default_desk);
-                            if (session_mode_cb_) {
-                                session_mode_cb_(allow_vonly_now,
-                                                 req_mons,
-                                                 lock_policy.should_lock_workstation);
-                            }
-                            OMNI_LOG_ACT("HostSessionConnectDisplayIsolation: user='%s' allow_vonly=%d (deferred_winlogon=%d) lock_on_connect=%d can_winlogon=%d default_desk=%d",
-                                          req.username,
-                                          allow_vonly_now ? 1 : 0,
-                                          (lock_policy.allow_virtual_only_now && !allow_vonly_now) ? 1 : 0,
-                                          lock_policy.should_lock_workstation ? 1 : 0,
-                                          can_winlogon ? 1 : 0,
-                                          is_default_desk ? 1 : 0);
+                            // If CredProv auto-unlock was just armed in Winlogon, defer both MttVDD restart
+                            // and Winlogon video TX for ~2.2s so the unlocked desktop host starts cleanly once
+                            // without double-restarting MttVDD or sending conflicting frame_id=0..3 packets.
+                            bool defer_winlogon_capture = (session_locked && need_unlock_arm &&
+                                                           !is_default_desk && !need_rdp_handover);
+                            if (defer_winlogon_capture) {
+                                deferred_winlogon_mons_.store(req_mons, std::memory_order_release);
+                                deferred_winlogon_allow_vonly_.store(lock_policy.allow_virtual_only_now, std::memory_order_release);
+                                deferred_winlogon_lock_after_.store(lock_policy.should_lock_workstation, std::memory_order_release);
+                                deferred_winlogon_arm_us_.store(QpcClock::NowMicroseconds(), std::memory_order_release);
+                                deferred_winlogon_pending_.store(true, std::memory_order_release);
+                                OMNI_LOG_ACT("HostSessionConnectDisplayIsolation: user='%s' deferred_winlogon_capture=1 (waiting up to 2.2s for unlocked desktop handoff) can_winlogon=%d",
+                                              req.username, can_winlogon ? 1 : 0);
+                            } else {
+                                deferred_winlogon_pending_.store(false, std::memory_order_release);
+                                if (session_mode_cb_) {
+                                    session_mode_cb_(lock_policy.allow_virtual_only_now,
+                                                     req_mons,
+                                                     lock_policy.should_lock_workstation);
+                                }
+                                OMNI_LOG_ACT("HostSessionConnectDisplayIsolation: user='%s' allow_vonly=%d lock_on_connect=%d can_winlogon=%d default_desk=%d",
+                                              req.username,
+                                              lock_policy.allow_virtual_only_now ? 1 : 0,
+                                              lock_policy.should_lock_workstation ? 1 : 0,
+                                              can_winlogon ? 1 : 0,
+                                              is_default_desk ? 1 : 0);
 
-                            BroadcastTopology();
-                            CheckAndSendCursorUpdate(true);
-                            if (force_idr_cb_) force_idr_cb_();
+                                BroadcastTopology();
+                                CheckAndSendCursorUpdate(true);
+                                if (force_idr_cb_) force_idr_cb_();
+                            }
                         }
                     } else {
                         bool was_rdp = is_rdp_session_active_.exchange(false);
@@ -1724,6 +1762,7 @@ private:
                 OMNI_LOG_NET(LOG_LEVEL_INFO, "Client disconnected cleanly; pausing stream & restoring host state");
                 OMNI_LOG_ACT("ClientDisconnected: clean_disconnect=1");
                 has_active_client_.store(false, std::memory_order_release);
+                deferred_winlogon_pending_.store(false, std::memory_order_release);
                 last_paired_invite_id_.clear();
                 last_paired_client_id_.clear();
                 last_paired_trust_token_.clear();
@@ -2282,6 +2321,11 @@ private:
     std::atomic<bool> is_rdp_session_active_{false};
     std::atomic<int64_t> rdp_session_started_us_{0};
     std::atomic<int64_t> last_auto_unlock_armed_us_{0};
+    std::atomic<bool> deferred_winlogon_pending_{false};
+    std::atomic<int64_t> deferred_winlogon_arm_us_{0};
+    std::atomic<uint8_t> deferred_winlogon_mons_{1};
+    std::atomic<bool> deferred_winlogon_allow_vonly_{false};
+    std::atomic<bool> deferred_winlogon_lock_after_{false};
     std::string expected_rdp_user_;
     HostAccessRequestCoordinator access_coordinator_;
     HostCursorTracker cursor_tracker_;

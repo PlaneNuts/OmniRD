@@ -407,6 +407,18 @@ public:
         constexpr int16_t kMaxInFlight = static_cast<int16_t>(StreamReassembler::kSlotCount);
         constexpr uint16_t kSlotMask = StreamReassembler::kSlotCount - 1;
 
+        // Detect Host stream restart (e.g. Winlogon PID -> Desktop PID handoff or ReconfigureStreams),
+        // where wire frame_id resets to 0 on an IDR keyframe instead of wrapping near 65535.
+        if (s.has_latest && pkt_is_keyframe) {
+            int16_t restart_delta = static_cast<int16_t>(hdr->frame_id - s.latest_frame_id);
+            bool restarted_at_zero = (hdr->frame_id == 0 && restart_delta <= 0 &&
+                (s.latest_frame_id != 0 || (s.slots[0].active && s.slots[0].delivered)));
+            bool restarted_early_idr = (hdr->frame_id < 8 && restart_delta <= -(kMaxInFlight));
+            if (restarted_at_zero || restarted_early_idr) {
+                s.Reset();
+            }
+        }
+
         if (!s.has_latest) {
             s.has_latest = true;
             s.latest_frame_id = hdr->frame_id;

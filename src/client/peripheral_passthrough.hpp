@@ -19,6 +19,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "logger.hpp"
@@ -49,19 +50,32 @@ public:
                     const std::string& usbip_bus_id = "",
                     bool enable_host_audio = true,
                     const std::string& preferred_webcam = "") {
+        JoinAudioInitThread();
+        audio_shutting_down_.store(false, std::memory_order_release);
+
         host_audio_playback_enabled_.store(enable_host_audio, std::memory_order_release);
         preferred_webcam_name_ = preferred_webcam;
-        if (enable_host_audio) {
-            InitHostAudioPlayback();
-        }
         gamepad_redirect_enabled_.store(enable_gamepad, std::memory_order_release);
         if (enable_gamepad) {
             InitGamepads();
         }
         mic_redirect_enabled_.store(enable_mic, std::memory_order_release);
         SendMicEnableSignal(enable_mic);
-        if (enable_mic) {
-            InitMicrophone();
+
+        if (enable_host_audio || enable_mic) {
+            // Pre-initialize SDL audio subsystem on main thread, then open slow WASAPI endpoints
+            // asynchronously so session connect never blocks ~1.1s waiting on audio devices.
+            SDL_InitSubSystem(SDL_INIT_AUDIO);
+            audio_init_thread_ = std::thread([this, enable_host_audio, enable_mic]() {
+                if (audio_shutting_down_.load(std::memory_order_acquire)) return;
+                if (enable_host_audio) {
+                    InitHostAudioPlayback();
+                }
+                if (audio_shutting_down_.load(std::memory_order_acquire)) return;
+                if (enable_mic) {
+                    InitMicrophone();
+                }
+            });
         }
         webcam_redirect_enabled_.store(enable_webcam, std::memory_order_release);
         host_wants_webcam_.store(false, std::memory_order_release);
@@ -234,6 +248,7 @@ public:
         mic_redirect_enabled_.store(now_en, std::memory_order_release);
         SendMicEnableSignal(now_en);
         if (!now_en) {
+            std::lock_guard<std::mutex> mlk(mic_mutex_);
             if (mic_stream_) {
                 SDL_DestroyAudioStream(mic_stream_);
                 mic_stream_ = nullptr;
@@ -253,6 +268,8 @@ public:
     }
 
     void Shutdown() {
+        audio_shutting_down_.store(true, std::memory_order_release);
+        JoinAudioInitThread();
         if (!active_usbip_bus_.empty()) {
             SendUsbIpAttach(active_usbip_bus_, false);
             active_usbip_bus_.clear();
@@ -263,10 +280,13 @@ public:
             SendWebcamStopSignal();
         }
         wic_factory_.Reset();
-        if (mic_stream_) {
-            SendMicEnableSignal(false);
-            SDL_DestroyAudioStream(mic_stream_);
-            mic_stream_ = nullptr;
+        {
+            std::lock_guard<std::mutex> mlk(mic_mutex_);
+            if (mic_stream_) {
+                SendMicEnableSignal(false);
+                SDL_DestroyAudioStream(mic_stream_);
+                mic_stream_ = nullptr;
+            }
         }
         {
             std::lock_guard<std::mutex> plk(playback_mutex_);
@@ -303,6 +323,12 @@ public:
     uint64_t GetWebcamFramesSent() const { return webcam_frames_sent_; }
 
 private:
+    void JoinAudioInitThread() {
+        if (audio_init_thread_.joinable()) {
+            audio_init_thread_.join();
+        }
+    }
+
     void InitHostAudioPlayback() {
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
             std::printf("[Audio] SDL_INIT_AUDIO playback warning: %s\n", SDL_GetError());
@@ -318,11 +344,17 @@ private:
         spec.channels = HOST_AUDIO_CHANNELS;
         spec.freq = HOST_AUDIO_SAMPLE_RATE;
 
-        std::lock_guard<std::mutex> lock(playback_mutex_);
-        playback_stream_ = SDL_OpenAudioDeviceStream(
+        SDL_AudioStream* opened = SDL_OpenAudioDeviceStream(
             SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
-        if (playback_stream_) {
-            SDL_ResumeAudioStreamDevice(playback_stream_);
+        if (opened) {
+            SDL_ResumeAudioStreamDevice(opened);
+            {
+                std::lock_guard<std::mutex> lock(playback_mutex_);
+                if (playback_stream_) {
+                    SDL_DestroyAudioStream(playback_stream_);
+                }
+                playback_stream_ = opened;
+            }
             std::printf("[Audio] Remote Host Audio Playback active (48kHz Stereo 16-bit PCM).\n");
             OMNI_LOG_INFO("[Audio] Client Host Audio Playback ready (48kHz Stereo 16-bit PCM -> Default Output)");
         } else {
@@ -462,13 +494,20 @@ private:
             }
         }
 
-        mic_stream_ = SDL_OpenAudioDeviceStream(chosen_dev, &spec, nullptr, nullptr);
-        if (!mic_stream_ && chosen_dev != SDL_AUDIO_DEVICE_DEFAULT_RECORDING) {
-            mic_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, nullptr, nullptr);
+        SDL_AudioStream* opened_mic = SDL_OpenAudioDeviceStream(chosen_dev, &spec, nullptr, nullptr);
+        if (!opened_mic && chosen_dev != SDL_AUDIO_DEVICE_DEFAULT_RECORDING) {
+            opened_mic = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, nullptr, nullptr);
             chosen_label = default_name ? default_name : "System Default Microphone";
         }
-        if (mic_stream_) {
-            SDL_ResumeAudioStreamDevice(mic_stream_);
+        if (opened_mic) {
+            SDL_ResumeAudioStreamDevice(opened_mic);
+            {
+                std::lock_guard<std::mutex> mlk(mic_mutex_);
+                if (mic_stream_) {
+                    SDL_DestroyAudioStream(mic_stream_);
+                }
+                mic_stream_ = opened_mic;
+            }
             std::printf("[Peripherals] Microphone Passthrough active on '%s' (48kHz 16-bit Mono, 10ms frames).\n",
                         chosen_label.c_str());
             OMNI_LOG_INFO("[Audio] Client Microphone Passthrough active on '%s' (48kHz Mono 16-bit PCM)",
@@ -480,7 +519,9 @@ private:
     }
 
     void PollMicrophone() {
-        if (!mic_stream_ || !mic_redirect_enabled_.load(std::memory_order_acquire)) return;
+        if (!mic_redirect_enabled_.load(std::memory_order_acquire)) return;
+        std::unique_lock<std::mutex> mlk(mic_mutex_, std::try_to_lock);
+        if (!mlk.owns_lock() || !mic_stream_) return;
 
         constexpr int kFrameBytes = static_cast<int>(MIC_SAMPLES_PER_PACKET * sizeof(int16_t));
         while (SDL_GetAudioStreamAvailable(mic_stream_) >= kFrameBytes) {
@@ -939,9 +980,13 @@ private:
     std::vector<SDL_Gamepad*> gamepads_;
     GamepadStatePacket last_gamepad_state_[4] = {};
 
+    std::mutex mic_mutex_;
     SDL_AudioStream* mic_stream_ = nullptr;
     std::atomic<bool> mic_redirect_enabled_{true};
     uint16_t mic_seq_ = 0;
+
+    std::thread audio_init_thread_;
+    std::atomic<bool> audio_shutting_down_{false};
 
     std::mutex playback_mutex_;
     SDL_AudioStream* playback_stream_ = nullptr;

@@ -2096,7 +2096,7 @@ int main(int argc, char* argv[]) {
         // inside SDL_PollEvent, decode workers call InvalidateRect() on their stream HWND so WM_PAINT wakes
         // the modal GetMessage loop and SDL_AddEventWatch presents fresh frames on all monitors with zero stalls.
         std::atomic<bool> in_sdl_poll_event{false};
-        std::atomic<int64_t> last_main_loop_us{QpcClock::NowMicroseconds()};
+        std::atomic<int64_t> last_main_loop_us{0};
         std::atomic<int64_t> last_modal_inval_us{0};
         std::atomic<uint64_t> modal_watch_presents{0};
 
@@ -2256,9 +2256,9 @@ int main(int argc, char* argv[]) {
                 WakeByAddressSingle(&any_new_frame_ready);
                 if (state_hwnd && in_sdl_poll_event.load(std::memory_order_acquire)) {
                     int64_t now_cb_us = QpcClock::NowMicroseconds();
-                    if (now_cb_us - last_main_loop_us.load(std::memory_order_relaxed) >= 10'000) {
+                    if (now_cb_us - last_main_loop_us.load(std::memory_order_relaxed) >= 8'000) {
                         int64_t prev_inv = last_modal_inval_us.load(std::memory_order_relaxed);
-                        if ((now_cb_us - prev_inv) >= 8'000 &&
+                        if ((now_cb_us - prev_inv) >= 6'000 &&
                             last_modal_inval_us.compare_exchange_strong(prev_inv, now_cb_us)) {
                             InvalidateRect(state_hwnd, nullptr, FALSE);
                         }
@@ -2618,7 +2618,7 @@ int main(int argc, char* argv[]) {
             for (size_t si = 0; si < ctx->streams_ptr->size() && si < 4; ++si) {
                 auto& st = (*ctx->streams_ptr)[si];
                 int64_t now_us = QpcClock::NowMicroseconds();
-                int64_t min_gap_us = (ctx->last_dur_us[si] >= 12'000) ? 33'000 : 8'000;
+                int64_t min_gap_us = (ctx->last_dur_us[si] >= 16'000) ? 16'500 : 8'000;
                 if (now_us - ctx->last_present_us[si] < min_gap_us) continue;
                 int64_t t0_us = now_us;
                 if (ctx->present_fn(st.get())) {
@@ -2648,6 +2648,8 @@ int main(int argc, char* argv[]) {
             std::printf("[Client] Window Borderless Mode: %s\n", borderless ? "ON" : "OFF");
             OMNI_LOG_ACT("BorderlessMode: %s (streams=%zu)", borderless ? "ON" : "OFF", streams.size());
         };
+
+        last_main_loop_us.store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
 
         while (running) {
             int64_t loop_tick_us = QpcClock::NowMicroseconds();

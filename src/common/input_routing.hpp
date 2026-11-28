@@ -151,6 +151,19 @@ inline int64_t ComputeIdleFloorIntervalUs(int64_t us_since_last_activity) {
     return 18'000;
 }
 
+// Refresh-aware keepalive floor: on 60 Hz panels (~16,667 us VBlank), using 16,000 us triggers
+// a duplicate Idle frame ~0.67 ms before DWM flips the real Dirty frame ("71 FPS" phase-beat judder).
+// Keeping the 60 Hz idle floor at 18,500 us (> 16,667 us VBlank, well below the 25,000 us jank limit)
+// lets DWM Dirty frames pace cleanly at 60.0 FPS and only emits idle heartbeats when motion stops.
+inline int64_t ComputeRefreshAwareIdleFloorIntervalUs(int64_t us_since_last_activity,
+                                                      uint32_t display_refresh_hz) {
+    int64_t floor_us = ComputeIdleFloorIntervalUs(us_since_last_activity);
+    if (display_refresh_hz > 0 && display_refresh_hz <= 65) {
+        floor_us = std::max<int64_t>(floor_us, 18'500);
+    }
+    return floor_us;
+}
+
 // Result of DPB-safe TX video queue eviction when the host network sender temporarily backs up.
 struct TxQueuePruneResult {
     size_t dropped_count = 0;

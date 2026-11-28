@@ -863,7 +863,8 @@ private:
             bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
             int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
                 start_us, last_dirty_us_, GetLatestInputUs());
-            int64_t idle_floor_us = omni::common::ComputeIdleFloorIntervalUs(activity_age_us);
+            int64_t idle_floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
+                activity_age_us, info_.refresh_hz);
             bool in_active_window = content_changed || is_first || (idle_floor_us <= 20'000);
             bool due_for_idle_heartbeat =
                 ((start_us - last_capture_us_) >= idle_floor_us) ||
@@ -976,7 +977,8 @@ private:
         bool forced_wake = force_idr_wake_.exchange(false, std::memory_order_acq_rel);
         int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
             now_us, last_dirty_us_, GetLatestInputUs());
-        int64_t floor_us = omni::common::ComputeIdleFloorIntervalUs(activity_age_us);
+        int64_t floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
+            activity_age_us, info_.refresh_hz);
         if (!forced_wake && (now_us - last_capture_us_ < floor_us)) return;
         std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
         last_capture_us_ = now_us;
@@ -1017,7 +1019,8 @@ private:
                     bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
                     int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
                         now_us, last_dirty_us_, GetLatestInputUs());
-                    int64_t floor_us = omni::common::ComputeIdleFloorIntervalUs(activity_age_us);
+                    int64_t floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
+                        activity_age_us, info_.refresh_hz);
                     if (changed || is_first || (now_us - last_capture_us_) >= floor_us) {
                         std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                         last_capture_us_ = now_us;
@@ -1081,7 +1084,8 @@ private:
                     bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
                     int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
                         now_us, last_dirty_us_, GetLatestInputUs());
-                    int64_t idle_floor_us = omni::common::ComputeIdleFloorIntervalUs(activity_age_us);
+                    int64_t idle_floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
+                        activity_age_us, info_.refresh_hz);
                     bool in_active_window = content_changed || is_first || (idle_floor_us <= 20'000);
                     bool due_for_idle_heartbeat = ((now_us - last_capture_us_) >= idle_floor_us);
 

@@ -2540,6 +2540,47 @@ void TestLowLatencyMotionAndConnectRecovery() {
     feed(22, 0, 1, true, 0x33); // Recovery IDR
     OMNI_CHECK(!sr.awaiting_idr && delivered_fids.size() == 5 && delivered_fids.back() == 22,
                "Recovery IDR must clear awaiting_idr and immediately resume delivery");
+
+    // 4. Verify Host stream restart at wire frame_id=0 (e.g. Winlogon PID -> Desktop PID handoff)
+    // does NOT stall behind prior frame_id=0..3 or awaiting_idr state
+    StreamReassembler sr_restart;
+    sr_restart.Reset();
+    std::vector<uint16_t> restart_fids;
+    std::atomic<uint64_t> restart_idr_reqs{0};
+    auto feed_restart = [&](uint16_t fid, bool kf) {
+        omni::VideoPacketHeader hdr{};
+        hdr.stream_id = 0;
+        hdr.frame_id = fid;
+        hdr.fragment_idx = 0;
+        hdr.total_fragments = 1;
+        hdr.flags = (kf ? omni::FLAG_KEYFRAME : omni::FLAG_NONE) | omni::FLAG_END_OF_FRAME;
+        hdr.capture_qpc_us = 1000ULL + fid * 16667ULL;
+        uint8_t payload[256] = {};
+        ClientNetworkEngine::ProcessStreamPacket(
+            sr_restart, &hdr, payload, sizeof(payload), 2'000'000ULL + fid * 16667ULL,
+            [&]() { restart_idr_reqs.fetch_add(1); },
+            [&](FrameReassemblySlot& sl) { restart_fids.push_back(sl.frame_id); },
+            nullptr, nullptr, nullptr);
+    };
+    feed_restart(0, true);
+    feed_restart(1, false);
+    feed_restart(2, false);
+    feed_restart(3, false);
+    // Simulate new Host PID restarting Stream 0 from wire frame_id=0..2 (IDR on 0):
+    feed_restart(0, true);
+    feed_restart(1, false);
+    feed_restart(2, false);
+    OMNI_CHECK(restart_fids.size() == 7 &&
+               restart_fids[4] == 0 && restart_fids[5] == 1 && restart_fids[6] == 2 &&
+               restart_idr_reqs.load() == 0,
+               "Host stream restart at frame_id=0 IDR must immediately deliver restarted frames 0..2 cleanly");
+
+    // 5. Verify refresh-aware idle floor prevents 60 Hz phase-beat duplicate frames while staying < 25ms
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 60) >= 18'500 &&
+               omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 60) < 25'000,
+               "60 Hz active idle floor must exceed 16,667 us VBlank so Idle never double-fires before Dirty frames");
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 120) == 16'000,
+               "120 Hz active idle floor must stay at 16,000 us");
 }
 
 } // namespace
