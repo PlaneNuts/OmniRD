@@ -597,7 +597,7 @@ private:
             pcm.nAvgBytesPerSec = pcm.nSamplesPerSec * pcm.nBlockAlign;
             pcm.cbSize = 0;
             HRESULT init_hr = audio_client_->Initialize(
-                AUDCLNT_SHAREMODE_SHARED, ac_flags, 400000, 0, &pcm, nullptr);
+                AUDCLNT_SHAREMODE_SHARED, ac_flags, 200000, 0, &pcm, nullptr);
             if (SUCCEEDED(init_hr)) {
                 mix_channels_ = ch;
                 mix_bits_ = 16;
@@ -623,7 +623,7 @@ private:
                 mix_fmt->nSamplesPerSec = MIC_SAMPLE_RATE;
                 mix_fmt->nAvgBytesPerSec = mix_fmt->nSamplesPerSec * mix_fmt->nBlockAlign;
                 hr = audio_client_->Initialize(
-                    AUDCLNT_SHAREMODE_SHARED, ac_flags, 400000, 0, mix_fmt, nullptr);
+                    AUDCLNT_SHAREMODE_SHARED, ac_flags, 200000, 0, mix_fmt, nullptr);
                 CoTaskMemFree(mix_fmt);
             }
         }

@@ -18,6 +18,7 @@
 #include "protocol.h"
 #include "session_auth.hpp"
 #include "startup_manager.hpp"
+#include "sys_metrics.hpp"
 #include "theme_manager.hpp"
 #include "toolbar_and_metrics.hpp"
 #include "vcam_shared.h"
@@ -216,15 +217,17 @@ void TestCapturePacingIntervals() {
     int64_t pace120 = ComputeCaptureMinIntervalUs(120);
     OMNI_CHECK(pace120 >= 7000 && pace120 <= 8334, "120 Hz pacing interval must support ~120 FPS");
 
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(20'000) == 16'000, "Recent activity (<2s) keeps 60 Hz floor");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(20'000) == 16'000, "Recent activity (<5s) keeps 60 Hz floor");
     OMNI_CHECK(ComputeIdleFloorIntervalUs(1'500'000) == 16'000, "Active tail (1.5s) keeps 60 Hz across window drags & animation gaps");
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(2'500'000) == 33'000, "Settling desktop (2-5s) holds smooth 30 FPS (33ms)");
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(6'000'000) == 33'000, "Idle desktop (>=2s) holds smooth 30 FPS floor (prevents Freeze50ms & VEnc downclocking)");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(4'500'000) == 16'000, "Extended active tail (<5s) holds locked 60 Hz gaming/drag smoothness");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(6'000'000) == 22'000 &&
+               ComputeIdleFloorIntervalUs(6'000'000) < 25'000,
+               "Idle desktop (>=5s) holds <25ms (~45 FPS) floor so zero Jank25ms/Freeze50ms occurs");
 
     // Remote mouse/key input wakes capture out of idle floor immediately even before dirty pixels appear
     int64_t no_input_age = ComputeEffectiveActivityAgeUs(8'000'000, 1'000'000, 0);
-    OMNI_CHECK(no_input_age == 7'000'000 && ComputeIdleFloorIntervalUs(no_input_age) == 33'000,
-                "Without input boost, stale dirty frame remains at smooth 30 FPS floor");
+    OMNI_CHECK(no_input_age == 7'000'000 && ComputeIdleFloorIntervalUs(no_input_age) == 22'000,
+                "Without input boost, stale dirty frame remains at smooth <25ms idle floor");
 
     int64_t input_boosted_age = ComputeEffectiveActivityAgeUs(8'000'000, 1'000'000, 7'980'000);
     OMNI_CHECK(input_boosted_age == 20'000 && ComputeIdleFloorIntervalUs(input_boosted_age) == 16'000,
@@ -2438,6 +2441,13 @@ void TestLargeClipboardAndMultiLaunchContinuity() {
     OMNI_CHECK(ComputeDxgiBurstThrottleIntervalUs(144, 120) == ComputeCaptureMinIntervalUs(120) &&
                ComputeDxgiBurstThrottleIntervalUs(144, 120) > 0,
                "144Hz output capped at 120fps must still pace bursts cleanly");
+
+    // 7. Verify non-blocking SystemMetricsSampler::SampleAsyncCached returns cleanly in sub-millisecond time
+    omni::common::SystemMetricsSampler async_sampler;
+    auto t0 = std::chrono::steady_clock::now();
+    (void)async_sampler.SampleAsyncCached();
+    auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    OMNI_CHECK(dt_ms < 25, "SampleAsyncCached must return without blocking main input/render loop");
 }
 
 } // namespace

@@ -61,6 +61,7 @@ struct StreamRenderState {
     uint32_t tex_height = 0;
     bool tex_is_p010 = false;
     bool tex_is_nearest = false;
+    std::atomic<bool> should_cpu_sharpen{true};
 
     bool is_fullscreen = false;
     bool native_sized_once = false;
@@ -1208,6 +1209,9 @@ int main(int argc, char* argv[]) {
     // Ensure clicking an unfocused monitor window (especially switching between multi-monitor
     // Client windows or returning from local desktop) focuses AND delivers the click on press #1.
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+    // Unscaled raw relative mouse deltas (1:1 gaming precision) & low-latency audio buffer hints.
+    SDL_SetHint("SDL_MOUSE_RELATIVE_SYSTEM_SCALE", "0");
+    SDL_SetHint("SDL_AUDIO_DEVICE_SAMPLE_FRAMES", "256");
     // Never inhibit Windows idle screen-off / sleep timers while Client windows are open.
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
 
@@ -2197,10 +2201,16 @@ int main(int argc, char* argv[]) {
                 bool is_p010_hdr10) {
                 thread_local std::vector<uint8_t> tl_y;
                 thread_local std::vector<uint8_t> tl_uv;
+                thread_local std::vector<uint8_t> tl_sharpen_scratch;
                 size_t y_bytes = static_cast<size_t>(y_pitch) * height;
                 size_t uv_bytes = static_cast<size_t>(uv_pitch) * (height / 2);
                 tl_y.assign(y_plane, y_plane + y_bytes);
                 tl_uv.assign(uv_plane, uv_plane + uv_bytes);
+                // Offload CPU Luma sharpening onto each stream's parallel decode worker thread
+                // so the Client main input+present loop runs with zero CPU pixel-filtering stalls.
+                if (!is_p010_hdr10 && state_ptr->should_cpu_sharpen.load(std::memory_order_relaxed)) {
+                    ApplyLumaSharpenSse2(tl_y, width, height, y_pitch, tl_sharpen_scratch);
+                }
 
                 {
                     std::lock_guard<std::mutex> lock(state_ptr->frame_mutex);
@@ -2311,7 +2321,6 @@ int main(int argc, char* argv[]) {
         bool disconnect_to_launcher = false;
         bool relative_mouse_mode = false;
         bool sharpen_enabled = true;
-        std::vector<uint8_t> sharpen_scratch;
         auto start_time = std::chrono::steady_clock::now();
         auto last_hello_time = start_time;
         clip_worker_running.store(true, std::memory_order_release);
@@ -2466,6 +2475,7 @@ int main(int argc, char* argv[]) {
             bool has_pending_rel_move = false;
             float pending_rel_dx = 0.0f;
             float pending_rel_dy = 0.0f;
+            int64_t last_motion_flush_us = 0;
 
             auto encode_abs_mouse_pkt = [&](ClientInputPacket& pkt, float win_x, float win_y, int win_w, int win_h) {
                 input_mapper.MapWindowPosToHostVirtual(
@@ -2854,6 +2864,13 @@ int main(int argc, char* argv[]) {
                                     has_pending_abs_move = true;
                                 }
                             }
+                            // Flush high-rate gaming/desktop mouse moves mid-burst (~800 Hz ceiling) without waiting
+                            // for all queued SDL events + multi-monitor render presents to finish.
+                            int64_t m_now_us = QpcClock::NowMicroseconds();
+                            if (relative_mouse_mode || (m_now_us - last_motion_flush_us >= 1'250)) {
+                                flush_pending_mouse_move();
+                                last_motion_flush_us = m_now_us;
+                            }
                         }
                         break;
                     }
@@ -3098,7 +3115,7 @@ int main(int argc, char* argv[]) {
                 double omni_rx_mbps = (secs > 0.0) ? ((static_cast<double>(delta_bytes) * 8.0) / (secs * 1000000.0)) : 0.0;
                 double omni_pps = (secs > 0.0) ? (static_cast<double>(delta_pkts) / secs) : 0.0;
 
-                auto snap = perf_sampler.Sample();
+                auto snap = perf_sampler.SampleAsyncCached();
                 std::string sys_summary = omni::common::SystemMetricsSampler::FormatSummary(snap);
                 OMNI_LOG_SYS(LOG_LEVEL_INFO, "[Resource] %s | OmniRx=%.2f Mbps (%.0f pps, FEC=%llu)",
                               sys_summary.c_str(), omni_rx_mbps, omni_pps,
@@ -3246,9 +3263,9 @@ int main(int argc, char* argv[]) {
                         if (s->renderer) SDL_GetCurrentRenderOutputSize(s->renderer, &ren_pw, &ren_ph);
                         bool is_native_1to1_frame = (static_cast<uint32_t>(ren_pw) == fw &&
                                                      static_cast<uint32_t>(ren_ph) == fh);
-                        if (sharpen_enabled && !is_p010 && !is_native_1to1_frame) {
-                            ApplyLumaSharpenSse2(s->render_y, fw, fh, yp, sharpen_scratch);
-                        }
+                        s->should_cpu_sharpen.store(
+                            sharpen_enabled && !is_p010 && !is_native_1to1_frame && !relative_mouse_mode,
+                            std::memory_order_relaxed);
                         SDL_UpdateNVTexture(
                             s->nv12_texture,
                             nullptr,

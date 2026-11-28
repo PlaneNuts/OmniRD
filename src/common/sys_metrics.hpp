@@ -19,12 +19,14 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "logger.hpp"
@@ -61,6 +63,10 @@ public:
     }
 
     ~SystemMetricsSampler() {
+        shutting_down_.store(true, std::memory_order_release);
+        if (async_worker_.joinable()) {
+            async_worker_.join();
+        }
         if (pdh_query_ && pfn_pdh_close_) {
             pfn_pdh_close_(pdh_query_);
             pdh_query_ = nullptr;
@@ -82,7 +88,40 @@ public:
         SampleRam(s);
         SampleGpu(s);
         SampleNetwork(elapsed_sec, s);
+        {
+            std::lock_guard<std::mutex> slk(snap_mutex_);
+            last_snapshot_ = s;
+            has_snapshot_ = true;
+        }
         return s;
+    }
+
+    // Non-blocking metrics reader for latency-critical input/render loops: triggers a background
+    // PDH/DXGI refresh if needed and immediately returns the latest cached snapshot.
+    SystemMetricsSnapshot SampleAsyncCached() {
+        auto now = std::chrono::steady_clock::now();
+        bool need_refresh = !has_snapshot_atomic_.load(std::memory_order_acquire);
+        if (!need_refresh) {
+            std::lock_guard<std::mutex> slk(snap_mutex_);
+            need_refresh = (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_async_tp_).count() >= 4000);
+        }
+        if (need_refresh && !shutting_down_.load(std::memory_order_acquire) &&
+            !async_busy_.exchange(true, std::memory_order_acq_rel)) {
+            if (async_worker_.joinable()) {
+                async_worker_.join();
+            }
+            async_worker_ = std::thread([this]() {
+                if (!shutting_down_.load(std::memory_order_acquire)) {
+                    Sample();
+                    std::lock_guard<std::mutex> slk(snap_mutex_);
+                    last_async_tp_ = std::chrono::steady_clock::now();
+                    has_snapshot_atomic_.store(true, std::memory_order_release);
+                }
+                async_busy_.store(false, std::memory_order_release);
+            });
+        }
+        std::lock_guard<std::mutex> slk(snap_mutex_);
+        return last_snapshot_;
     }
 
     static std::string FormatSummary(const SystemMetricsSnapshot& s) {
@@ -365,6 +404,14 @@ private:
     using PfnPdhCloseQuery = PDH_STATUS(WINAPI*)(PDH_HQUERY);
 
     std::mutex mutex_;
+    std::mutex snap_mutex_;
+    SystemMetricsSnapshot last_snapshot_{};
+    bool has_snapshot_ = false;
+    std::atomic<bool> has_snapshot_atomic_{false};
+    std::chrono::steady_clock::time_point last_async_tp_{};
+    std::atomic<bool> async_busy_{false};
+    std::atomic<bool> shutting_down_{false};
+    std::thread async_worker_;
     DWORD cpu_count_ = 1;
     bool apis_init_ = false;
 

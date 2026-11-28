@@ -14,8 +14,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -430,7 +432,18 @@ public:
         HostSessionManager::SetDisconnectCallback([this]() {
             DisconnectCurrentClient();
         });
-        input_thread_ = std::thread([this]() { InputReceiveLoop(); });
+        input_thread_ = std::thread([this]() {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            InputReceiveLoop();
+        });
+        video_tx_thread_ = std::thread([this]() {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            VideoTxLoop();
+        });
+        cursor_thread_ = std::thread([this]() {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            CursorPollLoop();
+        });
         disc_thread_  = std::thread([this]() { DiscoveryBeaconLoop(); });
         clipboard_thread_ = std::thread([this]() { ClipboardPollLoop(); });
 
@@ -587,11 +600,42 @@ public:
     }
 
     // Fragments an encoded NALU bitstream frame into MTU-sized UDP packets + striped 64-bit XOR FEC parity packets.
-    // Snapshots client address & topology under send_mutex_, then runs FEC, sendto(), and pacing lock-free
-    // so large keyframes never stall mouse input, audio, or other monitor streams.
+    // Queues encoded frame bytes for asynchronous UDP fragmentation & pacing on video_tx_thread_
+    // so DXGI capture + NVENC encoding never stall waiting on socket sendto() or IDR burst pacing.
     void SendVideoFrame(uint32_t stream_id, const uint8_t* data, size_t size,
                         uint64_t /*frame_id*/, uint64_t capture_qpc_us, bool is_keyframe,
                         uint8_t extra_flags = 0) {
+        if (size == 0 || !data) return;
+        if (!has_active_client_.load(std::memory_order_acquire) ||
+            !running_.load(std::memory_order_acquire)) return;
+
+        QueuedVideoFrame qf;
+        qf.stream_id = stream_id;
+        qf.capture_qpc_us = capture_qpc_us;
+        qf.is_keyframe = is_keyframe;
+        qf.extra_flags = extra_flags;
+        qf.data.assign(data, data + size);
+
+        {
+            std::lock_guard<std::mutex> qlk(video_tx_mutex_);
+            if (video_tx_queue_.size() >= 8) {
+                for (auto it = video_tx_queue_.begin(); it != video_tx_queue_.end(); ++it) {
+                    if (!it->is_keyframe) {
+                        video_tx_queue_.erase(it);
+                        break;
+                    }
+                }
+                while (video_tx_queue_.size() >= 8) {
+                    video_tx_queue_.pop_front();
+                }
+            }
+            video_tx_queue_.push_back(std::move(qf));
+        }
+        video_tx_cv_.notify_one();
+    }
+
+    void TransmitVideoFrame(uint32_t stream_id, const uint8_t* data, size_t size,
+                            uint64_t capture_qpc_us, bool is_keyframe, uint8_t extra_flags) {
         if (size == 0 || !data) return;
         if (!has_active_client_.load(std::memory_order_acquire)) return;
 
@@ -892,6 +936,13 @@ public:
         }
         ParsecVddManager::Instance().Shutdown(preserve_session_for_handoff);
 
+        video_tx_cv_.notify_all();
+        if (video_tx_thread_.joinable()) {
+            video_tx_thread_.join();
+        }
+        if (cursor_thread_.joinable()) {
+            cursor_thread_.join();
+        }
         if (input_thread_.joinable()) {
             input_thread_.join();
         }
@@ -926,7 +977,6 @@ private:
         uint8_t buf[2048];
         sockaddr_in sender_addr = {};
         int sender_len = sizeof(sender_addr);
-        auto last_cursor_poll = std::chrono::steady_clock::now();
         auto last_webcam_ctrl_poll = std::chrono::steady_clock::now();
         auto last_client_activity = std::chrono::steady_clock::now();
         bool last_webcam_want_ = false;
@@ -957,10 +1007,6 @@ private:
 
         while (running_.load(std::memory_order_relaxed)) {
             auto now = std::chrono::steady_clock::now();
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_cursor_poll).count() >= 25) {
-                last_cursor_poll = now;
-                CheckAndSendCursorUpdate();
-            }
             bool clip_active_now = has_active_client_.load(std::memory_order_relaxed);
             if (!clip_active_now) {
                 last_webcam_want_ = false;
@@ -2151,7 +2197,50 @@ private:
     std::string last_paired_trust_token_;
     std::chrono::steady_clock::time_point last_paired_tp_{};
 
+    struct QueuedVideoFrame {
+        uint32_t stream_id = 0;
+        uint64_t capture_qpc_us = 0;
+        bool is_keyframe = false;
+        uint8_t extra_flags = 0;
+        std::vector<uint8_t> data;
+    };
+
+    void VideoTxLoop() {
+        while (running_.load(std::memory_order_relaxed)) {
+            QueuedVideoFrame qf;
+            {
+                std::unique_lock<std::mutex> qlk(video_tx_mutex_);
+                video_tx_cv_.wait(qlk, [this]() {
+                    return !running_.load(std::memory_order_relaxed) || !video_tx_queue_.empty();
+                });
+                if (!running_.load(std::memory_order_relaxed) && video_tx_queue_.empty()) break;
+                if (video_tx_queue_.empty()) continue;
+                qf = std::move(video_tx_queue_.front());
+                video_tx_queue_.pop_front();
+            }
+            TransmitVideoFrame(qf.stream_id, qf.data.data(), qf.data.size(),
+                               qf.capture_qpc_us, qf.is_keyframe, qf.extra_flags);
+        }
+    }
+
+    void CursorPollLoop() {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        while (running_.load(std::memory_order_relaxed)) {
+            if (has_active_client_.load(std::memory_order_relaxed)) {
+                CheckAndSendCursorUpdate();
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+    }
+
     std::atomic<bool> running_{false};
+    std::mutex video_tx_mutex_;
+    std::condition_variable video_tx_cv_;
+    std::deque<QueuedVideoFrame> video_tx_queue_;
+    std::thread video_tx_thread_;
+    std::thread cursor_thread_;
     std::thread input_thread_;
     std::thread clipboard_thread_;
     std::thread disc_thread_;

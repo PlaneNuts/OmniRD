@@ -1802,11 +1802,17 @@ int main(int argc, char* argv[]) {
     // Start continuous window placement ledger & taskbar-restore WinEvent tracker
     ParsecVddManager::Instance().StartWindowLayoutTracker();
 
-    // Initialize displays immediately (preserving Virtual-Only if resuming an unlocked RDP Logon session)
-    size_t boot_monitors = start_virtual_only
-        ? std::clamp<size_t>(saved_monitors, 1, 3)
-        : std::max<size_t>({ static_cast<size_t>(1), initial_outputs.size(), static_cast<size_t>(saved_monitors) });
-    pipeline.EnsureStreams(boot_monitors, start_virtual_only);
+    // Initialize displays immediately ONLY when resuming a persisted session or running interactive/CLI tests.
+    // When running idle as a background agent with no connected client, defer DXGI/NVENC allocation until
+    // a Client actually connects so Client-only machines incur zero idle capture/VRAM overhead.
+    if (has_saved_session || !is_agent_mode || duration_seconds > 0) {
+        size_t boot_monitors = start_virtual_only
+            ? std::clamp<size_t>(saved_monitors, 1, 3)
+            : std::max<size_t>({ static_cast<size_t>(1), initial_outputs.size(), static_cast<size_t>(saved_monitors) });
+        pipeline.EnsureStreams(boot_monitors, start_virtual_only);
+    } else {
+        OMNI_LOG_INFO("[Host] Idle agent mode with no active session; deferring DXGI/NVENC stream startup until Client connects.");
+    }
 
     if (pipeline.GetActiveStreamsCount() == 0) {
         std::printf("[Host] Waiting for display output initialization; keeping UDP & LAN discovery beacon active on :%u/:%u\n",
@@ -1980,7 +1986,7 @@ int main(int argc, char* argv[]) {
         last_perf_log = now_tp;
         if (active_client) logged_first_perf = true;
 
-        auto snap = perf_sampler.Sample();
+        auto snap = perf_sampler.SampleAsyncCached();
         std::string sys_summary = omni::common::SystemMetricsSampler::FormatSummary(snap);
         OMNI_LOG_SYS(LOG_LEVEL_INFO, "[Resource] %s | OmniTx=%.2f Mbps (%.0f pps, FEC=%llu)",
                       sys_summary.c_str(), omni_tx_mbps, omni_pps,

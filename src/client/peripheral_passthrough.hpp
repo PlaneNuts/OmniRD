@@ -117,8 +117,8 @@ public:
         std::lock_guard<std::mutex> lock(playback_mutex_);
         if (!playback_stream_) return;
 
-        // Keep jitter buffer tight (<25ms) so remote audio stays synchronized with 60 FPS video
-        constexpr int kMaxQueuedBytes = static_cast<int>(HOST_AUDIO_SAMPLE_RATE * HOST_AUDIO_CHANNELS * sizeof(int16_t) * 25 / 1000);
+        // Keep jitter buffer tight (<18ms) so remote gaming & media audio stays synchronized with 60 FPS video
+        constexpr int kMaxQueuedBytes = static_cast<int>(HOST_AUDIO_SAMPLE_RATE * HOST_AUDIO_CHANNELS * sizeof(int16_t) * 18 / 1000);
         int queued = SDL_GetAudioStreamQueued(playback_stream_);
         if (queued > kMaxQueuedBytes) {
             SDL_ClearAudioStream(playback_stream_);
@@ -309,6 +309,9 @@ private:
             OMNI_LOG_WARN("[Audio] SDL_INIT_AUDIO failed for Host audio playback: %s", SDL_GetError());
             return;
         }
+
+        // Request ~5.3ms (256-sample) hardware WASAPI buffer instead of OS default 20-40ms for low-latency audio output
+        SDL_SetHint("SDL_AUDIO_DEVICE_SAMPLE_FRAMES", "256");
 
         SDL_AudioSpec spec = {};
         spec.format = SDL_AUDIO_S16;

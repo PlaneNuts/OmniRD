@@ -697,7 +697,7 @@ private:
         in_buf_->SetCurrentLength(static_cast<DWORD>(nal_size));
 
         in_sample_->SetSampleTime(static_cast<LONGLONG>(capture_qpc_us * 10));
-        in_sample_->SetSampleDuration(41666);
+        in_sample_->SetSampleDuration(166666);
         return in_sample_.Get();
     }
 
@@ -1175,7 +1175,7 @@ public:
         bool trigger_idr = false;
         {
             std::lock_guard<std::mutex> lock(mailbox_mutex_);
-            if (queue_.size() > 2) {
+            if (queue_.size() > 1) {
                 for (size_t i = queue_.size(); i > 0; --i) {
                     if (IsIdrFrame(queue_[i - 1].data, (queue_[i - 1].codec_flags & omni::FLAG_CODEC_HEVC) != 0)) {
                         size_t drop_n = i - 1;
@@ -1187,7 +1187,7 @@ public:
                     }
                 }
             }
-            if (queue_.size() >= 4) {
+            if (queue_.size() >= 3) {
                 dropped_queue_.fetch_add(queue_.size(), std::memory_order_relaxed);
                 queue_.clear();
                 decoder_.MarkAwaitingIdr();

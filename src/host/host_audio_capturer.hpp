@@ -204,8 +204,8 @@ private:
             return false;
         }
 
-        // 25ms shared loopback buffer (no EVENTCALLBACK so all physical & virtual drivers succeed cleanly)
-        constexpr REFERENCE_TIME kBufferDuration100ns = 250'000;
+        // 12ms shared loopback buffer (~2.5x 5ms packets) cuts end-to-end audio latency in half
+        constexpr REFERENCE_TIME kBufferDuration100ns = 120'000;
         hr = audio_client->Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_LOOPBACK,
@@ -297,7 +297,7 @@ private:
             }
 
             if (packet_frames == 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
 

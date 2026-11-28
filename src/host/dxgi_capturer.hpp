@@ -1109,12 +1109,12 @@ private:
             DXGI_OUTDUPL_FRAME_INFO frame_info = {};
             ComPtr<IDXGIResource> desktop_resource;
 
-            // Use tight 4ms timeout during active periods (with timeBeginPeriod(1)) so DXGI wakes
-            // immediately on VSync and hits <=16.67ms (60+ FPS) consistently instead of drifting to 20ms.
+            // Keep active AcquireNextFrame polling tight (2ms-4ms with timeBeginPeriod(1)) so DWM dirty
+            // frames and idle keepalives hit 60 FPS lock cleanly without drifting past 16.67ms.
             int64_t pre_acq_us = QpcClock::NowMicroseconds();
             int64_t cur_act_age = omni::common::ComputeEffectiveActivityAgeUs(
                 pre_acq_us, last_dirty_us_, GetLatestInputUs());
-            UINT acq_timeout_ms = (cur_act_age < 2'000'000) ? 4u : 8u;
+            UINT acq_timeout_ms = (cur_act_age < 5'000'000) ? 2u : 4u;
             HRESULT hr = duplication_->AcquireNextFrame(acq_timeout_ms, &frame_info, desktop_resource.GetAddressOf());
 
             if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
