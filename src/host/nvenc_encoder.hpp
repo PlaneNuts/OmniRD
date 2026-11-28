@@ -296,8 +296,9 @@ public:
             is_hevc_.store(false, std::memory_order_release);
             is_hdr10_.store(false, std::memory_order_release);
             initialized_ = true;
-            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[MF-HW Stream %u] Initialized Hardware Media Foundation H.264 Encoder '%s' (%ux%u @ %u fps, %u Mbps)",
-                          stream_id_, mf_encoder_name_.c_str(), enc_w_, enc_h_, fps, bitrate_bps / 1'000'000);
+            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[MF-HW Stream %u] Initialized Hardware Media Foundation H.264 Encoder '%s' (%ux%u @ %u fps, %u Mbps, zero_copy=%d)",
+                          stream_id_, mf_encoder_name_.c_str(), enc_w_, enc_h_, fps, bitrate_bps / 1'000'000,
+                          mf_hw_d3d11_zero_copy_ ? 1 : 0);
             return true;
         }
         ReleaseMfOnlyLocked();
@@ -1075,6 +1076,17 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
             if (FAILED(mft->SetInputType(0, in_type.Get(), 0))) continue;
 
+            // Re-assert strict 0-B-frame / low-latency ICodecAPI settings AFTER media type negotiation
+            // so hardware MFT drivers (e.g. NVIDIA Maxwell H.264 MFT) never enable lookahead frame buffering.
+            if (capi) {
+                VARIANT v_low = {}; v_low.vt = VT_BOOL; v_low.boolVal = VARIANT_TRUE;
+                capi->SetValue(&CODECAPI_AVLowLatencyMode, &v_low);
+                VARIANT v_bf = {}; v_bf.vt = VT_UI4; v_bf.ulVal = 0;
+                capi->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bf);
+                VARIANT v_max = {}; v_max.vt = VT_UI4; v_max.ulVal = bitrate_bps * 3 / 2;
+                capi->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
+            }
+
             ComPtr<IMFMediaEventGenerator> ev_gen;
             if (FAILED(mft.As(&ev_gen)) || !ev_gen) continue;
 
@@ -1318,6 +1330,23 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                         UINT32 clean_pt = 0;
                         out_data.pSample->GetUINT32(MFSampleExtension_CleanPoint, &clean_pt);
                         bool is_idr = (clean_pt != 0) || (encoded_frames_ == 0);
+                        uint64_t emit_cap_qpc_us = capture_qpc_us;
+                        LONGLONG sample_ts_100ns = 0;
+                        if (SUCCEEDED(out_data.pSample->GetSampleTime(&sample_ts_100ns)) && sample_ts_100ns > 0) {
+                            uint64_t ts_qpc = static_cast<uint64_t>(sample_ts_100ns / 10);
+                            if (ts_qpc <= capture_qpc_us) {
+                                uint64_t q_delay_us = capture_qpc_us - ts_qpc;
+                                if (q_delay_us >= 18'000 && (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000)) {
+                                    last_mf_err_log_us_ = capture_qpc_us;
+                                    OMNI_LOG_ENC(LOG_LEVEL_WARN,
+                                                  "[MF-HW Stream %u] MFT internal queue delay=%.2f ms (fed=%llu, out=%llu)",
+                                                  stream_id_, static_cast<double>(q_delay_us) / 1000.0,
+                                                  static_cast<unsigned long long>(mf_frames_fed_),
+                                                  static_cast<unsigned long long>(encoded_frames_ + 1));
+                                }
+                                emit_cap_qpc_us = ts_qpc;
+                            }
+                        }
 
                         // Capture SPS/PPS from first keyframe if MFT didn't provide MF_MT_MPEG_SEQUENCE_HEADER
                         if (sps_pps_header_.empty() && len > 8) {
@@ -1357,7 +1386,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                                 total_bytes_ += combined.size();
                                 perf_enc_bytes_.fetch_add(combined.size(), std::memory_order_relaxed);
                                 if (packet_callback_) {
-                                    packet_callback_(stream_id_, combined.data(), combined.size(), frame_id, capture_qpc_us, true);
+                                    packet_callback_(stream_id_, combined.data(), combined.size(), frame_id, emit_cap_qpc_us, true);
                                 }
                                 b->Unlock();
                                 if (!alloc) out_data.pSample->Release();
@@ -1369,7 +1398,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                         total_bytes_ += len;
                         perf_enc_bytes_.fetch_add(len, std::memory_order_relaxed);
                         if (packet_callback_) {
-                            packet_callback_(stream_id_, ptr, len, frame_id, capture_qpc_us, is_idr);
+                            packet_callback_(stream_id_, ptr, len, frame_id, emit_cap_qpc_us, is_idr);
                         }
                         b->Unlock();
                     }
@@ -1532,6 +1561,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             }
             hr_in = mf_encoder_->ProcessInput(0, sample_to_feed.Get(), 0);
             if (SUCCEEDED(hr_in)) {
+                ++mf_frames_fed_;
                 if (mf_async_cb_->WaitHaveOutput(40, cb_err) && !cb_err) {
                     DrainMfOutput(frame_id, capture_qpc_us);
                     while (mf_async_cb_->ConsumeHaveOutput()) {
@@ -1613,6 +1643,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     NV_ENC_OUTPUT_PTR bitstream_buffer_ = nullptr;
 
     std::atomic<uint64_t> encoded_frames_{0};
+    uint64_t mf_frames_fed_ = 0;
     std::atomic<uint64_t> total_bytes_{0};
     std::atomic<uint64_t> perf_enc_frames_{0};
     std::atomic<uint64_t> perf_enc_us_{0};

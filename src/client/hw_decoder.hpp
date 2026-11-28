@@ -448,6 +448,12 @@ private:
         if (FAILED(hr) || !d3d_dev_) {
             return false;
         }
+        {
+            ComPtr<IDXGIDevice1> dxgi_dev1;
+            if (SUCCEEDED(d3d_dev_.As(&dxgi_dev1)) && dxgi_dev1) {
+                dxgi_dev1->SetMaximumFrameLatency(1);
+            }
+        }
 
         ComPtr<ID3D10Multithread> mt;
         if (SUCCEEDED(d3d_dev_.As(&mt)) && mt) {

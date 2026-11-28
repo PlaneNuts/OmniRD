@@ -2166,8 +2166,19 @@ int main(int argc, char* argv[]) {
             }
             if (state->renderer) {
                 // Disable blocking VSync so 1-3 monitor windows can present immediately up to 240 FPS
-                // with zero VSync stalls across multiple windows.
+                // with zero VSync stalls across multiple windows, and clamp DXGI frame latency to 1.
                 SDL_SetRenderVSync(state->renderer, 0);
+                SDL_PropertiesID rprops_d3d = SDL_GetRendererProperties(state->renderer);
+                if (rprops_d3d) {
+                    auto* d3d_dev = static_cast<ID3D11Device*>(SDL_GetPointerProperty(
+                        rprops_d3d, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER, nullptr));
+                    if (d3d_dev) {
+                        Microsoft::WRL::ComPtr<IDXGIDevice1> dxgi_dev1;
+                        if (SUCCEEDED(d3d_dev->QueryInterface(IID_PPV_ARGS(dxgi_dev1.GetAddressOf()))) && dxgi_dev1) {
+                            dxgi_dev1->SetMaximumFrameLatency(1);
+                        }
+                    }
+                }
             }
 
             if (start_fullscreen) {
@@ -2585,7 +2596,8 @@ int main(int argc, char* argv[]) {
             std::vector<std::unique_ptr<StreamRenderState>>* streams_ptr = nullptr;
             std::function<bool(StreamRenderState*)> present_fn;
             std::atomic<bool> reentrant{false};
-            int64_t last_watch_present_us = 0;
+            int64_t last_present_us[4] = {};
+            int64_t last_dur_us[4] = {};
         } modal_watch_state;
         modal_watch_state.in_poll = &in_sdl_poll_event;
         modal_watch_state.modal_presents = &modal_watch_presents;
@@ -2594,27 +2606,26 @@ int main(int argc, char* argv[]) {
 
         auto modal_event_watch = [](void* userdata, SDL_Event* ev) -> bool {
             if (!ev || !userdata) return true;
-            if (ev->type != SDL_EVENT_WINDOW_EXPOSED &&
-                ev->type != SDL_EVENT_WINDOW_MOVED &&
-                ev->type != SDL_EVENT_WINDOW_RESIZED &&
-                ev->type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+            // Only present on EXPOSED during modal Win32 drag/size loops; presenting mid-WM_MOVING/SIZING
+            // causes DWM swapchain resize locks (~28ms Present stalls) across all streams.
+            if (ev->type != SDL_EVENT_WINDOW_EXPOSED) {
                 return true;
             }
             auto* ctx = static_cast<ModalRenderWatchState*>(userdata);
             if (std::this_thread::get_id() != ctx->main_thread_id) return true;
             if (!ctx->in_poll || !ctx->in_poll->load(std::memory_order_relaxed)) return true;
             if (ctx->reentrant.exchange(true, std::memory_order_acq_rel)) return true;
-            int64_t now_us = QpcClock::NowMicroseconds();
-            if (now_us - ctx->last_watch_present_us >= 8'000) {
-                bool presented_any = false;
-                for (auto& st : *ctx->streams_ptr) {
-                    if (ctx->present_fn(st.get())) {
-                        presented_any = true;
-                        ctx->modal_presents->fetch_add(1, std::memory_order_relaxed);
-                    }
-                }
-                if (presented_any) {
-                    ctx->last_watch_present_us = now_us;
+            for (size_t si = 0; si < ctx->streams_ptr->size() && si < 4; ++si) {
+                auto& st = (*ctx->streams_ptr)[si];
+                int64_t now_us = QpcClock::NowMicroseconds();
+                int64_t min_gap_us = (ctx->last_dur_us[si] >= 12'000) ? 33'000 : 8'000;
+                if (now_us - ctx->last_present_us[si] < min_gap_us) continue;
+                int64_t t0_us = now_us;
+                if (ctx->present_fn(st.get())) {
+                    int64_t t1_us = QpcClock::NowMicroseconds();
+                    ctx->last_present_us[si] = t1_us;
+                    ctx->last_dur_us[si] = t1_us - t0_us;
+                    ctx->modal_presents->fetch_add(1, std::memory_order_relaxed);
                 }
             }
             ctx->reentrant.store(false, std::memory_order_release);

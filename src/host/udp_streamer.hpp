@@ -1625,14 +1625,19 @@ private:
                             if (lock_policy.enable_privacy_curtain) {
                                 ParsecVddManager::Instance().ArmPreUnlockPrivacyCurtain();
                             }
+                            // If CredProv auto-unlock was just armed in Winlogon, defer RestartMttDevice() until
+                            // the unlocked desktop host starts (~1s) instead of restarting MttVDD twice on connect.
+                            bool allow_vonly_now = lock_policy.allow_virtual_only_now &&
+                                                   !(session_locked && need_unlock_arm && !is_default_desk);
                             if (session_mode_cb_) {
-                                session_mode_cb_(lock_policy.allow_virtual_only_now,
+                                session_mode_cb_(allow_vonly_now,
                                                  req_mons,
                                                  lock_policy.should_lock_workstation);
                             }
-                            OMNI_LOG_ACT("HostSessionConnectDisplayIsolation: user='%s' allow_vonly=%d lock_on_connect=%d can_winlogon=%d default_desk=%d",
+                            OMNI_LOG_ACT("HostSessionConnectDisplayIsolation: user='%s' allow_vonly=%d (deferred_winlogon=%d) lock_on_connect=%d can_winlogon=%d default_desk=%d",
                                           req.username,
-                                          lock_policy.allow_virtual_only_now ? 1 : 0,
+                                          allow_vonly_now ? 1 : 0,
+                                          (lock_policy.allow_virtual_only_now && !allow_vonly_now) ? 1 : 0,
                                           lock_policy.should_lock_workstation ? 1 : 0,
                                           can_winlogon ? 1 : 0,
                                           is_default_desk ? 1 : 0);

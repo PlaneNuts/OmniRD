@@ -437,6 +437,8 @@ struct HostStreamPipeline {
                 if (probe.size() >= target_count) break;
                 std::this_thread::sleep_for(50ms);
             }
+            // Brief settle after MttVDD/detach commit so DXGI Desktop Duplication opens without 0x887A0026 reset
+            std::this_thread::sleep_for(150ms);
         }
         bool vonly_achieved = !virtual_only ||
                               ParsecVddManager::Instance().IsVirtualOnlyActive() ||
