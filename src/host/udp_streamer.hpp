@@ -616,22 +616,35 @@ public:
         qf.extra_flags = extra_flags;
         qf.data.assign(data, data + size);
 
+        bool need_idr_recovery = false;
+        uint32_t idr_stream_id = stream_id;
+        size_t dropped_tx_frames = 0;
         {
             std::lock_guard<std::mutex> qlk(video_tx_mutex_);
-            if (video_tx_queue_.size() >= 8) {
-                for (auto it = video_tx_queue_.begin(); it != video_tx_queue_.end(); ++it) {
-                    if (!it->is_keyframe) {
-                        video_tx_queue_.erase(it);
-                        break;
-                    }
-                }
-                while (video_tx_queue_.size() >= 8) {
-                    video_tx_queue_.pop_front();
-                }
-            }
+            auto prune = omni::common::PruneVideoTxQueueDpbSafe(
+                video_tx_queue_, stream_id, is_keyframe, 24);
+            dropped_tx_frames = prune.dropped_count;
+            need_idr_recovery = prune.requires_idr;
+            idr_stream_id = prune.idr_stream_id;
             video_tx_queue_.push_back(std::move(qf));
         }
         video_tx_cv_.notify_one();
+        if (dropped_tx_frames > 0) {
+            uint64_t total_drops = tx_queue_drops_.fetch_add(dropped_tx_frames, std::memory_order_relaxed) + dropped_tx_frames;
+            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            int64_t prev_log = last_tx_drop_log_ms_.load(std::memory_order_relaxed);
+            if ((now_ms - prev_log) >= 1000 &&
+                last_tx_drop_log_ms_.compare_exchange_strong(prev_log, now_ms)) {
+                OMNI_LOG_NET(LOG_LEVEL_WARN,
+                              "[Net-TX] Queue congestion pruned %zu frame(s) (total=%llu, stream=%u, idr_recovery=%d)",
+                              dropped_tx_frames, static_cast<unsigned long long>(total_drops),
+                              idr_stream_id, need_idr_recovery ? 1 : 0);
+            }
+            if (need_idr_recovery && force_idr_cb_) {
+                force_idr_cb_();
+            }
+        }
     }
 
     void TransmitVideoFrame(uint32_t stream_id, const uint8_t* data, size_t size,
@@ -970,6 +983,11 @@ public:
     uint64_t GetPacketsSent() const { return packets_sent_.load(); }
     uint64_t GetFecPacketsSent() const { return fec_packets_sent_.load(); }
     uint64_t GetBytesSent() const { return bytes_sent_.load(); }
+    uint64_t GetTxQueueDrops() const { return tx_queue_drops_.load(std::memory_order_relaxed); }
+    size_t GetTxQueueDepth() {
+        std::lock_guard<std::mutex> qlk(video_tx_mutex_);
+        return video_tx_queue_.size();
+    }
 
 private:
     void InputReceiveLoop() {
@@ -2268,6 +2286,8 @@ private:
     std::atomic<uint64_t> packets_sent_{0};
     std::atomic<uint64_t> fec_packets_sent_{0};
     std::atomic<uint64_t> bytes_sent_{0};
+    std::atomic<uint64_t> tx_queue_drops_{0};
+    std::atomic<int64_t> last_tx_drop_log_ms_{0};
     std::atomic<int64_t> stream_input_activity_us_[4] = {};
     std::atomic<int64_t> last_winlogon_remote_input_us_{0};
     std::atomic<int64_t> last_remote_any_input_us_{0};

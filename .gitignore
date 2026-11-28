@@ -1,8 +1,9 @@
 # Local versioned build archive (do not sync to GitHub)
 completed_builds/
 build/
-omni_client.log
-.gitignore
-.gitignore
-sonic_host_20261114_085137.log
-omni_host.log
+
+# Diagnostic log files and captured session log folders (never commit logs)
+1-Host_Logs/
+1-Client_Logs/
+*.log
+Stomtropper_Host.log

@@ -1,10 +1,12 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <string>
 #include <vector>
 
+#include "udp_receiver.hpp"
 #include "client_profiles.hpp"
 #include "clipboard_sync.hpp"
 #include "connection_dialog.hpp"
@@ -217,17 +219,17 @@ void TestCapturePacingIntervals() {
     int64_t pace120 = ComputeCaptureMinIntervalUs(120);
     OMNI_CHECK(pace120 >= 7000 && pace120 <= 8334, "120 Hz pacing interval must support ~120 FPS");
 
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(20'000) == 16'000, "Recent activity (<5s) keeps 60 Hz floor");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(20'000) == 16'000, "Recent activity (<10s) keeps 60 Hz floor");
     OMNI_CHECK(ComputeIdleFloorIntervalUs(1'500'000) == 16'000, "Active tail (1.5s) keeps 60 Hz across window drags & animation gaps");
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(4'500'000) == 16'000, "Extended active tail (<5s) holds locked 60 Hz gaming/drag smoothness");
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(6'000'000) == 22'000 &&
-               ComputeIdleFloorIntervalUs(6'000'000) < 25'000,
-               "Idle desktop (>=5s) holds <25ms (~45 FPS) floor so zero Jank25ms/Freeze50ms occurs");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(9'500'000) == 16'000, "Extended active tail (<10s) holds locked 60 Hz gaming/drag smoothness");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(12'000'000) == 18'000 &&
+               ComputeIdleFloorIntervalUs(12'000'000) < 25'000,
+               "Idle desktop (>=10s) holds <=18ms (~55 FPS) floor so zero Jank25ms/Freeze50ms occurs even with OS timer jitter");
 
     // Remote mouse/key input wakes capture out of idle floor immediately even before dirty pixels appear
-    int64_t no_input_age = ComputeEffectiveActivityAgeUs(8'000'000, 1'000'000, 0);
-    OMNI_CHECK(no_input_age == 7'000'000 && ComputeIdleFloorIntervalUs(no_input_age) == 22'000,
-                "Without input boost, stale dirty frame remains at smooth <25ms idle floor");
+    int64_t no_input_age = ComputeEffectiveActivityAgeUs(15'000'000, 1'000'000, 0);
+    OMNI_CHECK(no_input_age == 14'000'000 && ComputeIdleFloorIntervalUs(no_input_age) == 18'000,
+                "Without input boost, stale dirty frame remains at smooth 18ms idle floor");
 
     int64_t input_boosted_age = ComputeEffectiveActivityAgeUs(8'000'000, 1'000'000, 7'980'000);
     OMNI_CHECK(input_boosted_age == 20'000 && ComputeIdleFloorIntervalUs(input_boosted_age) == 16'000,
@@ -2450,6 +2452,96 @@ void TestLargeClipboardAndMultiLaunchContinuity() {
     OMNI_CHECK(dt_ms < 25, "SampleAsyncCached must return without blocking main input/render loop");
 }
 
+void TestLowLatencyMotionAndConnectRecovery() {
+    using namespace omni::common;
+    using namespace omni::client;
+
+    // 1. Verify DPB-safe Host TX queue pruning
+    struct FakeTxFrame {
+        uint32_t stream_id = 0;
+        bool is_keyframe = false;
+        uint32_t tag = 0;
+    };
+
+    // Case A: Incoming IDR on congested stream 0 drops stale P-frames on stream 0 cleanly with requires_idr=false
+    std::deque<FakeTxFrame> q1;
+    for (uint32_t i = 0; i < 12; ++i) {
+        q1.push_back({0, i == 0, i});
+        q1.push_back({1, i == 0, 100 + i});
+    }
+    auto res_idr = PruneVideoTxQueueDpbSafe(q1, 0, true, 24);
+    OMNI_CHECK(res_idr.dropped_count == 12 && !res_idr.requires_idr,
+               "Incoming keyframe must purge prior frames of its own stream without broken DPB or touching stream 1");
+    OMNI_CHECK(q1.size() == 12 && q1.front().stream_id == 1,
+               "Stream 1 queued frames must remain intact when Stream 0 keyframe supersedes Stream 0 backlog");
+
+    // Case B: P-frame overflow with no queued IDR purges victim stream and arms IDR recovery (never silent middle-P drop!)
+    std::deque<FakeTxFrame> q2;
+    for (uint32_t i = 0; i < 20; ++i) {
+        q2.push_back({0, false, i});
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+        q2.push_back({1, false, 200 + i});
+    }
+    auto res_p = PruneVideoTxQueueDpbSafe(q2, 0, false, 24);
+    OMNI_CHECK(res_p.dropped_count == 20 && res_p.requires_idr && res_p.idr_stream_id == 0,
+               "Congestion dropping P-frames without a newer IDR must purge victim stream and request recovery IDR");
+    OMNI_CHECK(q2.size() == 4, "Non-congested Stream 1 frames must survive Stream 0 congestion purge");
+
+    // 2. Verify 4-slot StreamReassembler tolerates UDP burst reordering across 3 frames without IDR stall
+    StreamReassembler sr;
+    std::vector<uint16_t> delivered_fids;
+    std::atomic<uint64_t> idr_reqs{0};
+    std::atomic<uint64_t> fec_cnt{0};
+    std::atomic<uint64_t> gap_cnt{0};
+
+    auto feed = [&](uint16_t fid, uint16_t frag, uint16_t total, bool kf, uint8_t fill_byte) {
+        omni::VideoPacketHeader hdr{};
+        hdr.stream_id = 0;
+        hdr.frame_id = fid;
+        hdr.fragment_idx = frag;
+        hdr.total_fragments = total;
+        hdr.flags = kf ? omni::FLAG_KEYFRAME : omni::FLAG_NONE;
+        if (frag + 1 == total) hdr.flags |= omni::FLAG_END_OF_FRAME;
+        hdr.capture_qpc_us = 1000ULL + fid * 16667ULL;
+        uint8_t payload[omni::MAX_UDP_PAYLOAD_SIZE];
+        std::memset(payload, fill_byte, sizeof(payload));
+        ClientNetworkEngine::ProcessStreamPacket(
+            sr, &hdr, payload, (frag + 1 == total) ? 512u : omni::MAX_UDP_PAYLOAD_SIZE,
+            2'000'000ULL + fid * 16667ULL,
+            [&]() { idr_reqs.fetch_add(1); },
+            [&](FrameReassemblySlot& sl) { delivered_fids.push_back(sl.frame_id); },
+            &fec_cnt, &gap_cnt, nullptr);
+    };
+
+    // Frame 10 (IDR, 2 frags), Frame 11 (2 frags), Frame 12 (2 frags), Frame 13 (1 frag) with interleaving:
+    // Notice Frame 12 & 13 start BEFORE Frame 11's final fragment arrives (1-2 frame UDP reordering!).
+    feed(10, 0, 2, true, 0xAA);
+    feed(10, 1, 2, true, 0xAA);
+    feed(11, 0, 2, false, 0xBB);
+    feed(12, 0, 2, false, 0xCC);
+    feed(12, 1, 2, false, 0xCC);
+    feed(13, 0, 1, false, 0xDD);
+    feed(11, 1, 2, false, 0xBB); // Late tail of Frame 11 completes the whole chain in order!
+
+    OMNI_CHECK(idr_reqs.load() == 0 && gap_cnt.load() == 0,
+               "4-slot reassembler must absorb 2-frame UDP reordering without spurious awaiting_idr stall");
+    OMNI_CHECK(delivered_fids.size() == 4 &&
+               delivered_fids[0] == 10 && delivered_fids[1] == 11 &&
+               delivered_fids[2] == 12 && delivered_fids[3] == 13,
+               "Frames reordered inside 4-slot window must deliver in strict ascending frame_id order");
+
+    // 3. Verify genuine >=4 frame packet loss enters awaiting_idr and cleanly recovers on next IDR
+    feed(20, 0, 1, false, 0x11); // Jumped 13 -> 20 (>=4 frames skipped)
+    OMNI_CHECK(sr.awaiting_idr && idr_reqs.load() == 1 && delivered_fids.size() == 4,
+               "Skipping >=4 frames must arm awaiting_idr, ignore P-frames, and request IDR");
+    feed(21, 0, 1, false, 0x22); // Still P-frame while awaiting_idr -> dropped
+    OMNI_CHECK(delivered_fids.size() == 4, "Orphan P-frame while awaiting_idr must not be delivered");
+    feed(22, 0, 1, true, 0x33); // Recovery IDR
+    OMNI_CHECK(!sr.awaiting_idr && delivered_fids.size() == 5 && delivered_fids.back() == 22,
+               "Recovery IDR must clear awaiting_idr and immediately resume delivery");
+}
+
 } // namespace
 
 int main() {
@@ -2487,6 +2579,7 @@ int main() {
     TestMttVddConfigAndAllResolutions();
     TestTaskbarMergeAndTrayMonitorMapping();
     TestLargeClipboardAndMultiLaunchContinuity();
+    TestLowLatencyMotionAndConnectRecovery();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

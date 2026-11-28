@@ -142,13 +142,93 @@ inline int64_t ComputeEffectiveActivityAgeUs(int64_t now_us, int64_t last_dirty_
 }
 
 // Adaptive idle heartbeat interval:
-// - Holds rock-solid 60+ FPS (16ms floor) for 5.0s after any pixel change or remote input
+// - Holds rock-solid 60+ FPS (16ms floor) for 10.0s after any pixel change or remote input
 //   (covers window dragging, hover transitions, gaming HUDs, and video frame pacing gaps without micro-freezes)
-// - Maintains ~45 FPS (22ms floor, strictly < 25ms Jank25ms threshold) on quiet/idle monitors so cursor moves
-//   are instantaneous, secondary monitors never report jitter/jank spikes, and HW VEnc clocks stay boosted.
+// - Maintains ~55 FPS (18ms floor, strictly well below 25ms Jank25ms threshold even with 2-4ms OS jitter)
+//   on quiet/idle monitors so secondary displays never report jank spikes and HW VEnc clocks stay warm.
 inline int64_t ComputeIdleFloorIntervalUs(int64_t us_since_last_activity) {
-    if (us_since_last_activity < 5'000'000) return 16'000;
-    return 22'000;
+    if (us_since_last_activity < 10'000'000) return 16'000;
+    return 18'000;
+}
+
+// Result of DPB-safe TX video queue eviction when the host network sender temporarily backs up.
+struct TxQueuePruneResult {
+    size_t dropped_count = 0;
+    bool requires_idr = false;
+    uint32_t idr_stream_id = 0;
+};
+
+// Evicts queued encoded frames without silently corrupting the H.264/HEVC DPB reference chain:
+// 1. If the incoming frame is a keyframe (or a newer keyframe for that stream is already queued),
+//    only older queued frames strictly preceding that keyframe on the same stream are pruned (zero DPB break).
+// 2. Otherwise, purges all queued frames on the backed-up stream and signals requires_idr=true so the encoder
+//    immediately issues a clean recovery IDR instead of transmitting orphaned P-frames.
+template <typename DequeT>
+inline TxQueuePruneResult PruneVideoTxQueueDpbSafe(DequeT& queue,
+                                                   uint32_t incoming_stream_id,
+                                                   bool incoming_is_keyframe,
+                                                   size_t max_queue_depth = 24) {
+    TxQueuePruneResult res{};
+    if (queue.size() < max_queue_depth) {
+        return res;
+    }
+
+    auto erase_stream_range_before = [&](uint32_t sid, size_t end_idx) {
+        size_t idx = 0;
+        for (auto it = queue.begin(); it != queue.end() && idx < end_idx;) {
+            if (it->stream_id == sid) {
+                it = queue.erase(it);
+                ++res.dropped_count;
+                --end_idx;
+            } else {
+                ++it;
+                ++idx;
+            }
+        }
+    };
+
+    if (incoming_is_keyframe) {
+        erase_stream_range_before(incoming_stream_id, queue.size());
+        if (queue.size() < max_queue_depth) {
+            return res;
+        }
+    }
+
+    // Look for any stream that already has a pending keyframe behind stale earlier frames
+    for (size_t i = 0; i < queue.size(); ++i) {
+        if (queue[i].is_keyframe && i > 0) {
+            uint32_t sid = queue[i].stream_id;
+            size_t before = res.dropped_count;
+            erase_stream_range_before(sid, i);
+            if (res.dropped_count > before && queue.size() < max_queue_depth) {
+                return res;
+            }
+            break;
+        }
+    }
+
+    // Last resort under sustained congestion: pick the stream with most queued frames (preferring front)
+    // and purge its queued frames while requiring a fresh IDR so H.264/HEVC references never corrupt.
+    uint32_t counts[4] = {};
+    for (const auto& item : queue) {
+        if (item.stream_id < 4) ++counts[item.stream_id];
+    }
+    uint32_t victim_sid = queue.front().stream_id;
+    uint32_t best_cnt = 0;
+    for (uint32_t s = 0; s < 4; ++s) {
+        if (counts[s] > best_cnt) {
+            best_cnt = counts[s];
+            victim_sid = s;
+        }
+    }
+    erase_stream_range_before(victim_sid, queue.size());
+    res.requires_idr = true;
+    res.idr_stream_id = victim_sid;
+    if (queue.size() >= max_queue_depth) {
+        queue.pop_front();
+        ++res.dropped_count;
+    }
+    return res;
 }
 
 // Mirrors RDP "Apply Windows key combinations" setting:

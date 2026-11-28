@@ -1047,8 +1047,9 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 capi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
                 VARIANT v_br = {}; v_br.vt = VT_UI4; v_br.ulVal = bitrate_bps;
                 capi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_br);
-                // Tight ~100ms VBV ceiling (min 3.5 Mbits) avoids 400ms frame queuing during window drag/expand spikes.
-                VARIANT v_buf = {}; v_buf.vt = VT_UI4; v_buf.ulVal = std::max<UINT32>(bitrate_bps / 10, 3'500'000u);
+                // ~200ms VBV ceiling (min 5.0 Mbits) gives IDR keyframes and rapid full-screen motion headroom
+                // without hitting VBV QP spikes or starving subsequent P-frames.
+                VARIANT v_buf = {}; v_buf.vt = VT_UI4; v_buf.ulVal = std::max<UINT32>(bitrate_bps / 5, 5'000'000u);
                 capi->SetValue(&CODECAPI_AVEncCommonBufferSize, &v_buf);
             }
 

@@ -1988,9 +1988,11 @@ int main(int argc, char* argv[]) {
 
         auto snap = perf_sampler.SampleAsyncCached();
         std::string sys_summary = omni::common::SystemMetricsSampler::FormatSummary(snap);
-        OMNI_LOG_SYS(LOG_LEVEL_INFO, "[Resource] %s | OmniTx=%.2f Mbps (%.0f pps, FEC=%llu)",
+        OMNI_LOG_SYS(LOG_LEVEL_INFO, "[Resource] %s | OmniTx=%.2f Mbps (%.0f pps, FEC=%llu, TxQ=%zu, TxDrop=%llu)",
                       sys_summary.c_str(), omni_tx_mbps, omni_pps,
-                      static_cast<unsigned long long>(net_engine.GetFecPacketsSent()));
+                      static_cast<unsigned long long>(net_engine.GetFecPacketsSent()),
+                      net_engine.GetTxQueueDepth(),
+                      static_cast<unsigned long long>(net_engine.GetTxQueueDrops()));
         if (active_client) {
             pipeline.LogPerfSummary(sec);
         }

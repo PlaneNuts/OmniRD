@@ -2092,6 +2092,14 @@ int main(int argc, char* argv[]) {
             net_engine.SendControlMessage(INPUT_MSG_CLIENT_HELLO, static_cast<uint8_t>(num_windows));
         }
 
+        // Shared modal-loop wakeup state: if Win32 enters a synchronous WM_ENTERSIZEMOVE drag/resize loop
+        // inside SDL_PollEvent, decode workers call InvalidateRect() on their stream HWND so WM_PAINT wakes
+        // the modal GetMessage loop and SDL_AddEventWatch presents fresh frames on all monitors with zero stalls.
+        std::atomic<bool> in_sdl_poll_event{false};
+        std::atomic<int64_t> last_main_loop_us{QpcClock::NowMicroseconds()};
+        std::atomic<int64_t> last_modal_inval_us{0};
+        std::atomic<uint64_t> modal_watch_presents{0};
+
         // 3. Spawn Independent SDL3 Windows & D3D11 Hardware Renderers per Monitor Stream
         for (int i = 0; i < num_windows; ++i) {
             auto state = std::make_unique<StreamRenderState>();
@@ -2189,7 +2197,13 @@ int main(int argc, char* argv[]) {
                 net_engine.SendControlMessage(INPUT_MSG_REQUEST_IDR);
             });
 
-            dec->SetDecodedFrameCallback([state_ptr, &any_new_frame_ready](
+            HWND state_hwnd = state->window
+                ? static_cast<HWND>(SDL_GetPointerProperty(
+                    SDL_GetWindowProperties(state->window),
+                    SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr))
+                : nullptr;
+            dec->SetDecodedFrameCallback([state_ptr, state_hwnd, &any_new_frame_ready,
+                                          &in_sdl_poll_event, &last_main_loop_us, &last_modal_inval_us](
                 uint32_t /*stream_id*/,
                 const uint8_t* y_plane,
                 int y_pitch,
@@ -2229,6 +2243,16 @@ int main(int argc, char* argv[]) {
                 }
                 any_new_frame_ready.store(1, std::memory_order_release);
                 WakeByAddressSingle(&any_new_frame_ready);
+                if (state_hwnd && in_sdl_poll_event.load(std::memory_order_acquire)) {
+                    int64_t now_cb_us = QpcClock::NowMicroseconds();
+                    if (now_cb_us - last_main_loop_us.load(std::memory_order_relaxed) >= 10'000) {
+                        int64_t prev_inv = last_modal_inval_us.load(std::memory_order_relaxed);
+                        if ((now_cb_us - prev_inv) >= 8'000 &&
+                            last_modal_inval_us.compare_exchange_strong(prev_inv, now_cb_us)) {
+                            InvalidateRect(state_hwnd, nullptr, FALSE);
+                        }
+                    }
+                }
             });
 
             streams.push_back(std::move(state));
@@ -2397,6 +2421,207 @@ int main(int argc, char* argv[]) {
         int last_drag_reroute_pair = -1;
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
+        // Calibrate Host-Client QPC clock offset immediately at connect instead of waiting 500ms
+        net_engine.SendPing();
+        auto last_ping_time = std::chrono::steady_clock::now();
+        bool logged_clock_sync = false;
+        uint64_t main_loop_stalls_25ms = 0;
+        double max_loop_stall_ms = 0.0;
+
+        bool has_pending_abs_move = false;
+        int pending_move_stream = 0;
+        float pending_move_x = 0.0f;
+        float pending_move_y = 0.0f;
+        int pending_move_w = 1280;
+        int pending_move_h = 720;
+        bool has_pending_rel_move = false;
+        float pending_rel_dx = 0.0f;
+        float pending_rel_dy = 0.0f;
+        int64_t last_motion_flush_us = 0;
+
+        // Shared frame presentation routine used by both the main render loop and the Win32 modal resize/move event watch.
+        auto present_decoded_frame = [&](StreamRenderState* s) -> bool {
+            bool got_frame = false;
+            bool is_p010 = false;
+            uint64_t cap_qpc = 0;
+            uint32_t fw = 0, fh = 0;
+            int yp = 0, uvp = 0;
+            {
+                std::lock_guard<std::mutex> lock(s->frame_mutex);
+                if (s->has_new_frame) {
+                    s->render_y.swap(s->pending_y);
+                    s->render_uv.swap(s->pending_uv);
+                    fw = s->frame_width;
+                    fh = s->frame_height;
+                    yp = s->y_pitch;
+                    uvp = s->uv_pitch;
+                    cap_qpc = s->capture_qpc_us;
+                    is_p010 = s->frame_is_p010;
+                    s->has_new_frame = false;
+                    s->rendered_count++;
+                    got_frame = true;
+                }
+            }
+            if (!got_frame) return false;
+
+            auto ren_t0 = std::chrono::steady_clock::now();
+            if (!s->nv12_texture || s->tex_width != fw || s->tex_height != fh || s->tex_is_p010 != is_p010) {
+                if (s->nv12_texture) SDL_DestroyTexture(s->nv12_texture);
+                if (is_p010) {
+                    SDL_PropertiesID tprops = SDL_CreateProperties();
+                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, SDL_PIXELFORMAT_P010);
+                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STREAMING);
+                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, static_cast<Sint64>(fw));
+                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, static_cast<Sint64>(fh));
+                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, SDL_COLORSPACE_BT2020_LIMITED);
+                    s->nv12_texture = SDL_CreateTextureWithProperties(s->renderer, tprops);
+                    SDL_DestroyProperties(tprops);
+                } else {
+                    s->nv12_texture = SDL_CreateTexture(
+                        s->renderer,
+                        SDL_PIXELFORMAT_NV12,
+                        SDL_TEXTUREACCESS_STREAMING,
+                        static_cast<int>(fw),
+                        static_cast<int>(fh));
+                }
+                if (s->nv12_texture) {
+                    SDL_SetTextureScaleMode(s->nv12_texture, SDL_SCALEMODE_LINEAR);
+                    s->tex_is_nearest = false;
+                }
+                s->tex_width = fw;
+                s->tex_height = fh;
+                s->tex_is_p010 = is_p010;
+            }
+
+            if (s->nv12_texture) {
+                int ren_pw = 0, ren_ph = 0;
+                if (s->renderer) SDL_GetCurrentRenderOutputSize(s->renderer, &ren_pw, &ren_ph);
+                bool is_native_1to1_frame = (static_cast<uint32_t>(ren_pw) == fw &&
+                                             static_cast<uint32_t>(ren_ph) == fh);
+                s->should_cpu_sharpen.store(
+                    sharpen_enabled && !is_p010 && !is_native_1to1_frame && !relative_mouse_mode,
+                    std::memory_order_relaxed);
+                SDL_UpdateNVTexture(
+                    s->nv12_texture,
+                    nullptr,
+                    s->render_y.data(),
+                    yp,
+                    s->render_uv.data(),
+                    uvp);
+            }
+
+            if (match_host_native && !s->is_fullscreen && !s->native_sized_once &&
+                fw >= 640 && fh >= 480) {
+                s->native_sized_once = true;
+                int scr_w = GetSystemMetrics(SM_CXSCREEN);
+                int scr_h = GetSystemMetrics(SM_CYSCREEN);
+                if (static_cast<int>(fw) <= scr_w && static_cast<int>(fh) <= scr_h) {
+                    SDL_SetWindowSize(s->window, static_cast<int>(fw), static_cast<int>(fh));
+                    s->saved_w = static_cast<int>(fw);
+                    s->saved_h = static_cast<int>(fh);
+                    s->last_known_w = static_cast<int>(fw);
+                    s->last_known_h = static_cast<int>(fh);
+                    s->resize_log_pending = false;
+                    OMNI_LOG_ACT("NativeResizeApplied: stream=%u size=%ux%u (MatchHostNative=ON)",
+                                  s->stream_id, fw, fh);
+                }
+            }
+
+            auto frame_now = std::chrono::steady_clock::now();
+            s->fps_frame_counter++;
+            auto fps_dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(frame_now - s->last_fps_tick).count();
+            if (fps_dt_ms >= 500) {
+                s->current_fps = (static_cast<double>(s->fps_frame_counter) * 1000.0) / static_cast<double>(fps_dt_ms);
+                s->fps_frame_counter = 0;
+                s->last_fps_tick = frame_now;
+            }
+
+            int64_t now_us = QpcClock::NowMicroseconds();
+            if (net_engine.HasClockOffset()) {
+                int64_t host_cap_client_time = static_cast<int64_t>(cap_qpc) - net_engine.GetClockOffsetUs();
+                double true_latency_ms = static_cast<double>(now_us - host_cap_client_time) / 1000.0;
+                if (true_latency_ms >= 0.0 && true_latency_ms < 500.0) {
+                    s->current_latency_ms = true_latency_ms;
+                }
+            } else {
+                // Before the first Pong calibrates Host<->Client QPC epoch offset, avoid subtracting
+                // uncalibrated cross-machine clocks; seed from one-way RTT/2 + pipeline decode estimate.
+                double one_way_ms = std::max(0.0, net_engine.GetOneWayLatencyMs());
+                double est_ms = std::clamp(one_way_ms + 3.5, 2.0, 25.0);
+                s->current_latency_ms = (s->current_latency_ms == 0.0)
+                    ? est_ms
+                    : (s->current_latency_ms * 0.7 + est_ms * 0.3);
+            }
+            s->last_frame_arrival = frame_now;
+            s->current_bitrate_mbps = measured_bitrate_mbps;
+            s->current_audio_latency_ms = peripherals.GetEstimatedAudioLatencyMs();
+            s->session_uptime_sec = std::chrono::duration_cast<std::chrono::seconds>(frame_now - start_time).count();
+            s->fec_recovered = net_engine.GetFecRecoveredCount();
+            if (s->current_latency_ms > 0.0) {
+                s->cumulative_latency_ms += s->current_latency_ms;
+                s->cumulative_latency_samples++;
+            }
+
+            RenderStreamWindow(s, host_display_label, show_fps_hud, session_palette, host_node_name, client_node_name);
+            s->last_present_time = std::chrono::steady_clock::now();
+            if (s->has_prev_present_tp) {
+                double dt_ms = std::chrono::duration<double, std::milli>(
+                    s->last_present_time - s->prev_frame_present_tp).count();
+                s->pacing_tracker.RecordPresentInterval(dt_ms);
+            }
+            s->prev_frame_present_tp = s->last_present_time;
+            s->has_prev_present_tp = true;
+            uint64_t ren_elapsed_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(s->last_present_time - ren_t0).count());
+            s->perf_ren_frames++;
+            s->perf_ren_us += ren_elapsed_us;
+            return true;
+        };
+
+        struct ModalRenderWatchState {
+            std::thread::id main_thread_id = std::this_thread::get_id();
+            std::atomic<bool>* in_poll = nullptr;
+            std::atomic<uint64_t>* modal_presents = nullptr;
+            std::vector<std::unique_ptr<StreamRenderState>>* streams_ptr = nullptr;
+            std::function<bool(StreamRenderState*)> present_fn;
+            std::atomic<bool> reentrant{false};
+            int64_t last_watch_present_us = 0;
+        } modal_watch_state;
+        modal_watch_state.in_poll = &in_sdl_poll_event;
+        modal_watch_state.modal_presents = &modal_watch_presents;
+        modal_watch_state.streams_ptr = &streams;
+        modal_watch_state.present_fn = present_decoded_frame;
+
+        auto modal_event_watch = [](void* userdata, SDL_Event* ev) -> bool {
+            if (!ev || !userdata) return true;
+            if (ev->type != SDL_EVENT_WINDOW_EXPOSED &&
+                ev->type != SDL_EVENT_WINDOW_MOVED &&
+                ev->type != SDL_EVENT_WINDOW_RESIZED &&
+                ev->type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+                return true;
+            }
+            auto* ctx = static_cast<ModalRenderWatchState*>(userdata);
+            if (std::this_thread::get_id() != ctx->main_thread_id) return true;
+            if (!ctx->in_poll || !ctx->in_poll->load(std::memory_order_relaxed)) return true;
+            if (ctx->reentrant.exchange(true, std::memory_order_acq_rel)) return true;
+            int64_t now_us = QpcClock::NowMicroseconds();
+            if (now_us - ctx->last_watch_present_us >= 8'000) {
+                bool presented_any = false;
+                for (auto& st : *ctx->streams_ptr) {
+                    if (ctx->present_fn(st.get())) {
+                        presented_any = true;
+                        ctx->modal_presents->fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                if (presented_any) {
+                    ctx->last_watch_present_us = now_us;
+                }
+            }
+            ctx->reentrant.store(false, std::memory_order_release);
+            return true;
+        };
+        SDL_AddEventWatch(modal_event_watch, &modal_watch_state);
+
         auto toggle_borderless_all = [&streams, &borderless]() {
             borderless = !borderless;
             for (auto& s : streams) {
@@ -2414,6 +2639,17 @@ int main(int argc, char* argv[]) {
         };
 
         while (running) {
+            int64_t loop_tick_us = QpcClock::NowMicroseconds();
+            int64_t prev_tick_us = last_main_loop_us.exchange(loop_tick_us, std::memory_order_relaxed);
+            if (prev_tick_us > 0) {
+                double loop_dt_ms = static_cast<double>(loop_tick_us - prev_tick_us) / 1000.0;
+                if (loop_dt_ms > max_loop_stall_ms) {
+                    max_loop_stall_ms = loop_dt_ms;
+                }
+                if (loop_dt_ms >= 25.0) {
+                    ++main_loop_stalls_25ms;
+                }
+            }
             if (is_interactive_gui && single_instance.PollRestoreRequested()) {
                 session_tray.Destroy();
                 for (const auto& s : streams) {
@@ -2466,17 +2702,6 @@ int main(int argc, char* argv[]) {
                 apply_cursor_if_changed(GetSdlCursorForRemoteType(g_remote_cursor_type.load(std::memory_order_acquire)));
             }
 
-            bool has_pending_abs_move = false;
-            int pending_move_stream = 0;
-            float pending_move_x = 0.0f;
-            float pending_move_y = 0.0f;
-            int pending_move_w = 1280;
-            int pending_move_h = 720;
-            bool has_pending_rel_move = false;
-            float pending_rel_dx = 0.0f;
-            float pending_rel_dy = 0.0f;
-            int64_t last_motion_flush_us = 0;
-
             auto encode_abs_mouse_pkt = [&](ClientInputPacket& pkt, float win_x, float win_y, int win_w, int win_h) {
                 input_mapper.MapWindowPosToHostVirtual(
                     pkt.stream_id, win_x, win_y, win_w, win_h,
@@ -2519,7 +2744,9 @@ int main(int argc, char* argv[]) {
 
             auto pump_sdl_events = [&]() {
                 SDL_Event ev;
+                in_sdl_poll_event.store(true, std::memory_order_release);
                 while (SDL_PollEvent(&ev)) {
+                    in_sdl_poll_event.store(false, std::memory_order_release);
                     peripherals.HandleSdlEvent(ev);
                     switch (ev.type) {
                     case SDL_EVENT_QUIT:
@@ -3084,15 +3311,30 @@ int main(int argc, char* argv[]) {
                     default:
                         break;
                     }
+                    in_sdl_poll_event.store(true, std::memory_order_release);
                 }
+                in_sdl_poll_event.store(false, std::memory_order_release);
                 flush_pending_mouse_move();
             };
 
             pump_sdl_events();
             if (!running) break;
 
-            // Update network bitrate & ping host every 500ms for Developer HUD true latency calculation
+            // Update network bitrate & ping host (fast 50ms cadence during initial connect calibration, then 500ms)
             auto now_tp = std::chrono::steady_clock::now();
+            if (!logged_clock_sync && net_engine.HasClockOffset()) {
+                logged_clock_sync = true;
+                OMNI_LOG_NET(LOG_LEVEL_INFO, "[ClockSync] Calibrated Host<->Client QPC offset=%lld us RTT=%.2f ms",
+                              static_cast<long long>(net_engine.GetClockOffsetUs()),
+                              net_engine.GetRttMs());
+            }
+            auto ping_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_ping_time).count();
+            int64_t ping_interval_ms = (!net_engine.HasClockOffset() ||
+                std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - start_time).count() < 1000) ? 50 : 500;
+            if (ping_elapsed_ms >= ping_interval_ms) {
+                net_engine.SendPing();
+                last_ping_time = now_tp;
+            }
             auto br_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_bitrate_time).count();
             if (br_elapsed_ms >= 500) {
                 uint64_t cur_bytes = net_engine.GetBytesReceived();
@@ -3100,7 +3342,6 @@ int main(int argc, char* argv[]) {
                 measured_bitrate_mbps = (static_cast<double>(delta_bytes) * 8.0) / (static_cast<double>(br_elapsed_ms) * 1000.0);
                 last_bytes_received = cur_bytes;
                 last_bitrate_time = now_tp;
-                net_engine.SendPing();
             }
 
             // Periodically log CPU, RAM, GPU, and network utilization
@@ -3117,9 +3358,18 @@ int main(int argc, char* argv[]) {
 
                 auto snap = perf_sampler.SampleAsyncCached();
                 std::string sys_summary = omni::common::SystemMetricsSampler::FormatSummary(snap);
-                OMNI_LOG_SYS(LOG_LEVEL_INFO, "[Resource] %s | OmniRx=%.2f Mbps (%.0f pps, FEC=%llu)",
+                OMNI_LOG_SYS(LOG_LEVEL_INFO,
+                              "[Resource] %s | OmniRx=%.2f Mbps (%.0f pps, FEC=%llu, IdrReq=%llu, GapReset=%llu, StaleDrop=%llu) | LoopStalls25ms=%llu MaxLoop=%.1fms ModalRen=%llu",
                               sys_summary.c_str(), omni_rx_mbps, omni_pps,
-                              static_cast<unsigned long long>(net_engine.GetFecRecoveredCount()));
+                              static_cast<unsigned long long>(net_engine.GetFecRecoveredCount()),
+                              static_cast<unsigned long long>(net_engine.GetIdrRequestsSent()),
+                              static_cast<unsigned long long>(net_engine.GetFrameGapResets()),
+                              static_cast<unsigned long long>(net_engine.GetStalePacketDrops()),
+                              static_cast<unsigned long long>(main_loop_stalls_25ms),
+                              max_loop_stall_ms,
+                              static_cast<unsigned long long>(modal_watch_presents.load(std::memory_order_relaxed)));
+                main_loop_stalls_25ms = 0;
+                max_loop_stall_ms = 0.0;
 
                 for (size_t i = 0; i < streams.size(); ++i) {
                     auto* s = streams[i].get();
@@ -3206,147 +3456,9 @@ int main(int argc, char* argv[]) {
             // Render any newly decoded NV12 frames across all monitor windows
             bool rendered_any = false;
             for (auto& s : streams) {
-                bool got_frame = false;
-                bool is_p010 = false;
-                uint64_t cap_qpc = 0;
-                uint32_t fw = 0, fh = 0;
-                int yp = 0, uvp = 0;
-                {
-                    std::lock_guard<std::mutex> lock(s->frame_mutex);
-                    if (s->has_new_frame) {
-                        s->render_y.swap(s->pending_y);
-                        s->render_uv.swap(s->pending_uv);
-                        fw = s->frame_width;
-                        fh = s->frame_height;
-                        yp = s->y_pitch;
-                        uvp = s->uv_pitch;
-                        cap_qpc = s->capture_qpc_us;
-                        is_p010 = s->frame_is_p010;
-                        s->has_new_frame = false;
-                        s->rendered_count++;
-                        got_frame = true;
-                    }
-                }
-
+                bool got_frame = present_decoded_frame(s.get());
                 if (got_frame) {
-                    auto ren_t0 = std::chrono::steady_clock::now();
-                    if (!s->nv12_texture || s->tex_width != fw || s->tex_height != fh || s->tex_is_p010 != is_p010) {
-                        if (s->nv12_texture) SDL_DestroyTexture(s->nv12_texture);
-                        if (is_p010) {
-                            SDL_PropertiesID tprops = SDL_CreateProperties();
-                            SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, SDL_PIXELFORMAT_P010);
-                            SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STREAMING);
-                            SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, static_cast<Sint64>(fw));
-                            SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, static_cast<Sint64>(fh));
-                            SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, SDL_COLORSPACE_BT2020_LIMITED);
-                            s->nv12_texture = SDL_CreateTextureWithProperties(s->renderer, tprops);
-                            SDL_DestroyProperties(tprops);
-                        } else {
-                            s->nv12_texture = SDL_CreateTexture(
-                                s->renderer,
-                                SDL_PIXELFORMAT_NV12,
-                                SDL_TEXTUREACCESS_STREAMING,
-                                static_cast<int>(fw),
-                                static_cast<int>(fh));
-                        }
-                        if (s->nv12_texture) {
-                            SDL_SetTextureScaleMode(s->nv12_texture, SDL_SCALEMODE_LINEAR);
-                            s->tex_is_nearest = false;
-                        }
-                        s->tex_width = fw;
-                        s->tex_height = fh;
-                        s->tex_is_p010 = is_p010;
-                    }
-
-                    if (s->nv12_texture) {
-                        int ren_pw = 0, ren_ph = 0;
-                        if (s->renderer) SDL_GetCurrentRenderOutputSize(s->renderer, &ren_pw, &ren_ph);
-                        bool is_native_1to1_frame = (static_cast<uint32_t>(ren_pw) == fw &&
-                                                     static_cast<uint32_t>(ren_ph) == fh);
-                        s->should_cpu_sharpen.store(
-                            sharpen_enabled && !is_p010 && !is_native_1to1_frame && !relative_mouse_mode,
-                            std::memory_order_relaxed);
-                        SDL_UpdateNVTexture(
-                            s->nv12_texture,
-                            nullptr,
-                            s->render_y.data(),
-                            yp,
-                            s->render_uv.data(),
-                            uvp);
-                    }
-
-                    // Auto-size window to 1:1 native Host resolution on first frame when "Match Host Native (1:1)" is selected
-                    if (match_host_native && !s->is_fullscreen && !s->native_sized_once &&
-                        fw >= 640 && fh >= 480) {
-                        s->native_sized_once = true;
-                        int scr_w = GetSystemMetrics(SM_CXSCREEN);
-                        int scr_h = GetSystemMetrics(SM_CYSCREEN);
-                        if (static_cast<int>(fw) <= scr_w && static_cast<int>(fh) <= scr_h) {
-                            SDL_SetWindowSize(s->window, static_cast<int>(fw), static_cast<int>(fh));
-                            s->saved_w = static_cast<int>(fw);
-                            s->saved_h = static_cast<int>(fh);
-                            s->last_known_w = static_cast<int>(fw);
-                            s->last_known_h = static_cast<int>(fh);
-                            s->resize_log_pending = false;
-                            OMNI_LOG_ACT("NativeResizeApplied: stream=%u size=%ux%u (MatchHostNative=ON)",
-                                          s->stream_id, fw, fh);
-                        }
-                    }
-
-                    // Update Developer FPS & Latency metrics
-                    auto frame_now = std::chrono::steady_clock::now();
-                    s->fps_frame_counter++;
-                    auto fps_dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(frame_now - s->last_fps_tick).count();
-                    if (fps_dt_ms >= 500) {
-                        s->current_fps = (static_cast<double>(s->fps_frame_counter) * 1000.0) / static_cast<double>(fps_dt_ms);
-                        s->fps_frame_counter = 0;
-                        s->last_fps_tick = frame_now;
-                    }
-
-                    int64_t now_us = QpcClock::NowMicroseconds();
-                    if (net_engine.HasClockOffset()) {
-                        int64_t host_cap_client_time = static_cast<int64_t>(cap_qpc) - net_engine.GetClockOffsetUs();
-                        double true_latency_ms = static_cast<double>(now_us - host_cap_client_time) / 1000.0;
-                        if (true_latency_ms >= 0.0 && true_latency_ms < 500.0) {
-                            s->current_latency_ms = true_latency_ms;
-                        }
-                    } else {
-                        double raw_qpc_delta_ms = static_cast<double>(now_us - static_cast<int64_t>(cap_qpc)) / 1000.0;
-                        if (raw_qpc_delta_ms > 0.1 && raw_qpc_delta_ms < 250.0) {
-                            s->current_latency_ms = raw_qpc_delta_ms;
-                        } else {
-                            double arrival_dt_ms = std::chrono::duration<double, std::milli>(frame_now - s->last_frame_arrival).count();
-                            double est_ms = std::clamp(arrival_dt_ms * 0.35, 1.8, 45.0);
-                            s->current_latency_ms = (s->current_latency_ms == 0.0)
-                                ? est_ms
-                                : (s->current_latency_ms * 0.8 + est_ms * 0.2);
-                        }
-                    }
-                    s->last_frame_arrival = frame_now;
-                    s->current_bitrate_mbps = measured_bitrate_mbps;
-                    s->current_audio_latency_ms = peripherals.GetEstimatedAudioLatencyMs();
-                    s->session_uptime_sec = std::chrono::duration_cast<std::chrono::seconds>(frame_now - start_time).count();
-                    s->fec_recovered = net_engine.GetFecRecoveredCount();
-                    if (s->current_latency_ms > 0.0) {
-                        s->cumulative_latency_ms += s->current_latency_ms;
-                        s->cumulative_latency_samples++;
-                    }
-
-                    RenderStreamWindow(s.get(), host_display_label, show_fps_hud, session_palette, host_node_name, client_node_name);
-                    s->last_present_time = std::chrono::steady_clock::now();
-                    if (s->has_prev_present_tp) {
-                        double dt_ms = std::chrono::duration<double, std::milli>(
-                            s->last_present_time - s->prev_frame_present_tp).count();
-                        s->pacing_tracker.RecordPresentInterval(dt_ms);
-                    }
-                    s->prev_frame_present_tp = s->last_present_time;
-                    s->has_prev_present_tp = true;
-                    uint64_t ren_elapsed_us = static_cast<uint64_t>(
-                        std::chrono::duration_cast<std::chrono::microseconds>(s->last_present_time - ren_t0).count());
-                    s->perf_ren_frames++;
-                    s->perf_ren_us += ren_elapsed_us;
                     rendered_any = true;
-
                     if (s->rendered_count == 1) {
                         UpdateStreamWindowTitle(s.get(), host_display_label);
                     }
@@ -3439,6 +3551,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        SDL_RemoveEventWatch(modal_event_watch, &modal_watch_state);
         clip_worker_running.store(false, std::memory_order_release);
         clip_cv.notify_all();
         if (clip_worker_thread.joinable()) {

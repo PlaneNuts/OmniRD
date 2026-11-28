@@ -96,13 +96,28 @@ struct FrameReassemblySlot {
 };
 
 struct StreamReassembler {
+    static constexpr uint16_t kSlotCount = 4;
+
     bool has_latest = false;
     bool has_delivered_any = false;
     bool awaiting_idr = false;
     uint16_t latest_frame_id = 0;
     uint16_t last_delivered_frame_id = 0;
     uint64_t last_idr_req_us = 0;
-    FrameReassemblySlot slots[2];
+    FrameReassemblySlot slots[kSlotCount];
+
+    void Reset() {
+        has_latest = false;
+        has_delivered_any = false;
+        awaiting_idr = false;
+        latest_frame_id = 0;
+        last_delivered_frame_id = 0;
+        last_idr_req_us = 0;
+        for (auto& sl : slots) {
+            sl.active = false;
+            sl.delivered = false;
+        }
+    }
 };
 
 // ============================================================================
@@ -203,6 +218,13 @@ public:
 
         listen_port_ = listen_video_port;
         initial_monitors_ = std::max<uint8_t>(1, initial_monitors);
+        clock_offset_us_.store(0, std::memory_order_relaxed);
+        clock_offset_initialized_.store(false, std::memory_order_relaxed);
+        last_rtt_us_.store(-1, std::memory_order_relaxed);
+        pong_samples_.store(0, std::memory_order_relaxed);
+        idr_requests_sent_.store(0, std::memory_order_relaxed);
+        stale_packet_drops_.store(0, std::memory_order_relaxed);
+        frame_gap_resets_.store(0, std::memory_order_relaxed);
 
         // 1. Create UDP Video Receive Socket
         video_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -350,6 +372,205 @@ public:
     uint64_t GetFecRecoveredCount() const { return fec_recovered_.load(); }
     uint64_t GetBytesReceived() const { return bytes_received_.load(std::memory_order_relaxed); }
     uint64_t GetPacketsReceived() const { return packets_received_.load(std::memory_order_relaxed); }
+    uint64_t GetIdrRequestsSent() const { return idr_requests_sent_.load(std::memory_order_relaxed); }
+    uint64_t GetFrameGapResets() const { return frame_gap_resets_.load(std::memory_order_relaxed); }
+    uint64_t GetStalePacketDrops() const { return stale_packet_drops_.load(std::memory_order_relaxed); }
+
+    // Pure reusable 4-slot frame reassembler step (shared by ReceiveLoop and unit tests)
+    template <typename RequestIdrFn, typename DeliverFn>
+    static void ProcessStreamPacket(StreamReassembler& s,
+                                    const VideoPacketHeader* hdr,
+                                    const uint8_t* payload,
+                                    size_t payload_len,
+                                    uint64_t now_us,
+                                    RequestIdrFn&& on_request_idr,
+                                    DeliverFn&& on_deliver,
+                                    std::atomic<uint64_t>* fec_counter = nullptr,
+                                    std::atomic<uint64_t>* gap_counter = nullptr,
+                                    std::atomic<uint64_t>* stale_counter = nullptr) {
+        if (!hdr || hdr->total_fragments == 0) return;
+
+        bool pkt_is_keyframe = (hdr->flags & FLAG_KEYFRAME) != 0;
+        auto request_idr_throttled = [&]() {
+            s.awaiting_idr = true;
+            if (now_us - s.last_idr_req_us > 150'000) {
+                s.last_idr_req_us = now_us;
+                on_request_idr();
+            }
+        };
+
+        if (hdr->total_fragments > FrameReassemblySlot::kMaxFragments) {
+            request_idr_throttled();
+            return;
+        }
+
+        constexpr int16_t kMaxInFlight = static_cast<int16_t>(StreamReassembler::kSlotCount);
+        constexpr uint16_t kSlotMask = StreamReassembler::kSlotCount - 1;
+
+        if (!s.has_latest) {
+            s.has_latest = true;
+            s.latest_frame_id = hdr->frame_id;
+        } else {
+            int16_t delta = static_cast<int16_t>(hdr->frame_id - s.latest_frame_id);
+            if (delta <= -(kMaxInFlight)) {
+                if (stale_counter) stale_counter->fetch_add(1, std::memory_order_relaxed);
+                return; // Stale packet behind 4-frame reassembly window
+            }
+            if (delta >= 1 && delta < kMaxInFlight) {
+                // Advance sliding 4-slot window, only requesting IDR if an uncompleted older slot is evicted
+                for (uint16_t step = 1; step <= static_cast<uint16_t>(delta); ++step) {
+                    uint16_t adv_fid = static_cast<uint16_t>(s.latest_frame_id + step);
+                    FrameReassemblySlot& evict = s.slots[adv_fid & kSlotMask];
+                    if (evict.active && evict.frame_id != adv_fid && !evict.delivered) {
+                        if (gap_counter) gap_counter->fetch_add(1, std::memory_order_relaxed);
+                        request_idr_throttled();
+                    }
+                    evict.active = false;
+                }
+                s.latest_frame_id = hdr->frame_id;
+            } else if (delta >= kMaxInFlight) {
+                // Jumped ahead >=4 frames -> unrecoverable missing frame gap
+                for (auto& sl : s.slots) {
+                    sl.active = false;
+                }
+                if (gap_counter) gap_counter->fetch_add(1, std::memory_order_relaxed);
+                request_idr_throttled();
+                s.latest_frame_id = hdr->frame_id;
+            }
+        }
+
+        if (s.awaiting_idr && !pkt_is_keyframe) {
+            if (now_us - s.last_idr_req_us > 150'000) {
+                s.last_idr_req_us = now_us;
+                on_request_idr();
+            }
+            return;
+        }
+
+        FrameReassemblySlot& slot = s.slots[hdr->frame_id & kSlotMask];
+        if (!slot.active || slot.frame_id != hdr->frame_id) {
+            slot.Reset(hdr->frame_id, hdr->total_fragments, hdr->capture_qpc_us, pkt_is_keyframe);
+            slot.codec_flags = hdr->flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ);
+        } else {
+            slot.codec_flags |= (hdr->flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ));
+            if (pkt_is_keyframe) slot.is_keyframe = true;
+        }
+
+        if (slot.delivered || slot.total_fragments != hdr->total_fragments) {
+            return;
+        }
+
+        auto try_recover_group = [&](uint16_t g_idx) {
+            if (g_idx >= slot.fec_groups.size()) return;
+            auto& g = slot.fec_groups[g_idx];
+            if (!g.has_parity) return;
+
+            uint16_t start = static_cast<uint16_t>(g_idx * FrameReassemblySlot::kFecGroupSize);
+            uint16_t end = std::min<uint16_t>(static_cast<uint16_t>(start + FrameReassemblySlot::kFecGroupSize),
+                                              slot.total_fragments);
+            int missing_cnt = 0;
+            int missing_idx = -1;
+            for (uint16_t i = start; i < end; ++i) {
+                if (!slot.frag_present[i]) {
+                    missing_cnt++;
+                    missing_idx = static_cast<int>(i);
+                }
+            }
+            if (missing_cnt != 1 || missing_idx < 0) return;
+
+            uint8_t* dst = slot.frame_buffer.data() + static_cast<size_t>(missing_idx) * MAX_UDP_PAYLOAD_SIZE;
+            if ((end - start) == 1) {
+                std::memcpy(dst, g.parity, g.parity_len);
+                slot.frag_sizes[missing_idx] = g.parity_len;
+            } else {
+                if (missing_idx >= static_cast<int>(slot.total_fragments) - 1) {
+                    return; // Non-tail packets have deterministic MAX_UDP_PAYLOAD_SIZE length
+                }
+                std::memcpy(dst, g.parity, MAX_UDP_PAYLOAD_SIZE);
+                for (uint16_t i = start; i < end; ++i) {
+                    if (static_cast<int>(i) == missing_idx) continue;
+                    const uint8_t* src = slot.frame_buffer.data() + static_cast<size_t>(i) * MAX_UDP_PAYLOAD_SIZE;
+                    size_t len = slot.frag_sizes[i];
+                    size_t b = 0;
+                    for (; b + 8 <= len; b += 8) {
+                        uint64_t d_word, s_word;
+                        std::memcpy(&d_word, dst + b, 8);
+                        std::memcpy(&s_word, src + b, 8);
+                        d_word ^= s_word;
+                        std::memcpy(dst + b, &d_word, 8);
+                    }
+                    for (; b < len; ++b) {
+                        dst[b] ^= src[b];
+                    }
+                }
+                slot.frag_sizes[missing_idx] = MAX_UDP_PAYLOAD_SIZE;
+            }
+            slot.frag_present[missing_idx] = 1;
+            slot.received_count++;
+            if (fec_counter) fec_counter->fetch_add(1, std::memory_order_relaxed);
+        };
+
+        if ((hdr->flags & FLAG_FEC_PARITY) || hdr->fragment_idx >= slot.total_fragments) {
+            uint16_t g_idx = (hdr->fragment_idx >= slot.total_fragments)
+                ? static_cast<uint16_t>(hdr->fragment_idx - slot.total_fragments)
+                : 0;
+            if (g_idx < slot.fec_groups.size() && payload_len <= MAX_UDP_PAYLOAD_SIZE) {
+                auto& g = slot.fec_groups[g_idx];
+                if (!g.has_parity) {
+                    std::memcpy(g.parity, payload, payload_len);
+                    g.parity_len = payload_len;
+                    g.has_parity = true;
+                    try_recover_group(g_idx);
+                }
+            }
+        } else {
+            uint16_t idx = hdr->fragment_idx;
+            if (!slot.frag_present[idx]) {
+                slot.frag_present[idx] = 1;
+                slot.frag_sizes[idx] = std::min<size_t>(payload_len, MAX_UDP_PAYLOAD_SIZE);
+                std::memcpy(slot.frame_buffer.data() + static_cast<size_t>(idx) * MAX_UDP_PAYLOAD_SIZE,
+                            payload, slot.frag_sizes[idx]);
+                slot.received_count++;
+                uint16_t g_idx = static_cast<uint16_t>(idx / FrameReassemblySlot::kFecGroupSize);
+                try_recover_group(g_idx);
+            }
+        }
+
+        // Deliver completed slots in strict frame_id order across the 4-slot window
+        for (int pass = 0; pass < static_cast<int>(StreamReassembler::kSlotCount); ++pass) {
+            FrameReassemblySlot* candidate = nullptr;
+            if (!s.has_delivered_any) {
+                if (slot.received_count == slot.total_fragments && !slot.delivered && slot.is_keyframe) {
+                    candidate = &slot;
+                }
+            } else {
+                uint16_t next_fid = static_cast<uint16_t>(s.last_delivered_frame_id + 1);
+                FrameReassemblySlot& next_sl = s.slots[next_fid & kSlotMask];
+                if (next_sl.active && next_sl.frame_id == next_fid &&
+                    next_sl.received_count == next_sl.total_fragments && !next_sl.delivered) {
+                    candidate = &next_sl;
+                } else if (slot.received_count == slot.total_fragments && !slot.delivered) {
+                    if (slot.is_keyframe && static_cast<int16_t>(slot.frame_id - s.last_delivered_frame_id) > 0) {
+                        candidate = &slot;
+                    } else if (static_cast<int16_t>(slot.frame_id - next_fid) > 0) {
+                        // Only request IDR if next_fid isn't actively assembling inside the 4-frame window
+                        if (!next_sl.active || next_sl.frame_id != next_fid) {
+                            request_idr_throttled();
+                        }
+                    }
+                }
+            }
+
+            if (!candidate) break;
+            candidate->delivered = true;
+            s.has_delivered_any = true;
+            s.last_delivered_frame_id = candidate->frame_id;
+            if (candidate->is_keyframe) {
+                s.awaiting_idr = false;
+            }
+            on_deliver(*candidate);
+        }
+    }
 
 private:
     void ReceiveLoop() {
@@ -466,18 +687,21 @@ private:
                     int64_t rtt_us = client_now_us - static_cast<int64_t>(pong.client_time_us);
                     if (rtt_us >= 0 && rtt_us < 2'000'000) {
                         int64_t prev_rtt = last_rtt_us_.load(std::memory_order_relaxed);
+                        uint32_t sample_n = pong_samples_.fetch_add(1, std::memory_order_relaxed);
                         int64_t smoothed_rtt = (prev_rtt >= 0)
                             ? static_cast<int64_t>(prev_rtt * 0.75 + rtt_us * 0.25)
                             : rtt_us;
                         last_rtt_us_.store(smoothed_rtt, std::memory_order_relaxed);
                         int64_t estimated_client_at_host = static_cast<int64_t>(pong.client_time_us) + (rtt_us / 2);
                         int64_t offset_us = static_cast<int64_t>(pong.host_time_us) - estimated_client_at_host;
-                        if (clock_offset_initialized_.load(std::memory_order_relaxed)) {
-                            int64_t prev = clock_offset_us_.load(std::memory_order_relaxed);
-                            clock_offset_us_.store(static_cast<int64_t>(prev * 0.75 + offset_us * 0.25), std::memory_order_relaxed);
-                        } else {
+                        // During initial 5 warmup pings, accept lower-RTT samples directly so startup connect jitter never lingers
+                        if (!clock_offset_initialized_.load(std::memory_order_relaxed) ||
+                            (sample_n < 5 && (prev_rtt < 0 || rtt_us <= prev_rtt))) {
                             clock_offset_us_.store(offset_us, std::memory_order_relaxed);
                             clock_offset_initialized_.store(true, std::memory_order_relaxed);
+                        } else if (prev_rtt < 0 || rtt_us <= prev_rtt * 4 + 20'000) {
+                            int64_t prev = clock_offset_us_.load(std::memory_order_relaxed);
+                            clock_offset_us_.store(static_cast<int64_t>(prev * 0.75 + offset_us * 0.25), std::memory_order_relaxed);
                         }
                     }
                 }
@@ -488,187 +712,27 @@ private:
                 continue;
             }
 
-            StreamReassembler& s = streams[hdr->stream_id];
-            bool pkt_is_keyframe = (hdr->flags & FLAG_KEYFRAME) != 0;
             uint64_t now_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
-
-            auto request_idr_throttled = [&]() {
-                s.awaiting_idr = true;
-                if (now_us - s.last_idr_req_us > 200'000) {
-                    s.last_idr_req_us = now_us;
+            ProcessStreamPacket(
+                streams[hdr->stream_id],
+                hdr,
+                payload,
+                payload_len,
+                now_us,
+                [&]() {
+                    idr_requests_sent_.fetch_add(1, std::memory_order_relaxed);
                     SendControlMessage(INPUT_MSG_REQUEST_IDR, initial_monitors_);
-                }
-            };
-
-            if (hdr->total_fragments > FrameReassemblySlot::kMaxFragments) {
-                request_idr_throttled();
-                continue;
-            }
-
-            if (!s.has_latest) {
-                s.has_latest = true;
-                s.latest_frame_id = hdr->frame_id;
-            } else {
-                int16_t delta = static_cast<int16_t>(hdr->frame_id - s.latest_frame_id);
-                if (delta < -1) {
-                    continue; // Stale packet >=2 frames behind latest
-                }
-                if (delta == 1) {
-                    // Evicting oldest slot `(latest_frame_id - 1) & 1`
-                    FrameReassemblySlot& evict = s.slots[hdr->frame_id & 1];
-                    if (evict.active && evict.frame_id != hdr->frame_id && !evict.delivered) {
-                        request_idr_throttled();
-                    }
-                    evict.active = false;
-                    s.latest_frame_id = hdr->frame_id;
-                } else if (delta > 1) {
-                    // Jumped ahead >=2 frames -> missing frame gap
-                    for (auto& sl : s.slots) {
-                        if (sl.active && !sl.delivered) {
-                            request_idr_throttled();
-                        }
-                        sl.active = false;
-                    }
-                    s.awaiting_idr = true;
-                    request_idr_throttled();
-                    s.latest_frame_id = hdr->frame_id;
-                }
-            }
-
-            if (s.awaiting_idr && !pkt_is_keyframe) {
-                if (now_us - s.last_idr_req_us > 200'000) {
-                    s.last_idr_req_us = now_us;
-                    SendControlMessage(INPUT_MSG_REQUEST_IDR, initial_monitors_);
-                }
-                continue;
-            }
-
-            FrameReassemblySlot& slot = s.slots[hdr->frame_id & 1];
-            if (!slot.active || slot.frame_id != hdr->frame_id) {
-                slot.Reset(hdr->frame_id, hdr->total_fragments, hdr->capture_qpc_us, pkt_is_keyframe);
-                slot.codec_flags = hdr->flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ);
-            } else {
-                slot.codec_flags |= (hdr->flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ));
-            }
-
-            if (slot.delivered || slot.total_fragments != hdr->total_fragments) {
-                continue;
-            }
-
-            auto try_recover_group = [&](uint16_t g_idx) {
-                if (g_idx >= slot.fec_groups.size()) return;
-                auto& g = slot.fec_groups[g_idx];
-                if (!g.has_parity) return;
-
-                uint16_t start = static_cast<uint16_t>(g_idx * FrameReassemblySlot::kFecGroupSize);
-                uint16_t end = std::min<uint16_t>(static_cast<uint16_t>(start + FrameReassemblySlot::kFecGroupSize),
-                                                  slot.total_fragments);
-                int missing_cnt = 0;
-                int missing_idx = -1;
-                for (uint16_t i = start; i < end; ++i) {
-                    if (!slot.frag_present[i]) {
-                        missing_cnt++;
-                        missing_idx = static_cast<int>(i);
-                    }
-                }
-                if (missing_cnt != 1 || missing_idx < 0) return;
-
-                uint8_t* dst = slot.frame_buffer.data() + static_cast<size_t>(missing_idx) * MAX_UDP_PAYLOAD_SIZE;
-                if ((end - start) == 1) {
-                    std::memcpy(dst, g.parity, g.parity_len);
-                    slot.frag_sizes[missing_idx] = g.parity_len;
-                } else {
-                    if (missing_idx >= static_cast<int>(slot.total_fragments) - 1) {
-                        return; // Non-tail packets have deterministic MAX_UDP_PAYLOAD_SIZE length
-                    }
-                    std::memcpy(dst, g.parity, MAX_UDP_PAYLOAD_SIZE);
-                    for (uint16_t i = start; i < end; ++i) {
-                        if (static_cast<int>(i) == missing_idx) continue;
-                        const uint8_t* src = slot.frame_buffer.data() + static_cast<size_t>(i) * MAX_UDP_PAYLOAD_SIZE;
-                        size_t len = slot.frag_sizes[i];
-                        size_t b = 0;
-                        for (; b + 8 <= len; b += 8) {
-                            uint64_t d_word, s_word;
-                            std::memcpy(&d_word, dst + b, 8);
-                            std::memcpy(&s_word, src + b, 8);
-                            d_word ^= s_word;
-                            std::memcpy(dst + b, &d_word, 8);
-                        }
-                        for (; b < len; ++b) {
-                            dst[b] ^= src[b];
-                        }
-                    }
-                    slot.frag_sizes[missing_idx] = MAX_UDP_PAYLOAD_SIZE;
-                }
-                slot.frag_present[missing_idx] = 1;
-                slot.received_count++;
-                fec_recovered_.fetch_add(1, std::memory_order_relaxed);
-            };
-
-            if ((hdr->flags & FLAG_FEC_PARITY) || hdr->fragment_idx >= slot.total_fragments) {
-                uint16_t g_idx = (hdr->fragment_idx >= slot.total_fragments)
-                    ? static_cast<uint16_t>(hdr->fragment_idx - slot.total_fragments)
-                    : 0;
-                if (g_idx < slot.fec_groups.size() && payload_len <= MAX_UDP_PAYLOAD_SIZE) {
-                    auto& g = slot.fec_groups[g_idx];
-                    if (!g.has_parity) {
-                        std::memcpy(g.parity, payload, payload_len);
-                        g.parity_len = payload_len;
-                        g.has_parity = true;
-                        try_recover_group(g_idx);
-                    }
-                }
-            } else {
-                uint16_t idx = hdr->fragment_idx;
-                if (!slot.frag_present[idx]) {
-                    slot.frag_present[idx] = 1;
-                    slot.frag_sizes[idx] = std::min<size_t>(payload_len, MAX_UDP_PAYLOAD_SIZE);
-                    std::memcpy(slot.frame_buffer.data() + static_cast<size_t>(idx) * MAX_UDP_PAYLOAD_SIZE,
-                                payload, slot.frag_sizes[idx]);
-                    slot.received_count++;
-                    uint16_t g_idx = static_cast<uint16_t>(idx / FrameReassemblySlot::kFecGroupSize);
-                    try_recover_group(g_idx);
-                }
-            }
-
-            // Deliver any completed slots in strict frame_id order
-            for (int pass = 0; pass < 2; ++pass) {
-                FrameReassemblySlot* candidate = nullptr;
-                if (!s.has_delivered_any) {
-                    if (slot.received_count == slot.total_fragments && !slot.delivered && slot.is_keyframe) {
-                        candidate = &slot;
-                    }
-                } else {
-                    uint16_t next_fid = static_cast<uint16_t>(s.last_delivered_frame_id + 1);
-                    FrameReassemblySlot& next_sl = s.slots[next_fid & 1];
-                    if (next_sl.active && next_sl.frame_id == next_fid &&
-                        next_sl.received_count == next_sl.total_fragments && !next_sl.delivered) {
-                        candidate = &next_sl;
-                    } else if (slot.received_count == slot.total_fragments && !slot.delivered) {
-                        if (slot.is_keyframe && static_cast<int16_t>(slot.frame_id - s.last_delivered_frame_id) > 0) {
-                            candidate = &slot;
-                        } else if (static_cast<int16_t>(slot.frame_id - next_fid) > 0) {
-                            // Next frame is strictly newer than expected next_fid; check if next_fid slot is still pending
-                            if (!next_sl.active || next_sl.frame_id != next_fid) {
-                                request_idr_throttled();
-                            }
-                        }
-                    }
-                }
-
-                if (!candidate) break;
-                DeliverFrame(hdr->stream_id, s, *candidate);
-            }
+                },
+                [&](FrameReassemblySlot& ready_slot) {
+                    DeliverFrame(hdr->stream_id, ready_slot);
+                },
+                &fec_recovered_,
+                &frame_gap_resets_,
+                &stale_packet_drops_);
         }
     }
 
-    void DeliverFrame(uint8_t stream_id, StreamReassembler& s, FrameReassemblySlot& slot) {
-        slot.delivered = true;
-        s.has_delivered_any = true;
-        s.last_delivered_frame_id = slot.frame_id;
-        if (slot.is_keyframe) {
-            s.awaiting_idr = false;
-        }
+    void DeliverFrame(uint8_t stream_id, FrameReassemblySlot& slot) {
         if (!frame_cb_ || slot.total_fragments == 0) return;
 
         size_t total_bytes = static_cast<size_t>(slot.total_fragments - 1) * MAX_UDP_PAYLOAD_SIZE +
@@ -687,10 +751,14 @@ private:
     std::atomic<uint64_t> fec_recovered_{0};
     std::atomic<uint64_t> bytes_received_{0};
     std::atomic<uint64_t> packets_received_{0};
+    std::atomic<uint64_t> idr_requests_sent_{0};
+    std::atomic<uint64_t> frame_gap_resets_{0};
+    std::atomic<uint64_t> stale_packet_drops_{0};
 
     std::atomic<int64_t> clock_offset_us_{0};
     std::atomic<bool> clock_offset_initialized_{false};
     std::atomic<int64_t> last_rtt_us_{-1};
+    std::atomic<uint32_t> pong_samples_{0};
 
     CompleteFrameCallback frame_cb_;
     TopologyUpdateCallback topo_cb_;
