@@ -266,6 +266,34 @@ public:
         return false;
     }
 
+    // Returns true when persisted multi-monitor taskbar specs differ materially from live specs
+    // (e.g. Windows RDP / Explorer collapsed a 3-row 92px taskbar down to 61px or 40px).
+    // In strict_unexpected_collapse_only=true mode (steady background ticks), only triggers when
+    // a multi-row taskbar (>=54px) unexpectedly snaps back to a 1-row default (<=48px).
+    bool ShouldRestorePersistedTaskbars(
+        const PersistedTaskbarSpec* live_specs,
+        size_t live_count,
+        bool strict_unexpected_collapse_only) const {
+        if (!live_specs || live_count < 2) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (taskbars_.empty()) return false;
+        for (const auto& tb : taskbars_) {
+            if (tb.thickness < 24 || tb.monitor_ordinal >= live_count) continue;
+            const auto& live = live_specs[tb.monitor_ordinal];
+            if (live.thickness < 24) continue;
+            if (strict_unexpected_collapse_only) {
+                if (tb.thickness >= 54 && live.thickness <= 48) {
+                    return true;
+                }
+            } else {
+                if (live.edge != tb.edge || (live.thickness + 4 < tb.thickness)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     bool IsDirty() const {
         std::lock_guard<std::mutex> lk(mu_);
         return dirty_;

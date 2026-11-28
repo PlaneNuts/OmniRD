@@ -430,7 +430,7 @@ struct HostStreamPipeline {
                        requested_count, virtual_only ? 1 : 0, cur_count);
         std::printf("[Pipeline] Client requested %zu monitor(s) (%s). Ensuring dedicated Parsec Virtual Displays...\n",
                     target_count, virtual_only ? "Virtual-Only" : "Mirror+Extend");
-        if (ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count), 1920, 1080, 120, virtual_only)) {
+        if (ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count), 1920, 1080, 60, virtual_only)) {
             auto ready_deadline = std::chrono::steady_clock::now() + 400ms;
             while (std::chrono::steady_clock::now() < ready_deadline) {
                 auto probe = EnumerateActiveOutputs(nullptr, virtual_only);
@@ -524,12 +524,13 @@ struct HostStreamPipeline {
 
             auto enc = std::make_unique<NvencD3D11Encoder>(sid);
             bool allow_hdr10 = client_hdr_enabled_.load(std::memory_order_acquire);
+            uint32_t stream_fps = std::clamp<uint32_t>(cap->GetRefreshHz() > 0 ? cap->GetRefreshHz() : 60u, 60u, 120u);
             if (enc->Initialize(
                     cap->GetDevice(),
                     cap->GetTargetTexture(),
                     cap->GetWidth(),
                     cap->GetHeight(),
-                    240,
+                    stream_fps,
                     stream_bitrate * 1'000'000,
                     allow_hdr10)) {
 
@@ -567,12 +568,13 @@ struct HostStreamPipeline {
                     std::printf("[Pipeline] Dynamically adapting Stream %u to %ux%u...\n", stream_id, new_w, new_h);
 
                     enc_ptr->Shutdown();
+                    uint32_t adapt_fps = std::clamp<uint32_t>(cap_ptr->GetRefreshHz() > 0 ? cap_ptr->GetRefreshHz() : 60u, 60u, 120u);
                     if (!enc_ptr->Initialize(
                             cap_ptr->GetDevice(),
                             cap_ptr->GetTargetTexture(),
                             new_w,
                             new_h,
-                            240,
+                            adapt_fps,
                             stream_bitrate * 1'000'000,
                             client_hdr_enabled_.load(std::memory_order_acquire))) {
                         OMNI_LOG_ERROR("[Pipeline] Failed to re-initialize encoder for Stream %u (%ux%u)", stream_id, new_w, new_h);
@@ -2198,7 +2200,7 @@ int main(int argc, char* argv[]) {
                         static auto s_last_win_guard = std::chrono::steady_clock::time_point{};
                         auto guard_now = std::chrono::steady_clock::now();
                         if (s_last_win_guard.time_since_epoch().count() == 0 ||
-                            std::chrono::duration_cast<std::chrono::milliseconds>(guard_now - s_last_win_guard).count() >= 1000) {
+                            std::chrono::duration_cast<std::chrono::milliseconds>(guard_now - s_last_win_guard).count() >= 2500) {
                             s_last_win_guard = guard_now;
                             auto srects = pipeline.GetStreamedRects();
                             if (!srects.empty()) {

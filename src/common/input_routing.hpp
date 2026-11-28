@@ -119,6 +119,17 @@ inline int64_t ComputeCaptureMinIntervalUs(uint32_t refresh_hz) {
     return std::max<int64_t>(3'500, (1'000'000 / static_cast<int64_t>(clamped_hz)) - 800);
 }
 
+// Returns post-AcquireNextFrame throttle interval in microseconds ONLY when the physical/virtual
+// output refresh exceeds max_capture_fps (e.g. 144/240Hz capped to 120fps). On 60Hz displays where
+// output_refresh_hz <= max_capture_fps, returns 0 so DWM VSync natively paces without mid-drag stalls.
+inline int64_t ComputeDxgiBurstThrottleIntervalUs(uint32_t output_refresh_hz, uint32_t max_capture_fps) {
+    uint32_t eff_out_hz = (output_refresh_hz > 0) ? output_refresh_hz : 60u;
+    if (eff_out_hz <= max_capture_fps) {
+        return 0;
+    }
+    return ComputeCaptureMinIntervalUs(max_capture_fps);
+}
+
 // Returns microseconds since the most recent pixel change OR remote input event,
 // clamping negative clock skew cleanly to 0 so input immediately boosts active capture.
 inline int64_t ComputeEffectiveActivityAgeUs(int64_t now_us, int64_t last_dirty_us, int64_t last_input_us) {

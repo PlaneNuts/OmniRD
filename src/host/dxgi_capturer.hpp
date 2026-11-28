@@ -1063,7 +1063,7 @@ private:
             }
             if (!duplication_) {
                 int64_t now_us = QpcClock::NowMicroseconds();
-                if (now_us - last_reinit_attempt_us >= 500'000) {
+                if (now_us - last_reinit_attempt_us >= 250'000) {
                     last_reinit_attempt_us = now_us;
                     SwitchThreadToInputDesktop();
                     if (IsInputDesktopDefault() && InitDxgiDuplication()) {
@@ -1215,14 +1215,16 @@ private:
             if (has_desktop_image) {
                 if (desktop_pixels_updated) {
                     int64_t now_us = QpcClock::NowMicroseconds();
-                    uint32_t eff_hz = std::min<uint32_t>(std::max<uint32_t>(60u, info_.refresh_hz), max_capture_fps_);
-                    int64_t min_interval_us = omni::common::ComputeCaptureMinIntervalUs(eff_hz);
-                    int64_t elapsed_us = (last_dirty_dispatch_us > 0) ? (now_us - last_dirty_dispatch_us) : min_interval_us;
-                    if (elapsed_us < min_interval_us) {
-                        // Let initial 2 frames burst immediately from idle, then pace sustained bursts
-                        // accurately via QPC to monitor refresh without coarse sleep_for overshoots.
-                        if (++consec_rapid_dirty >= 3) {
-                            SleepUntilQpcUs(last_dirty_dispatch_us + min_interval_us);
+                    int64_t min_interval_us = omni::common::ComputeDxgiBurstThrottleIntervalUs(
+                        info_.refresh_hz, max_capture_fps_);
+                    if (min_interval_us > 0) {
+                        int64_t elapsed_us = (last_dirty_dispatch_us > 0) ? (now_us - last_dirty_dispatch_us) : min_interval_us;
+                        if (elapsed_us < min_interval_us) {
+                            if (++consec_rapid_dirty >= 3) {
+                                SleepUntilQpcUs(last_dirty_dispatch_us + min_interval_us);
+                            }
+                        } else {
+                            consec_rapid_dirty = 0;
                         }
                     } else {
                         consec_rapid_dirty = 0;

@@ -1047,7 +1047,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 capi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
                 VARIANT v_br = {}; v_br.vt = VT_UI4; v_br.ulVal = bitrate_bps;
                 capi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_br);
-                VARIANT v_buf = {}; v_buf.vt = VT_UI4; v_buf.ulVal = bitrate_bps / 4;
+                // Tight ~100ms VBV ceiling (min 3.5 Mbits) avoids 400ms frame queuing during window drag/expand spikes.
+                VARIANT v_buf = {}; v_buf.vt = VT_UI4; v_buf.ulVal = std::max<UINT32>(bitrate_bps / 10, 3'500'000u);
                 capi->SetValue(&CODECAPI_AVEncCommonBufferSize, &v_buf);
             }
 
@@ -1506,8 +1507,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             sample_to_feed = mf_in_sample_;
         }
 
-        if (frame_id <= 2 || frame_id == 15 || frame_id == 45 || frame_id == 90 ||
-            force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 300 == 0)) {
+        if (frame_id == 1 || frame_id == 30 ||
+            force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 600 == 0)) {
             if (mf_codec_api_) {
                 VARIANT v_idr = {};
                 v_idr.vt = VT_UI4;

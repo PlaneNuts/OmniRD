@@ -1427,7 +1427,9 @@ public:
         auto resolve_spec_mode = [&](size_t idx, int& out_w, int& out_h, int& out_hz) {
             out_w = width;
             out_h = height;
-            out_hz = hz;
+            out_hz = (target_specs && !target_specs->empty() && (*target_specs)[0].hz >= 30)
+                ? static_cast<int>((*target_specs)[0].hz)
+                : hz;
             if (target_specs && idx < target_specs->size()) {
                 const auto& sp = (*target_specs)[idx];
                 long sw = sp.rect.right - sp.rect.left;
@@ -2355,23 +2357,17 @@ private:
                             break;
                         }
                     }
-                    struct TbHit { POINT pt; bool hit = false; } tb_hit{ pt, false };
-                    EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
-                        auto* th = reinterpret_cast<TbHit*>(lp);
-                        if (!IsWindowVisible(hw)) return TRUE;
-                        char cls[64] = {};
-                        if (!GetClassNameA(hw, cls, sizeof(cls))) return TRUE;
-                        if (_stricmp(cls, "Shell_TrayWnd") != 0 && _stricmp(cls, "Shell_SecondaryTrayWnd") != 0) {
-                            return TRUE;
+                    auto pt_in_tray_cls = [&](const char* cls) -> bool {
+                        HWND tw = nullptr;
+                        while ((tw = FindWindowExA(nullptr, tw, cls, nullptr)) != nullptr) {
+                            if (!IsWindowVisible(tw)) continue;
+                            RECT tr = {};
+                            if (GetWindowRect(tw, &tr) && PtInRect(&tr, pt)) return true;
                         }
-                        RECT tr = {};
-                        if (GetWindowRect(hw, &tr) && PtInRect(&tr, th->pt)) {
-                            th->hit = true;
-                            return FALSE;
-                        }
-                        return TRUE;
-                    }, reinterpret_cast<LPARAM>(&tb_hit));
-                    cursor_in_tb = tb_hit.hit;
+                        return false;
+                    };
+                    cursor_in_tb = pt_in_tray_cls("Shell_TrayWnd") ||
+                                   pt_in_tray_cls("Shell_SecondaryTrayWnd");
                 }
 
                 size_t desired_ord = LayoutLedger().ResolveTargetMonitorOrdinal(
@@ -2449,16 +2445,58 @@ private:
             size_t last_mon_count = 0;
             bool last_any_parsec = false;
 
+            auto specs_to_tb = [](const std::vector<NativeDisplayRect>& sp_list) {
+                std::vector<omni::common::PersistedTaskbarSpec> tb;
+                tb.reserve(sp_list.size());
+                for (size_t i = 0; i < sp_list.size(); ++i) {
+                    tb.push_back({
+                        i,
+                        sp_list[i].taskbar_edge,
+                        sp_list[i].taskbar_thickness,
+                        sp_list[i].rect.right - sp_list[i].rect.left,
+                        sp_list[i].rect.bottom - sp_list[i].rect.top
+                    });
+                }
+                return tb;
+            };
+
             if (!ParsecVddManager::IsLedgerSweepSuppressed()) {
                 auto init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
                 last_mon_count = init_mons.size();
                 for (const auto& m : init_mons) { if (m.is_parsec) { last_any_parsec = true; break; } }
                 if (init_mons.size() >= 2 && ParsecVddManager::IsDefaultDesktopActiveNow()) {
                     std::vector<NativeDisplayRect> init_specs;
-                    ParsecVddManager::CaptureMonitorTaskbarGeometry(init_mons, init_specs, true, true);
-                    ParsecVddManager::CaptureOpenWindowsOnMonitors(init_mons, true);
-                    if (LayoutLedger().IsDirty()) {
-                        LayoutLedger().SaveToFile(GetWindowLayoutLedgerPath());
+                    ParsecVddManager::CaptureMonitorTaskbarGeometry(init_mons, init_specs, true, false);
+                    auto live_init_tb = specs_to_tb(init_specs);
+                    if (!last_any_parsec &&
+                        LayoutLedger().ShouldRestorePersistedTaskbars(live_init_tb.data(), live_init_tb.size(), false)) {
+                        // A new external RDP/Console launch started with collapsed Windows taskbars;
+                        // restore remembered taskbar dimensions & monitor assignments instead of overwriting the ledger!
+                        ParsecVddManager::PushSweepSuppress();
+                        std::vector<NativeDisplayRect> empty_specs;
+                        ParsecVddManager::ApplyMonitorTaskbarDimensions(init_mons, empty_specs);
+                        init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
+                        auto snaps = ParsecVddManager::CaptureOpenWindowsOnMonitors(init_mons, false);
+                        if (!snaps.empty() && init_mons.size() >= 2) {
+                            ParsecVddManager::MigrateSnapshotsToMonitors(snaps, init_mons, true);
+                            std::this_thread::sleep_for(500ms);
+                            init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
+                            if (init_mons.size() >= 2) {
+                                ParsecVddManager::ApplyMonitorTaskbarDimensions(init_mons, empty_specs);
+                                init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
+                                ParsecVddManager::MigrateSnapshotsToMonitors(snaps, init_mons, true);
+                            }
+                        }
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                                      "Preserved persisted multi-row taskbars on startup (%zu monitor(s), restored %zu window(s)).",
+                                      init_mons.size(), snaps.size());
+                        ParsecVddManager::PopSweepSuppress(2000);
+                    } else {
+                        ParsecVddManager::CaptureMonitorTaskbarGeometry(init_mons, init_specs, true, true);
+                        ParsecVddManager::CaptureOpenWindowsOnMonitors(init_mons, true);
+                        if (LayoutLedger().IsDirty()) {
+                            LayoutLedger().SaveToFile(GetWindowLayoutLedgerPath());
+                        }
                     }
                 }
             }
@@ -2518,8 +2556,18 @@ private:
                             // so disconnecting RDP or Omni RD into a 1-monitor fallback never loses Monitor 2 state.
                             if ((tick_count % 7) == 0 && mons.size() >= 2) {
                                 std::vector<NativeDisplayRect> sweep_specs;
-                                ParsecVddManager::CaptureMonitorTaskbarGeometry(mons, sweep_specs, true, true);
-                                ParsecVddManager::CaptureOpenWindowsOnMonitors(mons, true);
+                                ParsecVddManager::CaptureMonitorTaskbarGeometry(mons, sweep_specs, true, false);
+                                auto live_sweep_tb = specs_to_tb(sweep_specs);
+                                if (LayoutLedger().ShouldRestorePersistedTaskbars(
+                                        live_sweep_tb.data(), live_sweep_tb.size(), true)) {
+                                    std::vector<NativeDisplayRect> empty_specs;
+                                    ParsecVddManager::PushSweepSuppress();
+                                    ParsecVddManager::ApplyMonitorTaskbarDimensions(mons, empty_specs);
+                                    ParsecVddManager::PopSweepSuppress(1500);
+                                } else {
+                                    ParsecVddManager::CaptureMonitorTaskbarGeometry(mons, sweep_specs, true, true);
+                                    ParsecVddManager::CaptureOpenWindowsOnMonitors(mons, true);
+                                }
                             }
                         }
                     } else if (!ParsecVddManager::IsDefaultDesktopActiveNow()) {
@@ -3282,15 +3330,20 @@ private:
             }
 
             // Reveal Client desktop cleanly right after Pass 2, then run one quiet Pass 3 safety sweep
-            // 800ms later to catch slow-repainting/late-uncloaking Electron/Edge windows before sweep unlocks.
+            // 800ms later to catch slow-repainting/late-uncloaking Electron/Edge windows and secondary taskbar snapbacks.
             NotifyLayoutStatus(true, "Desktop layout synchronized.");
             if (wait_cancelled(800)) return;
             cur_virtual = GetAttachedMonitorAreas(true, false);
             if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
             if (!cur_virtual.empty()) {
-                combined_snaps = MergeLiveWindowsIntoSnapshots(combined_snaps, cur_virtual);
-                if (!combined_snaps.empty()) {
-                    MigrateSnapshotsToMonitors(combined_snaps, cur_virtual, true);
+                ApplyMonitorTaskbarDimensions(cur_virtual, specs_copy);
+                cur_virtual = GetAttachedMonitorAreas(true, false);
+                if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
+                if (!cur_virtual.empty()) {
+                    combined_snaps = MergeLiveWindowsIntoSnapshots(combined_snaps, cur_virtual);
+                    if (!combined_snaps.empty()) {
+                        MigrateSnapshotsToMonitors(combined_snaps, cur_virtual, true);
+                    }
                 }
             }
         });
@@ -4019,9 +4072,9 @@ private:
                                  static_cast<int>(sizing_rc.left), static_cast<int>(sizing_rc.top),
                                  static_cast<int>(sizing_rc.right - sizing_rc.left),
                                  static_cast<int>(sizing_rc.bottom - sizing_rc.top),
-                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
                     SendMessageTimeoutA(tray_hwnd, WM_EXITSIZEMOVE, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 150, &msg_res);
-                    std::this_thread::sleep_for(90ms);
+                    std::this_thread::sleep_for(120ms);
 
                     RECT after = {};
                     if (GetWindowRect(tray_hwnd, &after)) {

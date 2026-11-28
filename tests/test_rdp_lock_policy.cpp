@@ -2402,6 +2402,42 @@ void TestLargeClipboardAndMultiLaunchContinuity() {
     // 4. Verify idle frame floor never regresses into >50ms Freeze territory
     OMNI_CHECK(ComputeIdleFloorIntervalUs(60'000'000) <= 33'000,
                 "Even after 60s static idle, stream floor stays <=33ms (zero Freeze50ms & steady VEnc clock)");
+
+    // 5. Verify persisted multi-row taskbars are protected against collapsed Windows RDP startups
+    //    and mid-session Explorer 1-row snapbacks, while allowing intentional user multi-row tweaks.
+    ledger.Clear();
+    ledger.RecordTaskbarSpecs({
+        PersistedTaskbarSpec{ 0, kTaskbarEdgeBottom, 92, 1920, 1080 },
+        PersistedTaskbarSpec{ 1, kTaskbarEdgeBottom, 61, 1920, 1080 },
+    });
+    PersistedTaskbarSpec collapsed_rdp_startup[2] = {
+        PersistedTaskbarSpec{ 0, kTaskbarEdgeBottom, 61, 1920, 1080 },
+        PersistedTaskbarSpec{ 1, kTaskbarEdgeBottom, 61, 1920, 1080 },
+    };
+    OMNI_CHECK(ledger.ShouldRestorePersistedTaskbars(collapsed_rdp_startup, 2, false),
+               "Startup after collapsed RDP (tb_0 92->61) must restore ledger instead of overwriting it");
+    OMNI_CHECK(!ledger.ShouldRestorePersistedTaskbars(collapsed_rdp_startup, 2, true),
+               "Steady session 92->61 adjustment must not trip unexpected 1-row collapse guard");
+    PersistedTaskbarSpec explorer_1row_snap[2] = {
+        PersistedTaskbarSpec{ 0, kTaskbarEdgeBottom, 92, 1920, 1080 },
+        PersistedTaskbarSpec{ 1, kTaskbarEdgeBottom, 40, 1920, 1080 },
+    };
+    OMNI_CHECK(ledger.ShouldRestorePersistedTaskbars(explorer_1row_snap, 2, true),
+               "Explorer snapping secondary 2-row 61px taskbar down to 1-row 40px must trigger restore");
+    PersistedTaskbarSpec matching_live[2] = {
+        PersistedTaskbarSpec{ 0, kTaskbarEdgeBottom, 92, 1920, 1080 },
+        PersistedTaskbarSpec{ 1, kTaskbarEdgeBottom, 61, 1920, 1080 },
+    };
+    OMNI_CHECK(!ledger.ShouldRestorePersistedTaskbars(matching_live, 2, false),
+               "Matching 92px/61px live taskbars must not unnecessarily trigger startup restore");
+
+    // 6. Verify 60 Hz outputs avoid post-AcquireNextFrame capture sleep stalls while >max_capture_fps throttles cleanly
+    OMNI_CHECK(ComputeDxgiBurstThrottleIntervalUs(60, 120) == 0 &&
+               ComputeDxgiBurstThrottleIntervalUs(60, 60) == 0,
+               "60Hz displays must not sleep after AcquireNextFrame delivers a new frame");
+    OMNI_CHECK(ComputeDxgiBurstThrottleIntervalUs(144, 120) == ComputeCaptureMinIntervalUs(120) &&
+               ComputeDxgiBurstThrottleIntervalUs(144, 120) > 0,
+               "144Hz output capped at 120fps must still pace bursts cleanly");
 }
 
 } // namespace
