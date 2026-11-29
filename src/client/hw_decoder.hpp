@@ -1200,7 +1200,7 @@ public:
                     }
                 }
             }
-            if (queue_.size() >= 3) {
+            if (queue_.size() >= 10) {
                 dropped_queue_.fetch_add(queue_.size(), std::memory_order_relaxed);
                 queue_.clear();
                 decoder_.MarkAwaitingIdr();

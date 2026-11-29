@@ -700,7 +700,7 @@ public:
             QueryPerformanceCounter(&burst_start);
         }
 
-        const uint8_t codec_flags = extra_flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ);
+        const uint8_t codec_flags = extra_flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ | FLAG_IDLE_HEARTBEAT);
 
         for (uint16_t frag = 0; frag < total_fragments; ++frag) {
             if (group_count == 0) {

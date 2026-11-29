@@ -2639,6 +2639,14 @@ void TestLowLatencyMotionAndConnectRecovery() {
     OMNI_CHECK(delivered_idle && (got_flags & omni::FLAG_IDLE_HEARTBEAT) != 0 &&
                (got_flags & (omni::FLAG_CODEC_HEVC | omni::FLAG_HDR10_PQ)) == 0,
                "FLAG_IDLE_HEARTBEAT must survive UDP reassembly cleanly on Stream 1");
+
+    // 8. Verify ComputeBurstAwareDirtyAgeUs isolates lone taskbar ticks vs multi-frame animations
+    OMNI_CHECK(omni::common::ComputeBurstAwareDirtyAgeUs(1'100'000, 1'000'000, 0) == 100'000,
+               "Single dirty tick holds 60 Hz for 250ms so 2nd animation frame never stalls");
+    OMNI_CHECK(omni::common::ComputeBurstAwareDirtyAgeUs(1'350'000, 1'000'000, 0) >= 1'500'000,
+               "Isolated single background tick (>250ms) decays quickly without locking monitor at 60 FPS");
+    OMNI_CHECK(omni::common::ComputeBurstAwareDirtyAgeUs(1'800'000, 1'050'000, 1'050'000) < 1'500'000,
+               "Multi-frame animation burst preserves full 1.5s 60 Hz settle tail");
 }
 
 } // namespace

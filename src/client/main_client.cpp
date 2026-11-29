@@ -2604,6 +2604,10 @@ int main(int argc, char* argv[]) {
             s->has_prev_present_tp = true;
             uint64_t ren_elapsed_us = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(s->last_present_time - ren_t0).count());
+            if (ren_elapsed_us >= 20'000) {
+                OMNI_LOG_PERF(LOG_LEVEL_DEBUG, "[RenderStall] stream=%u ren=%.1fms",
+                              s->stream_id, static_cast<double>(ren_elapsed_us) / 1000.0);
+            }
             s->perf_ren_frames++;
             s->perf_ren_us += ren_elapsed_us;
             return true;
@@ -3395,7 +3399,7 @@ int main(int argc, char* argv[]) {
                 last_bytes_received = cur_bytes;
                 for (size_t i = 0; i < streams.size(); ++i) {
                     auto* st = streams[i].get();
-                    uint64_t s_cur = net_engine.GetStreamBytesReceived(st->stream_id);
+                    uint64_t s_cur = net_engine.GetStreamBytesReceived(static_cast<uint8_t>(st->stream_id));
                     uint64_t s_delta = (s_cur >= st->last_stream_rx_bytes) ? (s_cur - st->last_stream_rx_bytes) : 0;
                     st->measured_stream_mbps = (static_cast<double>(s_delta) * 8.0) / (static_cast<double>(br_elapsed_ms) * 1000.0);
                     st->last_stream_rx_bytes = s_cur;

@@ -141,6 +141,22 @@ inline int64_t ComputeEffectiveActivityAgeUs(int64_t now_us, int64_t last_dirty_
     return std::min(dirty_age, input_age);
 }
 
+// Distinguishes a real multi-frame animation/video/drag burst (>=2 dirty frames within 300ms ->
+// full 1.5s 60 Hz settle tail) from a single isolated background clock/badge blink (250ms crisp tail).
+inline int64_t ComputeBurstAwareDirtyAgeUs(int64_t now_us, int64_t last_dirty_us, int64_t last_burst_dirty_us) {
+    int64_t single_age = (now_us >= last_dirty_us) ? (now_us - last_dirty_us) : 0;
+    if (single_age < 250'000) {
+        return single_age;
+    }
+    if (last_burst_dirty_us > 0 && now_us >= last_burst_dirty_us) {
+        int64_t burst_age = now_us - last_burst_dirty_us;
+        if (burst_age < 4'000'000) {
+            return burst_age;
+        }
+    }
+    return 1'600'000 + single_age;
+}
+
 // Adaptive idle heartbeat interval:
 // - Holds rock-solid 60+ FPS (16ms floor) for 10.0s after any pixel change or remote input
 //   (covers window dragging, hover transitions, gaming HUDs, and video frame pacing gaps without micro-freezes)

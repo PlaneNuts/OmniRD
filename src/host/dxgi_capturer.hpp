@@ -858,13 +858,13 @@ private:
             bool content_changed = true;
             CaptureDesktopViaGdiToTexture(&content_changed);
             if (content_changed) {
-                last_dirty_us_ = start_us;
+                RecordDirtyTimestamp(start_us);
             }
 
             bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
             int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
                 start_us, last_dirty_us_, GetLatestInputUs());
-            int64_t dirty_age_us = (start_us >= last_dirty_us_) ? (start_us - last_dirty_us_) : 0;
+            int64_t dirty_age_us = omni::common::ComputeBurstAwareDirtyAgeUs(start_us, last_dirty_us_, last_burst_dirty_us_);
             int64_t idle_floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
                 activity_age_us, dirty_age_us, info_.refresh_hz);
             bool in_active_window = content_changed || is_first || (idle_floor_us <= 20'000);
@@ -939,7 +939,7 @@ private:
         }
 
         last_capture_us_ = now_us;
-        last_dirty_us_ = now_us;
+        RecordDirtyTimestamp(now_us);
         last_present_qpc_ = present_qpc;
         last_dispatched_idle_.store(false, std::memory_order_release);
         uint64_t count = ++frame_counter_;
@@ -979,9 +979,9 @@ private:
     void EmitIdleKeepaliveIfDue(int64_t now_us) {
         if (!IsDisplayAwake() || frame_counter_.load(std::memory_order_relaxed) == 0 || !frame_callback_) return;
         bool forced_wake = force_idr_wake_.exchange(false, std::memory_order_acq_rel);
+        int64_t dirty_age_us = omni::common::ComputeBurstAwareDirtyAgeUs(now_us, last_dirty_us_, last_burst_dirty_us_);
         int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
             now_us, last_dirty_us_, GetLatestInputUs());
-        int64_t dirty_age_us = (now_us >= last_dirty_us_) ? (now_us - last_dirty_us_) : 0;
         int64_t floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
             activity_age_us, dirty_age_us, info_.refresh_hz);
         if (!forced_wake && (now_us - last_capture_us_ < floor_us)) return;
@@ -1021,11 +1021,11 @@ private:
                 if (now_us - last_capture_us_ >= 15'500) {
                     bool changed = true;
                     CaptureDesktopViaGdiToTexture(&changed);
-                    if (changed) last_dirty_us_ = now_us;
+                    if (changed) RecordDirtyTimestamp(now_us);
                     bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
                     int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
                         now_us, last_dirty_us_, GetLatestInputUs());
-                    int64_t dirty_age_us = (now_us >= last_dirty_us_) ? (now_us - last_dirty_us_) : 0;
+                    int64_t dirty_age_us = omni::common::ComputeBurstAwareDirtyAgeUs(now_us, last_dirty_us_, last_burst_dirty_us_);
                     int64_t floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
                         activity_age_us, dirty_age_us, info_.refresh_hz);
                     if (changed || is_first || (now_us - last_capture_us_) >= floor_us) {
@@ -1087,12 +1087,12 @@ private:
                 bool content_changed = false;
                 if (CaptureDesktopViaGdiToTexture(&content_changed)) {
                     if (content_changed) {
-                        last_dirty_us_ = now_us;
+                        RecordDirtyTimestamp(now_us);
                     }
                     bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
                     int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
                         now_us, last_dirty_us_, GetLatestInputUs());
-                    int64_t dirty_age_us = (now_us >= last_dirty_us_) ? (now_us - last_dirty_us_) : 0;
+                    int64_t dirty_age_us = omni::common::ComputeBurstAwareDirtyAgeUs(now_us, last_dirty_us_, last_burst_dirty_us_);
                     int64_t idle_floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
                         activity_age_us, dirty_age_us, info_.refresh_hz);
                     bool in_active_window = content_changed || is_first || (idle_floor_us <= 20'000);
@@ -1127,7 +1127,8 @@ private:
             int64_t pre_acq_us = QpcClock::NowMicroseconds();
             int64_t cur_act_age = omni::common::ComputeEffectiveActivityAgeUs(
                 pre_acq_us, last_dirty_us_, GetLatestInputUs());
-            int64_t cur_dirty_age = (pre_acq_us >= last_dirty_us_) ? (pre_acq_us - last_dirty_us_) : 0;
+            int64_t cur_dirty_age = omni::common::ComputeBurstAwareDirtyAgeUs(
+                pre_acq_us, last_dirty_us_, last_burst_dirty_us_);
             UINT acq_timeout_ms = omni::common::ComputeDxgiAcquireTimeoutMs(cur_act_age, cur_dirty_age);
             HRESULT hr = duplication_->AcquireNextFrame(acq_timeout_ms, &frame_info, desktop_resource.GetAddressOf());
 
@@ -1290,8 +1291,16 @@ private:
     UINT wgc_pool_w_ = 0;
     UINT wgc_pool_h_ = 0;
 
+    void RecordDirtyTimestamp(int64_t now_us) {
+        if (last_dirty_us_ > 0 && now_us >= last_dirty_us_ && (now_us - last_dirty_us_) < 300'000) {
+            last_burst_dirty_us_ = now_us;
+        }
+        last_dirty_us_ = now_us;
+    }
+
     int64_t last_capture_us_ = 0;
     int64_t last_dirty_us_ = 0;
+    int64_t last_burst_dirty_us_ = 0;
     uint32_t max_capture_fps_ = 120;
     std::atomic<int64_t> last_input_us_{0};
     const std::atomic<int64_t>* shared_input_us_ = nullptr;

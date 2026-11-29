@@ -464,6 +464,26 @@ struct HostStreamPipeline {
 
         auto outputs = EnumerateActiveOutputs(&local_gpu_name, virtual_only);
         OMNI_LOG_INFO("[Pipeline] EnumerateActiveOutputs found %zu output(s) on GPU '%s'", outputs.size(), local_gpu_name.c_str());
+        {
+            ANIMATIONINFO anim{ sizeof(ANIMATIONINFO), 0 };
+            BOOL anim_ok = SystemParametersInfoA(SPI_GETANIMATION, sizeof(anim), &anim, 0);
+            BOOL client_anim = TRUE;
+            BOOL ca_ok = SystemParametersInfoA(SPI_GETCLIENTAREAANIMATION, 0, &client_anim, 0);
+            OMNI_LOG_INFO("[Session] Desktop animations: iMinAnimate=%d (ok=%d) ClientArea=%d (ok=%d) virtual_only=%d",
+                          anim.iMinAnimate, anim_ok ? 1 : 0, client_anim ? 1 : 0, ca_ok ? 1 : 0,
+                          virtual_only ? 1 : 0);
+            if (virtual_only) {
+                if (anim_ok && anim.iMinAnimate == 0) {
+                    anim.iMinAnimate = 1;
+                    SystemParametersInfoA(SPI_SETANIMATION, sizeof(anim), &anim, SPIF_SENDCHANGE);
+                    OMNI_LOG_INFO("[Session] Restored Windows minimize/restore animation (iMinAnimate=1) after RDP handover.");
+                }
+                if (ca_ok && !client_anim) {
+                    SystemParametersInfoA(SPI_SETCLIENTAREAANIMATION, 0, reinterpret_cast<void*>(static_cast<uintptr_t>(TRUE)), SPIF_SENDCHANGE);
+                    OMNI_LOG_INFO("[Session] Restored Windows client-area animations (ClientArea=1) after RDP handover.");
+                }
+            }
+        }
         for (size_t o = 0; o < outputs.size(); ++o) {
             OMNI_LOG_INFO("  Output #%zu: device='%S', coords=(%ld,%ld,%ld,%ld)",
                            o, outputs[o].device_name.c_str(),

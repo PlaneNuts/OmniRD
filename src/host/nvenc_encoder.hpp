@@ -1050,30 +1050,44 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             }
 
             ComPtr<ICodecAPI> capi;
-            if (SUCCEEDED(mft.As(&capi)) && capi) {
+            auto apply_mf_hw_capi = [&](ICodecAPI* api) {
+                if (!api) return;
                 VARIANT v_low = {}; v_low.vt = VT_BOOL; v_low.boolVal = VARIANT_TRUE;
-                capi->SetValue(&CODECAPI_AVLowLatencyMode, &v_low);
+                api->SetValue(&CODECAPI_AVLowLatencyMode, &v_low);
                 VARIANT v_bf = {}; v_bf.vt = VT_UI4; v_bf.ulVal = 0;
-                capi->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bf);
+                api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bf);
                 VARIANT v_gop = {}; v_gop.vt = VT_UI4; v_gop.ulVal = 600;
-                capi->SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
+                api->SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
                 VARIANT v_qvs = {}; v_qvs.vt = VT_UI4; v_qvs.ulVal = 0; // Ultra-low latency speed bias
-                capi->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);
-                // Prefer PeakConstrainedVBR so static/idle displays collapse to tiny skip P-frames
-                // (<0.2 Mbps instead of 15-25 Mbps CBR filler) while active animations still get full peak headroom.
-                VARIANT v_rc = {}; v_rc.vt = VT_UI4; v_rc.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
-                if (FAILED(capi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc))) {
-                    v_rc.ulVal = eAVEncCommonRateControlMode_CBR;
-                    capi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
+                api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);
+
+                // Prefer Quality-mode VBR so static desktops emit tiny P-skip frames (<0.2 Mbps)
+                // instead of padding idle textures to 30 Mbps average bitrate.
+                VARIANT v_rc = {}; v_rc.vt = VT_UI4; v_rc.ulVal = eAVEncCommonRateControlMode_Quality;
+                if (SUCCEEDED(api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc))) {
+                    VARIANT v_qual = {}; v_qual.vt = VT_UI4; v_qual.ulVal = 82;
+                    api->SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
+                    VARIANT v_max = {}; v_max.vt = VT_UI4; v_max.ulVal = bitrate_bps * 3 / 2;
+                    api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
+                } else {
+                    v_rc.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
+                    if (FAILED(api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc))) {
+                        v_rc.ulVal = eAVEncCommonRateControlMode_CBR;
+                        api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
+                    }
+                    VARIANT v_qual = {}; v_qual.vt = VT_UI4; v_qual.ulVal = 82;
+                    api->SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
+                    VARIANT v_br = {}; v_br.vt = VT_UI4;
+                    v_br.ulVal = std::clamp<UINT32>(bitrate_bps / 6, 4'000'000u, 8'000'000u);
+                    api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_br);
+                    VARIANT v_max = {}; v_max.vt = VT_UI4; v_max.ulVal = bitrate_bps * 3 / 2;
+                    api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
                 }
-                VARIANT v_qual = {}; v_qual.vt = VT_UI4; v_qual.ulVal = 82;
-                capi->SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
-                VARIANT v_br = {}; v_br.vt = VT_UI4; v_br.ulVal = bitrate_bps;
-                capi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_br);
-                // ~200ms VBV ceiling (min 5.0 Mbits) gives IDR keyframes and rapid full-screen motion headroom
-                // without hitting VBV QP spikes or starving subsequent P-frames.
                 VARIANT v_buf = {}; v_buf.vt = VT_UI4; v_buf.ulVal = std::max<UINT32>(bitrate_bps / 5, 5'000'000u);
-                capi->SetValue(&CODECAPI_AVEncCommonBufferSize, &v_buf);
+                api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v_buf);
+            };
+            if (SUCCEEDED(mft.As(&capi)) && capi) {
+                apply_mf_hw_capi(capi.Get());
             }
 
             ComPtr<IMFMediaType> out_type;
@@ -1081,6 +1095,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
             out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_bps);
+            out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, 600);
             out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
             out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
             MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, enc_w_, enc_h_);
@@ -1098,16 +1113,9 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
             if (FAILED(mft->SetInputType(0, in_type.Get(), 0))) continue;
 
-            // Re-assert strict 0-B-frame / low-latency ICodecAPI settings AFTER media type negotiation
-            // so hardware MFT drivers (e.g. NVIDIA Maxwell H.264 MFT) never enable lookahead frame buffering.
-            if (capi) {
-                VARIANT v_low = {}; v_low.vt = VT_BOOL; v_low.boolVal = VARIANT_TRUE;
-                capi->SetValue(&CODECAPI_AVLowLatencyMode, &v_low);
-                VARIANT v_bf = {}; v_bf.vt = VT_UI4; v_bf.ulVal = 0;
-                capi->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bf);
-                VARIANT v_max = {}; v_max.vt = VT_UI4; v_max.ulVal = bitrate_bps * 3 / 2;
-                capi->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
-            }
+            // Re-assert strict 0-B-frame / VBR / GOP settings AFTER media type negotiation
+            // so hardware MFT drivers (e.g. NVIDIA Maxwell H.264 MFT) never revert to 30 Mbps filler or 300-frame GOP.
+            apply_mf_hw_capi(capi.Get());
 
             ComPtr<IMFMediaEventGenerator> ev_gen;
             if (FAILED(mft.As(&ev_gen)) || !ev_gen) continue;
