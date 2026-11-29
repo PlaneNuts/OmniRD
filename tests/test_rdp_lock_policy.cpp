@@ -2575,11 +2575,14 @@ void TestLowLatencyMotionAndConnectRecovery() {
                restart_idr_reqs.load() == 0,
                "Host stream restart at frame_id=0 IDR must immediately deliver restarted frames 0..2 cleanly");
 
-    // 5. Verify refresh-aware idle floor prevents 60 Hz phase-beat duplicate frames while staying < 25ms
-    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 60) >= 20'000 &&
-               omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 60) < 25'000,
-               "60 Hz active idle floor must exceed 16,667 us VBlank with DWM jitter headroom so Idle never double-fires before Dirty animations");
-    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 120) == 16'000,
+    // 5. Verify refresh-aware idle floor suppresses pre-VBlank duplicate Idle frames during 60 Hz motion
+    // while keeping idle/slow-update cadence locked at 60 FPS (16,000 us) so animations never drop to 50 Hz
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(16'000, 16'000, 60) >= 19'000 &&
+               omni::common::ComputeRefreshAwareIdleFloorIntervalUs(16'000, 16'000, 60) < 25'000,
+               "60 Hz post-Dirty suppress window (<19ms) must exceed 16,667 us VBlank so Idle never double-fires ahead of Dirty frames");
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 25'000, 60) == 16'000,
+               "60 Hz steady idle floor (>=19ms since last Dirty) must stay at 16,000 us for smooth 60 FPS without 50 Hz drop");
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 16'000, 120) == 16'000,
                "120 Hz active idle floor must stay at 16,000 us");
 }
 

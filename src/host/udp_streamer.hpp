@@ -305,6 +305,10 @@ public:
         return has_active_client_.load(std::memory_order_acquire);
     }
 
+    bool IsDeferredWinlogonPending() const {
+        return deferred_winlogon_pending_.load(std::memory_order_acquire);
+    }
+
     const std::atomic<bool>* ActiveClientFlag() const {
         return &has_active_client_;
     }

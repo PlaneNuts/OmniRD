@@ -1480,7 +1480,22 @@ public:
                 if (attached_devs.size() < parsec_devs.size()) {
                     LONG sdc_rc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
                     OMNI_LOG_VDD(LOG_LEVEL_INFO, "Pre-layout SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY) rc=%ld", sdc_rc);
-                    std::this_thread::sleep_for(120ms);
+                    auto mode_wait_dl = std::chrono::steady_clock::now() + 600ms;
+                    while (std::chrono::steady_clock::now() < mode_wait_dl) {
+                        std::this_thread::sleep_for(60ms);
+                        auto refreshed = FindAllParsecDisplayNames(false);
+                        if (!refreshed.empty()) parsec_devs = refreshed;
+                        bool all_modes_ready = !parsec_devs.empty();
+                        for (const auto& pd : parsec_devs) {
+                            DEVMODEA probe_dm = {};
+                            probe_dm.dmSize = sizeof(probe_dm);
+                            if (!EnumDisplaySettingsA(pd.c_str(), 0, &probe_dm)) {
+                                all_modes_ready = false;
+                                break;
+                            }
+                        }
+                        if (all_modes_ready) break;
+                    }
                 }
 
                 std::printf("[VDD] Configuring %zu Parsec Virtual Display(s) (%dx%d @ %dHz) (%zu native display(s) %s)...\n",
@@ -1526,46 +1541,57 @@ public:
                     return apply_mode_size(dev_name, pw, ph, phz, pos_x, pos_y, is_primary);
                 };
 
-                if (native_rects.empty() || virtual_only) {
-                    // Headless or RDP Virtual-Only mode: Parsec Display 0 becomes Primary at (0,0), extras extend right
-                    // matching each physical monitor's resolution & vertical alignment when available;
-                    // park any attached native displays cleanly to the right in the same batch so (0,0) vacates atomically.
-                    LONG p0_w = static_cast<LONG>(width);
-                    apply_mode_for_index(0, parsec_devs[0].c_str(), 0, 0, true, p0_w);
-                    LONG pri_top = (target_specs && !target_specs->empty()) ? (*target_specs)[0].rect.top : 0;
-                    LONG next_x = p0_w;
-                    for (size_t p = 1; p < parsec_devs.size(); ++p) {
-                        LONG py = (target_specs && p < target_specs->size())
-                            ? ((*target_specs)[p].rect.top - pri_top) : 0;
-                        LONG pw_applied = static_cast<LONG>(width);
-                        apply_mode_for_index(p, parsec_devs[p].c_str(), next_x, py, false, pw_applied);
-                        next_x += pw_applied;
+                auto apply_mode_layout_batch = [&]() {
+                    if (native_rects.empty() || virtual_only) {
+                        // Headless or RDP Virtual-Only mode: Parsec Display 0 becomes Primary at (0,0), extras extend right
+                        // matching each physical monitor's resolution & vertical alignment when available;
+                        // park any attached native displays cleanly to the right in the same batch so (0,0) vacates atomically.
+                        LONG p0_w = static_cast<LONG>(width);
+                        apply_mode_for_index(0, parsec_devs[0].c_str(), 0, 0, true, p0_w);
+                        LONG pri_top = (target_specs && !target_specs->empty()) ? (*target_specs)[0].rect.top : 0;
+                        LONG next_x = p0_w;
+                        for (size_t p = 1; p < parsec_devs.size(); ++p) {
+                            LONG py = (target_specs && p < target_specs->size())
+                                ? ((*target_specs)[p].rect.top - pri_top) : 0;
+                            LONG pw_applied = static_cast<LONG>(width);
+                            apply_mode_for_index(p, parsec_devs[p].c_str(), next_x, py, false, pw_applied);
+                            next_x += pw_applied;
+                        }
+                        for (const auto& nr : native_rects) {
+                            LONG nw = std::max<LONG>(640, nr.rect.right - nr.rect.left);
+                            LONG nh = std::max<LONG>(480, nr.rect.bottom - nr.rect.top);
+                            int nhz = static_cast<int>(nr.hz > 0 ? nr.hz : hz);
+                            apply_mode_size(nr.device_name.c_str(), nw, nh, nhz, next_x, 0, false);
+                            next_x += nw;
+                        }
+                    } else {
+                        // Mirror Mode: preserve native Host desktop/Primary display untouched! Extend Parsec displays to its right.
+                        LONG next_x = 0;
+                        LONG base_y = 0;
+                        for (const auto& nr : native_rects) {
+                            next_x = std::max(next_x, nr.rect.right);
+                            if (nr.is_primary) base_y = nr.rect.top;
+                        }
+                        for (size_t p = 0; p < parsec_devs.size(); ++p) {
+                            LONG pw_applied = static_cast<LONG>(width);
+                            apply_mode_for_index(p, parsec_devs[p].c_str(), next_x, base_y, false, pw_applied);
+                            next_x += pw_applied;
+                        }
                     }
-                    for (const auto& nr : native_rects) {
-                        LONG nw = std::max<LONG>(640, nr.rect.right - nr.rect.left);
-                        LONG nh = std::max<LONG>(480, nr.rect.bottom - nr.rect.top);
-                        int nhz = static_cast<int>(nr.hz > 0 ? nr.hz : hz);
-                        apply_mode_size(nr.device_name.c_str(), nw, nh, nhz, next_x, 0, false);
-                        next_x += nw;
-                    }
-                } else {
-                    // Mirror Mode: preserve native Host desktop/Primary display untouched! Extend Parsec displays to its right.
-                    LONG next_x = 0;
-                    LONG base_y = 0;
-                    for (const auto& nr : native_rects) {
-                        next_x = std::max(next_x, nr.rect.right);
-                        if (nr.is_primary) base_y = nr.rect.top;
-                    }
-                    for (size_t p = 0; p < parsec_devs.size(); ++p) {
-                        LONG pw_applied = static_cast<LONG>(width);
-                        apply_mode_for_index(p, parsec_devs[p].c_str(), next_x, base_y, false, pw_applied);
-                        next_x += pw_applied;
-                    }
-                }
+                };
+                apply_mode_layout_batch();
 
-                // Commit desktop layout cleanly
+                // Commit desktop layout cleanly (retry once after PnP settle if Windows returns DISP_CHANGE_FAILED)
                 LONG commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
                 OMNI_LOG_VDD(LOG_LEVEL_INFO, "Commit ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
+                if (commit_rc != DISP_CHANGE_SUCCESSFUL) {
+                    std::this_thread::sleep_for(250ms);
+                    auto fresh_devs = FindAllParsecDisplayNames(false);
+                    if (!fresh_devs.empty()) parsec_devs = fresh_devs;
+                    apply_mode_layout_batch();
+                    commit_rc = ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr);
+                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "Retry Commit ChangeDisplaySettingsExA(NULL) rc=%ld", commit_rc);
+                }
 
                 // If an adapter refused Primary migration and stayed anchored at (0,0) colliding with Parsec Display 0,
                 // fall back cleanly to extending Parsec displays to the right of the remaining native display(s).
@@ -4038,16 +4064,67 @@ private:
             }
 
             size_t updated = 0;
+            auto sync_stuckrects_edge_and_notify = [&](HWND tray_hwnd, uint32_t edge,
+                                                       const omni::common::DisplayWorkRect& target) {
+                HKEY hSr = nullptr;
+                if (RegOpenKeyExA(HKEY_CURRENT_USER,
+                                  "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StuckRects3",
+                                  0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hSr) == ERROR_SUCCESS) {
+                    std::vector<BYTE> blob(128, 0);
+                    DWORD sz = static_cast<DWORD>(blob.size()), type = 0;
+                    if (RegQueryValueExA(hSr, "Settings", nullptr, &type, blob.data(), &sz) == ERROR_SUCCESS &&
+                        type == REG_BINARY && sz >= 40) {
+                        uint32_t edge_dw = edge;
+                        std::memcpy(blob.data() + 12, &edge_dw, sizeof(edge_dw));
+                        RECT r_val = { target.left, target.top, target.right, target.bottom };
+                        std::memcpy(blob.data() + 24, &r_val, sizeof(r_val));
+                        RegSetValueExA(hSr, "Settings", 0, REG_BINARY, blob.data(), sz);
+                    }
+                    RegCloseKey(hSr);
+                }
+                DWORD_PTR sr_res = 0;
+                SendMessageTimeoutA(tray_hwnd, WM_SETTINGCHANGE, 0,
+                                    reinterpret_cast<LPARAM>("TraySettings"),
+                                    SMTO_ABORTIFHUNG | SMTO_NORMAL, 250, &sr_res);
+                SendNotifyMessageA(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                                   reinterpret_cast<LPARAM>("TraySettings"));
+                std::this_thread::sleep_for(120ms);
+            };
+
             auto apply_tray_rect = [&](HWND tray_hwnd, uint32_t edge, const RECT& mon_rc,
                                        const omni::common::DisplayWorkRect& target, RECT& out_before) -> bool {
+                auto is_valid_tray_rect = [](const RECT& r) -> bool {
+                    return (r.right - r.left) >= 200 && (r.bottom - r.top) >= 24;
+                };
+
                 out_before = {};
-                bool has_before = (GetWindowRect(tray_hwnd, &out_before) != FALSE);
+                bool has_before = false;
+                for (int w = 0; w < 5; ++w) {
+                    has_before = (GetWindowRect(tray_hwnd, &out_before) != FALSE);
+                    if (has_before && is_valid_tray_rect(out_before)) break;
+                    std::this_thread::sleep_for(120ms);
+                }
+                if (!has_before || !is_valid_tray_rect(out_before)) {
+                    // Never send WM_SIZING/SetWindowPos while Explorer is mid-transition with a 0-width tray rect!
+                    OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                                  "Deferring taskbar sync while tray rect is transitioning (%ld,%ld-%ld,%ld)",
+                                  out_before.left, out_before.top, out_before.right, out_before.bottom);
+                    return false;
+                }
+
                 bool was_visible = (IsWindowVisible(tray_hwnd) != FALSE);
-                if (has_before && was_visible && matches_target(out_before, target)) {
+                if (was_visible && matches_target(out_before, target)) {
                     return false;
                 }
                 if (!was_visible) {
                     ShowWindow(tray_hwnd, SW_SHOWNOACTIVATE);
+                }
+
+                bool wrong_edge =
+                    (edge == omni::common::kTaskbarEdgeBottom && out_before.top <= mon_rc.top + 8 && out_before.bottom < mon_rc.bottom - 100) ||
+                    (edge == omni::common::kTaskbarEdgeTop && out_before.bottom >= mon_rc.bottom - 8 && out_before.top > mon_rc.top + 100);
+                if (wrong_edge) {
+                    sync_stuckrects_edge_and_notify(tray_hwnd, edge, target);
                 }
 
                 WPARAM wmsz = WMSZ_TOP;
@@ -4055,14 +4132,14 @@ private:
                 else if (edge == omni::common::kTaskbarEdgeLeft) wmsz = WMSZ_RIGHT;
                 else if (edge == omni::common::kTaskbarEdgeRight) wmsz = WMSZ_LEFT;
 
-                auto is_valid_tray_rect = [](const RECT& r) -> bool {
-                    return (r.right - r.left) >= 200 && (r.bottom - r.top) >= 24;
-                };
-
                 for (int pass = 0; pass < 2; ++pass) {
                     DWORD_PTR msg_res = 0;
                     SendMessageTimeoutA(tray_hwnd, WM_ENTERSIZEMOVE, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 150, &msg_res);
                     RECT sizing_rc = { target.left, target.top, target.right, target.bottom };
+                    if (wrong_edge) {
+                        SendMessageTimeoutA(tray_hwnd, WM_MOVING, 0, reinterpret_cast<LPARAM>(&sizing_rc),
+                                            SMTO_ABORTIFHUNG | SMTO_NORMAL, 150, &msg_res);
+                    }
                     SendMessageTimeoutA(tray_hwnd, WM_SIZING, wmsz, reinterpret_cast<LPARAM>(&sizing_rc),
                                         SMTO_ABORTIFHUNG | SMTO_NORMAL, 150, &msg_res);
                     if (!is_valid_tray_rect(sizing_rc)) {
@@ -4080,9 +4157,7 @@ private:
                     if (GetWindowRect(tray_hwnd, &after)) {
                         // Anti-Collapse Safety Guard: NEVER allow Explorer to leave a 0px/invisible taskbar!
                         if (!is_valid_tray_rect(after) || !IsWindowVisible(tray_hwnd)) {
-                            RECT recover = (has_before && is_valid_tray_rect(out_before))
-                                ? out_before
-                                : RECT{ mon_rc.left, mon_rc.bottom - 36, mon_rc.right, mon_rc.bottom };
+                            RECT recover = out_before;
                             ShowWindow(tray_hwnd, SW_SHOWNOACTIVATE);
                             SetWindowPos(tray_hwnd, nullptr,
                                          static_cast<int>(recover.left), static_cast<int>(recover.top),
@@ -4093,14 +4168,16 @@ private:
                                           "Recovered collapsed/hidden taskbar (was %ld,%ld-%ld,%ld -> restored %ld,%ld-%ld,%ld)",
                                           after.left, after.top, after.right, after.bottom,
                                           recover.left, recover.top, recover.right, recover.bottom);
-                            return true;
+                            return false;
                         }
                         if (matches_target(after, target)) {
                             return true;
                         }
                     }
                 }
-                return true;
+                RECT final_chk = {};
+                GetWindowRect(tray_hwnd, &final_chk);
+                return matches_target(final_chk, target);
             };
 
             for (const auto& ft : found_trays) {

@@ -430,8 +430,10 @@ struct HostStreamPipeline {
                        requested_count, virtual_only ? 1 : 0, cur_count);
         std::printf("[Pipeline] Client requested %zu monitor(s) (%s). Ensuring dedicated Parsec Virtual Displays...\n",
                     target_count, virtual_only ? "Virtual-Only" : "Mirror+Extend");
-        if (ParsecVddManager::Instance().EnsureDisplays(static_cast<int>(target_count), 1920, 1080, 60, virtual_only)) {
-            auto ready_deadline = std::chrono::steady_clock::now() + 400ms;
+        bool displays_changed = ParsecVddManager::Instance().EnsureDisplays(
+            static_cast<int>(target_count), 1920, 1080, 60, virtual_only);
+        if (displays_changed) {
+            auto ready_deadline = std::chrono::steady_clock::now() + 2000ms;
             while (std::chrono::steady_clock::now() < ready_deadline) {
                 auto probe = EnumerateActiveOutputs(nullptr, virtual_only);
                 if (probe.size() >= target_count) break;
@@ -472,6 +474,33 @@ struct HostStreamPipeline {
         std::lock_guard<std::mutex> lock(pipeline_mutex);
         gpu_name = local_gpu_name;
         size_t available = std::min<size_t>(outputs.size(), target_count);
+
+        // If display topology changed or any existing capturer points to a stale/removed output
+        // (e.g. MttVDD restarted from \\.\DISPLAY35 -> DISPLAY36+DISPLAY37), rebuild ALL streams
+        // cleanly so Stream 0..N-1 always map 1:1 to outputs[0..N-1] instead of mirroring/swapping!
+        bool need_full_rebuild = displays_changed && !capturers.empty();
+        if (!need_full_rebuild && !capturers.empty()) {
+            for (const auto& existing : capturers) {
+                bool still_present = false;
+                for (size_t o = 0; o < available; ++o) {
+                    if (!outputs[o].device_name.empty() &&
+                        existing->GetInfo().device_name == outputs[o].device_name) {
+                        still_present = true;
+                        break;
+                    }
+                }
+                if (!still_present) {
+                    need_full_rebuild = true;
+                    break;
+                }
+            }
+        }
+        if (need_full_rebuild) {
+            OMNI_LOG_INFO("[Pipeline] Rebuilding all %zu active stream(s) cleanly after display topology change (outputs=%zu)",
+                           capturers.size(), outputs.size());
+            StopStreamsOnlyLocked();
+        }
+
         if (available <= capturers.size()) {
             OMNI_LOG_WARN("[Pipeline] Cannot add more streams yet: outputs=%zu, target=%zu, active_capturers=%zu",
                            outputs.size(), target_count, capturers.size());
@@ -1821,7 +1850,11 @@ int main(int argc, char* argv[]) {
                     input_port, DEFAULT_DISCOVERY_UDP_PORT);
     }
 
-    net_engine.SetMonitorsRequestedCallback([&pipeline](uint8_t count) {
+    net_engine.SetMonitorsRequestedCallback([&pipeline, &net_engine](uint8_t count) {
+        if (net_engine.IsDeferredWinlogonPending()) {
+            OMNI_LOG_INFO("[Pipeline] Ignoring premature MonitorCount(%u) while CredProv Winlogon unlock is pending", count);
+            return;
+        }
         if (!g_host_displays_awake.load(std::memory_order_acquire)) {
             WakeHostDisplayForRemoteClient();
         }

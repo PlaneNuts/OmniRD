@@ -151,15 +151,17 @@ inline int64_t ComputeIdleFloorIntervalUs(int64_t us_since_last_activity) {
     return 18'000;
 }
 
-// Refresh-aware keepalive floor: on 60 Hz panels (~16,667 us VBlank), using 16,000 us triggers
-// a duplicate Idle frame ~0.67 ms before DWM flips the real Dirty frame ("71 FPS" phase-beat judder).
-// Keeping the 60 Hz idle floor at 20,000 us (> 16,667 us VBlank + 3.3 ms DWM headroom, well below 25,000 us jank)
-// lets DWM Dirty animations pace cleanly at 60.0 FPS and only emits idle heartbeats when motion stops.
+// Refresh-aware keepalive floor: on 60 Hz panels (~16,667 us VBlank), firing an idle keepalive at
+// 16,000 us right after a real Dirty frame creates a "71-74 FPS" duplicate-frame phase beat.
+// Holding back ONLY within 19,000 us of the last Dirty flip suppresses duplicate pre-VBlank
+// keepalives during 60 FPS animations, while keeping true idle / <60 FPS regions on the 16,000 us (60 FPS)
+// cadence (preventing the 20,000 us / 50 Hz drop and 25ms jank).
 inline int64_t ComputeRefreshAwareIdleFloorIntervalUs(int64_t us_since_last_activity,
+                                                      int64_t us_since_last_dirty,
                                                       uint32_t display_refresh_hz) {
     int64_t floor_us = ComputeIdleFloorIntervalUs(us_since_last_activity);
-    if (display_refresh_hz > 0 && display_refresh_hz <= 65) {
-        floor_us = std::max<int64_t>(floor_us, 20'000);
+    if (display_refresh_hz > 0 && display_refresh_hz <= 65 && us_since_last_dirty < 19'000) {
+        floor_us = std::max<int64_t>(floor_us, 19'000);
     }
     return floor_us;
 }
