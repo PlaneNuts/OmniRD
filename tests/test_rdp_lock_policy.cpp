@@ -2576,9 +2576,9 @@ void TestLowLatencyMotionAndConnectRecovery() {
                "Host stream restart at frame_id=0 IDR must immediately deliver restarted frames 0..2 cleanly");
 
     // 5. Verify refresh-aware idle floor prevents 60 Hz phase-beat duplicate frames while staying < 25ms
-    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 60) >= 18'500 &&
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 60) >= 20'000 &&
                omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 60) < 25'000,
-               "60 Hz active idle floor must exceed 16,667 us VBlank so Idle never double-fires before Dirty frames");
+               "60 Hz active idle floor must exceed 16,667 us VBlank with DWM jitter headroom so Idle never double-fires before Dirty animations");
     OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 120) == 16'000,
                "120 Hz active idle floor must stay at 16,000 us");
 }

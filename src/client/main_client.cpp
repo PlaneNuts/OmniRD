@@ -2650,6 +2650,8 @@ int main(int argc, char* argv[]) {
         };
 
         last_main_loop_us.store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
+        int64_t prev_pump_us = 0, prev_periph_us = 0, prev_present_us = 0, prev_wait_us = 0;
+        int64_t last_stall_log_us = 0;
 
         while (running) {
             int64_t loop_tick_us = QpcClock::NowMicroseconds();
@@ -2661,8 +2663,23 @@ int main(int argc, char* argv[]) {
                 }
                 if (loop_dt_ms >= 25.0) {
                     ++main_loop_stalls_25ms;
+                    if (loop_tick_us - last_stall_log_us >= 1'000'000) {
+                        last_stall_log_us = loop_tick_us;
+                        OMNI_LOG_PERF(LOG_LEVEL_DEBUG,
+                                      "[LoopStall] total=%.1fms (pump=%.1fms periph=%.1fms present=%.1fms wait=%.1fms modal_ren=%llu)",
+                                      loop_dt_ms,
+                                      static_cast<double>(prev_pump_us) / 1000.0,
+                                      static_cast<double>(prev_periph_us) / 1000.0,
+                                      static_cast<double>(prev_present_us) / 1000.0,
+                                      static_cast<double>(prev_wait_us) / 1000.0,
+                                      static_cast<unsigned long long>(modal_watch_presents.load(std::memory_order_relaxed)));
+                    }
                 }
             }
+            prev_pump_us = 0;
+            prev_periph_us = 0;
+            prev_present_us = 0;
+            prev_wait_us = 0;
             if (is_interactive_gui && single_instance.PollRestoreRequested()) {
                 session_tray.Destroy();
                 for (const auto& s : streams) {
@@ -3330,7 +3347,9 @@ int main(int argc, char* argv[]) {
                 flush_pending_mouse_move();
             };
 
+            int64_t pump_t0 = QpcClock::NowMicroseconds();
             pump_sdl_events();
+            prev_pump_us = QpcClock::NowMicroseconds() - pump_t0;
             if (!running) break;
 
             // Update network bitrate & ping host (fast 50ms cadence during initial connect calibration, then 500ms)
@@ -3440,7 +3459,9 @@ int main(int argc, char* argv[]) {
             }
 
             // Poll & transmit peripheral streams (Gamepad state, 10ms Mic PCM audio, Webcam frames)
+            int64_t periph_t0 = QpcClock::NowMicroseconds();
             peripherals.PollAndTransmit();
+            prev_periph_us = QpcClock::NowMicroseconds() - periph_t0;
 
             // Clear wakeup flag BEFORE inspecting queues so frames arriving mid-loop never lose a wakeup
             any_new_frame_ready.store(0, std::memory_order_release);
@@ -3467,6 +3488,7 @@ int main(int argc, char* argv[]) {
             }
 
             // Render any newly decoded NV12 frames across all monitor windows
+            int64_t pres_t0 = QpcClock::NowMicroseconds();
             bool rendered_any = false;
             for (auto& s : streams) {
                 bool got_frame = present_decoded_frame(s.get());
@@ -3559,8 +3581,13 @@ int main(int argc, char* argv[]) {
             }
 
             if (!rendered_any) {
+                prev_present_us = QpcClock::NowMicroseconds() - pres_t0;
                 uint8_t zero = 0;
+                int64_t wait_t0 = QpcClock::NowMicroseconds();
                 WaitOnAddress(&any_new_frame_ready, &zero, sizeof(zero), 1);
+                prev_wait_us = QpcClock::NowMicroseconds() - wait_t0;
+            } else {
+                prev_present_us = QpcClock::NowMicroseconds() - pres_t0;
             }
         }
 
