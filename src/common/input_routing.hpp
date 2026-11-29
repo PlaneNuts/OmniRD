@@ -159,11 +159,32 @@ inline int64_t ComputeIdleFloorIntervalUs(int64_t us_since_last_activity) {
 inline int64_t ComputeRefreshAwareIdleFloorIntervalUs(int64_t us_since_last_activity,
                                                       int64_t us_since_last_dirty,
                                                       uint32_t display_refresh_hz) {
-    int64_t floor_us = ComputeIdleFloorIntervalUs(us_since_last_activity);
-    if (display_refresh_hz > 0 && display_refresh_hz <= 65 && us_since_last_dirty < 19'000) {
-        floor_us = std::max<int64_t>(floor_us, 19'000);
+    // Keep full 60 Hz headroom while a monitor is animating/settling (<1.5s since last pixel change)
+    // or right after user input (<1.0s), suppressing 60 Hz pre-VBlank duplicate idle ticks (<19ms).
+    if (us_since_last_dirty < 1'500'000 || us_since_last_activity < 1'000'000) {
+        int64_t floor_us = ComputeIdleFloorIntervalUs(us_since_last_activity);
+        if (display_refresh_hz > 0 && display_refresh_hz <= 65 && us_since_last_dirty < 19'000) {
+            floor_us = std::max<int64_t>(floor_us, 19'000);
+        }
+        return floor_us;
     }
-    return floor_us;
+    // After 1.5s with zero dirty pixels and no input, relax to 15 FPS then 5 FPS keepalive
+    // so untouched displays stop saturating NVENC, D3D11VA, and LAN bandwidth.
+    if (us_since_last_dirty < 4'000'000) {
+        return 66'667;
+    }
+    return 200'000;
+}
+
+inline uint32_t ComputeDxgiAcquireTimeoutMs(int64_t us_since_last_activity,
+                                            int64_t us_since_last_dirty) {
+    if (us_since_last_dirty < 1'500'000 || us_since_last_activity < 1'500'000) {
+        return 1u;
+    }
+    if (us_since_last_dirty < 4'000'000) {
+        return 4u;
+    }
+    return 16u;
 }
 
 // Result of DPB-safe TX video queue eviction when the host network sender temporarily backs up.

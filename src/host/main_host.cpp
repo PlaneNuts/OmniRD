@@ -580,14 +580,15 @@ struct HostStreamPipeline {
                     }
                 });
 
-                cap->SetFrameCallback([this, enc_ptr](
+                DxgiDisplayCapturer* cap_ptr = cap.get();
+                cap->SetFrameCallback([this, cap_ptr, enc_ptr](
                     uint32_t, ID3D11Device*, ID3D11DeviceContext*, ID3D11Texture2D*,
                     uint32_t, uint32_t, uint64_t frame_id, uint64_t capture_qpc_us) {
                     if (net_engine && !net_engine->HasActiveClient()) return;
+                    enc_ptr->SetNextFrameIdle(cap_ptr->IsLastFrameIdle());
                     enc_ptr->EncodeFrame(frame_id, capture_qpc_us);
                 });
 
-                DxgiDisplayCapturer* cap_ptr = cap.get();
                 cap->SetPositionChangedCallback([this]() {
                     SyncTopologyFromDesktop(false);
                 });

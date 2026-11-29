@@ -2347,14 +2347,14 @@ private:
             if (!ParsecVddManager::ShouldMigrateWindow(hwnd)) return;
 
             auto mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
-            if (mons.empty()) return;
+            if (mons.size() <= 1 || ParsecVddManager::IsLedgerSweepSuppressed()) return;
 
             auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
             std::string app_key = ParsecVddManager::BuildWindowAppKey(hwnd);
             uint64_t hid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
 
-            if (event == EVENT_SYSTEM_MINIMIZEEND && mons.size() > 1) {
+            if (event == EVENT_SYSTEM_MINIMIZEEND) {
                 // Per-HWND 2-second cooldown prevents fighting apps (like Excel) that emit bursts of MinimizeEnd events
                 static std::unordered_map<uint64_t, int64_t> s_min_cooldown;
                 auto it_cd = s_min_cooldown.find(hid);

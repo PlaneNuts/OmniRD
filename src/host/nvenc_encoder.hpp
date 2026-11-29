@@ -187,12 +187,17 @@ public:
         force_idr_.store(true, std::memory_order_release);
     }
 
+    void SetNextFrameIdle(bool is_idle) {
+        next_frame_is_idle_.store(is_idle, std::memory_order_release);
+    }
+
     bool IsHevc() const { return is_hevc_.load(std::memory_order_acquire); }
     bool IsHdr10() const { return is_hdr10_.load(std::memory_order_acquire); }
     uint8_t GetStreamFlags() const {
         uint8_t f = 0;
         if (is_hevc_.load(std::memory_order_acquire))  f |= omni::FLAG_CODEC_HEVC;
         if (is_hdr10_.load(std::memory_order_acquire)) f |= omni::FLAG_HDR10_PQ;
+        if (emitting_idle_frame_.load(std::memory_order_acquire)) f |= omni::FLAG_IDLE_HEARTBEAT;
         return f;
     }
 
@@ -522,7 +527,13 @@ public:
 
     bool EncodeFrame(uint64_t frame_id, uint64_t capture_qpc_us) {
         std::lock_guard<std::mutex> lock(encode_mutex_);
-        if (!initialized_) return false;
+        if (!initialized_) {
+            next_frame_is_idle_.store(false, std::memory_order_release);
+            emitting_idle_frame_.store(false, std::memory_order_release);
+            return false;
+        }
+        bool is_idle = next_frame_is_idle_.exchange(false, std::memory_order_acq_rel);
+        emitting_idle_frame_.store(is_idle, std::memory_order_release);
 
         // If input is FP16 HDR, dispatch universal GPU pixel shader (FP16 -> PQ R10G10B10A2 or SDR BGRA8)
         if (input_is_fp16_ && hdr_vs_ && hdr_ps_ && hdr_srv_ && hdr_rtv_) {
@@ -556,9 +567,10 @@ public:
         pic_params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         pic_params.inputTimeStamp = capture_qpc_us;
 
-        // Force IDR during initial settle (frames 1,2,15,45), on-demand, or periodic ~180 frames
+        // Force IDR during initial settle (frames 1,2,15,45), on-demand, or periodic ~180 frames (active only)
         if (frame_id <= 2 || frame_id == 15 || frame_id == 45 ||
-            force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 180 == 0)) {
+            force_idr_.exchange(false, std::memory_order_acq_rel) ||
+            (!emitting_idle_frame_.load(std::memory_order_relaxed) && (frame_id % 600 == 0))) {
             pic_params.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         }
 
@@ -575,6 +587,9 @@ public:
             if (fn_.nvEncLockBitstream(encoder_, &lock_bs) == NV_ENC_SUCCESS) {
                 bool is_idr = (lock_bs.pictureType == NV_ENC_PIC_TYPE_IDR ||
                                lock_bs.pictureType == NV_ENC_PIC_TYPE_I);
+                if (is_idr) {
+                    emitting_idle_frame_.store(false, std::memory_order_release);
+                }
 
                 encoded_frames_++;
                 total_bytes_ += lock_bs.bitstreamSizeInBytes;
@@ -1040,12 +1055,19 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 capi->SetValue(&CODECAPI_AVLowLatencyMode, &v_low);
                 VARIANT v_bf = {}; v_bf.vt = VT_UI4; v_bf.ulVal = 0;
                 capi->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bf);
-                VARIANT v_gop = {}; v_gop.vt = VT_UI4; v_gop.ulVal = 180;
+                VARIANT v_gop = {}; v_gop.vt = VT_UI4; v_gop.ulVal = 600;
                 capi->SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
                 VARIANT v_qvs = {}; v_qvs.vt = VT_UI4; v_qvs.ulVal = 0; // Ultra-low latency speed bias
                 capi->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);
-                VARIANT v_rc = {}; v_rc.vt = VT_UI4; v_rc.ulVal = eAVEncCommonRateControlMode_CBR;
-                capi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
+                // Prefer PeakConstrainedVBR so static/idle displays collapse to tiny skip P-frames
+                // (<0.2 Mbps instead of 15-25 Mbps CBR filler) while active animations still get full peak headroom.
+                VARIANT v_rc = {}; v_rc.vt = VT_UI4; v_rc.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
+                if (FAILED(capi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc))) {
+                    v_rc.ulVal = eAVEncCommonRateControlMode_CBR;
+                    capi->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
+                }
+                VARIANT v_qual = {}; v_qual.vt = VT_UI4; v_qual.ulVal = 82;
+                capi->SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
                 VARIANT v_br = {}; v_br.vt = VT_UI4; v_br.ulVal = bitrate_bps;
                 capi->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_br);
                 // ~200ms VBV ceiling (min 5.0 Mbits) gives IDR keyframes and rapid full-screen motion headroom
@@ -1330,6 +1352,9 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                         UINT32 clean_pt = 0;
                         out_data.pSample->GetUINT32(MFSampleExtension_CleanPoint, &clean_pt);
                         bool is_idr = (clean_pt != 0) || (encoded_frames_ == 0);
+                        if (is_idr) {
+                            emitting_idle_frame_.store(false, std::memory_order_release);
+                        }
                         uint64_t emit_cap_qpc_us = capture_qpc_us;
                         LONGLONG sample_ts_100ns = 0;
                         if (SUCCEEDED(out_data.pSample->GetSampleTime(&sample_ts_100ns)) && sample_ts_100ns > 0) {
@@ -1538,7 +1563,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         }
 
         if (frame_id == 1 || frame_id == 30 ||
-            force_idr_.exchange(false, std::memory_order_acq_rel) || (frame_id % 600 == 0)) {
+            force_idr_.exchange(false, std::memory_order_acq_rel) ||
+            (!emitting_idle_frame_.load(std::memory_order_relaxed) && (frame_id % 900 == 0))) {
             if (mf_codec_api_) {
                 VARIANT v_idr = {};
                 v_idr.vt = VT_UI4;
@@ -1595,6 +1621,8 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     uint32_t enc_h_ = 0;
     bool initialized_ = false;
     std::atomic<bool> force_idr_{false};
+    std::atomic<bool> next_frame_is_idle_{false};
+    std::atomic<bool> emitting_idle_frame_{false};
     std::atomic<bool> is_hevc_{false};
     std::atomic<bool> is_hdr10_{false};
     bool input_is_fp16_ = false;

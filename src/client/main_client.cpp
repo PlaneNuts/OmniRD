@@ -145,6 +145,12 @@ struct StreamRenderState {
     uint64_t cumulative_latency_samples = 0;
     bool has_prev_present_tp = false;
     std::chrono::steady_clock::time_point prev_frame_present_tp{};
+    std::atomic<bool> has_rendered_dirty_frame{false};
+    std::atomic<bool> was_in_idle_heartbeat{false};
+    std::atomic<uint32_t> last_cb_w{0};
+    std::atomic<uint32_t> last_cb_h{0};
+    uint64_t last_stream_rx_bytes = 0;
+    double measured_stream_mbps = 0.0;
     omni::common::FramePacingTracker pacing_tracker;
 };
 
@@ -2223,7 +2229,21 @@ int main(int argc, char* argv[]) {
                 uint32_t width,
                 uint32_t height,
                 uint64_t capture_qpc_us,
-                bool is_p010_hdr10) {
+                bool is_p010_hdr10,
+                bool is_idle_heartbeat) {
+                if (is_idle_heartbeat &&
+                    !is_p010_hdr10 &&
+                    state_ptr->has_rendered_dirty_frame.load(std::memory_order_acquire) &&
+                    width == state_ptr->last_cb_w.load(std::memory_order_relaxed) &&
+                    height == state_ptr->last_cb_h.load(std::memory_order_relaxed)) {
+                    state_ptr->was_in_idle_heartbeat.store(true, std::memory_order_release);
+                    return;
+                }
+                state_ptr->last_cb_w.store(width, std::memory_order_relaxed);
+                state_ptr->last_cb_h.store(height, std::memory_order_relaxed);
+                if (!is_idle_heartbeat) {
+                    state_ptr->has_rendered_dirty_frame.store(true, std::memory_order_release);
+                }
                 thread_local std::vector<uint8_t> tl_y;
                 thread_local std::vector<uint8_t> tl_uv;
                 thread_local std::vector<uint8_t> tl_sharpen_scratch;
@@ -2564,7 +2584,7 @@ int main(int argc, char* argv[]) {
                     : (s->current_latency_ms * 0.7 + est_ms * 0.3);
             }
             s->last_frame_arrival = frame_now;
-            s->current_bitrate_mbps = measured_bitrate_mbps;
+            s->current_bitrate_mbps = (s->stream_id < 4) ? s->measured_stream_mbps : measured_bitrate_mbps;
             s->current_audio_latency_ms = peripherals.GetEstimatedAudioLatencyMs();
             s->session_uptime_sec = std::chrono::duration_cast<std::chrono::seconds>(frame_now - start_time).count();
             s->fec_recovered = net_engine.GetFecRecoveredCount();
@@ -2575,7 +2595,7 @@ int main(int argc, char* argv[]) {
 
             RenderStreamWindow(s, host_display_label, show_fps_hud, session_palette, host_node_name, client_node_name);
             s->last_present_time = std::chrono::steady_clock::now();
-            if (s->has_prev_present_tp) {
+            if (s->has_prev_present_tp && !s->was_in_idle_heartbeat.exchange(false, std::memory_order_acq_rel)) {
                 double dt_ms = std::chrono::duration<double, std::milli>(
                     s->last_present_time - s->prev_frame_present_tp).count();
                 s->pacing_tracker.RecordPresentInterval(dt_ms);
@@ -3373,6 +3393,13 @@ int main(int argc, char* argv[]) {
                 uint64_t delta_bytes = (cur_bytes >= last_bytes_received) ? (cur_bytes - last_bytes_received) : 0;
                 measured_bitrate_mbps = (static_cast<double>(delta_bytes) * 8.0) / (static_cast<double>(br_elapsed_ms) * 1000.0);
                 last_bytes_received = cur_bytes;
+                for (size_t i = 0; i < streams.size(); ++i) {
+                    auto* st = streams[i].get();
+                    uint64_t s_cur = net_engine.GetStreamBytesReceived(st->stream_id);
+                    uint64_t s_delta = (s_cur >= st->last_stream_rx_bytes) ? (s_cur - st->last_stream_rx_bytes) : 0;
+                    st->measured_stream_mbps = (static_cast<double>(s_delta) * 8.0) / (static_cast<double>(br_elapsed_ms) * 1000.0);
+                    st->last_stream_rx_bytes = s_cur;
+                }
                 last_bitrate_time = now_tp;
             }
 
@@ -3548,7 +3575,7 @@ int main(int argc, char* argv[]) {
                     int64_t per_stream_ms = conn_active ? 16 : 250;
                     if ((s->toolbar_open || conn_active || show_fps_hud || s->ui_dirty) &&
                         (s->ui_dirty || std::chrono::duration_cast<std::chrono::milliseconds>(now - s->last_present_time).count() >= per_stream_ms)) {
-                        s->current_bitrate_mbps = measured_bitrate_mbps;
+                        s->current_bitrate_mbps = (s->stream_id < 4) ? s->measured_stream_mbps : measured_bitrate_mbps;
                         s->current_audio_latency_ms = peripherals.GetEstimatedAudioLatencyMs();
                         s->session_uptime_sec = std::chrono::duration_cast<std::chrono::seconds>(now - start_time).count();
                         s->fec_recovered = net_engine.GetFecRecoveredCount();

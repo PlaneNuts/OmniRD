@@ -2584,6 +2584,61 @@ void TestLowLatencyMotionAndConnectRecovery() {
                "60 Hz steady idle floor (>=19ms since last Dirty) must stay at 16,000 us for smooth 60 FPS without 50 Hz drop");
     OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 16'000, 120) == 16'000,
                "120 Hz active idle floor must stay at 16,000 us");
+
+    // 6. Verify smart idle bandwidth relaxation + DXGI acquire timeout scaling
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(500'000, 500'000, 60) == 16'000,
+               "60 Hz animation settle tail (<1.5s) stays locked at 60 FPS");
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(2'000'000, 2'000'000, 60) == 66'667,
+               "Intermediate static period (1.5s-4.0s) relaxes to 15 FPS settle");
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(5'000'000, 5'000'000, 60) == 200'000,
+               "Deep static monitor (>=4.0s) drops to 5 FPS keepalive");
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(200'000, 5'000'000, 60) == 16'000,
+               "Recent user input immediately arms 60 FPS even before dirty pixels arrive");
+
+    OMNI_CHECK(omni::common::ComputeDxgiAcquireTimeoutMs(200'000, 200'000) == 1u,
+               "Active capture polls AcquireNextFrame with 1ms responsiveness");
+    OMNI_CHECK(omni::common::ComputeDxgiAcquireTimeoutMs(2'500'000, 2'500'000) == 4u,
+               "Settle phase uses 4ms AcquireNextFrame timeout");
+    OMNI_CHECK(omni::common::ComputeDxgiAcquireTimeoutMs(6'000'000, 6'000'000) == 16u,
+               "Deep idle monitor uses 16ms event-driven AcquireNextFrame timeout to cut syscall wakeups");
+
+    // 7. Verify FLAG_IDLE_HEARTBEAT propagates through UDP frame reassembler without colliding with other flags
+    omni::client::StreamReassembler idle_reasm{};
+    uint8_t dummy_nal[8] = { 0, 0, 0, 1, 0x41, 0x9A, 0x24, 0x6C };
+    uint8_t got_flags = 0;
+    bool delivered_idle = false;
+    // Seed initial IDR keyframe first (StreamReassembler starts awaiting_idr = true)
+    omni::VideoPacketHeader idr_hdr{};
+    idr_hdr.stream_id = 1;
+    idr_hdr.frame_id = 0;
+    idr_hdr.fragment_idx = 0;
+    idr_hdr.total_fragments = 1;
+    idr_hdr.capture_qpc_us = 1'990'000;
+    idr_hdr.flags = omni::FLAG_KEYFRAME | omni::FLAG_END_OF_FRAME;
+    omni::client::ClientNetworkEngine::ProcessStreamPacket(
+        idle_reasm, &idr_hdr, dummy_nal, sizeof(dummy_nal),
+        2'000'000ULL, []() {}, [&](omni::client::FrameReassemblySlot&) {},
+        nullptr, nullptr, nullptr);
+
+    omni::VideoPacketHeader idle_hdr{};
+    idle_hdr.stream_id = 1;
+    idle_hdr.frame_id = 1;
+    idle_hdr.fragment_idx = 0;
+    idle_hdr.total_fragments = 1;
+    idle_hdr.capture_qpc_us = 2'000'000;
+    idle_hdr.flags = omni::FLAG_END_OF_FRAME | omni::FLAG_IDLE_HEARTBEAT;
+    omni::client::ClientNetworkEngine::ProcessStreamPacket(
+        idle_reasm, &idle_hdr, dummy_nal, sizeof(dummy_nal),
+        2'200'000ULL,
+        []() {},
+        [&](omni::client::FrameReassemblySlot& slot) {
+            delivered_idle = true;
+            got_flags = slot.codec_flags;
+        },
+        nullptr, nullptr, nullptr);
+    OMNI_CHECK(delivered_idle && (got_flags & omni::FLAG_IDLE_HEARTBEAT) != 0 &&
+               (got_flags & (omni::FLAG_CODEC_HEVC | omni::FLAG_HDR10_PQ)) == 0,
+               "FLAG_IDLE_HEARTBEAT must survive UDP reassembly cleanly on Stream 1");
 }
 
 } // namespace

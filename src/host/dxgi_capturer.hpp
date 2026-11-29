@@ -191,6 +191,7 @@ public:
     const char* GetBackendName() const { return use_gdi_ ? "GDI_D3D11" : (use_wgc_ ? "WGC_D3D11" : "DXGI_DD"); }
     bool IsHdrActive() const { return is_hdr_active_.load(std::memory_order_acquire); }
     DXGI_FORMAT GetTextureFormat() const { return tex_desc_.Format; }
+    bool IsLastFrameIdle() const { return last_dispatched_idle_.load(std::memory_order_acquire); }
 
     void WakeForIdr() {
         force_idr_wake_.store(true, std::memory_order_release);
@@ -632,8 +633,8 @@ private:
 
     static void SleepUntilQpcUs(int64_t target_us) {
         int64_t remain_us = target_us - QpcClock::NowMicroseconds();
-        if (remain_us >= 1500) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(remain_us / 1000));
+        if (remain_us >= 2000) {
+            std::this_thread::sleep_for(std::chrono::milliseconds((remain_us - 500) / 1000));
         }
     }
 
@@ -877,6 +878,7 @@ private:
                 {
                     std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                     last_capture_us_ = start_us;
+                    last_dispatched_idle_.store(!in_active_window, std::memory_order_release);
                     uint64_t count = ++frame_counter_;
                     if (frame_callback_) {
                         frame_callback_(
@@ -939,6 +941,7 @@ private:
         last_capture_us_ = now_us;
         last_dirty_us_ = now_us;
         last_present_qpc_ = present_qpc;
+        last_dispatched_idle_.store(false, std::memory_order_release);
         uint64_t count = ++frame_counter_;
 
         if (frame_callback_) {
@@ -984,6 +987,7 @@ private:
         if (!forced_wake && (now_us - last_capture_us_ < floor_us)) return;
         std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
         last_capture_us_ = now_us;
+        last_dispatched_idle_.store(!forced_wake && (floor_us > 20'000), std::memory_order_release);
         uint64_t count = ++frame_counter_;
         frame_callback_(
             info_.stream_id,
@@ -1027,6 +1031,7 @@ private:
                     if (changed || is_first || (now_us - last_capture_us_) >= floor_us) {
                         std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                         last_capture_us_ = now_us;
+                        last_dispatched_idle_.store(!changed && !is_first && (floor_us > 20'000), std::memory_order_release);
                         uint64_t count = ++frame_counter_;
                         if (frame_callback_) {
                             frame_callback_(
@@ -1122,7 +1127,8 @@ private:
             int64_t pre_acq_us = QpcClock::NowMicroseconds();
             int64_t cur_act_age = omni::common::ComputeEffectiveActivityAgeUs(
                 pre_acq_us, last_dirty_us_, GetLatestInputUs());
-            UINT acq_timeout_ms = (cur_act_age < 10'000'000) ? 1u : 2u;
+            int64_t cur_dirty_age = (pre_acq_us >= last_dirty_us_) ? (pre_acq_us - last_dirty_us_) : 0;
+            UINT acq_timeout_ms = omni::common::ComputeDxgiAcquireTimeoutMs(cur_act_age, cur_dirty_age);
             HRESULT hr = duplication_->AcquireNextFrame(acq_timeout_ms, &frame_info, desktop_resource.GetAddressOf());
 
             if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
@@ -1134,6 +1140,7 @@ private:
                     std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                     last_capture_us_ = now_us;
                     last_dirty_us_ = now_us;
+                    last_dispatched_idle_.store(false, std::memory_order_release);
                     uint64_t count = ++frame_counter_;
                     if (frame_callback_) {
                         frame_callback_(
@@ -1294,6 +1301,7 @@ private:
     int64_t last_present_qpc_ = 0;
     std::atomic<int64_t> last_wgc_event_us_{0};
     std::atomic<bool> force_idr_wake_{false};
+    std::atomic<bool> last_dispatched_idle_{false};
     std::atomic<uint64_t> frame_counter_{0};
     std::atomic<uint64_t> perf_cap_frames_{0};
     std::atomic<uint64_t> perf_cap_us_{0};

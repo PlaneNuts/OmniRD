@@ -371,6 +371,9 @@ public:
 
     uint64_t GetFecRecoveredCount() const { return fec_recovered_.load(); }
     uint64_t GetBytesReceived() const { return bytes_received_.load(std::memory_order_relaxed); }
+    uint64_t GetStreamBytesReceived(uint8_t stream_id) const {
+        return (stream_id < 4) ? stream_bytes_received_[stream_id].load(std::memory_order_relaxed) : 0;
+    }
     uint64_t GetPacketsReceived() const { return packets_received_.load(std::memory_order_relaxed); }
     uint64_t GetIdrRequestsSent() const { return idr_requests_sent_.load(std::memory_order_relaxed); }
     uint64_t GetFrameGapResets() const { return frame_gap_resets_.load(std::memory_order_relaxed); }
@@ -462,9 +465,9 @@ public:
         FrameReassemblySlot& slot = s.slots[hdr->frame_id & kSlotMask];
         if (!slot.active || slot.frame_id != hdr->frame_id) {
             slot.Reset(hdr->frame_id, hdr->total_fragments, hdr->capture_qpc_us, pkt_is_keyframe);
-            slot.codec_flags = hdr->flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ);
+            slot.codec_flags = hdr->flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ | FLAG_IDLE_HEARTBEAT);
         } else {
-            slot.codec_flags |= (hdr->flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ));
+            slot.codec_flags |= (hdr->flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ | FLAG_IDLE_HEARTBEAT));
             if (pkt_is_keyframe) slot.is_keyframe = true;
         }
 
@@ -606,6 +609,9 @@ private:
             packets_received_.fetch_add(1, std::memory_order_relaxed);
 
             const VideoPacketHeader* hdr = reinterpret_cast<const VideoPacketHeader*>(buffer);
+            if (hdr->stream_id < 4) {
+                stream_bytes_received_[hdr->stream_id].fetch_add(static_cast<uint64_t>(bytes), std::memory_order_relaxed);
+            }
             const uint8_t* payload = buffer + sizeof(VideoPacketHeader);
             size_t payload_len = static_cast<size_t>(bytes) - sizeof(VideoPacketHeader);
 
@@ -762,6 +768,7 @@ private:
     std::thread recv_thread_;
     std::atomic<uint64_t> fec_recovered_{0};
     std::atomic<uint64_t> bytes_received_{0};
+    std::atomic<uint64_t> stream_bytes_received_[4]{};
     std::atomic<uint64_t> packets_received_{0};
     std::atomic<uint64_t> idr_requests_sent_{0};
     std::atomic<uint64_t> frame_gap_resets_{0};
