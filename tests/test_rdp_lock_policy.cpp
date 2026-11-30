@@ -2647,6 +2647,21 @@ void TestLowLatencyMotionAndConnectRecovery() {
                "Isolated single background tick (>250ms) decays quickly without locking monitor at 60 FPS");
     OMNI_CHECK(omni::common::ComputeBurstAwareDirtyAgeUs(1'800'000, 1'050'000, 1'050'000) < 1'500'000,
                "Multi-frame animation burst preserves full 1.5s 60 Hz settle tail");
+
+    // 9. Verify ComputeBurstAwareActivityAgeUs prevents 1 Hz clock/caret ticks from locking idle displays at 60 FPS
+    int64_t lone_tick_act = omni::common::ComputeBurstAwareActivityAgeUs(1'350'000, 1'000'000, 0, 0);
+    int64_t lone_tick_dirty = omni::common::ComputeBurstAwareDirtyAgeUs(1'350'000, 1'000'000, 0);
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(lone_tick_act, lone_tick_dirty, 60) > 20'000,
+               "Lone 1 Hz background tick without input must relax out of 60 FPS after 250ms");
+    int64_t active_in_act = omni::common::ComputeBurstAwareActivityAgeUs(1'350'000, 1'000'000, 0, 1'250'000);
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(active_in_act, lone_tick_dirty, 60) == 16'000,
+               "Recent remote input (<1.0s) must still lock capture at 60 FPS even without prior dirty bursts");
+
+    // 10. Verify mouse motion coalescing ceiling (immediate in relative mode, 4ms / 250 Hz in desktop drag mode)
+    OMNI_CHECK(omni::common::ComputeMouseMotionFlushIntervalUs(true) == 0,
+               "Relative gaming mouse mode flushes motion immediately");
+    OMNI_CHECK(omni::common::ComputeMouseMotionFlushIntervalUs(false) == 4'000,
+               "Desktop pointer mode caps mid-pump motion bursts at 250 Hz (4000 us)");
 }
 
 } // namespace

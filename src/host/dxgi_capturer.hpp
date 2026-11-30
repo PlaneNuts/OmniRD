@@ -862,8 +862,8 @@ private:
             }
 
             bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
-            int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
-                start_us, last_dirty_us_, GetLatestInputUs());
+            int64_t activity_age_us = omni::common::ComputeBurstAwareActivityAgeUs(
+                start_us, last_dirty_us_, last_burst_dirty_us_, GetLatestInputUs());
             int64_t dirty_age_us = omni::common::ComputeBurstAwareDirtyAgeUs(start_us, last_dirty_us_, last_burst_dirty_us_);
             int64_t idle_floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
                 activity_age_us, dirty_age_us, info_.refresh_hz);
@@ -976,15 +976,15 @@ private:
         }
     }
 
-    void EmitIdleKeepaliveIfDue(int64_t now_us) {
-        if (!IsDisplayAwake() || frame_counter_.load(std::memory_order_relaxed) == 0 || !frame_callback_) return;
+    bool EmitIdleKeepaliveIfDue(int64_t now_us) {
+        if (!IsDisplayAwake() || frame_counter_.load(std::memory_order_relaxed) == 0 || !frame_callback_) return false;
         bool forced_wake = force_idr_wake_.exchange(false, std::memory_order_acq_rel);
         int64_t dirty_age_us = omni::common::ComputeBurstAwareDirtyAgeUs(now_us, last_dirty_us_, last_burst_dirty_us_);
-        int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
-            now_us, last_dirty_us_, GetLatestInputUs());
+        int64_t activity_age_us = omni::common::ComputeBurstAwareActivityAgeUs(
+            now_us, last_dirty_us_, last_burst_dirty_us_, GetLatestInputUs());
         int64_t floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
             activity_age_us, dirty_age_us, info_.refresh_hz);
-        if (!forced_wake && (now_us - last_capture_us_ < floor_us)) return;
+        if (!forced_wake && (now_us - last_capture_us_ < floor_us)) return false;
         std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
         last_capture_us_ = now_us;
         last_dispatched_idle_.store(!forced_wake && (floor_us > 20'000), std::memory_order_release);
@@ -1000,6 +1000,7 @@ private:
             static_cast<uint64_t>(now_us));
         perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
         perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
 
     void RunWgcLoop(std::atomic<bool>& running_flag) {
@@ -1023,8 +1024,8 @@ private:
                     CaptureDesktopViaGdiToTexture(&changed);
                     if (changed) RecordDirtyTimestamp(now_us);
                     bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
-                    int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
-                        now_us, last_dirty_us_, GetLatestInputUs());
+                    int64_t activity_age_us = omni::common::ComputeBurstAwareActivityAgeUs(
+                        now_us, last_dirty_us_, last_burst_dirty_us_, GetLatestInputUs());
                     int64_t dirty_age_us = omni::common::ComputeBurstAwareDirtyAgeUs(now_us, last_dirty_us_, last_burst_dirty_us_);
                     int64_t floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
                         activity_age_us, dirty_age_us, info_.refresh_hz);
@@ -1090,8 +1091,8 @@ private:
                         RecordDirtyTimestamp(now_us);
                     }
                     bool is_first = (frame_counter_.load(std::memory_order_relaxed) == 0);
-                    int64_t activity_age_us = omni::common::ComputeEffectiveActivityAgeUs(
-                        now_us, last_dirty_us_, GetLatestInputUs());
+                    int64_t activity_age_us = omni::common::ComputeBurstAwareActivityAgeUs(
+                        now_us, last_dirty_us_, last_burst_dirty_us_, GetLatestInputUs());
                     int64_t dirty_age_us = omni::common::ComputeBurstAwareDirtyAgeUs(now_us, last_dirty_us_, last_burst_dirty_us_);
                     int64_t idle_floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
                         activity_age_us, dirty_age_us, info_.refresh_hz);
@@ -1125,8 +1126,8 @@ private:
             // Keep AcquireNextFrame polling tight (1ms active, 2ms idle with timeBeginPeriod(1)) so
             // DWM dirty frames and idle keepalives never quantize onto 24-28ms boundaries past Jank25ms.
             int64_t pre_acq_us = QpcClock::NowMicroseconds();
-            int64_t cur_act_age = omni::common::ComputeEffectiveActivityAgeUs(
-                pre_acq_us, last_dirty_us_, GetLatestInputUs());
+            int64_t cur_act_age = omni::common::ComputeBurstAwareActivityAgeUs(
+                pre_acq_us, last_dirty_us_, last_burst_dirty_us_, GetLatestInputUs());
             int64_t cur_dirty_age = omni::common::ComputeBurstAwareDirtyAgeUs(
                 pre_acq_us, last_dirty_us_, last_burst_dirty_us_);
             UINT acq_timeout_ms = omni::common::ComputeDxgiAcquireTimeoutMs(cur_act_age, cur_dirty_age);
@@ -1255,8 +1256,12 @@ private:
                     frame_info.TotalMetadataBufferSize);
             } else {
                 consec_rapid_dirty = 0;
-                // Ignore pure LastMouseUpdateTime ticks as dirty frames so cursor jiggle stays at idle floor.
-                EmitIdleKeepaliveIfDue(QpcClock::NowMicroseconds());
+                // Ignore pure LastMouseUpdateTime ticks as dirty frames and yield briefly if no idle
+                // frame was emitted so high-rate SendInput cannot spin AcquireNextFrame/ReleaseFrame.
+                int64_t idle_now_us = QpcClock::NowMicroseconds();
+                if (!EmitIdleKeepaliveIfDue(idle_now_us)) {
+                    SleepUntilQpcUs(idle_now_us + 2'000);
+                }
             }
         }
     }

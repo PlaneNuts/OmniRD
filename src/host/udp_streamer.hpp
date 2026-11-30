@@ -1009,6 +1009,8 @@ private:
         bool has_pending_rel_move = false;
         int32_t pending_rel_dx = 0;
         int32_t pending_rel_dy = 0;
+        uint8_t mouse_buttons_held_mask = 0;
+        uint8_t last_hover_stream = 0;
         auto flush_pending_moves = [&]() {
             if (has_pending_abs_move) {
                 InjectHostInput(pending_abs_pkt);
@@ -1947,6 +1949,15 @@ private:
                 }
             }
 
+            if (pkt.msg_type == INPUT_MSG_MOUSE_BUTTON) {
+                bool down = (pkt.button_or_state & 0x80) != 0;
+                uint8_t btn = pkt.button_or_state & 0x7F;
+                if (btn >= 1 && btn <= 5) {
+                    uint8_t bit = static_cast<uint8_t>(1u << (btn - 1));
+                    if (down) mouse_buttons_held_mask |= bit;
+                    else mouse_buttons_held_mask &= static_cast<uint8_t>(~bit);
+                }
+            }
             if (pkt.msg_type == INPUT_MSG_MOUSE_MOVE ||
                 pkt.msg_type == INPUT_MSG_MOUSE_BUTTON ||
                 pkt.msg_type == INPUT_MSG_MOUSE_WHEEL ||
@@ -1956,12 +1967,25 @@ private:
                 if (!IsInputDesktopDefault()) {
                     last_winlogon_remote_input_us_.store(in_now_us, std::memory_order_release);
                 }
-                // Refresh per-stream activity on ALL user interactions (including mouse motion/drags)
-                // so active window dragging, hovering, and 3D camera panning stay locked at 60+ FPS.
-                // Wake ALL active streams on any user input so Monitor 2 never drops into 8 FPS (125ms)
-                // idle pacing while the user is typing, dragging across displays, or interacting on Monitor 1!
-                for (uint32_t s = 0; s < 4; ++s) {
-                    stream_input_activity_us_[s].store(in_now_us, std::memory_order_relaxed);
+                // Wake all active streams on discrete input, held-button drags (cross-monitor drags),
+                // or relative gaming mode; hover-only motion wakes the targeted stream (and prior hover
+                // stream on cross-monitor transitions) so idle secondary displays save GPU encode bandwidth.
+                uint8_t act_sid = (pkt.stream_id < 4) ? pkt.stream_id : 0;
+                bool wake_all = (pkt.msg_type != INPUT_MSG_MOUSE_MOVE) ||
+                                (mouse_buttons_held_mask != 0) ||
+                                (pkt.is_relative != 0);
+                if (wake_all) {
+                    for (uint32_t s = 0; s < 4; ++s) {
+                        stream_input_activity_us_[s].store(in_now_us, std::memory_order_relaxed);
+                    }
+                } else {
+                    stream_input_activity_us_[act_sid].store(in_now_us, std::memory_order_relaxed);
+                    if (last_hover_stream < 4 && last_hover_stream != act_sid) {
+                        stream_input_activity_us_[last_hover_stream].store(in_now_us, std::memory_order_relaxed);
+                    }
+                }
+                if (pkt.msg_type == INPUT_MSG_MOUSE_MOVE) {
+                    last_hover_stream = act_sid;
                 }
             }
 

@@ -157,6 +157,26 @@ inline int64_t ComputeBurstAwareDirtyAgeUs(int64_t now_us, int64_t last_dirty_us
     return 1'600'000 + single_age;
 }
 
+// Combines burst-aware pixel activity with recent remote input so isolated 1 Hz taskbar/caret ticks
+// drop cleanly to idle after 250ms instead of locking unused displays at 60 FPS indefinitely.
+inline int64_t ComputeBurstAwareActivityAgeUs(int64_t now_us,
+                                              int64_t last_dirty_us,
+                                              int64_t last_burst_dirty_us,
+                                              int64_t last_input_us) {
+    int64_t burst_dirty_age = ComputeBurstAwareDirtyAgeUs(now_us, last_dirty_us, last_burst_dirty_us);
+    if (last_input_us <= 0) {
+        return burst_dirty_age;
+    }
+    int64_t input_age = (now_us >= last_input_us) ? (now_us - last_input_us) : 0;
+    return std::min(burst_dirty_age, input_age);
+}
+
+// Mid-pump flush ceiling for SDL mouse motion events: immediate in relative/gaming mode,
+// 250 Hz (4ms) for desktop pointer/drag bursts to prevent 800 Hz SendInput + LastMouseUpdateTime storms.
+inline int64_t ComputeMouseMotionFlushIntervalUs(bool is_relative) {
+    return is_relative ? 0 : 4'000;
+}
+
 // Adaptive idle heartbeat interval:
 // - Holds rock-solid 60+ FPS (16ms floor) for 10.0s after any pixel change or remote input
 //   (covers window dragging, hover transitions, gaming HUDs, and video frame pacing gaps without micro-freezes)

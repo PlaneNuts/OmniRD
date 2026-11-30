@@ -1405,10 +1405,11 @@ int main(int argc, char* argv[]) {
         std::atomic<bool> host_layout_settling_flag{false};
         std::string host_layout_status_text;
         std::atomic<uint8_t> any_new_frame_ready{0};
+        HANDLE frame_ready_event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
         net_engine.SetSessionNoticeCallback([&notice_mutex, &remote_disconnect_notice,
                                              &remote_disconnect_triggered, &remote_disconnect_rejected,
                                              &host_layout_settling_flag, &host_layout_status_text,
-                                             &any_new_frame_ready](
+                                             &any_new_frame_ready, frame_ready_event](
                                                 const SessionNoticePacket& notice) {
             if (notice.notice_type == SESSION_NOTICE_LAYOUT_SETTLING ||
                 notice.notice_type == SESSION_NOTICE_LAYOUT_READY) {
@@ -1419,6 +1420,7 @@ int main(int argc, char* argv[]) {
                 }
                 host_layout_settling_flag.store(settling, std::memory_order_release);
                 any_new_frame_ready.store(1, std::memory_order_release);
+                if (frame_ready_event) SetEvent(frame_ready_event);
                 WakeByAddressSingle(&any_new_frame_ready);
                 return;
             }
@@ -1434,6 +1436,7 @@ int main(int argc, char* argv[]) {
                 }
                 remote_disconnect_triggered.store(true, std::memory_order_release);
                 any_new_frame_ready.store(1, std::memory_order_release);
+                if (frame_ready_event) SetEvent(frame_ready_event);
                 WakeByAddressSingle(&any_new_frame_ready);
             }
         });
@@ -2172,7 +2175,8 @@ int main(int argc, char* argv[]) {
             }
             if (state->renderer) {
                 // Disable blocking VSync so 1-3 monitor windows can present immediately up to 240 FPS
-                // with zero VSync stalls across multiple windows, and clamp DXGI frame latency to 1.
+                // without DWM VBlank stalls; keep DXGI frame latency relaxed (>1) on multi-window sessions
+                // so secondary monitor swapchains never block the single render/input thread for 20-55ms.
                 SDL_SetRenderVSync(state->renderer, 0);
                 SDL_PropertiesID rprops_d3d = SDL_GetRendererProperties(state->renderer);
                 if (rprops_d3d) {
@@ -2181,7 +2185,7 @@ int main(int argc, char* argv[]) {
                     if (d3d_dev) {
                         Microsoft::WRL::ComPtr<IDXGIDevice1> dxgi_dev1;
                         if (SUCCEEDED(d3d_dev->QueryInterface(IID_PPV_ARGS(dxgi_dev1.GetAddressOf()))) && dxgi_dev1) {
-                            dxgi_dev1->SetMaximumFrameLatency(1);
+                            dxgi_dev1->SetMaximumFrameLatency((num_windows > 1) ? 3u : 2u);
                         }
                     }
                 }
@@ -2219,7 +2223,7 @@ int main(int argc, char* argv[]) {
                     SDL_GetWindowProperties(state->window),
                     SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr))
                 : nullptr;
-            dec->SetDecodedFrameCallback([state_ptr, state_hwnd, &any_new_frame_ready,
+            dec->SetDecodedFrameCallback([state_ptr, state_hwnd, &any_new_frame_ready, frame_ready_event,
                                           &in_sdl_poll_event, &last_main_loop_us, &last_modal_inval_us](
                 uint32_t /*stream_id*/,
                 const uint8_t* y_plane,
@@ -2273,6 +2277,7 @@ int main(int argc, char* argv[]) {
                     state_ptr->has_new_frame = true;
                 }
                 any_new_frame_ready.store(1, std::memory_order_release);
+                if (frame_ready_event) SetEvent(frame_ready_event);
                 WakeByAddressSingle(&any_new_frame_ready);
                 if (state_hwnd && in_sdl_poll_event.load(std::memory_order_acquire)) {
                     int64_t now_cb_us = QpcClock::NowMicroseconds();
@@ -3006,8 +3011,13 @@ int main(int argc, char* argv[]) {
                         int stream_idx = find_stream_by_window_id(ev.motion.windowID);
                         if (stream_idx < 0) break;
                         auto* st = streams[stream_idx].get();
-                        int cur_w = 1280, cur_h = 720;
-                        SDL_GetWindowSize(st->window, &cur_w, &cur_h);
+                        int cur_w = st->last_known_w;
+                        int cur_h = st->last_known_h;
+                        if (cur_w <= 0 || cur_h <= 0) {
+                            SDL_GetWindowSize(st->window, &cur_w, &cur_h);
+                            st->last_known_w = cur_w;
+                            st->last_known_h = cur_h;
+                        }
 
                         bool was_open = st->toolbar_open;
                         bool was_opt_open = st->options_menu_open;
@@ -3145,10 +3155,11 @@ int main(int argc, char* argv[]) {
                                     has_pending_abs_move = true;
                                 }
                             }
-                            // Flush high-rate gaming/desktop mouse moves mid-burst (~800 Hz ceiling) without waiting
-                            // for all queued SDL events + multi-monitor render presents to finish.
+                            // Flush mouse moves mid-burst cleanly (immediate in relative mode; 250 Hz ceiling
+                            // in desktop pointer mode) without stalling final coordinates at pump_sdl_events() end.
                             int64_t m_now_us = QpcClock::NowMicroseconds();
-                            if (relative_mouse_mode || (m_now_us - last_motion_flush_us >= 1'250)) {
+                            int64_t flush_interval_us = omni::common::ComputeMouseMotionFlushIntervalUs(relative_mouse_mode);
+                            if (flush_interval_us <= 0 || (m_now_us - last_motion_flush_us >= flush_interval_us)) {
                                 flush_pending_mouse_move();
                                 last_motion_flush_us = m_now_us;
                             }
@@ -3613,9 +3624,15 @@ int main(int argc, char* argv[]) {
 
             if (!rendered_any) {
                 prev_present_us = QpcClock::NowMicroseconds() - pres_t0;
-                uint8_t zero = 0;
                 int64_t wait_t0 = QpcClock::NowMicroseconds();
-                WaitOnAddress(&any_new_frame_ready, &zero, sizeof(zero), 1);
+                if (!any_new_frame_ready.load(std::memory_order_acquire)) {
+                    if (frame_ready_event) {
+                        MsgWaitForMultipleObjectsEx(1, &frame_ready_event, 2, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    } else {
+                        uint8_t zero = 0;
+                        WaitOnAddress(&any_new_frame_ready, &zero, sizeof(zero), 1);
+                    }
+                }
                 prev_wait_us = QpcClock::NowMicroseconds() - wait_t0;
             } else {
                 prev_present_us = QpcClock::NowMicroseconds() - pres_t0;
@@ -3623,6 +3640,10 @@ int main(int argc, char* argv[]) {
         }
 
         SDL_RemoveEventWatch(modal_event_watch, &modal_watch_state);
+        if (frame_ready_event) {
+            CloseHandle(frame_ready_event);
+            frame_ready_event = nullptr;
+        }
         clip_worker_running.store(false, std::memory_order_release);
         clip_cv.notify_all();
         if (clip_worker_thread.joinable()) {
