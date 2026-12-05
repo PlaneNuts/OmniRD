@@ -248,7 +248,7 @@ public:
     static std::string BuildMttConfigSignature(int monitor_count,
                                                bool hdr_enabled,
                                                const std::vector<std::pair<int, int>>& extra_resolutions) {
-        std::string sig = "v4_25723_hwc1_1080p_n=" + std::to_string(std::clamp(monitor_count, 1, 4)) +
+        std::string sig = "v5_25723_hwc0_1080p_n=" + std::to_string(std::clamp(monitor_count, 1, 4)) +
                           "_hdr=" + std::string(hdr_enabled ? "1" : "0");
         for (const auto& er : extra_resolutions) {
             if (er.first >= 640 && er.second >= 480) {
@@ -319,7 +319,7 @@ public:
         xml += "    <CustomEdid>false</CustomEdid>\n";
         xml += "    <PreventSpoof>false</PreventSpoof>\n";
         xml += "    <EdidCeaOverride>false</EdidCeaOverride>\n";
-        xml += "    <HardwareCursor>true</HardwareCursor>\n";
+        xml += "    <HardwareCursor>false</HardwareCursor>\n";
         xml += "    <SDR10bit>false</SDR10bit>\n";
         xml += std::string("    <HDRPlus>") + (hdr_enabled ? "true" : "false") + "</HDRPlus>\n";
         xml += "    <logging>false</logging>\n";
@@ -355,7 +355,8 @@ public:
         f.close();
 
         // Mirror exact v25.7.23 registry keys (HDRPlus and SDR10bit are mutually exclusive;
-        // HardwareCursor=1 keeps the Host cursor on MttVDD's hardware plane so DXGI stays cursor-free).
+        // HardwareCursor=0 avoids MttVDD's unconsumed shared VirtualDisplayDriverMouse event
+        // across multi-monitor swaps while keeping SDR/HDR10 cursor composition uniform).
         if (!override_dir.empty()) {
             return true;
         }
@@ -363,7 +364,7 @@ public:
         if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, kMttVddRegPath, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS && hKey) {
             DWORD hdr_dw = hdr_enabled ? 1u : 0u;
             DWORD sdr10_dw = 0u;
-            DWORD hw_cursor_dw = 1u;
+            DWORD hw_cursor_dw = 0u;
             RegSetValueExA(hKey, "HDRPlus", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&hdr_dw), sizeof(hdr_dw));
             RegSetValueExA(hKey, "SDR10bit", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&sdr10_dw), sizeof(sdr10_dw));
             RegSetValueExA(hKey, "HardwareCursor", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&hw_cursor_dw), sizeof(hw_cursor_dw));
@@ -1503,6 +1504,10 @@ public:
                         }
                         if (all_modes_ready) break;
                     }
+                    // SetDisplayConfig(SDC_TOPOLOGY_EXTEND | SDC_APPLY) can wake previously detached
+                    // physical displays (e.g. \\.\DISPLAY1). Re-scan native_rects so virtual_only
+                    // detaches them cleanly instead of leaving a 3-monitor desktop.
+                    native_rects = FindNativeAttachedDisplayRects();
                 }
 
                 std::printf("[VDD] Configuring %zu Parsec Virtual Display(s) (%dx%d @ %dHz) (%zu native display(s) %s)...\n",

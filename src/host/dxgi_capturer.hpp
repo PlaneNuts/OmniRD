@@ -1134,6 +1134,7 @@ private:
         int64_t last_dirty_dispatch_us = 0;
         int consec_dxgi_errors = 0;
         int consec_rapid_dirty = 0;
+        int consec_mouse_only = 0;
 
         while (running_flag.load(std::memory_order_relaxed)) {
             if (!IsClientActive() || !IsDisplayAwake()) {
@@ -1192,6 +1193,7 @@ private:
 
             if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
                 consec_dxgi_errors = 0;
+                consec_mouse_only = 0;
                 int64_t now_us = QpcClock::NowMicroseconds();
                 if (frame_counter_.load(std::memory_order_relaxed) == 0) {
                     // Seed initial frame immediately even if the desktop is completely static at connect time
@@ -1287,6 +1289,7 @@ private:
             duplication_->ReleaseFrame();
 
             if (has_desktop_image) {
+                consec_mouse_only = 0;
                 if (desktop_pixels_updated) {
                     int64_t now_us = QpcClock::NowMicroseconds();
                     int64_t min_interval_us = omni::common::ComputeDxgiBurstThrottleIntervalUs(
@@ -1313,11 +1316,14 @@ private:
                     captured_slot_idx);
             } else {
                 consec_rapid_dirty = 0;
-                // Ignore pure LastMouseUpdateTime ticks as dirty frames and yield briefly if no idle
-                // frame was emitted so high-rate SendInput cannot spin AcquireNextFrame/ReleaseFrame.
+                // Ignore pure LastMouseUpdateTime ticks as dirty frames. Re-enter AcquireNextFrame
+                // immediately on the first few ticks so we never sleep past a DWM VBlank present during
+                // window drags; only yield briefly (500 us) if high-rate SendInput spins back-to-back.
                 int64_t idle_now_us = QpcClock::NowMicroseconds();
                 if (!EmitIdleKeepaliveIfDue(idle_now_us)) {
-                    SleepUntilQpcUs(idle_now_us + 2'000);
+                    if (++consec_mouse_only >= 4) {
+                        SleepUntilQpcUs(idle_now_us + 500);
+                    }
                 }
             }
         }

@@ -2198,9 +2198,9 @@ void TestMttVddConfigAndAllResolutions() {
     std::string sig_c = ParsecVddManager::BuildMttConfigSignature(2, true, custom_res);
     OMNI_CHECK(sig_a != sig_b, "Different monitor counts must produce distinct MttVDD config signatures");
     OMNI_CHECK(sig_a != sig_c, "HDR state change must produce distinct MttVDD config signature");
-    OMNI_CHECK(sig_a.find("hwc1") != std::string::npos, "MttVDD config signature must assert HardwareCursor=true");
+    OMNI_CHECK(sig_a.find("hwc0") != std::string::npos, "MttVDD config signature must assert HardwareCursor=false");
 
-    // Verify WriteMttSettingsXml includes HardwareCursor=true, exact count, and standard + ultrawide + 5K + custom sizes
+    // Verify WriteMttSettingsXml includes HardwareCursor=false, exact count, and standard + ultrawide + 5K + custom sizes
     char tmp_dir[MAX_PATH] = {};
     GetTempPathA(MAX_PATH, tmp_dir);
     std::string test_vdd_dir = std::string(tmp_dir) + "omni_rd_test_mttvdd";
@@ -2215,8 +2215,8 @@ void TestMttVddConfigAndAllResolutions() {
     RemoveDirectoryA(test_vdd_dir.c_str());
     OMNI_CHECK(content.find("<count>2</count>") != std::string::npos, "XML must match exact requested monitor count");
     OMNI_CHECK(content.find("<options>") != std::string::npos, "XML must use v25.7.23 <options> block");
-    OMNI_CHECK(content.find("<HardwareCursor>true</HardwareCursor>") != std::string::npos,
-                "XML must enable HardwareCursor to prevent duplicate cursor & mouse trails");
+    OMNI_CHECK(content.find("<HardwareCursor>false</HardwareCursor>") != std::string::npos,
+                "XML must disable HardwareCursor to avoid MttVDD shared cursor event contention");
     OMNI_CHECK(content.find("<SDR10bit>false</SDR10bit>") != std::string::npos, "SDR10bit must stay false to avoid HDRPlus conflict");
     OMNI_CHECK(content.find("<width>1920</width>") != std::string::npos, "XML must support 1080p");
     OMNI_CHECK(content.find("<width>3440</width>") != std::string::npos, "XML must support 21:9 ultrawide 3440x1440");
