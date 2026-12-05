@@ -171,6 +171,7 @@ public:
     }
 
     void RunCaptureLoop(std::atomic<bool>& running_flag) {
+        StartEncodeDispatchWorker();
         if (use_gdi_) {
             RunGdiLoop(running_flag);
         } else if (use_wgc_) {
@@ -178,10 +179,12 @@ public:
         } else {
             RunDxgiLoop(running_flag);
         }
+        StopEncodeDispatchWorker();
     }
 
-    ID3D11Device* GetDevice() const { return d3d_device_.Get(); }
-    ID3D11DeviceContext* GetContext() const { return d3d_context_.Get(); }
+    ID3D11Device* GetDevice() const { return encode_d3d_device_ ? encode_d3d_device_.Get() : d3d_device_.Get(); }
+    ID3D11DeviceContext* GetContext() const { return encode_d3d_context_ ? encode_d3d_context_.Get() : d3d_context_.Get(); }
+    std::mutex* GetContextMutex() const { return encode_d3d_device_ ? &encode_ctx_mutex_ : &ctx_mutex_; }
     ID3D11Texture2D* GetTargetTexture() const { return target_texture_.Get(); }
     uint32_t GetWidth() const { return tex_desc_.Width; }
     uint32_t GetHeight() const { return tex_desc_.Height; }
@@ -281,23 +284,64 @@ private:
         if (SUCCEEDED(d3d_device_.As(&mt))) {
             mt->SetMultithreadProtected(TRUE);
         }
-        // Set negative GPU thread priority (-1) so foreground 3D games retain WDDM GPU scheduling priority
-        ComPtr<IDXGIDevice> dxgi_dev;
-        if (SUCCEEDED(d3d_device_.As(&dxgi_dev)) && dxgi_dev) {
-            dxgi_dev->SetGPUThreadPriority(-1);
+
+        // Create a dedicated second ID3D11Device on the exact same physical GPU adapter for the async
+        // Encode Worker thread so IDXGIOutputDuplication::AcquireNextFrame on d3d_device_ NEVER contends
+        // on ID3D10Multithread / UMD locks with NVENC or Media Foundation VideoProcessorBlt!
+        encode_d3d_device_.Reset();
+        encode_d3d_context_.Reset();
+        ComPtr<IDXGIDevice> cap_dxgi;
+        ComPtr<IDXGIAdapter> cap_adapter;
+        if (SUCCEEDED(d3d_device_.As(&cap_dxgi)) && cap_dxgi &&
+            SUCCEEDED(cap_dxgi->GetAdapter(cap_adapter.GetAddressOf())) && cap_adapter) {
+            D3D_FEATURE_LEVEL enc_level;
+            HRESULT hr_enc = D3D11CreateDevice(
+                cap_adapter.Get(),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                nullptr,
+                flags,
+                feature_levels,
+                ARRAYSIZE(feature_levels),
+                D3D11_SDK_VERSION,
+                encode_d3d_device_.ReleaseAndGetAddressOf(),
+                &enc_level,
+                encode_d3d_context_.ReleaseAndGetAddressOf());
+            if (SUCCEEDED(hr_enc) && encode_d3d_device_) {
+                ComPtr<ID3D10Multithread> enc_mt;
+                if (SUCCEEDED(encode_d3d_device_.As(&enc_mt)) && enc_mt) {
+                    enc_mt->SetMultithreadProtected(TRUE);
+                }
+            } else {
+                encode_d3d_device_.Reset();
+                encode_d3d_context_.Reset();
+            }
         }
         return true;
     }
 
     bool RecreateD3D11DeviceAndNotify() {
+        std::lock_guard<std::mutex> exec_lk(dispatch_exec_mutex_);
+        {
+            std::lock_guard<std::mutex> slk(encode_slot_mutex_);
+            pending_encode_.valid = false;
+            active_encode_slot_ = -1;
+        }
         UINT w = tex_desc_.Width >= 640 ? tex_desc_.Width : 1920;
         UINT h = tex_desc_.Height >= 480 ? tex_desc_.Height : 1080;
         {
+            std::lock_guard<std::mutex> enc_lk(encode_ctx_mutex_);
             std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
             duplication_.Reset();
             StopWgc();
             FreeGdiResources();
+            cross_device_slots_ready_ = false;
+            for (size_t i = 0; i < kCaptureSlotCount; ++i) {
+                encode_slot_views_[i].Reset();
+                capture_slots_[i].Reset();
+            }
             target_texture_.Reset();
+            encode_d3d_context_.Reset();
+            encode_d3d_device_.Reset();
             d3d_context_.Reset();
             d3d_device_.Reset();
             if (!CreateD3D11Device()) return false;
@@ -313,6 +357,11 @@ private:
 
     bool AllocateTargetTexture(UINT width, UINT height, DXGI_FORMAT fmt = DXGI_FORMAT_B8G8R8A8_UNORM) {
         target_texture_.Reset();
+        cross_device_slots_ready_ = false;
+        for (size_t i = 0; i < kCaptureSlotCount; ++i) {
+            encode_slot_views_[i].Reset();
+            capture_slots_[i].Reset();
+        }
         ZeroMemory(&tex_desc_, sizeof(tex_desc_));
         tex_desc_.Width = width;
         tex_desc_.Height = height;
@@ -325,10 +374,52 @@ private:
         tex_desc_.CPUAccessFlags = 0;
         tex_desc_.MiscFlags = 0;
 
+        if (encode_d3d_device_ && encode_d3d_context_) {
+            D3D11_TEXTURE2D_DESC shared_desc = tex_desc_;
+            shared_desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+            bool all_shared_ok = SUCCEEDED(encode_d3d_device_->CreateTexture2D(&tex_desc_, nullptr, target_texture_.GetAddressOf())) &&
+                                 target_texture_;
+            for (size_t i = 0; i < kCaptureSlotCount && all_shared_ok; ++i) {
+                if (FAILED(d3d_device_->CreateTexture2D(&shared_desc, nullptr, capture_slots_[i].GetAddressOf())) ||
+                    !capture_slots_[i]) {
+                    all_shared_ok = false;
+                    break;
+                }
+                ComPtr<IDXGIResource> dxgi_res;
+                HANDLE shared_h = nullptr;
+                if (FAILED(capture_slots_[i].As(&dxgi_res)) || !dxgi_res ||
+                    FAILED(dxgi_res->GetSharedHandle(&shared_h)) || !shared_h ||
+                    FAILED(encode_d3d_device_->OpenSharedResource(
+                        shared_h, __uuidof(ID3D11Texture2D),
+                        reinterpret_cast<void**>(encode_slot_views_[i].ReleaseAndGetAddressOf()))) ||
+                    !encode_slot_views_[i]) {
+                    all_shared_ok = false;
+                    break;
+                }
+            }
+            if (all_shared_ok) {
+                cross_device_slots_ready_ = true;
+                return true;
+            }
+            // Fallback (e.g. WARP adapter without cross-device shared handles): unify onto d3d_device_
+            for (size_t i = 0; i < kCaptureSlotCount; ++i) {
+                encode_slot_views_[i].Reset();
+                capture_slots_[i].Reset();
+            }
+            target_texture_.Reset();
+            encode_d3d_context_.Reset();
+            encode_d3d_device_.Reset();
+        }
+
         HRESULT hr = d3d_device_->CreateTexture2D(&tex_desc_, nullptr, target_texture_.GetAddressOf());
         if (FAILED(hr)) {
             std::printf("[Stream %u] CreateTexture2D failed: 0x%08X\n", info_.stream_id, hr);
             return false;
+        }
+        for (size_t i = 0; i < kCaptureSlotCount; ++i) {
+            if (FAILED(d3d_device_->CreateTexture2D(&tex_desc_, nullptr, capture_slots_[i].GetAddressOf()))) {
+                capture_slots_[i].Reset();
+            }
         }
         return true;
     }
@@ -420,12 +511,18 @@ private:
         UINT prev_w = tex_desc_.Width;
         UINT prev_h = tex_desc_.Height;
         DXGI_FORMAT prev_fmt = tex_desc_.Format;
-        {
-            std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-            if (tex_desc_.Width != dupl_desc.ModeDesc.Width ||
-                tex_desc_.Height != dupl_desc.ModeDesc.Height ||
-                tex_desc_.Format != target_fmt ||
-                !target_texture_) {
+        if (tex_desc_.Width != dupl_desc.ModeDesc.Width ||
+            tex_desc_.Height != dupl_desc.ModeDesc.Height ||
+            tex_desc_.Format != target_fmt ||
+            !target_texture_) {
+            std::lock_guard<std::mutex> exec_lk(dispatch_exec_mutex_);
+            {
+                std::lock_guard<std::mutex> slk(encode_slot_mutex_);
+                pending_encode_.valid = false;
+                active_encode_slot_ = -1;
+            }
+            {
+                std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                 if (!AllocateTargetTexture(dupl_desc.ModeDesc.Width, dupl_desc.ModeDesc.Height, target_fmt)) {
                     return false;
                 }
@@ -436,13 +533,12 @@ private:
                     FreeGdiResources();
                 }
             }
-        }
-
-        if (res_changed) {
-            OMNI_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] DXGI display resolution changed from %ux%u to %ux%u. Adapting encoder...",
-                          info_.stream_id, prev_w, prev_h, tex_desc_.Width, tex_desc_.Height);
-            if (res_change_callback_) {
-                res_change_callback_(info_.stream_id, tex_desc_.Width, tex_desc_.Height);
+            if (res_changed) {
+                OMNI_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] DXGI display resolution changed from %ux%u to %ux%u. Adapting encoder...",
+                              info_.stream_id, prev_w, prev_h, tex_desc_.Width, tex_desc_.Height);
+                if (res_change_callback_) {
+                    res_change_callback_(info_.stream_id, tex_desc_.Width, tex_desc_.Height);
+                }
             }
         }
 
@@ -525,49 +621,65 @@ private:
                         bool res_changed = false;
                         if (src_desc.Width >= 640 && src_desc.Height >= 480 &&
                             (src_desc.Width != prev_w || src_desc.Height != prev_h)) {
-                            std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                            if (src_desc.Width != tex_desc_.Width || src_desc.Height != tex_desc_.Height) {
-                                if (AllocateTargetTexture(src_desc.Width, src_desc.Height)) {
-                                    FreeGdiResources();
-                                    res_changed = true;
+                            std::lock_guard<std::mutex> exec_lk(dispatch_exec_mutex_);
+                            {
+                                std::lock_guard<std::mutex> slk(encode_slot_mutex_);
+                                pending_encode_.valid = false;
+                                active_encode_slot_ = -1;
+                            }
+                            {
+                                std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                                if (src_desc.Width != tex_desc_.Width || src_desc.Height != tex_desc_.Height) {
+                                    if (AllocateTargetTexture(src_desc.Width, src_desc.Height)) {
+                                        FreeGdiResources();
+                                        res_changed = true;
+                                    }
                                 }
                             }
-                        }
-
-                        if (res_changed) {
-                            RefreshDesktopCoords();
-                            OMNI_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] WGC resolution changed from %ux%u to %ux%u. Adapting encoder...",
-                                          info_.stream_id, prev_w, prev_h, src_desc.Width, src_desc.Height);
-                            try {
-                                if (wgc_frame_pool_ && wgc_winrt_device_ &&
-                                    (src_desc.Width != wgc_pool_w_ || src_desc.Height != wgc_pool_h_)) {
-                                    winrt::Windows::Graphics::SizeInt32 new_sz{
-                                        static_cast<int32_t>(src_desc.Width),
-                                        static_cast<int32_t>(src_desc.Height)
-                                    };
-                                    wgc_frame_pool_.Recreate(
-                                        wgc_winrt_device_,
-                                        winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                                        2,
-                                        new_sz);
-                                    wgc_pool_w_ = src_desc.Width;
-                                    wgc_pool_h_ = src_desc.Height;
+                            if (res_changed) {
+                                RefreshDesktopCoords();
+                                OMNI_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] WGC resolution changed from %ux%u to %ux%u. Adapting encoder...",
+                                              info_.stream_id, prev_w, prev_h, src_desc.Width, src_desc.Height);
+                                try {
+                                    if (wgc_frame_pool_ && wgc_winrt_device_ &&
+                                        (src_desc.Width != wgc_pool_w_ || src_desc.Height != wgc_pool_h_)) {
+                                        winrt::Windows::Graphics::SizeInt32 new_sz{
+                                            static_cast<int32_t>(src_desc.Width),
+                                            static_cast<int32_t>(src_desc.Height)
+                                        };
+                                        wgc_frame_pool_.Recreate(
+                                            wgc_winrt_device_,
+                                            winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                            2,
+                                            new_sz);
+                                        wgc_pool_w_ = src_desc.Width;
+                                        wgc_pool_h_ = src_desc.Height;
+                                    }
+                                } catch (...) {}
+                                if (res_change_callback_) {
+                                    res_change_callback_(info_.stream_id, src_desc.Width, src_desc.Height);
                                 }
-                            } catch (...) {}
-                            if (res_change_callback_) {
-                                res_change_callback_(info_.stream_id, src_desc.Width, src_desc.Height);
                             }
                         }
 
                         int64_t sys_qpc = frame.SystemRelativeTime().count(); // 100ns units
                         last_wgc_event_us_.store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
-                        {
-                            std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                            if (target_texture_ &&
-                                src_desc.Width == tex_desc_.Width &&
-                                src_desc.Height == tex_desc_.Height) {
-                                d3d_context_->CopyResource(target_texture_.Get(), acquired_tex.Get());
-                                DispatchCopiedGpuTexture(sys_qpc, 0);
+                        if (src_desc.Width == tex_desc_.Width && src_desc.Height == tex_desc_.Height) {
+                            int slot_idx = AcquireFreeCaptureSlot();
+                            bool copied = false;
+                            {
+                                std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                                ID3D11Texture2D* dst_tex = (slot_idx >= 0 && capture_slots_[slot_idx])
+                                    ? capture_slots_[slot_idx].Get()
+                                    : (cross_device_slots_ready_ ? nullptr : target_texture_.Get());
+                                if (dst_tex) {
+                                    d3d_context_->CopyResource(dst_tex, acquired_tex.Get());
+                                    if (cross_device_slots_ready_) d3d_context_->Flush();
+                                    copied = true;
+                                }
+                            }
+                            if (copied) {
+                                DispatchCopiedGpuTexture(sys_qpc, 0, (slot_idx >= 0 && capture_slots_[slot_idx]) ? slot_idx : -1);
                             }
                         }
                     }
@@ -832,8 +944,8 @@ private:
             if (content_changed) {
                 last_dib_hash_ = cur_hash;
                 last_cursor_sig_ = cursor_sig;
-                std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                d3d_context_->UpdateSubresource(target_texture_.Get(), 0, nullptr, gdi_dib_pixels_, w * 4, 0);
+                std::lock_guard<std::mutex> clk(*GetContextMutex());
+                GetContext()->UpdateSubresource(target_texture_.Get(), 0, nullptr, gdi_dib_pixels_, w * 4, 0);
             }
         }
 
@@ -867,33 +979,17 @@ private:
             int64_t dirty_age_us = omni::common::ComputeBurstAwareDirtyAgeUs(start_us, last_dirty_us_, last_burst_dirty_us_);
             int64_t idle_floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
                 activity_age_us, dirty_age_us, info_.refresh_hz);
-            bool in_active_window = content_changed || is_first || (idle_floor_us <= 20'000);
-            bool due_for_idle_heartbeat =
-                ((start_us - last_capture_us_) >= idle_floor_us) ||
-                force_idr_wake_.exchange(false, std::memory_order_acq_rel);
+            bool in_active_window = content_changed || is_first;
+            bool forced_idr = force_idr_wake_.exchange(false, std::memory_order_acq_rel);
+            bool due_for_idle_heartbeat = ((start_us - last_capture_us_) >= idle_floor_us) || forced_idr;
 
             if (in_active_window || due_for_idle_heartbeat) {
-                UINT w = tex_desc_.Width;
-                UINT h = tex_desc_.Height;
-                {
-                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                    last_capture_us_ = start_us;
-                    last_dispatched_idle_.store(!in_active_window, std::memory_order_release);
-                    uint64_t count = ++frame_counter_;
-                    if (frame_callback_) {
-                        frame_callback_(
-                            info_.stream_id,
-                            d3d_device_.Get(),
-                            d3d_context_.Get(),
-                            target_texture_.Get(),
-                            w,
-                            h,
-                            count,
-                            static_cast<uint64_t>(start_us));
-                    }
-                }
+                last_capture_us_ = start_us;
+                uint64_t count = ++frame_counter_;
+                EnqueueEncodeFrame(-1, tex_desc_.Width, tex_desc_.Height, count,
+                                   static_cast<uint64_t>(start_us), !in_active_window && !forced_idr);
                 perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
-                if (content_changed) perf_dirty_frames_.fetch_add(1, std::memory_order_relaxed);
+                if (content_changed || is_first) perf_dirty_frames_.fetch_add(1, std::memory_order_relaxed);
                 else perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
                 uint64_t cap_us = static_cast<uint64_t>(std::max<int64_t>(0, QpcClock::NowMicroseconds() - start_us));
                 perf_cap_us_.fetch_add(cap_us, std::memory_order_relaxed);
@@ -926,7 +1022,7 @@ private:
         } catch (...) {}
     }
 
-    void DispatchCopiedGpuTexture(int64_t present_qpc, uint32_t dirty_bytes) {
+    void DispatchCopiedGpuTexture(int64_t present_qpc, uint32_t dirty_bytes, int slot_idx = -1) {
         int64_t now_us = QpcClock::NowMicroseconds();
         double loop_delta_ms = static_cast<double>(now_us - last_capture_us_) / 1000.0;
         double dwm_delta_ms = 0.0;
@@ -941,20 +1037,10 @@ private:
         last_capture_us_ = now_us;
         RecordDirtyTimestamp(now_us);
         last_present_qpc_ = present_qpc;
-        last_dispatched_idle_.store(false, std::memory_order_release);
         uint64_t count = ++frame_counter_;
 
-        if (frame_callback_) {
-            frame_callback_(
-                info_.stream_id,
-                d3d_device_.Get(),
-                d3d_context_.Get(),
-                target_texture_.Get(),
-                tex_desc_.Width,
-                tex_desc_.Height,
-                count,
-                static_cast<uint64_t>(now_us));
-        }
+        EnqueueEncodeFrame(slot_idx, tex_desc_.Width, tex_desc_.Height, count,
+                           static_cast<uint64_t>(now_us), false);
         perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
         perf_dirty_frames_.fetch_add(1, std::memory_order_relaxed);
         uint64_t cap_us = static_cast<uint64_t>(std::max<int64_t>(0, QpcClock::NowMicroseconds() - now_us));
@@ -985,19 +1071,11 @@ private:
         int64_t floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
             activity_age_us, dirty_age_us, info_.refresh_hz);
         if (!forced_wake && (now_us - last_capture_us_ < floor_us)) return false;
-        std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+        if (!forced_wake && IsEncodeWorkerBusy()) return false;
         last_capture_us_ = now_us;
-        last_dispatched_idle_.store(!forced_wake && (floor_us > 20'000), std::memory_order_release);
         uint64_t count = ++frame_counter_;
-        frame_callback_(
-            info_.stream_id,
-            d3d_device_.Get(),
-            d3d_context_.Get(),
-            target_texture_.Get(),
-            tex_desc_.Width,
-            tex_desc_.Height,
-            count,
-            static_cast<uint64_t>(now_us));
+        EnqueueEncodeFrame(-1, tex_desc_.Width, tex_desc_.Height, count,
+                           static_cast<uint64_t>(now_us), !forced_wake);
         perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
         perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -1030,23 +1108,12 @@ private:
                     int64_t floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
                         activity_age_us, dirty_age_us, info_.refresh_hz);
                     if (changed || is_first || (now_us - last_capture_us_) >= floor_us) {
-                        std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                         last_capture_us_ = now_us;
-                        last_dispatched_idle_.store(!changed && !is_first && (floor_us > 20'000), std::memory_order_release);
                         uint64_t count = ++frame_counter_;
-                        if (frame_callback_) {
-                            frame_callback_(
-                                info_.stream_id,
-                                d3d_device_.Get(),
-                                d3d_context_.Get(),
-                                target_texture_.Get(),
-                                tex_desc_.Width,
-                                tex_desc_.Height,
-                                count,
-                                static_cast<uint64_t>(now_us));
-                        }
+                        EnqueueEncodeFrame(-1, tex_desc_.Width, tex_desc_.Height, count,
+                                           static_cast<uint64_t>(now_us), !changed && !is_first);
                         perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
-                        if (changed) perf_dirty_frames_.fetch_add(1, std::memory_order_relaxed);
+                        if (changed || is_first) perf_dirty_frames_.fetch_add(1, std::memory_order_relaxed);
                         else perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
@@ -1096,24 +1163,14 @@ private:
                     int64_t dirty_age_us = omni::common::ComputeBurstAwareDirtyAgeUs(now_us, last_dirty_us_, last_burst_dirty_us_);
                     int64_t idle_floor_us = omni::common::ComputeRefreshAwareIdleFloorIntervalUs(
                         activity_age_us, dirty_age_us, info_.refresh_hz);
-                    bool in_active_window = content_changed || is_first || (idle_floor_us <= 20'000);
+                    bool in_active_window = content_changed || is_first;
                     bool due_for_idle_heartbeat = ((now_us - last_capture_us_) >= idle_floor_us);
 
                     if (in_active_window || due_for_idle_heartbeat) {
-                        std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                         last_capture_us_ = now_us;
                         uint64_t count = ++frame_counter_;
-                        if (frame_callback_) {
-                            frame_callback_(
-                                info_.stream_id,
-                                d3d_device_.Get(),
-                                d3d_context_.Get(),
-                                target_texture_.Get(),
-                                tex_desc_.Width,
-                                tex_desc_.Height,
-                                count,
-                                static_cast<uint64_t>(now_us));
-                        }
+                        EnqueueEncodeFrame(-1, tex_desc_.Width, tex_desc_.Height, count,
+                                           static_cast<uint64_t>(now_us), !in_active_window);
                     }
                 }
                 SleepUntilQpcUs(now_us + 16'600);
@@ -1139,22 +1196,11 @@ private:
                 if (frame_counter_.load(std::memory_order_relaxed) == 0) {
                     // Seed initial frame immediately even if the desktop is completely static at connect time
                     CaptureDesktopViaGdiToTexture();
-                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                     last_capture_us_ = now_us;
                     last_dirty_us_ = now_us;
-                    last_dispatched_idle_.store(false, std::memory_order_release);
                     uint64_t count = ++frame_counter_;
-                    if (frame_callback_) {
-                        frame_callback_(
-                            info_.stream_id,
-                            d3d_device_.Get(),
-                            d3d_context_.Get(),
-                            target_texture_.Get(),
-                            tex_desc_.Width,
-                            tex_desc_.Height,
-                            count,
-                            static_cast<uint64_t>(now_us));
-                    }
+                    EnqueueEncodeFrame(-1, tex_desc_.Width, tex_desc_.Height, count,
+                                       static_cast<uint64_t>(now_us), false);
                     perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
                     perf_dirty_frames_.fetch_add(1, std::memory_order_relaxed);
                 } else {
@@ -1208,15 +1254,26 @@ private:
                  frame_info.TotalMetadataBufferSize > 0 ||
                  frame_info.AccumulatedFrames > 0);
             bool has_desktop_image = false;
+            int captured_slot_idx = -1;
             if ((desktop_pixels_updated || frame_counter_.load(std::memory_order_relaxed) == 0) && desktop_resource) {
                 ComPtr<ID3D11Texture2D> acquired_texture;
                 if (SUCCEEDED(desktop_resource.As(&acquired_texture))) {
                     D3D11_TEXTURE2D_DESC acq_desc = {};
                     acquired_texture->GetDesc(&acq_desc);
                     if (acq_desc.Width == tex_desc_.Width && acq_desc.Height == tex_desc_.Height && target_texture_) {
+                        int slot_idx = AcquireFreeCaptureSlot();
                         std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                        d3d_context_->CopyResource(target_texture_.Get(), acquired_texture.Get());
-                        has_desktop_image = true;
+                        ID3D11Texture2D* dst_tex = (slot_idx >= 0 && capture_slots_[slot_idx])
+                            ? capture_slots_[slot_idx].Get()
+                            : (cross_device_slots_ready_ ? nullptr : target_texture_.Get());
+                        if (dst_tex) {
+                            d3d_context_->CopyResource(dst_tex, acquired_texture.Get());
+                            if (cross_device_slots_ready_) {
+                                d3d_context_->Flush();
+                            }
+                            captured_slot_idx = (slot_idx >= 0 && capture_slots_[slot_idx]) ? slot_idx : -1;
+                            has_desktop_image = true;
+                        }
                     } else if (acq_desc.Width >= 640 && acq_desc.Height >= 480) {
                         duplication_->ReleaseFrame();
                         duplication_.Reset();
@@ -1226,7 +1283,7 @@ private:
             }
 
             // Release the DXGI frame lock immediately after the <0.05ms GPU CopyResource
-            // so Windows DWM is never blocked while NVENC/SW MFT encodes and Winsock sends packets!
+            // so Windows DWM is never blocked while NVENC/MFT encodes and Winsock sends packets!
             duplication_->ReleaseFrame();
 
             if (has_desktop_image) {
@@ -1250,10 +1307,10 @@ private:
                 } else {
                     consec_rapid_dirty = 0;
                 }
-                std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
                 DispatchCopiedGpuTexture(
                     frame_info.LastPresentTime.QuadPart,
-                    frame_info.TotalMetadataBufferSize);
+                    frame_info.TotalMetadataBufferSize,
+                    captured_slot_idx);
             } else {
                 consec_rapid_dirty = 0;
                 // Ignore pure LastMouseUpdateTime ticks as dirty frames and yield briefly if no idle
@@ -1272,12 +1329,156 @@ private:
     std::atomic<bool> is_hdr_active_{false};
     ComPtr<ID3D11Device> d3d_device_;
     ComPtr<ID3D11DeviceContext> d3d_context_;
+    ComPtr<ID3D11Device> encode_d3d_device_;
+    ComPtr<ID3D11DeviceContext> encode_d3d_context_;
     mutable std::mutex ctx_mutex_;
+    mutable std::mutex encode_ctx_mutex_;
     const std::atomic<bool>* active_client_flag_ = nullptr;
     const std::atomic<bool>* display_awake_flag_ = nullptr;
     ComPtr<IDXGIOutputDuplication> duplication_;
     ComPtr<ID3D11Texture2D> target_texture_;
+    static constexpr size_t kCaptureSlotCount = 3;
+    ComPtr<ID3D11Texture2D> capture_slots_[kCaptureSlotCount];
+    ComPtr<ID3D11Texture2D> encode_slot_views_[kCaptureSlotCount];
+    bool cross_device_slots_ready_ = false;
     D3D11_TEXTURE2D_DESC tex_desc_{};
+
+    struct PendingEncodeFrame {
+        bool valid = false;
+        bool is_idle = false;
+        int slot_idx = -1;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint64_t frame_id = 0;
+        uint64_t capture_qpc_us = 0;
+    };
+
+    int AcquireFreeCaptureSlot() {
+        std::lock_guard<std::mutex> slk(encode_slot_mutex_);
+        for (int i = 0; i < static_cast<int>(kCaptureSlotCount); ++i) {
+            if (i != active_encode_slot_ && (!pending_encode_.valid || i != pending_encode_.slot_idx)) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    bool IsEncodeWorkerBusy() const {
+        std::lock_guard<std::mutex> slk(encode_slot_mutex_);
+        return pending_encode_.valid || (active_encode_slot_ >= 0);
+    }
+
+    void EnqueueEncodeFrame(int slot_idx, uint32_t w, uint32_t h,
+                            uint64_t frame_id, uint64_t capture_qpc_us, bool is_idle) {
+        if (!encode_worker_running_.load(std::memory_order_acquire)) {
+            last_dispatched_idle_.store(is_idle, std::memory_order_release);
+            if (slot_idx >= 0 && slot_idx < static_cast<int>(kCaptureSlotCount)) {
+                if (cross_device_slots_ready_ && encode_d3d_context_ && encode_slot_views_[slot_idx]) {
+                    std::lock_guard<std::mutex> elk(encode_ctx_mutex_);
+                    encode_d3d_context_->CopyResource(target_texture_.Get(), encode_slot_views_[slot_idx].Get());
+                    encode_d3d_context_->Flush();
+                } else if (capture_slots_[slot_idx]) {
+                    std::lock_guard<std::mutex> clk(ctx_mutex_);
+                    d3d_context_->CopyResource(target_texture_.Get(), capture_slots_[slot_idx].Get());
+                }
+            }
+            if (frame_callback_) {
+                frame_callback_(info_.stream_id, GetDevice(), GetContext(),
+                                target_texture_.Get(), w, h, frame_id, capture_qpc_us);
+            }
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> slk(encode_slot_mutex_);
+            if (is_idle && (pending_encode_.valid || active_encode_slot_ >= 0)) {
+                return; // Never queue an idle keepalive behind an active or pending dirty encode
+            }
+            if (pending_encode_.valid && !pending_encode_.is_idle) {
+                perf_encode_overwritten_.fetch_add(1, std::memory_order_relaxed);
+            }
+            pending_encode_.valid = true;
+            pending_encode_.is_idle = is_idle;
+            pending_encode_.slot_idx = slot_idx;
+            pending_encode_.width = w;
+            pending_encode_.height = h;
+            pending_encode_.frame_id = frame_id;
+            pending_encode_.capture_qpc_us = capture_qpc_us;
+        }
+        encode_slot_cv_.notify_one();
+    }
+
+    void StartEncodeDispatchWorker() {
+        StopEncodeDispatchWorker();
+        encode_worker_running_.store(true, std::memory_order_release);
+        encode_dispatch_thread_ = std::thread([this]() {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            EncodeDispatchLoop();
+        });
+    }
+
+    void StopEncodeDispatchWorker() {
+        if (!encode_worker_running_.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
+        encode_slot_cv_.notify_all();
+        if (encode_dispatch_thread_.joinable()) {
+            encode_dispatch_thread_.join();
+        }
+        std::lock_guard<std::mutex> slk(encode_slot_mutex_);
+        pending_encode_.valid = false;
+        active_encode_slot_ = -1;
+    }
+
+    void EncodeDispatchLoop() {
+        while (true) {
+            PendingEncodeFrame item{};
+            {
+                std::unique_lock<std::mutex> slk(encode_slot_mutex_);
+                encode_slot_cv_.wait(slk, [this]() {
+                    return pending_encode_.valid || !encode_worker_running_.load(std::memory_order_relaxed);
+                });
+                if (!pending_encode_.valid && !encode_worker_running_.load(std::memory_order_relaxed)) {
+                    break;
+                }
+                if (!pending_encode_.valid) continue;
+                item = pending_encode_;
+                pending_encode_.valid = false;
+                active_encode_slot_ = item.slot_idx;
+            }
+
+            std::lock_guard<std::mutex> exec_lk(dispatch_exec_mutex_);
+            if (item.slot_idx >= 0 && item.slot_idx < static_cast<int>(kCaptureSlotCount)) {
+                if (cross_device_slots_ready_ && encode_d3d_context_ && encode_slot_views_[item.slot_idx]) {
+                    std::lock_guard<std::mutex> elk(encode_ctx_mutex_);
+                    if (target_texture_) {
+                        encode_d3d_context_->CopyResource(target_texture_.Get(), encode_slot_views_[item.slot_idx].Get());
+                        encode_d3d_context_->Flush();
+                    }
+                } else {
+                    std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                    if (target_texture_ && capture_slots_[item.slot_idx]) {
+                        d3d_context_->CopyResource(target_texture_.Get(), capture_slots_[item.slot_idx].Get());
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> slk(encode_slot_mutex_);
+                active_encode_slot_ = -1;
+            }
+            last_dispatched_idle_.store(item.is_idle, std::memory_order_release);
+            if (frame_callback_ && target_texture_) {
+                frame_callback_(
+                    info_.stream_id,
+                    GetDevice(),
+                    GetContext(),
+                    target_texture_.Get(),
+                    item.width,
+                    item.height,
+                    item.frame_id,
+                    item.capture_qpc_us);
+            }
+        }
+    }
 
     // Cached GDI fallback resources (avoids kernel CreateDIBSection allocation per frame)
     HDC gdi_hdc_mem_ = nullptr;
@@ -1321,6 +1522,14 @@ private:
     std::atomic<uint64_t> perf_cap_us_{0};
     std::atomic<uint64_t> perf_dirty_frames_{0};
     std::atomic<uint64_t> perf_idle_frames_{0};
+    std::atomic<uint64_t> perf_encode_overwritten_{0};
+    mutable std::mutex encode_slot_mutex_;
+    std::condition_variable encode_slot_cv_;
+    std::mutex dispatch_exec_mutex_;
+    PendingEncodeFrame pending_encode_{};
+    int active_encode_slot_ = -1;
+    std::atomic<bool> encode_worker_running_{false};
+    std::thread encode_dispatch_thread_;
     FrameCapturedCallback frame_callback_;
     ResolutionChangedCallback res_change_callback_;
     std::function<void()> pos_change_callback_;

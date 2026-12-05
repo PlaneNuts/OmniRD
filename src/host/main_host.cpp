@@ -472,16 +472,42 @@ struct HostStreamPipeline {
             OMNI_LOG_INFO("[Session] Desktop animations: iMinAnimate=%d (ok=%d) ClientArea=%d (ok=%d) virtual_only=%d",
                           anim.iMinAnimate, anim_ok ? 1 : 0, client_anim ? 1 : 0, ca_ok ? 1 : 0,
                           virtual_only ? 1 : 0);
-            if (virtual_only) {
-                if (anim_ok && anim.iMinAnimate == 0) {
-                    anim.iMinAnimate = 1;
-                    SystemParametersInfoA(SPI_SETANIMATION, sizeof(anim), &anim, SPIF_SENDCHANGE);
-                    OMNI_LOG_INFO("[Session] Restored Windows minimize/restore animation (iMinAnimate=1) after RDP handover.");
+            bool restored_any_anim = false;
+            if (anim_ok && anim.iMinAnimate == 0) {
+                anim.iMinAnimate = 1;
+                SystemParametersInfoA(SPI_SETANIMATION, sizeof(anim), &anim, SPIF_UPDATEINIFILE);
+                restored_any_anim = true;
+                OMNI_LOG_INFO("[Session] Restored Windows minimize/restore animation (iMinAnimate=1).");
+            }
+            if (ca_ok && !client_anim) {
+                SystemParametersInfoA(SPI_SETCLIENTAREAANIMATION, 0,
+                                      reinterpret_cast<void*>(static_cast<uintptr_t>(TRUE)),
+                                      SPIF_UPDATEINIFILE);
+                restored_any_anim = true;
+                OMNI_LOG_INFO("[Session] Restored Windows client-area animations (ClientArea=1).");
+            }
+            // Ensure Explorer TaskbarAnimations=1 in interactive user HKCU (often cleared by prior RDP sessions)
+            {
+                HKEY hAdv = nullptr;
+                if (RegOpenKeyExA(HKEY_CURRENT_USER,
+                                  "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                                  0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hAdv) == ERROR_SUCCESS && hAdv) {
+                    DWORD tb_anim = 1, sz = sizeof(tb_anim), type = 0;
+                    if (RegQueryValueExA(hAdv, "TaskbarAnimations", nullptr, &type,
+                                         reinterpret_cast<LPBYTE>(&tb_anim), &sz) == ERROR_SUCCESS &&
+                        type == REG_DWORD && tb_anim == 0) {
+                        tb_anim = 1;
+                        RegSetValueExA(hAdv, "TaskbarAnimations", 0, REG_DWORD,
+                                       reinterpret_cast<const BYTE*>(&tb_anim), sizeof(tb_anim));
+                        restored_any_anim = true;
+                        OMNI_LOG_INFO("[Session] Restored Explorer TaskbarAnimations=1.");
+                    }
+                    RegCloseKey(hAdv);
                 }
-                if (ca_ok && !client_anim) {
-                    SystemParametersInfoA(SPI_SETCLIENTAREAANIMATION, 0, reinterpret_cast<void*>(static_cast<uintptr_t>(TRUE)), SPIF_SENDCHANGE);
-                    OMNI_LOG_INFO("[Session] Restored Windows client-area animations (ClientArea=1) after RDP handover.");
-                }
+            }
+            if (restored_any_anim) {
+                SendNotifyMessageA(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                                   reinterpret_cast<LPARAM>("WindowMetrics"));
             }
         }
         for (size_t o = 0; o < outputs.size(); ++o) {
@@ -491,35 +517,43 @@ struct HostStreamPipeline {
                            outputs[o].desktop_coords.right, outputs[o].desktop_coords.bottom);
         }
 
-        std::lock_guard<std::mutex> lock(pipeline_mutex);
-        gpu_name = local_gpu_name;
         size_t available = std::min<size_t>(outputs.size(), target_count);
 
         // If display topology changed or any existing capturer points to a stale/removed output
         // (e.g. MttVDD restarted from \\.\DISPLAY35 -> DISPLAY36+DISPLAY37), rebuild ALL streams
-        // cleanly so Stream 0..N-1 always map 1:1 to outputs[0..N-1] instead of mirroring/swapping!
-        bool need_full_rebuild = displays_changed && !capturers.empty();
-        if (!need_full_rebuild && !capturers.empty()) {
-            for (const auto& existing : capturers) {
-                bool still_present = false;
-                for (size_t o = 0; o < available; ++o) {
-                    if (!outputs[o].device_name.empty() &&
-                        existing->GetInfo().device_name == outputs[o].device_name) {
-                        still_present = true;
+        // cleanly BEFORE acquiring pipeline_mutex (avoids recursive lock & resets streams_running_=true)!
+        bool need_full_rebuild = false;
+        size_t prev_cap_count = 0;
+        {
+            std::lock_guard<std::mutex> check_lk(pipeline_mutex);
+            prev_cap_count = capturers.size();
+            need_full_rebuild = displays_changed && !capturers.empty();
+            if (!need_full_rebuild && !capturers.empty()) {
+                for (const auto& existing : capturers) {
+                    bool still_present = false;
+                    for (size_t o = 0; o < available; ++o) {
+                        if (!outputs[o].device_name.empty() &&
+                            existing->GetInfo().device_name == outputs[o].device_name) {
+                            still_present = true;
+                            break;
+                        }
+                    }
+                    if (!still_present) {
+                        need_full_rebuild = true;
                         break;
                     }
-                }
-                if (!still_present) {
-                    need_full_rebuild = true;
-                    break;
                 }
             }
         }
         if (need_full_rebuild) {
             OMNI_LOG_INFO("[Pipeline] Rebuilding all %zu active stream(s) cleanly after display topology change (outputs=%zu)",
-                           capturers.size(), outputs.size());
+                           prev_cap_count, outputs.size());
             StopStreamsOnlyLocked();
+            streams_running_.store(true, std::memory_order_release);
         }
+
+        std::lock_guard<std::mutex> lock(pipeline_mutex);
+        gpu_name = local_gpu_name;
 
         if (available <= capturers.size()) {
             OMNI_LOG_WARN("[Pipeline] Cannot add more streams yet: outputs=%zu, target=%zu, active_capturers=%zu",
@@ -574,6 +608,7 @@ struct HostStreamPipeline {
             }
 
             auto enc = std::make_unique<NvencD3D11Encoder>(sid);
+            enc->SetContextMutex(cap->GetContextMutex());
             bool allow_hdr10 = client_hdr_enabled_.load(std::memory_order_acquire);
             uint32_t stream_fps = std::clamp<uint32_t>(cap->GetRefreshHz() > 0 ? cap->GetRefreshHz() : 60u, 60u, 120u);
             if (enc->Initialize(

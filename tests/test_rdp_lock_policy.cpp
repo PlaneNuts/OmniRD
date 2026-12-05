@@ -219,21 +219,23 @@ void TestCapturePacingIntervals() {
     int64_t pace120 = ComputeCaptureMinIntervalUs(120);
     OMNI_CHECK(pace120 >= 7000 && pace120 <= 8334, "120 Hz pacing interval must support ~120 FPS");
 
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(20'000) == 16'000, "Recent activity (<10s) keeps 60 Hz floor");
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(1'500'000) == 16'000, "Active tail (1.5s) keeps 60 Hz across window drags & animation gaps");
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(9'500'000) == 16'000, "Extended active tail (<10s) holds locked 60 Hz gaming/drag smoothness");
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(12'000'000) == 18'000 &&
-               ComputeIdleFloorIntervalUs(12'000'000) < 25'000,
-               "Idle desktop (>=10s) holds <=18ms (~55 FPS) floor so zero Jank25ms/Freeze50ms occurs even with OS timer jitter");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(20'000) == 250'000,
+               "Active motion (<250ms) suppresses duplicate Idle encodes so real Dirty VBlanks get 100% VEnc headroom");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(1'500'000) == 200'000,
+               "Static desktop (>=250ms) uses lightweight 5 FPS FLAG_IDLE_HEARTBEAT keepalive");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(12'000'000) == 200'000,
+               "Deep idle desktop maintains 5 FPS FLAG_IDLE_HEARTBEAT keepalive (<0.03 Mbps)");
 
-    // Remote mouse/key input wakes capture out of idle floor immediately even before dirty pixels appear
+    // Remote mouse/key input keeps AcquireNextFrame responsive while avoiding duplicate encodes without dirty pixels
     int64_t no_input_age = ComputeEffectiveActivityAgeUs(15'000'000, 1'000'000, 0);
-    OMNI_CHECK(no_input_age == 14'000'000 && ComputeIdleFloorIntervalUs(no_input_age) == 18'000,
-                "Without input boost, stale dirty frame remains at smooth 18ms idle floor");
+    OMNI_CHECK(no_input_age == 14'000'000 &&
+               omni::common::ComputeDxgiAcquireTimeoutMs(no_input_age, 14'000'000) == 16u,
+               "Without input boost, deep idle monitor relaxes AcquireNextFrame timeout to 16ms");
 
     int64_t input_boosted_age = ComputeEffectiveActivityAgeUs(8'000'000, 1'000'000, 7'980'000);
-    OMNI_CHECK(input_boosted_age == 20'000 && ComputeIdleFloorIntervalUs(input_boosted_age) == 16'000,
-                "Fresh remote input must immediately arm 60 Hz capture floor");
+    OMNI_CHECK(input_boosted_age == 20'000 &&
+               omni::common::ComputeDxgiAcquireTimeoutMs(input_boosted_age, 7'000'000) == 2u,
+               "Fresh remote input immediately tightens AcquireNextFrame responsiveness to 2ms");
 }
 
 void TestThemeResolutionAndPersistence() {
@@ -2404,9 +2406,9 @@ void TestLargeClipboardAndMultiLaunchContinuity() {
     OMNI_CHECK(m0_cnt == 15 && m1_cnt == 15,
                 "All 30 windows across Launches 2..4 must resolve deterministically back to original monitors");
 
-    // 4. Verify idle frame floor never regresses into >50ms Freeze territory
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(60'000'000) <= 33'000,
-                "Even after 60s static idle, stream floor stays <=33ms (zero Freeze50ms & steady VEnc clock)");
+    // 4. Verify deep static idle relaxes cleanly to 5 FPS (200ms) FLAG_IDLE_HEARTBEAT keepalive
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(60'000'000) == 200'000,
+                "After 60s static idle, stream emits lightweight 5 FPS FLAG_IDLE_HEARTBEAT keepalive without wasting GPU/LAN");
 
     // 5. Verify persisted multi-row taskbars are protected against collapsed Windows RDP startups
     //    and mid-session Explorer 1-row snapbacks, while allowing intentional user multi-row tweaks.
@@ -2575,30 +2577,27 @@ void TestLowLatencyMotionAndConnectRecovery() {
                restart_idr_reqs.load() == 0,
                "Host stream restart at frame_id=0 IDR must immediately deliver restarted frames 0..2 cleanly");
 
-    // 5. Verify refresh-aware idle floor suppresses pre-VBlank duplicate Idle frames during 60 Hz motion
-    // while keeping idle/slow-update cadence locked at 60 FPS (16,000 us) so animations never drop to 50 Hz
-    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(16'000, 16'000, 60) >= 19'000 &&
-               omni::common::ComputeRefreshAwareIdleFloorIntervalUs(16'000, 16'000, 60) < 25'000,
-               "60 Hz post-Dirty suppress window (<19ms) must exceed 16,667 us VBlank so Idle never double-fires ahead of Dirty frames");
-    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 25'000, 60) == 16'000,
-               "60 Hz steady idle floor (>=19ms since last Dirty) must stay at 16,000 us for smooth 60 FPS without 50 Hz drop");
-    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 16'000, 120) == 16'000,
-               "120 Hz active idle floor must stay at 16,000 us");
+    // 5. Verify idle heartbeat floor holds off duplicate encodes for 250ms so 100% of GPU VEnc
+    // serves real DWM Dirty frames and any 25-250ms mid-drag VSync stall is truthfully measured on the HUD
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(16'000, 16'000, 60) == 250'000,
+               "Active motion (<250ms since last Dirty) must hold 250ms floor so duplicate Idle encodes never steal VBlanks");
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 100'000, 60) == 250'000,
+               "Mid-animation window (<250ms) must not inject fake keepalive frames that mask stalls");
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(100'000, 16'000, 120) == 250'000,
+               "120 Hz active motion must also suppress duplicate keepalive encodes");
 
     // 6. Verify smart idle bandwidth relaxation + DXGI acquire timeout scaling
-    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(500'000, 500'000, 60) == 16'000,
-               "60 Hz animation settle tail (<1.5s) stays locked at 60 FPS");
-    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(2'000'000, 2'000'000, 60) == 66'667,
-               "Intermediate static period (1.5s-4.0s) relaxes to 15 FPS settle");
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(500'000, 500'000, 60) == 200'000,
+               "Static desktop (>=250ms) emits lightweight 5 FPS FLAG_IDLE_HEARTBEAT keepalive");
     OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(5'000'000, 5'000'000, 60) == 200'000,
-               "Deep static monitor (>=4.0s) drops to 5 FPS keepalive");
-    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(200'000, 5'000'000, 60) == 16'000,
-               "Recent user input immediately arms 60 FPS even before dirty pixels arrive");
+               "Deep static monitor maintains 5 FPS keepalive");
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(20'000, 5'000'000, 60) == 200'000,
+               "Hover/drag input on a static monitor must not trigger 60 FPS duplicate encodes without dirty pixels");
 
-    OMNI_CHECK(omni::common::ComputeDxgiAcquireTimeoutMs(200'000, 200'000) == 1u,
-               "Active capture polls AcquireNextFrame with 1ms responsiveness");
-    OMNI_CHECK(omni::common::ComputeDxgiAcquireTimeoutMs(2'500'000, 2'500'000) == 4u,
-               "Settle phase uses 4ms AcquireNextFrame timeout");
+    OMNI_CHECK(omni::common::ComputeDxgiAcquireTimeoutMs(200'000, 200'000) == 2u,
+               "Active capture polls event-driven AcquireNextFrame with 2ms timeout");
+    OMNI_CHECK(omni::common::ComputeDxgiAcquireTimeoutMs(2'500'000, 2'500'000) == 8u,
+               "Settle phase uses 8ms AcquireNextFrame timeout");
     OMNI_CHECK(omni::common::ComputeDxgiAcquireTimeoutMs(6'000'000, 6'000'000) == 16u,
                "Deep idle monitor uses 16ms event-driven AcquireNextFrame timeout to cut syscall wakeups");
 
@@ -2642,26 +2641,86 @@ void TestLowLatencyMotionAndConnectRecovery() {
 
     // 8. Verify ComputeBurstAwareDirtyAgeUs isolates lone taskbar ticks vs multi-frame animations
     OMNI_CHECK(omni::common::ComputeBurstAwareDirtyAgeUs(1'100'000, 1'000'000, 0) == 100'000,
-               "Single dirty tick holds 60 Hz for 250ms so 2nd animation frame never stalls");
+               "Single dirty tick holds active responsiveness for 250ms so 2nd animation frame never stalls");
     OMNI_CHECK(omni::common::ComputeBurstAwareDirtyAgeUs(1'350'000, 1'000'000, 0) >= 1'500'000,
-               "Isolated single background tick (>250ms) decays quickly without locking monitor at 60 FPS");
+               "Isolated single background tick (>250ms) decays quickly without locking monitor in active poll");
     OMNI_CHECK(omni::common::ComputeBurstAwareDirtyAgeUs(1'800'000, 1'050'000, 1'050'000) < 1'500'000,
-               "Multi-frame animation burst preserves full 1.5s 60 Hz settle tail");
+               "Multi-frame animation burst preserves full 1.5s responsiveness window");
 
-    // 9. Verify ComputeBurstAwareActivityAgeUs prevents 1 Hz clock/caret ticks from locking idle displays at 60 FPS
+    // 9. Verify ComputeBurstAwareActivityAgeUs decays lone clock ticks while keeping AcquireNextFrame responsive on input
     int64_t lone_tick_act = omni::common::ComputeBurstAwareActivityAgeUs(1'350'000, 1'000'000, 0, 0);
     int64_t lone_tick_dirty = omni::common::ComputeBurstAwareDirtyAgeUs(1'350'000, 1'000'000, 0);
-    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(lone_tick_act, lone_tick_dirty, 60) > 20'000,
-               "Lone 1 Hz background tick without input must relax out of 60 FPS after 250ms");
+    OMNI_CHECK(omni::common::ComputeDxgiAcquireTimeoutMs(lone_tick_act, lone_tick_dirty) == 8u,
+               "Lone 1 Hz background tick without input must relax AcquireNextFrame timeout after 250ms");
     int64_t active_in_act = omni::common::ComputeBurstAwareActivityAgeUs(1'350'000, 1'000'000, 0, 1'250'000);
-    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(active_in_act, lone_tick_dirty, 60) == 16'000,
-               "Recent remote input (<1.0s) must still lock capture at 60 FPS even without prior dirty bursts");
+    OMNI_CHECK(omni::common::ComputeDxgiAcquireTimeoutMs(active_in_act, lone_tick_dirty) == 2u,
+               "Recent remote input (<1.5s) keeps AcquireNextFrame at 2ms responsiveness");
 
     // 10. Verify mouse motion coalescing ceiling (immediate in relative mode, 4ms / 250 Hz in desktop drag mode)
     OMNI_CHECK(omni::common::ComputeMouseMotionFlushIntervalUs(true) == 0,
                "Relative gaming mouse mode flushes motion immediately");
     OMNI_CHECK(omni::common::ComputeMouseMotionFlushIntervalUs(false) == 4'000,
                "Desktop pointer mode caps mid-pump motion bursts at 250 Hz (4000 us)");
+
+    // 11. Verify accurate Stats HUD accounting: per-stream wire frame drops + Jank25ms stalls + Smoothness%
+    omni::client::StreamReassembler loss_reasm{};
+    std::atomic<uint64_t> missed_wire{0};
+    auto feed_loss = [&](uint16_t fid, bool kf) {
+        omni::VideoPacketHeader h{};
+        h.stream_id = 1;
+        h.frame_id = fid;
+        h.fragment_idx = 0;
+        h.total_fragments = 1;
+        h.capture_qpc_us = 10'000ULL + fid * 16'667ULL;
+        h.flags = (kf ? omni::FLAG_KEYFRAME : omni::FLAG_NONE) | omni::FLAG_END_OF_FRAME;
+        omni::client::ClientNetworkEngine::ProcessStreamPacket(
+            loss_reasm, &h, dummy_nal, sizeof(dummy_nal),
+            5'000'000ULL + fid * 16'667ULL,
+            []() {}, [&](omni::client::FrameReassemblySlot&) {},
+            nullptr, nullptr, nullptr, &missed_wire);
+    };
+    feed_loss(0, true);
+    feed_loss(1, false);
+    // Frames 2, 3, 4, 5, 6 (5 frames) lost on network; Frame 7 arrives as recovery IDR:
+    feed_loss(7, true);
+    OMNI_CHECK(missed_wire.load() == 5,
+               "StreamReassembler must count exact number of dropped wire frames (5) across network loss + IDR recovery");
+    // Host stream restart at frame_id=0 IDR must NOT add bogus missed frames:
+    feed_loss(0, true);
+    feed_loss(1, false);
+    OMNI_CHECK(missed_wire.load() == 5,
+               "Clean Host stream restart at wire frame_id=0 must not inflate network drop counter");
+
+    omni::common::FramePacingTracker hud_tracker;
+    for (int i = 0; i < 8; ++i) hud_tracker.RecordPresentInterval(16.67);
+    hud_tracker.RecordPresentInterval(33.40); // 1 missed VSync stall
+    hud_tracker.RecordPresentInterval(52.10); // 1 freeze (>50ms, also >25ms)
+    auto hud_win = hud_tracker.ConsumeWindow(10, 1, 2, 5); // 1 dec + 2 overwrite + 5 net = 8 dropped
+    OMNI_CHECK(hud_win.total_dropped == 8 && hud_win.dropped_network == 5,
+               "SmoothnessSummary must include network wire drops alongside decode and overwrite drops");
+    OMNI_CHECK(hud_tracker.GetSessionJank25ms() == 2 && hud_tracker.GetSessionFreeze50ms() == 1,
+               "FramePacingTracker must accurately accumulate session >25ms stalls and >50ms freezes for HUD display");
+    OMNI_CHECK(hud_win.smoothness_pct < 50.0,
+               "Smoothness percentage must drop honestly when frames are dropped or stalled past 25ms");
+
+    // 12. Verify content-rate-aware FramePacingTracker: steady 24 FPS video (41.7ms host+client) has 0 jank,
+    // while a 60 Hz drag missing VSyncs (16.7ms -> 33.4ms) or a pipeline stall (16.7ms host -> 45ms client) flags jank!
+    omni::common::FramePacingTracker content_tracker;
+    for (int i = 0; i < 10; ++i) {
+        content_tracker.RecordPresentInterval(41.7, 41.7); // Steady 24 FPS video, 0ms delivery stretch
+    }
+    auto vid24 = content_tracker.ConsumeWindow(10, 0, 0, 0);
+    OMNI_CHECK(vid24.jank_25ms == 0 && vid24.smoothness_pct == 100.0,
+               "Steady 24 FPS content delivered with 0ms stretch must report 0 stalls and 100% smoothness");
+
+    content_tracker.ResetCadence();
+    content_tracker.RecordPresentInterval(16.67, 16.67);
+    content_tracker.RecordPresentInterval(33.40, 33.40); // Host missed a 60 Hz VSync mid-drag!
+    content_tracker.RecordPresentInterval(16.67, 16.67);
+    content_tracker.RecordPresentInterval(42.00, 16.67); // Network/decode delayed a 16.67ms frame to 42ms!
+    auto drag_stutter = content_tracker.ConsumeWindow(4, 0, 0, 0);
+    OMNI_CHECK(drag_stutter.jank_25ms == 2 && drag_stutter.smoothness_pct == 50.0,
+               "Both Host 60 Hz VSync drops and Client delivery stalls must be counted accurately on Stats HUD");
 }
 
 } // namespace

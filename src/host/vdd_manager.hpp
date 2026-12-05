@@ -1107,6 +1107,13 @@ public:
         }
         int exposed_count = ready_count;
 
+        // Re-query native attached displays AFTER RestartMttDevice() / PnP settle: disabling Root\MttVDD
+        // momentarily during a monitor-count restart causes Windows PnP to auto-reattach physical displays
+        // (e.g. \\.\DISPLAY1 waking up from 0 -> 1 native), which MUST be re-detached in virtual_only mode
+        // so Windows DWM never drives 3 mixed physical+virtual outputs on a 2-monitor session!
+        native_rects = FindNativeAttachedDisplayRects();
+        native_count = static_cast<int>(native_rects.size());
+
         int attached_before = static_cast<int>(FindAllParsecDisplayNames(true).size());
         OMNI_LOG_VDD(LOG_LEVEL_INFO, "EnsureDisplays(target=%d, virtual_only=%d, native=%d, needed_virtual=%d): configured=%d, ready_vdd=%d, attached_vdd=%d, changed=%d",
                       needed_total, virtual_only ? 1 : 0, native_count, needed_virtual, configured_monitor_count_,
@@ -1115,9 +1122,9 @@ public:
         bool already_detached = physical_displays_detached_.load(std::memory_order_acquire);
         auto now_tp = std::chrono::steady_clock::now();
         bool stray_native_retry = (virtual_only && native_count > 0 && already_detached &&
-                                   std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_detach_attempt_tp_).count() >= 3000);
+                                   std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_detach_attempt_tp_).count() >= 500);
         bool need_detach = (virtual_only && native_count > 0 && (exposed_count > 0 || attached_before > 0) &&
-                            (!already_detached || attached_before != needed_virtual || stray_native_retry));
+                            (!already_detached || attached_before != needed_virtual || changed || stray_native_retry));
         if (changed || attached_before != needed_virtual || need_detach) {
             ResetOffstreamWindowTracker();
             if (need_detach) {
@@ -1558,11 +1565,13 @@ public:
                             next_x += pw_applied;
                         }
                         for (const auto& nr : native_rects) {
-                            LONG nw = std::max<LONG>(640, nr.rect.right - nr.rect.left);
-                            LONG nh = std::max<LONG>(480, nr.rect.bottom - nr.rect.top);
-                            int nhz = static_cast<int>(nr.hz > 0 ? nr.hz : hz);
-                            apply_mode_size(nr.device_name.c_str(), nw, nh, nhz, next_x, 0, false);
-                            next_x += nw;
+                            DEVMODEA off_dm = {};
+                            off_dm.dmSize = sizeof(off_dm);
+                            off_dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+                            LONG drc = ChangeDisplaySettingsExA(nr.device_name.c_str(), &off_dm, nullptr,
+                                                                CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+                            OMNI_LOG_VDD(LOG_LEVEL_INFO, "Detached native display '%s' in virtual-only layout batch rc=%ld",
+                                          nr.device_name.c_str(), drc);
                         }
                     } else {
                         // Mirror Mode: preserve native Host desktop/Primary display untouched! Extend Parsec displays to its right.

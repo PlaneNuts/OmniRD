@@ -317,6 +317,7 @@ inline std::string FormatDurationHhMmSs(int64_t total_seconds) {
 struct SmoothnessSummary {
     uint64_t samples = 0;
     uint64_t rendered = 0;
+    uint64_t dropped_network = 0;
     uint64_t dropped_decode = 0;
     uint64_t overwritten = 0;
     uint64_t total_dropped = 0;
@@ -334,17 +335,40 @@ struct SmoothnessSummary {
 
 class FramePacingTracker {
 public:
-    void RecordPresentInterval(double interval_ms) {
+    void ResetCadence() {
+        prev_host_cap_dt_ms_ = 0.0;
+    }
+
+    void RecordPresentInterval(double interval_ms, double host_cap_dt_ms = -1.0) {
         if (interval_ms <= 0.1 || interval_ms > 2000.0) {
+            prev_host_cap_dt_ms_ = 0.0;
             return;
         }
         window_intervals_.push_back(interval_ms);
         session_intervals_.push_back(interval_ms);
-        if (interval_ms > 25.0) {
+
+        bool is_jank = false;
+        bool is_freeze = false;
+        if (host_cap_dt_ms <= 0.0 || host_cap_dt_ms > 2000.0) {
+            is_jank = (interval_ms > 25.0);
+            is_freeze = (interval_ms > 50.0);
+        } else {
+            // 1. Pipeline / network / decoder / render delivery stall: Client interval stretched >10ms beyond Host capture spacing
+            bool delivery_stall = (interval_ms > 25.0) && ((interval_ms - host_cap_dt_ms) > 10.0);
+            // 2. Host VSync / capture drop mid-burst: active ~60+ Hz cadence (<=21.5ms) suddenly stalled >26.5ms
+            bool host_vsync_drop = (prev_host_cap_dt_ms_ > 0.1 && prev_host_cap_dt_ms_ <= 21.5) &&
+                                   (host_cap_dt_ms > 26.5 && host_cap_dt_ms < 220.0);
+            is_jank = delivery_stall || host_vsync_drop;
+            is_freeze = (interval_ms > 50.0) &&
+                        (((interval_ms - host_cap_dt_ms) > 25.0) || (host_vsync_drop && host_cap_dt_ms > 50.0));
+            prev_host_cap_dt_ms_ = host_cap_dt_ms;
+        }
+
+        if (is_jank) {
             window_jank_25ms_++;
             session_jank_25ms_++;
         }
-        if (interval_ms > 50.0) {
+        if (is_freeze) {
             window_freeze_50ms_++;
             session_freeze_50ms_++;
         }
@@ -359,12 +383,14 @@ public:
         uint64_t dropped_decode,
         uint64_t overwritten,
         uint64_t jank_25,
-        uint64_t freeze_50) {
+        uint64_t freeze_50,
+        uint64_t dropped_network = 0) {
         SmoothnessSummary out;
         out.rendered = rendered;
+        out.dropped_network = dropped_network;
         out.dropped_decode = dropped_decode;
         out.overwritten = overwritten;
-        out.total_dropped = dropped_decode + overwritten;
+        out.total_dropped = dropped_network + dropped_decode + overwritten;
         uint64_t denom_drop = rendered + out.total_dropped;
         out.drop_pct = (denom_drop > 0)
             ? (100.0 * static_cast<double>(out.total_dropped) / static_cast<double>(denom_drop))
@@ -405,9 +431,13 @@ public:
         return out;
     }
 
-    SmoothnessSummary ConsumeWindow(uint64_t rendered, uint64_t dropped_decode, uint64_t overwritten) {
+    SmoothnessSummary ConsumeWindow(uint64_t rendered,
+                                    uint64_t dropped_decode,
+                                    uint64_t overwritten,
+                                    uint64_t dropped_network = 0) {
         SmoothnessSummary s = ComputeStats(
-            window_intervals_, rendered, dropped_decode, overwritten, window_jank_25ms_, window_freeze_50ms_);
+            window_intervals_, rendered, dropped_decode, overwritten,
+            window_jank_25ms_, window_freeze_50ms_, dropped_network);
         window_intervals_.clear();
         window_jank_25ms_ = 0;
         window_freeze_50ms_ = 0;
@@ -415,12 +445,17 @@ public:
         return s;
     }
 
-    SmoothnessSummary GetSessionSummary(uint64_t total_rendered, uint64_t total_dropped_decode, uint64_t total_overwritten) const {
+    SmoothnessSummary GetSessionSummary(uint64_t total_rendered,
+                                        uint64_t total_dropped_decode,
+                                        uint64_t total_overwritten,
+                                        uint64_t total_dropped_network = 0) const {
         return ComputeStats(
             session_intervals_, total_rendered, total_dropped_decode, total_overwritten,
-            session_jank_25ms_, session_freeze_50ms_);
+            session_jank_25ms_, session_freeze_50ms_, total_dropped_network);
     }
 
+    uint64_t GetSessionJank25ms() const { return session_jank_25ms_; }
+    uint64_t GetSessionFreeze50ms() const { return session_freeze_50ms_; }
     const SmoothnessSummary& GetLastWindowSummary() const { return last_window_summary_; }
 
 private:
@@ -430,6 +465,7 @@ private:
     uint64_t window_freeze_50ms_ = 0;
     uint64_t session_jank_25ms_ = 0;
     uint64_t session_freeze_50ms_ = 0;
+    double prev_host_cap_dt_ms_ = 0.0;
     SmoothnessSummary last_window_summary_{};
 };
 

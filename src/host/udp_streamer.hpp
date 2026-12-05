@@ -1737,16 +1737,21 @@ private:
                 continue;
             }
 
-            // Dispatch Dynamic Host Native Resolution Matching Request
+            // Dispatch Dynamic Host Native Resolution Matching Request asynchronously off InputReceiveLoop
             if (msg_type == INPUT_MSG_SET_RESOLUTION) {
                 if (recvd >= static_cast<int>(sizeof(ResolutionChangePacket))) {
-                    const auto& res_pkt = *reinterpret_cast<const ResolutionChangePacket*>(buf);
+                    const ResolutionChangePacket res_pkt = *reinterpret_cast<const ResolutionChangePacket*>(buf);
                     OMNI_LOG_ACT("ClientResolutionRequest: stream=%u requested=%ux%u",
                                   res_pkt.stream_id, res_pkt.width, res_pkt.height);
-                    if (!ParsecVddManager::Instance().SetDisplayResolution(res_pkt.stream_id, res_pkt.width, res_pkt.height)) {
-                        HostSessionManager::TryMatchClientResolution(res_pkt.width, res_pkt.height, res_pkt.stream_id);
-                    }
-                    if (force_idr_cb_) force_idr_cb_();
+                    auto alive = alive_token_;
+                    auto idr_cb = force_idr_cb_;
+                    std::thread([alive, idr_cb, res_pkt]() {
+                        if (!alive || !alive->load(std::memory_order_acquire)) return;
+                        if (!ParsecVddManager::Instance().SetDisplayResolution(res_pkt.stream_id, res_pkt.width, res_pkt.height)) {
+                            HostSessionManager::TryMatchClientResolution(res_pkt.width, res_pkt.height, res_pkt.stream_id);
+                        }
+                        if (alive->load(std::memory_order_acquire) && idr_cb) idr_cb();
+                    }).detach();
                 }
                 continue;
             }
@@ -1831,15 +1836,25 @@ private:
             }
             if (msg_type == INPUT_MSG_WEBCAM_ENABLE) {
                 if (recvd >= static_cast<int>(sizeof(WebcamEnablePacket)) && peripheral_mgr_) {
-                    const auto* pkt = reinterpret_cast<const WebcamEnablePacket*>(buf);
-                    peripheral_mgr_->SetVirtualCameraEnabled(pkt->enabled != 0);
+                    bool en = reinterpret_cast<const WebcamEnablePacket*>(buf)->enabled != 0;
+                    auto alive = alive_token_;
+                    auto* pm = peripheral_mgr_;
+                    std::thread([alive, pm, en]() {
+                        if (!alive || !alive->load(std::memory_order_acquire)) return;
+                        pm->SetVirtualCameraEnabled(en);
+                    }).detach();
                 }
                 continue;
             }
             if (msg_type == INPUT_MSG_MIC_ENABLE) {
                 if (recvd >= static_cast<int>(sizeof(MicEnablePacket)) && peripheral_mgr_) {
-                    const auto* pkt = reinterpret_cast<const MicEnablePacket*>(buf);
-                    peripheral_mgr_->SetMicrophoneEnabled(pkt->enabled != 0);
+                    bool en = reinterpret_cast<const MicEnablePacket*>(buf)->enabled != 0;
+                    auto alive = alive_token_;
+                    auto* pm = peripheral_mgr_;
+                    std::thread([alive, pm, en]() {
+                        if (!alive || !alive->load(std::memory_order_acquire)) return;
+                        pm->SetMicrophoneEnabled(en);
+                    }).detach();
                 }
                 continue;
             }
@@ -1967,12 +1982,11 @@ private:
                 if (!IsInputDesktopDefault()) {
                     last_winlogon_remote_input_us_.store(in_now_us, std::memory_order_release);
                 }
-                // Wake all active streams on discrete input, held-button drags (cross-monitor drags),
-                // or relative gaming mode; hover-only motion wakes the targeted stream (and prior hover
-                // stream on cross-monitor transitions) so idle secondary displays save GPU encode bandwidth.
+                // Wake all active streams ONLY on discrete input (button press/release, wheel, key) or relative
+                // gaming mode; pointer/drag motion wakes only the targeted stream (plus prior stream on cross-monitor
+                // boundary crossing) so static monitors never steal single-NVENC budget during drags.
                 uint8_t act_sid = (pkt.stream_id < 4) ? pkt.stream_id : 0;
                 bool wake_all = (pkt.msg_type != INPUT_MSG_MOUSE_MOVE) ||
-                                (mouse_buttons_held_mask != 0) ||
                                 (pkt.is_relative != 0);
                 if (wake_all) {
                     for (uint32_t s = 0; s < 4; ++s) {
@@ -2296,6 +2310,7 @@ private:
     };
 
     void VideoTxLoop() {
+        int consec_large_deferrals = 0;
         while (running_.load(std::memory_order_relaxed)) {
             QueuedVideoFrame qf;
             {
@@ -2305,8 +2320,34 @@ private:
                 });
                 if (!running_.load(std::memory_order_relaxed) && video_tx_queue_.empty()) break;
                 if (video_tx_queue_.empty()) continue;
-                qf = std::move(video_tx_queue_.front());
-                video_tx_queue_.pop_front();
+
+                // Prevent a large IDR keyframe on one monitor from head-of-line stalling small active
+                // P-frames on another monitor, while strictly preserving per-stream FIFO order.
+                size_t pick_idx = 0;
+                if (video_tx_queue_.size() > 1 &&
+                    video_tx_queue_.front().data.size() > 48 * 1024 &&
+                    consec_large_deferrals < 2) {
+                    uint32_t seen_mask = (1u << (video_tx_queue_.front().stream_id & 3u));
+                    for (size_t i = 1; i < video_tx_queue_.size(); ++i) {
+                        uint32_t sid_bit = (1u << (video_tx_queue_[i].stream_id & 3u));
+                        if ((seen_mask & sid_bit) == 0) {
+                            seen_mask |= sid_bit;
+                            if (video_tx_queue_[i].data.size() <= 48 * 1024) {
+                                pick_idx = i;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (pick_idx > 0) {
+                    ++consec_large_deferrals;
+                    qf = std::move(video_tx_queue_[pick_idx]);
+                    video_tx_queue_.erase(video_tx_queue_.begin() + static_cast<std::ptrdiff_t>(pick_idx));
+                } else {
+                    consec_large_deferrals = 0;
+                    qf = std::move(video_tx_queue_.front());
+                    video_tx_queue_.pop_front();
+                }
             }
             TransmitVideoFrame(qf.stream_id, qf.data.data(), qf.data.size(),
                                qf.capture_qpc_us, qf.is_keyframe, qf.extra_flags);

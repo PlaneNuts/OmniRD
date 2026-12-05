@@ -225,6 +225,9 @@ public:
         idr_requests_sent_.store(0, std::memory_order_relaxed);
         stale_packet_drops_.store(0, std::memory_order_relaxed);
         frame_gap_resets_.store(0, std::memory_order_relaxed);
+        for (auto& sm : stream_missed_frames_) {
+            sm.store(0, std::memory_order_relaxed);
+        }
 
         // 1. Create UDP Video Receive Socket
         video_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -378,6 +381,12 @@ public:
     uint64_t GetIdrRequestsSent() const { return idr_requests_sent_.load(std::memory_order_relaxed); }
     uint64_t GetFrameGapResets() const { return frame_gap_resets_.load(std::memory_order_relaxed); }
     uint64_t GetStalePacketDrops() const { return stale_packet_drops_.load(std::memory_order_relaxed); }
+    uint64_t ConsumeStreamMissedFrames(uint8_t stream_id) {
+        return (stream_id < 4) ? stream_missed_frames_[stream_id].exchange(0, std::memory_order_relaxed) : 0;
+    }
+    uint64_t GetStreamMissedFrames(uint8_t stream_id) const {
+        return (stream_id < 4) ? stream_missed_frames_[stream_id].load(std::memory_order_relaxed) : 0;
+    }
 
     // Pure reusable 4-slot frame reassembler step (shared by ReceiveLoop and unit tests)
     template <typename RequestIdrFn, typename DeliverFn>
@@ -390,7 +399,8 @@ public:
                                     DeliverFn&& on_deliver,
                                     std::atomic<uint64_t>* fec_counter = nullptr,
                                     std::atomic<uint64_t>* gap_counter = nullptr,
-                                    std::atomic<uint64_t>* stale_counter = nullptr) {
+                                    std::atomic<uint64_t>* stale_counter = nullptr,
+                                    std::atomic<uint64_t>* missed_frames_counter = nullptr) {
         if (!hdr || hdr->total_fragments == 0) return;
 
         bool pkt_is_keyframe = (hdr->flags & FLAG_KEYFRAME) != 0;
@@ -577,6 +587,15 @@ public:
             }
 
             if (!candidate) break;
+            if (s.has_delivered_any && missed_frames_counter) {
+                uint16_t expected_next = static_cast<uint16_t>(s.last_delivered_frame_id + 1);
+                if (candidate->frame_id != expected_next) {
+                    int16_t gap_frames = static_cast<int16_t>(candidate->frame_id - expected_next);
+                    if (gap_frames > 0 && gap_frames < 1000) {
+                        missed_frames_counter->fetch_add(static_cast<uint64_t>(gap_frames), std::memory_order_relaxed);
+                    }
+                }
+            }
             candidate->delivered = true;
             s.has_delivered_any = true;
             s.last_delivered_frame_id = candidate->frame_id;
@@ -746,7 +765,8 @@ private:
                 },
                 &fec_recovered_,
                 &frame_gap_resets_,
-                &stale_packet_drops_);
+                &stale_packet_drops_,
+                &stream_missed_frames_[hdr->stream_id]);
         }
     }
 
@@ -773,6 +793,7 @@ private:
     std::atomic<uint64_t> idr_requests_sent_{0};
     std::atomic<uint64_t> frame_gap_resets_{0};
     std::atomic<uint64_t> stale_packet_drops_{0};
+    std::atomic<uint64_t> stream_missed_frames_[4]{};
 
     std::atomic<int64_t> clock_offset_us_{0};
     std::atomic<bool> clock_offset_initialized_{false};

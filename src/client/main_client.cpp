@@ -107,6 +107,8 @@ struct StreamRenderState {
     std::mutex frame_mutex;
     bool has_new_frame = false;
     bool frame_is_p010 = false;
+    bool pending_is_idle = false;
+    bool render_is_idle = false;
     uint32_t frame_width = 1920;
     uint32_t frame_height = 1080;
     int y_pitch = 1920;
@@ -139,16 +141,21 @@ struct StreamRenderState {
     uint64_t perf_ren_frames = 0;
     uint64_t perf_ren_us = 0;
     uint64_t perf_overwritten_frames = 0;
+    uint64_t total_network_dropped = 0;
     uint64_t total_decode_dropped = 0;
     uint64_t total_overwritten_dropped = 0;
     double cumulative_latency_ms = 0.0;
     uint64_t cumulative_latency_samples = 0;
     bool has_prev_present_tp = false;
     std::chrono::steady_clock::time_point prev_frame_present_tp{};
+    uint64_t prev_frame_cap_qpc = 0;
     std::atomic<bool> has_rendered_dirty_frame{false};
+    std::atomic<bool> has_first_present{false};
     std::atomic<bool> was_in_idle_heartbeat{false};
+    std::atomic<uint32_t> cb_delivered_frames{0};
     std::atomic<uint32_t> last_cb_w{0};
     std::atomic<uint32_t> last_cb_h{0};
+    std::atomic<bool> last_cb_p010{false};
     uint64_t last_stream_rx_bytes = 0;
     double measured_stream_mbps = 0.0;
     omni::common::FramePacingTracker pacing_tracker;
@@ -765,11 +772,12 @@ static void RenderStreamWindow(StreamRenderState* s,
             std::snprintf(audio_str, sizeof(audio_str), "--");
         }
         const auto& pace = s->pacing_tracker.GetLastWindowSummary();
-        uint64_t total_drop = s->total_decode_dropped + s->total_overwritten_dropped;
+        uint64_t total_drop = s->total_network_dropped + s->total_decode_dropped + s->total_overwritten_dropped;
         uint64_t total_denom = s->rendered_count + total_drop;
         double drop_pct = (total_denom > 0)
             ? (100.0 * static_cast<double>(total_drop) / static_cast<double>(total_denom))
             : 0.0;
+        uint64_t total_stalls = s->pacing_tracker.GetSessionJank25ms();
 
         char line1[160];
         char line2[160];
@@ -786,10 +794,11 @@ static void RenderStreamWindow(StreamRenderState* s,
                       s->frame_width, s->frame_height, win_w, win_h,
                       is_1to1 ? "1:1 Native" : "Scaled");
         std::snprintf(line3, sizeof(line3),
-                      "Rendered: %llu | Dropped: %llu (%.2f%%) | FEC: %llu",
+                      "Rendered: %llu | Dropped: %llu (%.2f%%) | Stalls: %llu | FEC: %llu",
                       static_cast<unsigned long long>(s->rendered_count),
                       static_cast<unsigned long long>(total_drop),
                       drop_pct,
+                      static_cast<unsigned long long>(total_stalls),
                       static_cast<unsigned long long>(s->fec_recovered));
         std::snprintf(line4, sizeof(line4),
                       "P50: %4.1fms | P95: %4.1fms | Jitter: %4.1fms | Smooth: %5.1f%% [F7]",
@@ -2235,9 +2244,11 @@ int main(int argc, char* argv[]) {
                 uint64_t capture_qpc_us,
                 bool is_p010_hdr10,
                 bool is_idle_heartbeat) {
+                uint32_t seen = state_ptr->cb_delivered_frames.fetch_add(1, std::memory_order_relaxed);
                 if (is_idle_heartbeat &&
-                    !is_p010_hdr10 &&
+                    seen >= 5 &&
                     state_ptr->has_rendered_dirty_frame.load(std::memory_order_acquire) &&
+                    is_p010_hdr10 == state_ptr->last_cb_p010.load(std::memory_order_relaxed) &&
                     width == state_ptr->last_cb_w.load(std::memory_order_relaxed) &&
                     height == state_ptr->last_cb_h.load(std::memory_order_relaxed)) {
                     state_ptr->was_in_idle_heartbeat.store(true, std::memory_order_release);
@@ -2245,6 +2256,7 @@ int main(int argc, char* argv[]) {
                 }
                 state_ptr->last_cb_w.store(width, std::memory_order_relaxed);
                 state_ptr->last_cb_h.store(height, std::memory_order_relaxed);
+                state_ptr->last_cb_p010.store(is_p010_hdr10, std::memory_order_relaxed);
                 if (!is_idle_heartbeat) {
                     state_ptr->has_rendered_dirty_frame.store(true, std::memory_order_release);
                 }
@@ -2263,7 +2275,8 @@ int main(int argc, char* argv[]) {
 
                 {
                     std::lock_guard<std::mutex> lock(state_ptr->frame_mutex);
-                    if (state_ptr->has_new_frame) {
+                    if (state_ptr->has_new_frame && !state_ptr->pending_is_idle &&
+                        state_ptr->has_first_present.load(std::memory_order_acquire)) {
                         state_ptr->perf_overwritten_frames++;
                     }
                     state_ptr->frame_width = width;
@@ -2272,6 +2285,7 @@ int main(int argc, char* argv[]) {
                     state_ptr->uv_pitch = uv_pitch;
                     state_ptr->capture_qpc_us = capture_qpc_us;
                     state_ptr->frame_is_p010 = is_p010_hdr10;
+                    state_ptr->pending_is_idle = is_idle_heartbeat;
                     state_ptr->pending_y.swap(tl_y);
                     state_ptr->pending_uv.swap(tl_uv);
                     state_ptr->has_new_frame = true;
@@ -2493,6 +2507,7 @@ int main(int argc, char* argv[]) {
                     uvp = s->uv_pitch;
                     cap_qpc = s->capture_qpc_us;
                     is_p010 = s->frame_is_p010;
+                    s->render_is_idle = s->pending_is_idle;
                     s->has_new_frame = false;
                     s->rendered_count++;
                     got_frame = true;
@@ -2564,7 +2579,9 @@ int main(int argc, char* argv[]) {
             }
 
             auto frame_now = std::chrono::steady_clock::now();
-            s->fps_frame_counter++;
+            if (!s->render_is_idle) {
+                s->fps_frame_counter++;
+            }
             auto fps_dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(frame_now - s->last_fps_tick).count();
             if (fps_dt_ms >= 500) {
                 s->current_fps = (static_cast<double>(s->fps_frame_counter) * 1000.0) / static_cast<double>(fps_dt_ms);
@@ -2599,14 +2616,25 @@ int main(int argc, char* argv[]) {
             }
 
             RenderStreamWindow(s, host_display_label, show_fps_hud, session_palette, host_node_name, client_node_name);
+            s->has_first_present.store(true, std::memory_order_release);
             s->last_present_time = std::chrono::steady_clock::now();
-            if (s->has_prev_present_tp && !s->was_in_idle_heartbeat.exchange(false, std::memory_order_acq_rel)) {
+            bool skip_idle_interval = s->render_is_idle ||
+                                      s->was_in_idle_heartbeat.exchange(false, std::memory_order_acq_rel);
+            if (skip_idle_interval) {
+                s->pacing_tracker.ResetCadence();
+            } else if (s->has_prev_present_tp) {
                 double dt_ms = std::chrono::duration<double, std::milli>(
                     s->last_present_time - s->prev_frame_present_tp).count();
-                s->pacing_tracker.RecordPresentInterval(dt_ms);
+                double host_cap_dt_ms = (s->prev_frame_cap_qpc > 0 && cap_qpc > s->prev_frame_cap_qpc)
+                    ? (static_cast<double>(cap_qpc - s->prev_frame_cap_qpc) / 1000.0)
+                    : -1.0;
+                s->pacing_tracker.RecordPresentInterval(dt_ms, host_cap_dt_ms);
             }
-            s->prev_frame_present_tp = s->last_present_time;
-            s->has_prev_present_tp = true;
+            if (!s->render_is_idle) {
+                s->prev_frame_present_tp = s->last_present_time;
+                s->prev_frame_cap_qpc = cap_qpc;
+                s->has_prev_present_tp = true;
+            }
             uint64_t ren_elapsed_us = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(s->last_present_time - ren_t0).count());
             if (ren_elapsed_us >= 20'000) {
@@ -3448,8 +3476,10 @@ int main(int argc, char* argv[]) {
                 for (size_t i = 0; i < streams.size(); ++i) {
                     auto* s = streams[i].get();
                     auto dstats = decoders[i]->ConsumePerfStats();
+                    uint64_t net_missed = net_engine.ConsumeStreamMissedFrames(static_cast<uint8_t>(i));
+                    s->total_network_dropped += net_missed;
                     auto pace = s->pacing_tracker.ConsumeWindow(
-                        s->perf_ren_frames, dstats.dropped_queue, s->perf_overwritten_frames);
+                        s->perf_ren_frames, dstats.dropped_queue, s->perf_overwritten_frames, net_missed);
                     s->total_decode_dropped += dstats.dropped_queue;
                     s->total_overwritten_dropped += s->perf_overwritten_frames;
 
@@ -3586,6 +3616,16 @@ int main(int argc, char* argv[]) {
             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ui_redraw).count() >= ui_redraw_ms) {
                 last_ui_redraw = now;
                 for (auto& s : streams) {
+                    auto fps_idle_dt = std::chrono::duration_cast<std::chrono::milliseconds>(now - s->last_fps_tick).count();
+                    if (fps_idle_dt >= 500) {
+                        s->current_fps = (static_cast<double>(s->fps_frame_counter) * 1000.0) / static_cast<double>(fps_idle_dt);
+                        s->fps_frame_counter = 0;
+                        s->last_fps_tick = now;
+                    }
+                    uint64_t live_net_missed = net_engine.ConsumeStreamMissedFrames(static_cast<uint8_t>(s->stream_id));
+                    if (live_net_missed > 0) {
+                        s->total_network_dropped += live_net_missed;
+                    }
                     bool conn_active = IsStreamInConnectingStage(s.get(), now);
                     int64_t per_stream_ms = conn_active ? 16 : 250;
                     if ((s->toolbar_open || conn_active || show_fps_hud || s->ui_dirty) &&
@@ -3660,12 +3700,14 @@ int main(int argc, char* argv[]) {
                             std::chrono::steady_clock::now() - start_time).count()).c_str());
         for (size_t i = 0; i < streams.size(); ++i) {
             auto dstats = decoders[i]->ConsumePerfStats();
+            streams[i]->total_network_dropped += net_engine.ConsumeStreamMissedFrames(static_cast<uint8_t>(i));
             streams[i]->total_decode_dropped += dstats.dropped_queue;
             streams[i]->total_overwritten_dropped += streams[i]->perf_overwritten_frames;
             uint64_t dec_cnt = decoders[i]->GetDecodedFrames();
             uint64_t ren_cnt = streams[i]->rendered_count;
             auto sess_pace = streams[i]->pacing_tracker.GetSessionSummary(
-                ren_cnt, streams[i]->total_decode_dropped, streams[i]->total_overwritten_dropped);
+                ren_cnt, streams[i]->total_decode_dropped, streams[i]->total_overwritten_dropped,
+                streams[i]->total_network_dropped);
             double avg_vid_lat = (streams[i]->cumulative_latency_samples > 0)
                 ? (streams[i]->cumulative_latency_ms / static_cast<double>(streams[i]->cumulative_latency_samples))
                 : 0.0;

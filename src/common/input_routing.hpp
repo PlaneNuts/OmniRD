@@ -178,47 +178,32 @@ inline int64_t ComputeMouseMotionFlushIntervalUs(bool is_relative) {
 }
 
 // Adaptive idle heartbeat interval:
-// - Holds rock-solid 60+ FPS (16ms floor) for 10.0s after any pixel change or remote input
-//   (covers window dragging, hover transitions, gaming HUDs, and video frame pacing gaps without micro-freezes)
-// - Maintains ~55 FPS (18ms floor, strictly well below 25ms Jank25ms threshold even with 2-4ms OS jitter)
-//   on quiet/idle monitors so secondary displays never report jank spikes and HW VEnc clocks stay warm.
-inline int64_t ComputeIdleFloorIntervalUs(int64_t us_since_last_activity) {
-    if (us_since_last_activity < 10'000'000) return 16'000;
-    return 18'000;
+// When pixels are static, do NOT spam 60 FPS duplicate encodes (which steal single-NVENC VBlanks
+// on multi-monitor hosts and disguise mid-drag stalls as 60 FPS on the Client Stats HUD).
+// Instead, hold off duplicate heartbeats for 250ms so:
+//   1. 100% of GPU VEnc headroom goes to real DWM Dirty frames during drags & minimize/maximize animations,
+//   2. Any 25..250ms mid-motion VSync miss is truthfully measured as Jank/Stall on the Client HUD, and
+//   3. Genuine idle periods (>=250ms) emit lightweight 4-5 FPS FLAG_IDLE_HEARTBEAT keepalives (<0.03 Mbps).
+inline int64_t ComputeIdleFloorIntervalUs(int64_t us_since_last_dirty) {
+    if (us_since_last_dirty < 250'000) return 250'000;
+    return 200'000;
 }
 
-// Refresh-aware keepalive floor: on 60 Hz panels (~16,667 us VBlank), firing an idle keepalive at
-// 16,000 us right after a real Dirty frame creates a "71-74 FPS" duplicate-frame phase beat.
-// Holding back ONLY within 19,000 us of the last Dirty flip suppresses duplicate pre-VBlank
-// keepalives during 60 FPS animations, while keeping true idle / <60 FPS regions on the 16,000 us (60 FPS)
-// cadence (preventing the 20,000 us / 50 Hz drop and 25ms jank).
-inline int64_t ComputeRefreshAwareIdleFloorIntervalUs(int64_t us_since_last_activity,
+inline int64_t ComputeRefreshAwareIdleFloorIntervalUs(int64_t /*us_since_last_activity*/,
                                                       int64_t us_since_last_dirty,
-                                                      uint32_t display_refresh_hz) {
-    // Keep full 60 Hz headroom while a monitor is animating/settling (<1.5s since last pixel change)
-    // or right after user input (<1.0s), suppressing 60 Hz pre-VBlank duplicate idle ticks (<19ms).
-    if (us_since_last_dirty < 1'500'000 || us_since_last_activity < 1'000'000) {
-        int64_t floor_us = ComputeIdleFloorIntervalUs(us_since_last_activity);
-        if (display_refresh_hz > 0 && display_refresh_hz <= 65 && us_since_last_dirty < 19'000) {
-            floor_us = std::max<int64_t>(floor_us, 19'000);
-        }
-        return floor_us;
-    }
-    // After 1.5s with zero dirty pixels and no input, relax to 15 FPS then 5 FPS keepalive
-    // so untouched displays stop saturating NVENC, D3D11VA, and LAN bandwidth.
-    if (us_since_last_dirty < 4'000'000) {
-        return 66'667;
-    }
-    return 200'000;
+                                                      uint32_t /*display_refresh_hz*/) {
+    return ComputeIdleFloorIntervalUs(us_since_last_dirty);
 }
 
 inline uint32_t ComputeDxgiAcquireTimeoutMs(int64_t us_since_last_activity,
                                             int64_t us_since_last_dirty) {
+    // Note: IDXGIOutputDuplication::AcquireNextFrame is kernel-event-driven and wakes in <0.05ms
+    // immediately on ANY DWM VBlank regardless of timeout_ms; timeout_ms only governs wakeup rate when static.
     if (us_since_last_dirty < 1'500'000 || us_since_last_activity < 1'500'000) {
-        return 1u;
+        return 2u;
     }
     if (us_since_last_dirty < 4'000'000) {
-        return 4u;
+        return 8u;
     }
     return 16u;
 }

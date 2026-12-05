@@ -187,6 +187,10 @@ public:
         force_idr_.store(true, std::memory_order_release);
     }
 
+    void SetContextMutex(std::mutex* mtx) {
+        shared_ctx_mutex_ = mtx;
+    }
+
     void SetNextFrameIdle(bool is_idle) {
         next_frame_is_idle_.store(is_idle, std::memory_order_release);
     }
@@ -537,7 +541,12 @@ public:
 
         // If input is FP16 HDR, dispatch universal GPU pixel shader (FP16 -> PQ R10G10B10A2 or SDR BGRA8)
         if (input_is_fp16_ && hdr_vs_ && hdr_ps_ && hdr_srv_ && hdr_rtv_) {
-            DispatchHdrConvertLocked();
+            if (shared_ctx_mutex_) {
+                std::lock_guard<std::mutex> clk(*shared_ctx_mutex_);
+                DispatchHdrConvertLocked();
+            } else {
+                DispatchHdrConvertLocked();
+            }
         }
 
         if (use_mf_fallback_) {
@@ -567,10 +576,10 @@ public:
         pic_params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         pic_params.inputTimeStamp = capture_qpc_us;
 
-        // Force IDR during initial settle (frames 1,2,15,45), on-demand, or periodic ~180 frames (active only)
-        if (frame_id <= 2 || frame_id == 15 || frame_id == 45 ||
-            force_idr_.exchange(false, std::memory_order_acq_rel) ||
-            (!emitting_idle_frame_.load(std::memory_order_relaxed) && (frame_id % 600 == 0))) {
+        // Force IDR on Frame #1, Frame #30 settle, or on-demand (topology/client IDR request).
+        // Avoid back-to-back IDRs on Frames 1..4 and unsolicited 5-10s IDR bursts when 0 packets are lost.
+        bool forced_now = force_idr_.exchange(false, std::memory_order_acq_rel);
+        if (frame_id == 1 || frame_id == 30 || (forced_now && frame_id > 2)) {
             pic_params.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         }
 
@@ -1056,18 +1065,18 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 api->SetValue(&CODECAPI_AVLowLatencyMode, &v_low);
                 VARIANT v_bf = {}; v_bf.vt = VT_UI4; v_bf.ulVal = 0;
                 api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bf);
-                VARIANT v_gop = {}; v_gop.vt = VT_UI4; v_gop.ulVal = 600;
+                VARIANT v_gop = {}; v_gop.vt = VT_UI4; v_gop.ulVal = 3600; // 60s GOP avoids 5s 678KB IDR stalls; client requests IDR on any gap
                 api->SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
                 VARIANT v_qvs = {}; v_qvs.vt = VT_UI4; v_qvs.ulVal = 0; // Ultra-low latency speed bias
                 api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);
 
-                // Prefer Quality-mode VBR so static desktops emit tiny P-skip frames (<0.2 Mbps)
-                // instead of padding idle textures to 30 Mbps average bitrate.
+                // Prefer Quality-mode VBR (Quality=74 + MaxQP=34) so static desktops emit tiny P-skip frames (<0.1 Mbps)
+                // while complex wallpapers stay ~200 KB on keyframes instead of 678 KB IDR bursts.
                 VARIANT v_rc = {}; v_rc.vt = VT_UI4; v_rc.ulVal = eAVEncCommonRateControlMode_Quality;
                 if (SUCCEEDED(api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc))) {
-                    VARIANT v_qual = {}; v_qual.vt = VT_UI4; v_qual.ulVal = 82;
+                    VARIANT v_qual = {}; v_qual.vt = VT_UI4; v_qual.ulVal = 74;
                     api->SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
-                    VARIANT v_max = {}; v_max.vt = VT_UI4; v_max.ulVal = bitrate_bps * 3 / 2;
+                    VARIANT v_max = {}; v_max.vt = VT_UI4; v_max.ulVal = bitrate_bps;
                     api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
                 } else {
                     v_rc.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
@@ -1075,15 +1084,17 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                         v_rc.ulVal = eAVEncCommonRateControlMode_CBR;
                         api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
                     }
-                    VARIANT v_qual = {}; v_qual.vt = VT_UI4; v_qual.ulVal = 82;
+                    VARIANT v_qual = {}; v_qual.vt = VT_UI4; v_qual.ulVal = 74;
                     api->SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
                     VARIANT v_br = {}; v_br.vt = VT_UI4;
-                    v_br.ulVal = std::clamp<UINT32>(bitrate_bps / 6, 4'000'000u, 8'000'000u);
+                    v_br.ulVal = std::clamp<UINT32>(bitrate_bps / 5, 4'000'000u, 10'000'000u);
                     api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_br);
-                    VARIANT v_max = {}; v_max.vt = VT_UI4; v_max.ulVal = bitrate_bps * 3 / 2;
+                    VARIANT v_max = {}; v_max.vt = VT_UI4; v_max.ulVal = bitrate_bps;
                     api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
                 }
-                VARIANT v_buf = {}; v_buf.vt = VT_UI4; v_buf.ulVal = std::max<UINT32>(bitrate_bps / 5, 5'000'000u);
+                VARIANT v_max_qp = {}; v_max_qp.vt = VT_UI4; v_max_qp.ulVal = 34;
+                api->SetValue(&CODECAPI_AVEncVideoMaxQP, &v_max_qp);
+                VARIANT v_buf = {}; v_buf.vt = VT_UI4; v_buf.ulVal = std::max<UINT32>(bitrate_bps / 5, 4'000'000u);
                 api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v_buf);
             };
             if (SUCCEEDED(mft.As(&capi)) && capi) {
@@ -1095,7 +1106,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
             out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_bps);
-            out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, 600);
+            out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, 3600);
             out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
             out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
             MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, enc_w_, enc_h_);
@@ -1512,11 +1523,18 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             D3D11_VIDEO_PROCESSOR_STREAM stream = {};
             stream.Enable = TRUE;
             stream.pInputSurface = vp_in_view_.Get();
-            if (FAILED(video_ctx_->VideoProcessorBlt(video_proc_.Get(), vp_out_views_[slot].Get(), 0, 1, &stream))) {
+            HRESULT hr_vp = S_OK;
+            if (shared_ctx_mutex_) {
+                std::lock_guard<std::mutex> clk(*shared_ctx_mutex_);
+                hr_vp = video_ctx_->VideoProcessorBlt(video_proc_.Get(), vp_out_views_[slot].Get(), 0, 1, &stream);
+                if (SUCCEEDED(hr_vp)) d3d_context_->Flush();
+            } else {
+                hr_vp = video_ctx_->VideoProcessorBlt(video_proc_.Get(), vp_out_views_[slot].Get(), 0, 1, &stream);
+                if (SUCCEEDED(hr_vp)) d3d_context_->Flush();
+            }
+            if (FAILED(hr_vp)) {
                 return false;
             }
-            // Flush immediate context so the MFT's D3D11 device context sees the completed NV12 surface immediately
-            d3d_context_->Flush();
             ComPtr<IMFMediaBuffer> dxgi_buf;
             if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12_gpu_ring_[slot].Get(), 0, FALSE, dxgi_buf.GetAddressOf())) || !dxgi_buf) {
                 return false;
@@ -1531,14 +1549,42 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             sample_to_feed->AddBuffer(dxgi_buf.Get());
         } else {
             if (!staging_texture_) return false;
-            if (enc_w_ == width_ && enc_h_ == height_) {
-                d3d_context_->CopyResource(staging_texture_.Get(), src_tex);
-            } else {
-                D3D11_BOX src_box = { 0, 0, 0, enc_w_, enc_h_, 1 };
-                d3d_context_->CopySubresourceRegion(staging_texture_.Get(), 0, 0, 0, 0, src_tex, 0, &src_box);
+            const size_t nv12_bytes_sz = static_cast<size_t>(enc_w_) * enc_h_ * 3 / 2;
+            DWORD nv12_bytes = static_cast<DWORD>(nv12_bytes_sz);
+            if (!mf_in_buf_ || !mf_in_sample_) {
+                MFCreateMemoryBuffer(nv12_bytes, mf_in_buf_.GetAddressOf());
+                MFCreateSample(mf_in_sample_.GetAddressOf());
+                if (mf_in_sample_ && mf_in_buf_) mf_in_sample_->AddBuffer(mf_in_buf_.Get());
             }
-            D3D11_MAPPED_SUBRESOURCE mapped = {};
-            HRESULT hr_map = d3d_context_->Map(staging_texture_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+
+            bool wrote_direct = false;
+            HRESULT hr_map = S_OK;
+            auto copy_and_convert = [&]() {
+                if (enc_w_ == width_ && enc_h_ == height_) {
+                    d3d_context_->CopyResource(staging_texture_.Get(), src_tex);
+                } else {
+                    D3D11_BOX src_box = { 0, 0, 0, enc_w_, enc_h_, 1 };
+                    d3d_context_->CopySubresourceRegion(staging_texture_.Get(), 0, 0, 0, 0, src_tex, 0, &src_box);
+                }
+                D3D11_MAPPED_SUBRESOURCE mapped = {};
+                hr_map = d3d_context_->Map(staging_texture_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+                if (SUCCEEDED(hr_map)) {
+                    BYTE* mf_dst = nullptr;
+                    if (mf_in_buf_ && SUCCEEDED(mf_in_buf_->Lock(&mf_dst, nullptr, nullptr)) && mf_dst) {
+                        ConvertBgraToNv12Sse2(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, mf_dst, enc_w_, enc_h_);
+                        mf_in_buf_->Unlock();
+                        mf_in_buf_->SetCurrentLength(nv12_bytes);
+                        wrote_direct = true;
+                    }
+                    d3d_context_->Unmap(staging_texture_.Get(), 0);
+                }
+            };
+            if (shared_ctx_mutex_) {
+                std::lock_guard<std::mutex> clk(*shared_ctx_mutex_);
+                copy_and_convert();
+            } else {
+                copy_and_convert();
+            }
             if (FAILED(hr_map)) {
                 if (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000) {
                     last_mf_err_log_us_ = capture_qpc_us;
@@ -1548,31 +1594,12 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 }
                 return false;
             }
-
-            const size_t nv12_bytes_sz = static_cast<size_t>(enc_w_) * enc_h_ * 3 / 2;
-            DWORD nv12_bytes = static_cast<DWORD>(nv12_bytes_sz);
-            if (!mf_in_buf_ || !mf_in_sample_) {
-                MFCreateMemoryBuffer(nv12_bytes, mf_in_buf_.GetAddressOf());
-                MFCreateSample(mf_in_sample_.GetAddressOf());
-                if (mf_in_sample_ && mf_in_buf_) mf_in_sample_->AddBuffer(mf_in_buf_.Get());
-            }
-
-            BYTE* mf_dst = nullptr;
-            bool wrote_direct = false;
-            if (mf_in_buf_ && SUCCEEDED(mf_in_buf_->Lock(&mf_dst, nullptr, nullptr)) && mf_dst) {
-                ConvertBgraToNv12Sse2(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, mf_dst, enc_w_, enc_h_);
-                mf_in_buf_->Unlock();
-                mf_in_buf_->SetCurrentLength(nv12_bytes);
-                wrote_direct = true;
-            }
-            d3d_context_->Unmap(staging_texture_.Get(), 0);
             if (!wrote_direct) return false;
             sample_to_feed = mf_in_sample_;
         }
 
         if (frame_id == 1 || frame_id == 30 ||
-            force_idr_.exchange(false, std::memory_order_acq_rel) ||
-            (!emitting_idle_frame_.load(std::memory_order_relaxed) && (frame_id % 900 == 0))) {
+            force_idr_.exchange(false, std::memory_order_acq_rel)) {
             if (mf_codec_api_) {
                 VARIANT v_idr = {};
                 v_idr.vt = VT_UI4;
@@ -1685,6 +1712,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     std::atomic<uint64_t> perf_enc_us_{0};
     std::atomic<uint64_t> perf_enc_bytes_{0};
     std::mutex encode_mutex_;
+    std::mutex* shared_ctx_mutex_ = nullptr;
     EncodedPacketCallback packet_callback_;
 };
 
