@@ -2198,9 +2198,9 @@ void TestMttVddConfigAndAllResolutions() {
     std::string sig_c = ParsecVddManager::BuildMttConfigSignature(2, true, custom_res);
     OMNI_CHECK(sig_a != sig_b, "Different monitor counts must produce distinct MttVDD config signatures");
     OMNI_CHECK(sig_a != sig_c, "HDR state change must produce distinct MttVDD config signature");
-    OMNI_CHECK(sig_a.find("hwc0") != std::string::npos, "MttVDD config signature must assert HardwareCursor=false");
+    OMNI_CHECK(sig_a.find("hwc1") != std::string::npos, "MttVDD config signature must assert HardwareCursor=true");
 
-    // Verify WriteMttSettingsXml includes HardwareCursor=false, exact count, and standard + ultrawide + 5K + custom sizes
+    // Verify WriteMttSettingsXml includes HardwareCursor=true, exact count, and standard + ultrawide + 5K + custom sizes
     char tmp_dir[MAX_PATH] = {};
     GetTempPathA(MAX_PATH, tmp_dir);
     std::string test_vdd_dir = std::string(tmp_dir) + "omni_rd_test_mttvdd";
@@ -2215,8 +2215,8 @@ void TestMttVddConfigAndAllResolutions() {
     RemoveDirectoryA(test_vdd_dir.c_str());
     OMNI_CHECK(content.find("<count>2</count>") != std::string::npos, "XML must match exact requested monitor count");
     OMNI_CHECK(content.find("<options>") != std::string::npos, "XML must use v25.7.23 <options> block");
-    OMNI_CHECK(content.find("<HardwareCursor>false</HardwareCursor>") != std::string::npos,
-                "XML must disable HardwareCursor to avoid MttVDD shared cursor event contention");
+    OMNI_CHECK(content.find("<HardwareCursor>true</HardwareCursor>") != std::string::npos,
+                "XML must enable HardwareCursor so the Host cursor never trails behind the local Client cursor");
     OMNI_CHECK(content.find("<SDR10bit>false</SDR10bit>") != std::string::npos, "SDR10bit must stay false to avoid HDRPlus conflict");
     OMNI_CHECK(content.find("<width>1920</width>") != std::string::npos, "XML must support 1080p");
     OMNI_CHECK(content.find("<width>3440</width>") != std::string::npos, "XML must support 21:9 ultrawide 3440x1440");
@@ -2224,6 +2224,27 @@ void TestMttVddConfigAndAllResolutions() {
     OMNI_CHECK(content.find("<width>1720</width>") != std::string::npos, "XML must inject custom client resolutions");
     OMNI_CHECK(content.find("<g_refresh_rate>240</g_refresh_rate>") == std::string::npos,
                 "Refresh rates must stay <= 144Hz so pixelRate never overflows MttVDD v25.7.23 32-bit math");
+
+    // Verify runtime stream_tuning.ini parsing & WGC-on-VDD Auto backend selection policy
+    {
+        using namespace omni::common;
+        HostStreamTuning def_t = ParseHostStreamTuningIni("# comment\n; empty\n");
+        OMNI_CHECK(def_t.capture == CaptureBackendPreference::Auto, "Default capture tuning must be Auto");
+        OMNI_CHECK(def_t.encoder == EncoderBackendPreference::Auto, "Default encoder tuning must be Auto");
+        OMNI_CHECK(ShouldPreferWgcCapture(CaptureBackendPreference::Auto, true, false),
+                    "Auto capture must prefer WGC on virtual displays (MttVDD) in interactive sessions");
+        OMNI_CHECK(!ShouldPreferWgcCapture(CaptureBackendPreference::Auto, false, false),
+                    "Auto capture must keep DXGI_DD on physical displays");
+        OMNI_CHECK(!ShouldPreferWgcCapture(CaptureBackendPreference::Auto, true, true),
+                    "Auto capture must disable WGC inside SM_REMOTESESSION");
+
+        HostStreamTuning ov_t = ParseHostStreamTuningIni("capture = dxgi\nencoder = sw # test\n");
+        OMNI_CHECK(ov_t.capture == CaptureBackendPreference::Dxgi, "INI capture=dxgi must parse as Dxgi");
+        OMNI_CHECK(ov_t.encoder == EncoderBackendPreference::Software, "INI encoder=sw must parse as Software");
+        OMNI_CHECK(!ShouldPreferWgcCapture(ov_t.capture, true, false), "Explicit dxgi override must disable WGC on VDD");
+        OMNI_CHECK(ShouldPreferWgcCapture(ParseCaptureBackendPreference("wgc"), false, false),
+                    "Explicit wgc override must enable WGC even on physical displays");
+    }
 }
 
 void TestTaskbarMergeAndTrayMonitorMapping() {

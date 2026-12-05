@@ -561,6 +561,11 @@ struct HostStreamPipeline {
             return;
         }
 
+        const omni::common::HostStreamTuning stream_tuning = omni::common::LoadHostStreamTuning();
+        OMNI_LOG_INFO("[Pipeline] StreamTuning: capture=%s encoder=%s",
+                       omni::common::CaptureBackendPreferenceName(stream_tuning.capture),
+                       omni::common::EncoderBackendPreferenceName(stream_tuning.encoder));
+
         bool added_any = false;
         for (size_t i = 0; i < available && capturers.size() < target_count; ++i) {
             // Skip any display output already captured by an active stream
@@ -584,6 +589,7 @@ struct HostStreamPipeline {
             }
 
             auto cap = std::make_unique<DxgiDisplayCapturer>(outputs[i]);
+            cap->SetCaptureBackendPreference(stream_tuning.capture);
             cap->SetDisplayAwakeFlag(&g_host_displays_awake);
             // In multi-monitor mode, pace each stream cleanly to 60 FPS so Stream 0 never bursts to 120 FPS
             // and starves Stream 1/2 on single-NVENC GPUs (e.g. GTX 750 Ti).
@@ -608,6 +614,7 @@ struct HostStreamPipeline {
             }
 
             auto enc = std::make_unique<NvencD3D11Encoder>(sid);
+            enc->SetEncoderBackendPreference(stream_tuning.encoder);
             enc->SetContextMutex(cap->GetContextMutex());
             bool allow_hdr10 = client_hdr_enabled_.load(std::memory_order_acquire);
             uint32_t stream_fps = std::clamp<uint32_t>(cap->GetRefreshHz() > 0 ? cap->GetRefreshHz() : 60u, 60u, 120u);
@@ -832,12 +839,19 @@ struct HostStreamPipeline {
             }
             double enc_fps = static_cast<double>(enc_frames) / secs;
 
+            uint64_t cap_overwr = 0, cap_stalls = 0;
+            double cap_max_gap_ms = 0.0;
+            cap->ConsumePerfExtras(cap_overwr, cap_stalls, cap_max_gap_ms);
+
             OMNI_LOG_PERF(LOG_LEVEL_INFO,
-                           "[Stream %zu | %ux%u] CapFps=%.1f CapAvgMs=%.2f Dirty=%llu Idle=%llu (%s) | EncFps=%.1f EncAvgMs=%.2f AvgKB=%.1f (%s)",
+                           "[Stream %zu | %ux%u] CapFps=%.1f CapAvgMs=%.2f Dirty=%llu Idle=%llu Overwr=%llu Stall40ms=%llu MaxGapMs=%.1f (%s) | EncFps=%.1f EncAvgMs=%.2f AvgKB=%.1f (%s)",
                            i, cap->GetWidth(), cap->GetHeight(),
                            cap_fps, cap_avg_ms,
                            static_cast<unsigned long long>(cap_dirty),
                            static_cast<unsigned long long>(cap_idle),
+                           static_cast<unsigned long long>(cap_overwr),
+                           static_cast<unsigned long long>(cap_stalls),
+                           cap_max_gap_ms,
                            cap->GetBackendName(),
                            enc_fps, enc_avg_ms, enc_avg_kb, enc_backend);
         }

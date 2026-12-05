@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "nvEncodeAPI.h"
+#include "../common/input_routing.hpp"
 #include "../common/protocol.h"
 #include <d3dcompiler.h>
 
@@ -240,6 +241,10 @@ public:
         return ok;
     }
 
+    void SetEncoderBackendPreference(omni::common::EncoderBackendPreference pref) {
+        encoder_pref_ = pref;
+    }
+
     bool Initialize(ID3D11Device* d3d_device, ID3D11Texture2D* shared_gpu_texture,
                     uint32_t width, uint32_t height, uint32_t fps = 240,
                     uint32_t bitrate_bps = 35'000'000, bool allow_hevc_hdr10 = false) {
@@ -263,7 +268,8 @@ public:
         input_is_fp16_ = (src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
 
         // 1. If input is FP16 HDR and client supports HEVC Main10 HDR10, try NVENC HEVC Main10 + PQ CS
-        if (input_is_fp16_ && allow_hevc_hdr10) {
+        const bool force_software = (encoder_pref_ == omni::common::EncoderBackendPreference::Software);
+        if (!force_software && input_is_fp16_ && allow_hevc_hdr10) {
             if (InitHdrComputePipeline(true) && TryInitNvenc(fps, bitrate_bps, true)) {
                 use_mf_fallback_ = false;
                 is_hevc_.store(true, std::memory_order_release);
@@ -285,32 +291,36 @@ public:
             }
         }
 
-        if (TryInitNvenc(fps, bitrate_bps, false)) {
-            use_mf_fallback_ = false;
-            is_hevc_.store(false, std::memory_order_release);
-            is_hdr10_.store(false, std::memory_order_release);
-            initialized_ = true;
-            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[NVENC Stream %u] Initialized Hardware H.264 Encoder (%ux%u @ %u fps, %u Mbps%s)",
-                          stream_id_, width_, height_, fps, bitrate_bps / 1'000'000,
-                          input_is_fp16_ ? ", FP16->SDR ToneMap" : "");
-            return true;
-        }
-        ReleaseNvencOnlyLocked();
+        if (!force_software) {
+            if (TryInitNvenc(fps, bitrate_bps, false)) {
+                use_mf_fallback_ = false;
+                is_hevc_.store(false, std::memory_order_release);
+                is_hdr10_.store(false, std::memory_order_release);
+                initialized_ = true;
+                OMNI_LOG_ENC(LOG_LEVEL_INFO, "[NVENC Stream %u] Initialized Hardware H.264 Encoder (%ux%u @ %u fps, %u Mbps%s)",
+                              stream_id_, width_, height_, fps, bitrate_bps / 1'000'000,
+                              input_is_fp16_ ? ", FP16->SDR ToneMap" : "");
+                return true;
+            }
+            ReleaseNvencOnlyLocked();
 
-        // Tier 1.5: Hardware Media Foundation H.264 MFT (NVIDIA H.264 Encoder MFT / AMD AMF / Intel QSV).
-        // Unlocks full 60+ FPS hardware VEnc on Maxwell Gen 1 (GTX 750 Ti), older NVIDIA drivers (<570),
-        // AMD, and Intel GPUs without depending on NVENC SDK 13.1!
-        if (TryInitMfHardwareEncoder(fps, bitrate_bps)) {
-            use_mf_fallback_ = true;
-            is_hevc_.store(false, std::memory_order_release);
-            is_hdr10_.store(false, std::memory_order_release);
-            initialized_ = true;
-            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[MF-HW Stream %u] Initialized Hardware Media Foundation H.264 Encoder '%s' (%ux%u @ %u fps, %u Mbps, zero_copy=%d)",
-                          stream_id_, mf_encoder_name_.c_str(), enc_w_, enc_h_, fps, bitrate_bps / 1'000'000,
-                          mf_hw_d3d11_zero_copy_ ? 1 : 0);
-            return true;
+            // Tier 1.5: Hardware Media Foundation H.264 MFT (NVIDIA H.264 Encoder MFT / AMD AMF / Intel QSV).
+            // Unlocks full 60+ FPS hardware VEnc on Maxwell Gen 1 (GTX 750 Ti), older NVIDIA drivers (<570),
+            // AMD, and Intel GPUs without depending on NVENC SDK 13.1!
+            if (TryInitMfHardwareEncoder(fps, bitrate_bps)) {
+                use_mf_fallback_ = true;
+                is_hevc_.store(false, std::memory_order_release);
+                is_hdr10_.store(false, std::memory_order_release);
+                initialized_ = true;
+                OMNI_LOG_ENC(LOG_LEVEL_INFO, "[MF-HW Stream %u] Initialized Hardware Media Foundation H.264 Encoder '%s' (%ux%u @ %u fps, %u Mbps, zero_copy=%d)",
+                              stream_id_, mf_encoder_name_.c_str(), enc_w_, enc_h_, fps, bitrate_bps / 1'000'000,
+                              mf_hw_d3d11_zero_copy_ ? 1 : 0);
+                return true;
+            }
+            ReleaseMfOnlyLocked();
+        } else {
+            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[Encoder %u] Runtime tuning forced Software H.264 encoder (encoder=sw)", stream_id_);
         }
-        ReleaseMfOnlyLocked();
 
         std::printf("[Encoder %u] Hardware encoders unavailable; falling back to CPU Media Foundation H.264 Encoder...\n",
                     stream_id_);
@@ -1687,6 +1697,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     ComPtr<ID3D11VideoProcessorOutputView> vp_out_views_[kNv12RingSize];
     ComPtr<ID3D11Texture2D> nv12_gpu_ring_[kNv12RingSize];
     size_t nv12_ring_idx_ = 0;
+    omni::common::EncoderBackendPreference encoder_pref_ = omni::common::EncoderBackendPreference::Auto;
     bool mf_is_async_hw_ = false;
     bool mf_hw_d3d11_zero_copy_ = false;
     std::string mf_encoder_name_;

@@ -1,8 +1,13 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
 #include <limits>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace omni::common {
@@ -343,6 +348,115 @@ inline bool ShouldSetExtendedKeyFlag(uint32_t vk, uint32_t wire_scan_code) {
         return false; // Explicitly non-extended numpad scan code tagged by client
     }
     return IsStandardExtendedKeyVk(vk);
+}
+
+enum class CaptureBackendPreference : int {
+    Auto = 0, // Prefer WGC on MttVDD/Parsec virtual displays (avoids multi-monitor DXGI_DD droughts), DXGI on physical displays
+    Wgc  = 1, // Force Windows.Graphics.Capture (with DXGI/GDI fallback)
+    Dxgi = 2  // Force DXGI Desktop Duplication (with WGC/GDI fallback)
+};
+
+enum class EncoderBackendPreference : int {
+    Auto     = 0, // NVENC -> MF-HW -> MF-SW
+    Hardware = 1, // Same as Auto (explicit hardware preference)
+    Software = 2  // Force MF-SW CPU H.264 encoder (for isolating GPU MFT/DWM contention)
+};
+
+struct HostStreamTuning {
+    CaptureBackendPreference capture = CaptureBackendPreference::Auto;
+    EncoderBackendPreference encoder = EncoderBackendPreference::Auto;
+};
+
+inline std::string TrimLowerAscii(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
+    std::string out;
+    out.reserve(end - start);
+    for (size_t i = start; i < end; ++i) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(s[i]))));
+    }
+    return out;
+}
+
+inline CaptureBackendPreference ParseCaptureBackendPreference(const std::string& val) {
+    std::string v = TrimLowerAscii(val);
+    if (v == "wgc" || v == "wgc_d3d11") return CaptureBackendPreference::Wgc;
+    if (v == "dxgi" || v == "dxgi_dd" || v == "dd") return CaptureBackendPreference::Dxgi;
+    return CaptureBackendPreference::Auto;
+}
+
+inline EncoderBackendPreference ParseEncoderBackendPreference(const std::string& val) {
+    std::string v = TrimLowerAscii(val);
+    if (v == "sw" || v == "software" || v == "cpu" || v == "mf_sw") return EncoderBackendPreference::Software;
+    if (v == "hw" || v == "hardware" || v == "gpu" || v == "nvenc" || v == "mf_hw") return EncoderBackendPreference::Hardware;
+    return EncoderBackendPreference::Auto;
+}
+
+inline const char* CaptureBackendPreferenceName(CaptureBackendPreference p) {
+    switch (p) {
+        case CaptureBackendPreference::Wgc:  return "wgc";
+        case CaptureBackendPreference::Dxgi: return "dxgi";
+        default:                             return "auto";
+    }
+}
+
+inline const char* EncoderBackendPreferenceName(EncoderBackendPreference p) {
+    switch (p) {
+        case EncoderBackendPreference::Hardware: return "hw";
+        case EncoderBackendPreference::Software: return "sw";
+        default:                                 return "auto";
+    }
+}
+
+inline bool ShouldPreferWgcCapture(CaptureBackendPreference pref,
+                                   bool is_virtual_display,
+                                   bool is_remote_session) {
+    if (is_remote_session) return false;
+    if (pref == CaptureBackendPreference::Wgc) return true;
+    if (pref == CaptureBackendPreference::Dxgi) return false;
+    return is_virtual_display;
+}
+
+inline HostStreamTuning ParseHostStreamTuningIni(const std::string& text) {
+    HostStreamTuning tuning{};
+    std::istringstream iss(text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        size_t comment = line.find_first_of("#;");
+        if (comment != std::string::npos) line.resize(comment);
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = TrimLowerAscii(line.substr(0, eq));
+        std::string val = TrimLowerAscii(line.substr(eq + 1));
+        if (key == "capture" || key == "capture_backend") {
+            tuning.capture = ParseCaptureBackendPreference(val);
+        } else if (key == "encoder" || key == "encoder_backend") {
+            tuning.encoder = ParseEncoderBackendPreference(val);
+        }
+    }
+    return tuning;
+}
+
+inline HostStreamTuning LoadHostStreamTuning(
+    const std::string& ini_path = "C:\\ProgramData\\Omni_RD\\stream_tuning.ini") {
+    HostStreamTuning tuning{};
+    std::ifstream f(ini_path, std::ios::binary);
+    if (f.is_open()) {
+        std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        tuning = ParseHostStreamTuningIni(content);
+    }
+    char env_buf[64] = {};
+    size_t env_len = 0;
+    if (getenv_s(&env_len, env_buf, sizeof(env_buf), "OMNI_CAPTURE_BACKEND") == 0 && env_len > 1) {
+        tuning.capture = ParseCaptureBackendPreference(env_buf);
+    }
+    env_len = 0;
+    if (getenv_s(&env_len, env_buf, sizeof(env_buf), "OMNI_ENCODER_BACKEND") == 0 && env_len > 1) {
+        tuning.encoder = ParseEncoderBackendPreference(env_buf);
+    }
+    return tuning;
 }
 
 } // namespace omni::common
