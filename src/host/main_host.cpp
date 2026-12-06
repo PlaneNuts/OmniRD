@@ -2132,6 +2132,9 @@ int main(int argc, char* argv[]) {
             omni::common::ConsumeUiDisconnectRequest(target_id, reject_cli);
             OMNI_LOG_ACT("HostDisconnectClient: trigger=unified_ui target=%s reject=%d",
                           target_id.c_str(), reject_cli ? 1 : 0);
+            if (reject_cli && !target_id.empty() && target_id != "*") {
+                omni::common::RejectAndRemoveTrustedClient(omni::common::GetDefaultHostTrustPath(), target_id);
+            }
             std::string notice = reject_cli
                 ? "This client was removed/rejected by the Host. A new Connection String is required to reconnect."
                 : "Session closed by Host.";

@@ -686,8 +686,11 @@ void TestLauncherDialogResizeLayout() {
                 (lay_mid.s_card3.bottom - lay_mid.s_card3.top),
                 "Settings developer card must expand vertically with window height");
     OMNI_CHECK((lay_big.l_card1.bottom - lay_big.l_card1.top) >
-                (lay_mid.l_card1.bottom - lay_mid.l_card1.top),
-                "Logs viewer card must expand vertically with window height");
+                (lay_mid.l_card1.bottom - lay_mid.l_card1.top) &&
+                (lay_big.l_card2.bottom - lay_big.l_card2.top) >
+                (lay_mid.l_card2.bottom - lay_mid.l_card2.top) &&
+                lay_mid.l_card2.top > lay_mid.l_card1.bottom,
+                "Split Logs tab cards (Connection Log + Live Logs) must not overlap and must expand vertically");
     OMNI_CHECK(lay_big.side_card.bottom < lay_big.ch &&
                 lay_big.footer_y < lay_big.ch &&
                 lay_big.h_card3.bottom < lay_big.footer_y,
@@ -2929,6 +2932,65 @@ void TestLowLatencyMotionAndConnectRecovery() {
 
 } // namespace
 
+void TestSavedHostKeyBadgeAndTrustedFilter() {
+    using namespace omni::common;
+    const int64_t now_ep = 1796600000;
+
+    SavedHostProfile h;
+    OMNI_CHECK(FormatSavedHostKeyBadge(h, now_ep) == " [PAIR]",
+               "Unpaired host without key metadata must show [PAIR]");
+
+    h.encrypted_trust_token_hex = "AABBCC";
+    h.key_one_time = false;
+    h.key_expires_epoch = 0;
+    OMNI_CHECK(FormatSavedHostKeyBadge(h, now_ep) == " [PAIRED | Perpetual]",
+               "Perpetual paired host must show [PAIRED | Perpetual]");
+
+    h.key_expires_epoch = now_ep + 3600;
+    OMNI_CHECK(FormatSavedHostKeyBadge(h, now_ep).rfind(" [PAIRED | Exp ", 0) == 0,
+               "Timed paired host must show [PAIRED | Exp YYYY-MM-DD HH:MM]");
+
+    h.key_expires_epoch = now_ep - 60;
+    OMNI_CHECK(FormatSavedHostKeyBadge(h, now_ep) == " [EXPIRED]",
+               "Expired paired host must show [EXPIRED]");
+
+    h.encrypted_trust_token_hex.clear();
+    h.key_one_time = true;
+    h.key_expires_epoch = 0;
+    OMNI_CHECK(FormatSavedHostKeyBadge(h, now_ep) == " [ONE-TIME]",
+               "One-time host without expiry must show [ONE-TIME]");
+
+    h.key_expires_epoch = now_ep + 900;
+    OMNI_CHECK(FormatSavedHostKeyBadge(h, now_ep).rfind(" [ONE-TIME | Exp ", 0) == 0,
+               "Timed one-time host must show [ONE-TIME | Exp ...]");
+
+    h.key_expires_epoch = now_ep - 10;
+    OMNI_CHECK(FormatSavedHostKeyBadge(h, now_ep) == " [ONE-TIME | EXPIRED]",
+               "Expired one-time host must show [ONE-TIME | EXPIRED]");
+
+    // Verify Host Trusted Clients list excludes disconnected One-Time/expired records while keeping active or valid trusted ones
+    TrustedClientRecord rec;
+    rec.client_id = "test_cli_1";
+    rec.token_hash.clear(); // One-Time Use session (no persistent trust token)
+    OMNI_CHECK(IsTrustedClientRecordActiveOrValid(rec, true, now_ep),
+               "Online One-Time session must remain visible in Host tab while active");
+    OMNI_CHECK(!IsTrustedClientRecordActiveOrValid(rec, false, now_ep),
+               "Disconnected One-Time session must not appear as Trusted in Host tab (belongs in Connection Log)");
+
+    rec.token_hash = "deadbeef";
+    rec.token_expires_epoch = 0;
+    OMNI_CHECK(IsTrustedClientRecordActiveOrValid(rec, false, now_ep),
+               "Perpetual trusted client must appear in Host tab");
+
+    rec.token_expires_epoch = now_ep - 5;
+    OMNI_CHECK(!IsTrustedClientRecordActiveOrValid(rec, false, now_ep),
+               "Expired trusted client must not appear in Host tab when offline");
+
+    rec.token_expires_epoch = now_ep + 3600;
+    OMNI_CHECK(IsTrustedClientRecordActiveOrValid(rec, false, now_ep),
+               "Unexpired timed trusted client must appear in Host tab");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     TestComputeRdpConnectPolicy();
@@ -2965,6 +3027,7 @@ int main() {
     TestTaskbarMergeAndTrayMonitorMapping();
     TestLargeClipboardAndMultiLaunchContinuity();
     TestLowLatencyMotionAndConnectRecovery();
+    TestSavedHostKeyBadgeAndTrustedFilter();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

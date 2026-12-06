@@ -1112,6 +1112,7 @@ int main(int argc, char* argv[]) {
     bool minimize_to_tray = false;
     bool start_in_tray = false;
     bool allow_multiple = false;
+    bool admin_mode = false;
     bool show_debug_console = false;
     bool show_fps_hud = false;
     bool rdp_user_logon = true;
@@ -1173,6 +1174,8 @@ int main(int argc, char* argv[]) {
             start_in_tray = true;
         } else if (arg == "--allow-multiple") {
             allow_multiple = true;
+        } else if (_stricmp(arg.c_str(), "-admin") == 0 || _stricmp(arg.c_str(), "--admin") == 0) {
+            admin_mode = true;
         } else if (arg == "--show-console") {
             show_debug_console = true;
         } else if (arg == "--show-fps") {
@@ -1245,6 +1248,8 @@ int main(int argc, char* argv[]) {
         std::string client_trust_token;
         std::string invite_id;
         std::string invite_secret;
+        bool        invite_one_time = false;
+        int64_t     invite_expires_epoch = 0;
         std::string client_node_name = "OMNI-CLIENT";
         {
             char cn[64] = {};
@@ -1297,6 +1302,7 @@ int main(int argc, char* argv[]) {
             cfg.show_debug_console = DebugConsole::IsVisible();
             cfg.enhanced_logging = omni::common::Logger::Instance().IsEnhancedLoggingEnabled();
             cfg.rdp_user_logon = rdp_user_logon;
+            cfg.allow_mirror_mode = admin_mode;
             cfg.win_username = win_username;
             cfg.win_password = win_password;
             cfg.conn_string_input = conn_string_input;
@@ -1314,6 +1320,8 @@ int main(int argc, char* argv[]) {
             client_trust_token = cfg.trust_token;
             invite_id = cfg.invite_id;
             invite_secret = cfg.invite_secret;
+            invite_one_time = cfg.key_one_time;
+            invite_expires_epoch = cfg.key_expires_epoch;
             host_display_label = cfg.host_custom_name.empty()
                                      ? cfg.host_ip
                                      : (cfg.host_custom_name + " (" + cfg.host_ip + ")");
@@ -2095,14 +2103,35 @@ int main(int argc, char* argv[]) {
                     prof.rdp_user_logon = rdp_user_logon;
                     prof.win_username = win_username;
                     prof.encrypted_trust_token_hex = enc_tok;
+                    prof.key_one_time = false;
+                    prof.key_expires_epoch = invite_expires_epoch;
                     omni::common::UpsertHostProfile(store.hosts, prof);
                     omni::common::SaveClientProfilesToPath(store, ppath);
                 }
                 invite_id.clear();
                 invite_secret.clear();
             } else if (!invite_id.empty()) {
-                // One-time invites do not issue a reusable trust token; clear any stale saved trust token for this Host.
+                // One-time invites do not issue a reusable trust token; clear any stale saved trust token
+                // and persist the One-Time / Expiry metadata on the saved host profile for clear UI visibility.
                 clear_saved_host_trust_token();
+                std::string ppath = omni::common::GetDefaultClientProfilesPath();
+                auto store = omni::common::LoadClientProfilesFromPath(ppath);
+                int idx = omni::common::FindHostIndexById(store.hosts, saved_host_id);
+                if (idx < 0) {
+                    for (size_t hi = 0; hi < store.hosts.size(); ++hi) {
+                        if (store.hosts[hi].host_ip == host_ip && store.hosts[hi].video_port == video_port) {
+                            idx = static_cast<int>(hi);
+                            break;
+                        }
+                    }
+                }
+                if (idx >= 0) {
+                    auto& prof = store.hosts[static_cast<size_t>(idx)];
+                    prof.key_one_time = invite_one_time;
+                    prof.key_expires_epoch = invite_expires_epoch;
+                    prof.encrypted_trust_token_hex.clear();
+                    omni::common::SaveClientProfilesToPath(store, ppath);
+                }
             }
 
             std::printf("[Auth] %s\n", resp_copy.base.message);

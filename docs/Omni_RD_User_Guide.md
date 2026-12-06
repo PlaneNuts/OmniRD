@@ -1,128 +1,201 @@
-# Omni Remote Desktop (Omni RD) — Non-Technical User Guide
+# Omni Remote Desktop (Omni RD) — User Guide
 
-> **Version:** Omni RD v3.0.11 (Windows 10 / 11)  
-> **Intended Audience:** All employees, designers, engineers, and remote team members using Omni RD to work remotely or share a computer safely.
+> **Version:** Omni RD v3.0.48 (Windows 10 / 11)  
+> **Intended Audience:** Employees, designers, engineers, and remote team members using Omni RD to work remotely or share a Windows PC safely.
 
 ---
 
 ## 1. What Is Omni RD?
 
-**Omni RD** lets you view and control another Windows computer from your desk or laptop as cleanly as if you were sitting directly in front of it—complete with multiple monitors, smooth motion, sound, microphone, webcam, printers, and game controllers.
+**Omni RD** lets you view and control another Windows computer from your desk or laptop as cleanly as if you were sitting directly in front of it—complete with multiple monitors, smooth 60 FPS video, audio, microphone, webcam (compatible with Microsoft Teams and Windows Camera), silent PDF printing, clipboard sync, and game controllers.
 
-Even if your office workstation has no physical monitors plugged into it, or sits locked at the Windows sign-in screen, Omni RD keeps it accessible securely over your company network or VPN.
+Even if your office workstation has no physical monitors plugged in—or sits locked at the Windows sign-in screen—Omni RD keeps it accessible securely over your company network or VPN.
 
 ---
 
-## 2. Key Features & How the Technology Works (Plain English)
+## 2. Key Features at a Glance
 
-| Feature | What It Means for You | How It Works Under the Hood (Simplified) |
+| Feature | What It Means for You | How It Works Under the Hood |
 | :--- | :--- | :--- |
-| **Smooth, Lag-Free Screen Streaming** | Typing, scrolling windows, watching video, and working in 3D/creative apps feels crisp and immediate rather than sluggish. | Instead of taking slow CPU screenshots, your Host PC's graphics card (**NVENC**) compresses video directly from display memory and sends it over fast **UDP** packets (`48010`/`48011`) with built-in packet recovery (**XOR FEC**). |
-| **Virtual Multi-Monitor Support** | Open **1 to 4** remote monitors even on a headless office computer with no screens plugged in. | Omni RD creates virtual displays via the **Parsec Virtual Display Driver**, and remembers/restores your office PC's physical screen layout when you disconnect. |
-| **Privacy Curtain & AD Sign-In** | People walking past your office monitor cannot watch what you are working on. | In **Windows / AD User Logon** mode (default), Omni RD locks the physical PC and covers local displays with a privacy curtain while signing into your Windows / Active Directory account. |
-| **Safe Screen Sharing (Mirror)** | Let a coworker or IT helper watch and assist on an already-logged-in computer without kicking off their session. | **Mirror Active Console Session** only connects when someone is already signed in (physically, via Windows RDP, or Omni RD) and asks them to click **Approve** within 60 seconds. |
-| **Plug-and-Play Audio, Mic, Webcam & Printers** | Hear remote computer audio, speak through your own headset mic on remote calls, share your camera, copy/paste text/images/files, and print locally as PDFs. | Audio, mic, webcam, clipboard, silent PDF printing, and up to 4 gamepads stream securely alongside video—and your office PC's original microphone is automatically restored on disconnect. |
-| **Encrypted Connection Strings (`OMNI3-`)** | Nobody can connect to your PC just by knowing its IP address. | Every new client must first present a Host-generated **Connection String** (optionally encrypted with AES-256-GCM using a **Passcode**) before it can connect. |
+| **Smooth, Low-Latency Streaming** | Typing, dragging windows, watching full-screen video, and working in creative or 3D apps feels responsive and crisp. | Your Host PC's graphics hardware encodes frames directly from display memory and sends them over low-latency **UDP** (`48010`/`48011`) with built-in packet recovery (**XOR FEC**). |
+| **Virtual Multi-Monitor Support** | Open **1 to 4** remote monitors even on a headless office PC, with each monitor streaming independently. | Omni RD manages dedicated virtual displays via the bundled **Virtual Display Driver (MttVDD)** and automatically restores your office PC's physical screen layout and window positions when you disconnect. |
+| **Private Windows / AD Sign-In** | People walking past your office monitor cannot see your work. | **Windows / AD User Logon** signs directly into your Windows or Active Directory account, isolates your session on virtual displays, and keeps your office PC locked when you disconnect. |
+| **Plug-and-Play Peripheral Passthrough** | Hear remote audio, speak through your local headset mic, share your local webcam into Microsoft Teams/Zoom, copy/paste text/images/files, and print locally as PDFs. | Audio, mic, webcam (**Omni RD Virtual Webcam**), clipboard, silent PDF printing, and up to 4 controllers stream alongside video—and your office PC's original microphone is automatically restored on disconnect. |
+| **Encrypted Connection Strings (`OMNI3-`)** | Nobody can connect to your PC just by knowing its IP address. | Every new client must present a Host-generated **Connection String** (optionally encrypted with AES-256-GCM via a **Passcode**) and can be restricted to **One-Time Use**, a **Time Limit**, or **Perpetual** pairing. |
+| **Built-In Diagnostics & Log Export** | Quickly review who connected to your PC and share troubleshooting logs in one click. | The **Logs** tab splits your incoming **Connection Log** and **Live Diagnostic Logs**, and **`Collect Logs...`** zips all logs into a single archive (starting in your Downloads folder). |
 
 ---
 
-## 3. Two Connection Modes: Which Should I Choose?
-
-| Mode | Best Used When... | What Happens on the Remote PC |
-| :--- | :--- | :--- |
-| **Windows / AD User Logon** *(Default)* | You are connecting to **your own office workstation** or signing into a shared workstation with your own Windows / Active Directory account. | **Private session:** Displays virtual monitors for you and hides/locks the office screen with a privacy curtain. If someone else is signed in, warns you first and gives them 30 seconds to Approve/Deny (auto-approves after 30s if unattended). When you disconnect, the office PC stays safely locked. |
-| **Mirror Active Console Session** | You want **IT support or screen sharing** on a desktop where someone is already logged in—without disconnecting them. | **Shared view:** Connects only if an active, unlocked session is running (otherwise shows *"No active session to mirror"*). Immediately prompts the person at the Host to click **Approve** or **Deny**; waits **1 minute (60 seconds)** and automatically cancels if nobody responds. Does **not** disconnect active Windows Remote Desktop (`mstsc`) sessions. |
-
----
-
-## 4. Quick-Start Guide: How to Connect
+## 3. Establishing Your First Connection
 
 ![Omni RD Connect Tab Guide](images/01_connect_guide.png)
 
-### Step-by-Step Instructions
+### Step-by-Step First Connection
 
-1. **Get a Connection String from the Host PC (First Time Only)**
-   - On the computer you want to connect **to**, open Omni RD, go to the **Host** tab, and click **`Generate String`** -> **`Copy String`** (see Section 5 below for sharing options).
-   - Send that `OMNI3-...` text string to your laptop/client PC (via Teams, Slack, email, etc.). If a **Passcode** was set, also note the passcode.
+1. **Generate a Connection String on the Host PC (First Time Only)**
+   - On the computer you want to connect **to**, open Omni RD, select the **Host** tab, choose your key options (**One-Time Use**, **Time Limit**, optional **Passcode**), and click **`Generate String`** → **`Copy String`** (see Section 5).
+   - Send that `OMNI3-...` string to your laptop/client PC (via Teams, Slack, email, etc.). If a **Passcode** was set, also note the passcode.
 
-2. **Open Omni RD Client & Paste the Key `(2)`**
+2. **Open Omni RD Client & Process the Key `(2)`**
    - Launch **Omni RD Client** (it opens on the **Connect** tab).
    - Paste the `OMNI3-...` string into the **`Conn. String:`** box and click **`Process Key`** `(2)`.
-   - If the key is Passcode-protected, enter the passcode when prompted.
-   - Omni RD automatically fills in the **Custom Name**, **Host IP**, and pairing status, while keeping the Connection String visible in the box.
+   - If the key is passcode-protected, enter the passcode when prompted.
+   - Omni RD fills in the **Custom Name**, **Host IP**, and key policy status (for example `Ready (Perpetual)`, `Ready (One-Time Key)`, or `Ready (Exp YYYY-MM-DD HH:MM)`), while keeping the Connection String visible in the box.
 
-3. **Choose Connection Mode `(3)` & Enter Credentials `(4)`**
-   - **`Windows / AD User Logon`** `(3)` is selected by default.
-   - Type your **User / Domain** (for example `alex.morgan@company.com` or `DOMAIN\username`) and **Password** `(4)`.
-   - *(Tip: Pressing **Enter** inside the Password field saves your profile and connects immediately! Or click **`Save Host`** to store it first.)*
+3. **Enter Your Windows / AD Credentials `(3)`**
+   - **`Windows / AD User Logon (Virtual Displays & Lock)`** is selected automatically.
+   - Enter your **User / Domain** (for example `alex.morgan@company.com` or `DOMAIN\username`) and **Password** `(3)`.
+   - *(Tip: Passwords saved on your profile are protected with Windows DPAPI encryption. Pressing **Enter** inside the Password field connects immediately, or click **`Save Host`** to store the profile first.)*
 
-4. **Display & Peripheral Settings *(Optional)* `(5)`**
-   - Pick **Monitors to Open** (`1` to `4` monitors) and **Display Mode** (such as `Match Host Native (1:1)` or `Full Screen Borderless`).
-   - Click **`Passthrough Settings...`** `(5)` to choose which local devices carry over to the remote PC:
+4. **Review Saved Host Key Badges `(1)`**
+   - Every saved workstation in **SAVED HOST PROFILES** `(1)` displays its monitor count and current key/pairing status at a glance:
+     - **`[PAIRED | Perpetual]`** — Permanently paired; reconnect anytime until revoked on the Host.
+     - **`[PAIRED | Exp YYYY-MM-DD HH:MM]`** — Paired with a Host-set expiration date/time.
+     - **`[ONE-TIME]`** — Connected using a single-use key; a new Connection String will be needed next time.
+     - **`[EXPIRED]`** / **`[PAIR]`** — Needs a fresh Connection String from the Host.
+
+5. **Click `CONNECT TO HOST` `(6)`**
+   - If another user—or an active Windows Remote Desktop session—is already signed in on the Host, Omni RD warns you and gives the Host 30 seconds to approve or deny (auto-approving after 30 seconds if unattended).
+
+---
+
+### 3a. Managing How Many Monitors to Display `(4)`
+
+Before connecting (or anytime you update a saved host profile), configure your multi-monitor setup in **PER-HOST DISPLAY & PERIPHERAL DEFAULTS** `(4)`:
+
+- **`Monitors to Open`**: Choose **`1 Monitor`**, **`2 Monitors`**, **`3 Monitors`**, or **`4 Monitors`**.
+  - Omni RD opens one independent remote desktop window per monitor so you can drag each window onto a different physical screen at your desk.
+  - Even if the office workstation only has 1 physical display (or none), Omni RD creates the exact number of virtual monitors you selected.
+- **`Display Mode`**:
+  - **`Match Host Native (1:1)`**: Matches each remote monitor's native resolution without scaling.
+  - **`Full Screen Borderless`**: Automatically fills your local monitor edge-to-edge and dynamically matches the remote virtual display to your local monitor's resolution.
+  - **Fixed Window Presets** (`1280 x 720`, `1366 x 768`, `1600 x 900`, `1920 x 1080`): Opens smart-sized resizable windows.
+- **`Borderless Windows`**: Removes standard Windows titlebars for a cleaner look (drag windows anytime with `Alt + Drag` or the top-center toolbar grip).
+- Click **`Save Host`** to remember your monitor count and display mode for that computer.
+
+---
+
+### 3b. Configuring Passthrough Options `(5)`
+
+Click **`Passthrough Settings...`** `(5)` to choose which local devices and resources carry over into your remote session:
 
 ![Omni RD Passthrough Settings Modal](images/omni_rd_passthrough_modal.png)
 
-5. **Click `CONNECT TO HOST` `(6)`**
-   - Once paired with a reusable/permanent key, your host appears in **Saved Host Profiles** `(1)` marked `[PAIRED]`. Next time you need to connect, simply select it from the list, enter your AD password if needed, and click **`CONNECT TO HOST`** `(6)`.
+| Passthrough Option | What It Does |
+| :--- | :--- |
+| **Play Host computer audio on this computer** | Streams remote system audio (meetings, notifications, media) to your local speakers or headset. |
+| **Record from this computer's microphone (Mic Passthrough)** | Redirects your local headset/mic to the remote PC so you can speak in remote Teams/Zoom calls; automatically restores the Host's original mic on disconnect. |
+| **Keyboard — Apply Windows key combinations** | Choose whether shortcuts like `Win+E`, `Alt+Tab`, or `Win+Shift+S` apply **Only when using the full screen**, **On the remote computer**, or **On this computer**. |
+| **Clipboard (Text, Images & Files)** | Enables two-way copy/paste of text, screenshots, and files between your local PC and the remote workstation. |
+| **Printers (Silent PDF Redirection)** | Lets you print from apps on the remote workstation directly to your local printer or PDF viewer. |
+| **Webcam** | Shares your selected local camera (or **Auto** for the first physical camera) as **`Omni RD Virtual Webcam`** on the Host—compatible with **Microsoft Teams**, **Zoom**, and **Windows Camera**. The camera stays off on your local PC until a remote app opens it. |
+| **Gamepads & Controllers (ViGEmBus)** | Passes up to 4 connected Xbox / PlayStation controllers through to the remote PC. |
 
-### Useful In-Session Controls
+Click **`Apply & Save`** to store these defaults on the selected host profile.
 
-While connected, move your mouse to the **top-center edge** of any remote monitor window to reveal the floating toolbar (`[:: DRAG WINDOW ::]`, `[ FULLSCREEN ]`, `[ BORDER ]`, `[ STATS ]`, `[ CMD ]`, and `[ DISCONNECT ]`):
+---
+
+## 4. In-Session Controls: Using the Top Dropdown Pill
+
+While connected, a subtle **green pill** sits at the **top-center edge** of every remote monitor window. Move your mouse cursor onto that green pill `(1)` to slide open the floating session toolbar—and hover or click **`OPTIONS v`** `(5)` to open the live passthrough dropdown menu:
+
+![Omni RD In-Session Dropdown Pill and Options Menu](images/04_session_dropdown_pill.png)
+
+### Toolbar & Dropdown Pill Controls Explained
+
+| Callout | Control | What It Does |
+| :---: | :--- | :--- |
+| `(1)` | **Top-Center Green Pill** | Keeps the toolbar completely out of your way while working. Move your pointer directly onto the green pill to expand the control bar. |
+| `(2)` | **`:: DRAG WINDOW ::`** | Click and drag this grip to reposition a borderless remote monitor window onto any of your local screens. |
+| `(3)` | **`FULLSCREEN`** / **`BORDER (F11)`** | Toggle full-screen borderless mode (`F6`)—matching your local screen 1:1—or toggle between windowed titlebar and borderless mode (`F11`). |
+| `(4)` | **`STATS (F7)`** | Show or hide the draggable live performance HUD (FPS, video/audio latency, frame pacing, smoothness score, and bitrate). |
+| `(5)` | **`OPTIONS v` Dropdown Menu** | Live on/off toggles during an active session (changes take effect immediately without reconnecting):<br>• **`Gamepad`** — Enable/disable controller passthrough<br>• **`Webcam`** — Enable/disable virtual camera redirection (`F10`)<br>• **`Clipboard`** — Pause or resume two-way clipboard sync<br>• **`Printers`** — Toggle silent PDF printer redirection<br>• **`Mic Passthrough`** — Mute/unmute local microphone passthrough<br>• **`Remote Audio`** — Mute/unmute remote desktop audio |
+| `(6)` | **`INPUT: ACTIVE` / `INPUT: LOCKED`** | Quickly toggle whether mouse and keyboard input is sent to this remote monitor window (`F8`). |
+| `(7)` | **`DISCONNECT`** | Cleanly closes the remote session, restores the Host's original mic/display layout, keeps the Host safely locked, and returns you to the launcher. |
+
+### Useful Keyboard Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
 | **`F6`** | Toggle Full-Screen Borderless (matches your local monitor resolution 1:1) |
 | **`F11`** | Switch between Borderless and standard Windowed titlebar mode |
 | **`Alt + Drag`** | Drag a borderless window anywhere across your local monitors |
-| **`F8`** | Lock/unlock mouse cursor inside the window (helpful for 3D design tools or games) |
-| **`F9`** | Refresh screen immediately if an image ever looks frozen |
-| **`F10`** | Turn local Webcam passthrough on or off |
+| **`F8`** | Lock/unlock mouse input capture inside the window (helpful for 3D tools or games) |
+| **`F9`** | Force an immediate screen refresh |
+| **`F10`** | Toggle local Webcam passthrough on or off |
 | **`F7` / `F12`** | Toggle Performance Overlay HUD (`F7`) or Diagnostic Console (`F12`) |
 
 ---
 
-## 5. Sharing Your PC & Understanding Connection String Options
+## 5. Sharing Your PC & Managing Trusted Clients (Host Tab)
 
-Open the **Host** tab in Omni RD whenever you want someone (or your own laptop) to connect **to** the computer you are sitting at:
+Open the **Host** tab whenever you want to manage hosting on the computer you are sitting at, generate Connection Strings, or revoke access for paired clients:
 
 ![Omni RD Host Tab and Connection String Guide](images/02_host_and_strings_guide.png)
 
 ### Connection String Options Explained `(2)` & `(3)`
 
-Before clicking **`Generate String`** `(3)`, use the checkboxes in `(2)` to control how the generated `OMNI3-...` string—and any paired client trust token created from it—can be used:
+Before clicking **`Generate String`** `(3)`, use the checkboxes in `(2)` to control how the generated `OMNI3-...` string—and any client trust token created from it—can be used:
 
 | Option | What It Does | When to Use It |
 | :--- | :--- | :--- |
-| **One-Time Use** | Allows **only one connection**. Once the client disconnects, neither that Connection String **nor** any saved client token can be used to connect again—a brand-new string must be generated. | One-off IT help, vendor demos, or temporary access. |
-| **Time Limit** (`5 min`, `15 min`, `1 hour`, `24 hours`) | Sets a strict expiration deadline on **both** the Connection String and the generated client trust token. Once the timer expires, any attempt to connect or reconnect using that key/token is rejected. | Time-boxed access windows (such as a 1-hour troubleshooting session or 24-hour remote workday). |
-| **Passcode** | Encrypts the Connection String text using AES-256-GCM encryption. The person connecting must enter this passcode when they click **`Process Key`**. **Note:** Passcode is *only* used to unlock/decode the Connection String—it does not change use limits or Windows passwords. | Extra protection when pasting a Connection String into chat or email. |
+| **One-Time Use** | Allows **only one connection**. Once the client disconnects, neither the Connection String **nor** any saved token can reconnect—a brand-new string must be generated. | One-off IT assistance, vendor demos, or temporary access. |
+| **Time Limit** (`5 min`, `15 min`, `1 hour`, `24 hours`) | Sets a strict expiration deadline on **both** the Connection String and the paired client trust token. Once expired, any reconnect attempt is rejected. | Time-boxed access windows (such as a 1-hour session or 24-hour workday). |
+| **Passcode** | Encrypts the Connection String using AES-256-GCM. The client must enter this passcode when clicking **`Process Key`**. *(Passcode only unlocks the key text—it does not change use limits or Windows passwords.)* | Extra protection when sharing a key over chat or email. |
 
 #### Quick Combination Matrix
 
 | One-Time Use | Time Limit | How Clients Can Connect |
 | :---: | :---: | :--- |
-| **Checked** | **Unchecked** | Valid for **1 single connection** anytime until used. |
-| **Checked** | **Checked** | Valid for **1 single connection** AND expires if unused when the Time Limit runs out. |
-| **Unchecked** | **Checked** | Client can connect and reconnect freely **until the Time Limit expires**; after expiration both the string and token stop working. |
-| **Unchecked** | **Unchecked** | **Permanent pairing:** saves as `[PAIRED]` so the client can reconnect anytime until you remove them in `(5)`. |
+| **Checked** | **Unchecked** | Valid for **1 single connection** anytime until used (`[ONE-TIME]`). |
+| **Checked** | **Checked** | Valid for **1 single connection** AND expires if unused when the Time Limit runs out (`[ONE-TIME | Exp ...]`). |
+| **Unchecked** | **Checked** | Client can connect and reconnect freely **until the Time Limit expires** (`[PAIRED | Exp ...]`). |
+| **Unchecked** | **Unchecked** | **Perpetual pairing:** saves as `[PAIRED | Perpetual]` so the client can reconnect anytime until you remove them in `(5)`. |
 
-### Managing Connected & Previously Paired Computers `(5)`
+### Managing Trusted Clients & Active Sessions `(5)`
 
-- **`Close Open Session`**: Immediately disconnects whoever is currently connected to your computer.
-- **`Reject / Remove Client`**: Permanently revokes a previously paired computer's access. They will not be able to reconnect—even with an older saved Connection String—unless you generate a brand-new string for them.
+The **TRUSTED CLIENTS & ACTIVE SESSIONS** table `(5)` shows all currently **connected (`ONLINE (Active)`)** sessions and **trusted paired clients**:
+
+- **`Close Open Session`**: Immediately disconnects the selected active session without revoking its trust key.
+- **`Reject / Remove Client`**: Permanently revokes the selected client's trust key, immediately closes any active session, removes the client from the table, and displays confirmation right beside the button. They will need a brand-new Connection String to reconnect.
+
+*(Historical connection records—including completed One-Time Use sessions—are kept separately in **Logs → Connection Log** so your Host tab stays clean and focused on active/trusted access.)*
 
 ---
 
-## 6. How to Disable Hosting
+## 6. Connection Log, Live Diagnostic Logs & Collecting Logs
 
-If you no longer want other computers to connect to your PC—temporarily or permanently—use the **Host** tab shown in the screenshot above:
+Select the **Logs** tab in the left sidebar to inspect incoming Host connections and live diagnostic logs in a split view:
 
-### Option A: Turn Off Hosting Immediately (Right Now)
-1. Click **`Host`** in the left navigation sidebar.
+![Omni RD Split Logs Tab Guide](images/03_logs_and_connection_history.png)
+
+- **Top Pane — `CONNECTION LOG` `(1)`**: Shows a persistent history of computers that have connected to your Host PC (Client Name, Client IP, User & Monitor info, Connection Type, and Last Connected timestamp with session count). Click **`Clear History`** if you want to clear past connection records.
+- **Bottom Pane — `LIVE DIAGNOSTIC LOGS` `(2)`**: Shows the active log file path and live tail of recent events. Click **`Refresh Preview`** to reload, **`Open Logs Folder`** to view raw files, or **`Clear Logs`** to reset diagnostic log files.
+- **One-Click Log Export — `Collect Logs...` `(3)`** *(also available on the **Host** tab `(4)`)*: Prompts you to pick a destination folder (starting in your **Downloads** folder) and bundles all Omni RD Host, Client, and Virtual Webcam logs into a single timestamped `.zip` file ready to share with IT support.
+
+---
+
+## 7. How to Disable Hosting
+
+### Option A: Stop Hosting Right Now
+1. Open the **Host** tab in the left sidebar.
 2. Click the red **`Stop Host Server`** button `(1)`.
-3. The Host server stops listening right away, and no remote clients can connect. *(You can still use the **Connect** tab normally to connect out to other computers. Click **`Start Host Server`** anytime if you want to host again.)*
+3. Hosting stops immediately and no remote clients can connect. *(You can still use the **Connect** tab normally to connect out to other computers.)*
 
-### Option B: Stop Hosting From Turning On Automatically When Windows Starts
-1. On the **Host** tab under **HOST SERVER OPTIONS**, **uncheck** **`Run Host at Windows Startup (Pre-logon & Lock Screen)`** `(4)`.
+### Option B: Prevent Hosting From Starting Automatically at Boot
+1. On the **Host** tab under **HOST SERVER OPTIONS** `(4)`, uncheck **`Run Host at Windows Startup (Pre-logon & Lock Screen)`**.
 2. Click **`Stop Host Server`** `(1)` if the server is currently running.
-3. Omni RD Host will remain off across reboots until you manually start it again.
+
+---
+
+## 8. Administrator Note: Console Mirror Mode (`-admin`)
+
+For standard day-to-day remote work, Omni RD defaults exclusively to **`Windows / AD User Logon`** to protect user privacy and keep local workstation displays locked.
+
+IT administrators who need to assist a user by viewing an already-unlocked desktop session without disconnecting them can launch the client with the **`-admin`** flag:
+
+```powershell
+omni_client.exe -admin
+```
+
+Launching with **`-admin`** reveals the **`Mirror Active Console Session`** radio option on the **Connect** tab. Mirror mode only connects when an active, unlocked session exists on the Host and prompts the logged-in user to click **Approve** within **60 seconds** (with no auto-approve).

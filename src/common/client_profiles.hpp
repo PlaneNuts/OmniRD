@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -46,6 +47,8 @@ struct SavedHostProfile {
     std::string win_username;
     std::string encrypted_password_hex;
     std::string encrypted_trust_token_hex;
+    bool        key_one_time = false;
+    int64_t     key_expires_epoch = 0; // 0 = Perpetual (no expiry)
     int         num_monitors = 1;
     int         res_preset = kResPresetMatchNative;
     int         win_width = 1366;
@@ -357,6 +360,8 @@ inline ClientProfileStore LoadClientProfilesFromPath(const std::string& ini_path
             else if (k == "win_username")  cur_host.win_username = v;
             else if (k == "ad_pass_dpapi") cur_host.encrypted_password_hex = v;
             else if (k == "trust_token_dpapi") cur_host.encrypted_trust_token_hex = v;
+            else if (k == "key_one_time")  cur_host.key_one_time = to_bool(v);
+            else if (k == "key_expires_epoch") cur_host.key_expires_epoch = _strtoi64(v.c_str(), nullptr, 10);
             else if (k == "num_monitors")  cur_host.num_monitors = std::clamp(std::atoi(v.c_str()), 1, 4);
             else if (k == "res_preset")    ApplyResPresetToProfile(cur_host, std::atoi(v.c_str()));
             else if (k == "win_width")     cur_host.win_width = std::max(640, std::atoi(v.c_str()));
@@ -440,6 +445,8 @@ inline bool SaveClientProfilesToPath(const ClientProfileStore& store, const std:
         if (!h.encrypted_trust_token_hex.empty()) {
             out << "trust_token_dpapi=" << SanitizeIniValue(h.encrypted_trust_token_hex) << "\n";
         }
+        out << "key_one_time=" << (h.key_one_time ? 1 : 0) << "\n";
+        out << "key_expires_epoch=" << h.key_expires_epoch << "\n";
         out << "num_monitors=" << std::clamp(h.num_monitors, 1, 4) << "\n";
         out << "res_preset=" << std::clamp(h.res_preset, 0, 5) << "\n";
         out << "win_width=" << h.win_width << "\n";
@@ -468,6 +475,42 @@ inline bool SaveClientProfilesToPath(const ClientProfileStore& store, const std:
         out << "is_default=" << (h.is_default ? 1 : 0) << "\n\n";
     }
     return out.good();
+}
+
+inline std::string FormatProfileExpiryShort(int64_t epoch_sec) {
+    if (epoch_sec <= 0) return "";
+    std::time_t tt = static_cast<std::time_t>(epoch_sec);
+    std::tm ltm{};
+    if (localtime_s(&ltm, &tt) != 0) return "";
+    char buf[32] = {};
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d",
+                  ltm.tm_year + 1900, ltm.tm_mon + 1, ltm.tm_mday,
+                  ltm.tm_hour, ltm.tm_min);
+    return std::string(buf);
+}
+
+inline std::string FormatSavedHostKeyBadge(const SavedHostProfile& h, int64_t now_epoch = 0) {
+    if (now_epoch <= 0) {
+        now_epoch = static_cast<int64_t>(std::time(nullptr));
+    }
+    const bool has_token = !h.encrypted_trust_token_hex.empty();
+    const bool has_exp   = (h.key_expires_epoch > 0);
+    const bool expired   = has_exp && (now_epoch > h.key_expires_epoch);
+    if (has_token) {
+        if (expired) return " [EXPIRED]";
+        if (has_exp) return " [PAIRED | Exp " + FormatProfileExpiryShort(h.key_expires_epoch) + "]";
+        return " [PAIRED | Perpetual]";
+    }
+    if (h.key_one_time) {
+        if (expired) return " [ONE-TIME | EXPIRED]";
+        if (has_exp) return " [ONE-TIME | Exp " + FormatProfileExpiryShort(h.key_expires_epoch) + "]";
+        return " [ONE-TIME]";
+    }
+    if (has_exp) {
+        if (expired) return " [EXPIRED]";
+        return " [PAIR | Exp " + FormatProfileExpiryShort(h.key_expires_epoch) + "]";
+    }
+    return " [PAIR]";
 }
 
 } // namespace omni::common

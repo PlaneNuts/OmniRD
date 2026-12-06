@@ -805,10 +805,36 @@ inline bool SaveHostTrustStoreUnlocked(const HostTrustStore& store, const std::s
     }
 
     if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        // Fallback when standard user UI updates a SYSTEM-owned file whose DACL grants write
+        // but directory rename/replace is denied: write directly in place.
+        std::ifstream src_in(tmp, std::ios::binary);
+        std::ofstream dst_out(path, std::ios::binary | std::ios::trunc);
+        if (!src_in.is_open() || !dst_out.is_open()) {
+            DeleteFileA(tmp.c_str());
+            return false;
+        }
+        dst_out << src_in.rdbuf();
+        dst_out.flush();
+        bool ok = dst_out.good();
+        src_in.close();
+        dst_out.close();
         DeleteFileA(tmp.c_str());
-        return false;
+        if (!ok) return false;
     }
     EnsureSharedFileAcl(path);
+    return true;
+}
+
+inline bool IsTrustedClientRecordActiveOrValid(const TrustedClientRecord& c,
+                                               bool is_online,
+                                               int64_t now_epoch = 0) {
+    if (is_online) return true;
+    if (c.token_hash.empty()) return false;
+    if (c.token_max_uses > 0 && c.token_uses_count >= c.token_max_uses) return false;
+    if (c.token_expires_epoch > 0) {
+        if (now_epoch <= 0) now_epoch = static_cast<int64_t>(std::time(nullptr));
+        if (now_epoch > c.token_expires_epoch) return false;
+    }
     return true;
 }
 
