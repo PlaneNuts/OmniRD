@@ -93,6 +93,10 @@ public:
 
     bool EnsureCreated(bool show_disconnect_item, const char* tooltip = "Omni Remote Desktop") {
         show_disconnect_ = show_disconnect_item;
+        last_tooltip_ = (tooltip && tooltip[0] != '\0') ? tooltip : "Omni Remote Desktop";
+        if (wm_taskbar_created_ == 0) {
+            wm_taskbar_created_ = RegisterWindowMessageA("TaskbarCreated");
+        }
         if (!hwnd_) {
             WNDCLASSEXA wc{};
             wc.cbSize = sizeof(wc);
@@ -106,24 +110,31 @@ public:
             if (!hwnd_) return false;
         }
 
+        NOTIFYICONDATAA nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = hwnd_;
+        nid.uID = 101;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = kTrayCallbackMsg;
+        HINSTANCE hinst = GetModuleHandleA(nullptr);
+        nid.hIcon = static_cast<HICON>(LoadImageA(
+            hinst, MAKEINTRESOURCEA(1), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+        if (!nid.hIcon) nid.hIcon = LoadIconA(hinst, MAKEINTRESOURCEA(1));
+        if (!nid.hIcon) nid.hIcon = LoadIconA(nullptr, IDI_APPLICATION);
+        strncpy_s(nid.szTip, sizeof(nid.szTip), last_tooltip_.c_str(), _TRUNCATE);
+
         if (!icon_added_) {
-            NOTIFYICONDATAA nid{};
-            nid.cbSize = sizeof(nid);
-            nid.hWnd = hwnd_;
-            nid.uID = 101;
-            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-            nid.uCallbackMessage = kTrayCallbackMsg;
-            HINSTANCE hinst = GetModuleHandleA(nullptr);
-            nid.hIcon = static_cast<HICON>(LoadImageA(
-                hinst, MAKEINTRESOURCEA(1), IMAGE_ICON,
-                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
-            if (!nid.hIcon) nid.hIcon = LoadIconA(hinst, MAKEINTRESOURCEA(1));
-            if (!nid.hIcon) nid.hIcon = LoadIconA(nullptr, IDI_APPLICATION);
-            strncpy_s(nid.szTip, sizeof(nid.szTip), tooltip ? tooltip : "Omni Remote Desktop", _TRUNCATE);
             icon_added_ = (Shell_NotifyIconA(NIM_ADD, &nid) != FALSE);
+        } else {
+            if (!Shell_NotifyIconA(NIM_MODIFY, &nid)) {
+                icon_added_ = (Shell_NotifyIconA(NIM_ADD, &nid) != FALSE);
+            }
         }
         return icon_added_;
     }
+
+    bool IsIconActive() const { return icon_added_; }
 
     void Destroy() {
         if (icon_added_ && hwnd_) {
@@ -175,6 +186,11 @@ private:
             return TRUE;
         }
         auto* self = reinterpret_cast<ClientTrayController*>(GetWindowLongPtrA(hwnd, GWLP_USERDATA));
+        if (self && self->wm_taskbar_created_ != 0 && msg == self->wm_taskbar_created_) {
+            self->icon_added_ = false;
+            self->EnsureCreated(self->show_disconnect_, self->last_tooltip_.c_str());
+            return 0;
+        }
         if (self && msg == kTrayCallbackMsg) {
             if (lparam == WM_LBUTTONDBLCLK || lparam == WM_LBUTTONUP) {
                 self->QueueAction(ClientTrayAction::Restore);
@@ -209,8 +225,10 @@ private:
     HWND hwnd_ = nullptr;
     HWND notify_hwnd_ = nullptr;
     UINT notify_msg_ = 0;
+    UINT wm_taskbar_created_ = 0;
     bool icon_added_ = false;
     bool show_disconnect_ = false;
+    std::string last_tooltip_ = "Omni Remote Desktop";
     std::atomic<int> pending_action_{ 0 };
 };
 

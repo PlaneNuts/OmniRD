@@ -148,15 +148,25 @@ public:
     static bool SetMttDeviceEnabled(bool enable) {
         DEVINST devinst = 0;
         if (!FindMttVddDevInst(devinst)) return false;
-        CONFIGRET cr = enable
-            ? CM_Enable_DevNode(devinst, 0)
-            : CM_Disable_DevNode(devinst, CM_DISABLE_UI_NOT_OK);
-        if (cr != CR_SUCCESS) {
-            OMNI_LOG_VDD(LOG_LEVEL_WARN, "CM_%s_DevNode(Root\\MttVDD) returned 0x%08lX",
-                          enable ? "Enable" : "Disable", static_cast<unsigned long>(cr));
-            return false;
+        CONFIGRET cr = CR_FAILURE;
+        const int max_attempts = enable ? 2 : 4;
+        for (int attempt = 0; attempt < max_attempts; ++attempt) {
+            cr = enable
+                ? CM_Enable_DevNode(devinst, 0)
+                : CM_Disable_DevNode(devinst, CM_DISABLE_UI_NOT_OK);
+            if (cr == CR_SUCCESS) {
+                return true;
+            }
+            if (!enable && (cr == CR_REMOVE_VETOED || cr == CR_DEVLOADER_NOT_READY || cr == 0x00000017)) {
+                std::this_thread::sleep_for(250ms);
+                if (!FindMttVddDevInst(devinst)) return false;
+                continue;
+            }
+            break;
         }
-        return true;
+        OMNI_LOG_VDD(LOG_LEVEL_WARN, "CM_%s_DevNode(Root\\MttVDD) returned 0x%08lX",
+                      enable ? "Enable" : "Disable", static_cast<unsigned long>(cr));
+        return false;
     }
 
     static bool RestartMttDevice() {
@@ -2548,6 +2558,12 @@ private:
                 if (gm <= 0) break;
                 if (msg.message == WM_TIMER) {
                     ++tick_count;
+                    // While Omni RD virtual displays are actively streaming, back off the 1.5s
+                    // EnumDisplayDevicesW/EnumDisplaySettingsW watchdog poll to every 6s (and still
+                    // run the ~12s ledger snapshot) so we never stall DWM/DXGI every 1.5s.
+                    if (last_any_parsec && (tick_count % 4) != 0) {
+                        continue;
+                    }
                     if (!ParsecVddManager::IsLedgerSweepSuppressed() &&
                         ParsecVddManager::IsDefaultDesktopActiveNow()) {
                         auto mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);

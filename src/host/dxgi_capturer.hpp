@@ -8,6 +8,7 @@
 #endif
 
 #include <windows.h>
+#include <wtsapi32.h>
 #include <d3d11.h>
 #include <dxgi1_6.h>
 #include <mfapi.h>
@@ -42,6 +43,7 @@
 #include "../common/logger.hpp"
 
 #pragma comment(lib, "windowsapp.lib")
+#pragma comment(lib, "wtsapi32.lib")
 
 namespace omni::host {
 
@@ -630,16 +632,64 @@ private:
         return false;
     }
 
+    struct ScopedActiveUserImpersonation {
+        HANDLE token = nullptr;
+        bool active = false;
+        DWORD session_id = 0;
+        DWORD last_err = 0;
+
+        bool Engage() {
+            if (active) return true;
+            if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) {
+                session_id = WTSGetActiveConsoleSessionId();
+            }
+            if (session_id == 0xFFFFFFFF) {
+                last_err = ERROR_NO_SUCH_LOGON_SESSION;
+                return false;
+            }
+            if (!WTSQueryUserToken(session_id, &token) || !token) {
+                last_err = GetLastError();
+                token = nullptr;
+                return false;
+            }
+            if (!ImpersonateLoggedOnUser(token)) {
+                last_err = GetLastError();
+                CloseHandle(token);
+                token = nullptr;
+                return false;
+            }
+            active = true;
+            return true;
+        }
+
+        ~ScopedActiveUserImpersonation() {
+            if (active) {
+                RevertToSelf();
+                active = false;
+            }
+            if (token) {
+                CloseHandle(token);
+                token = nullptr;
+            }
+        }
+    };
+
     bool InitWgcCapture() {
         bool output_is_hdr = false;
-        QueryOutputHdrAndRefresh(output_is_hdr);
-        if (!info_.hmonitor) return false;
+        bool found_dxgi_out = QueryOutputHdrAndRefresh(output_is_hdr);
+        if (!info_.hmonitor) {
+            OMNI_LOG_CAP(LOG_LEVEL_WARN,
+                          "[Stream %u] WGC init failed: info_.hmonitor is NULL (found_dxgi_out=%d, dev='%ls')",
+                          info_.stream_id, found_dxgi_out ? 1 : 0, info_.device_name.c_str());
+            return false;
+        }
         try {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
         } catch (...) {
             // Apartment already initialized on this thread
         }
 
+        ScopedActiveUserImpersonation user_imp;
         try {
             auto interop_factory = winrt::get_activation_factory<
                 winrt::Windows::Graphics::Capture::GraphicsCaptureItem,
@@ -652,8 +702,34 @@ private:
                 winrt::put_abi(item));
 
             if (FAILED(hr) || !item) {
-                std::printf("[Stream %u] WGC CreateForMonitor failed: 0x%08X\n", info_.stream_id, hr);
-                return false;
+                HRESULT first_hr = hr;
+                if (user_imp.Engage()) {
+                    hr = interop_factory->CreateForMonitor(
+                        info_.hmonitor,
+                        winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
+                        winrt::put_abi(item));
+                    if (SUCCEEDED(hr) && item) {
+                        OMNI_LOG_CAP(LOG_LEVEL_INFO,
+                                      "[Stream %u] WGC CreateForMonitor succeeded via active session user impersonation (sid=%lu, direct_hr=0x%08X)",
+                                      info_.stream_id, static_cast<unsigned long>(user_imp.session_id),
+                                      static_cast<uint32_t>(first_hr));
+                    } else {
+                        OMNI_LOG_CAP(LOG_LEVEL_WARN,
+                                      "[Stream %u] WGC CreateForMonitor failed both direct (0x%08X) and impersonated (0x%08X, sid=%lu, hmon=%p)",
+                                      info_.stream_id, static_cast<uint32_t>(first_hr), static_cast<uint32_t>(hr),
+                                      static_cast<unsigned long>(user_imp.session_id), static_cast<void*>(info_.hmonitor));
+                        return false;
+                    }
+                } else {
+                    OMNI_LOG_CAP(LOG_LEVEL_WARN,
+                                  "[Stream %u] WGC CreateForMonitor failed: hr=0x%08X (impersonate_err=%lu, sid=%lu, hmon=%p)",
+                                  info_.stream_id, static_cast<uint32_t>(first_hr),
+                                  static_cast<unsigned long>(user_imp.last_err),
+                                  static_cast<unsigned long>(user_imp.session_id),
+                                  static_cast<void*>(info_.hmonitor));
+                    std::printf("[Stream %u] WGC CreateForMonitor failed: 0x%08X\n", info_.stream_id, first_hr);
+                    return false;
+                }
             }
 
             auto size = item.Size();
@@ -664,15 +740,26 @@ private:
             is_hdr_active_.store(output_is_hdr, std::memory_order_release);
 
             if (!AllocateTargetTexture(static_cast<UINT>(size.Width), static_cast<UINT>(size.Height), target_fmt)) {
+                OMNI_LOG_CAP(LOG_LEVEL_WARN, "[Stream %u] WGC AllocateTargetTexture(%dx%d, fmt=%u) failed",
+                              info_.stream_id, size.Width, size.Height, static_cast<unsigned>(target_fmt));
                 return false;
             }
 
             ComPtr<IDXGIDevice> dxgi_device;
-            if (FAILED(d3d_device_.As(&dxgi_device))) return false;
+            hr = d3d_device_.As(&dxgi_device);
+            if (FAILED(hr)) {
+                OMNI_LOG_CAP(LOG_LEVEL_WARN, "[Stream %u] WGC d3d_device_.As(IDXGIDevice) failed: 0x%08X",
+                              info_.stream_id, static_cast<uint32_t>(hr));
+                return false;
+            }
 
             winrt::com_ptr<::IInspectable> inspectable_device;
             hr = CreateDirect3D11DeviceFromDXGIDevice(dxgi_device.Get(), inspectable_device.put());
-            if (FAILED(hr)) return false;
+            if (FAILED(hr)) {
+                OMNI_LOG_CAP(LOG_LEVEL_WARN, "[Stream %u] WGC CreateDirect3D11DeviceFromDXGIDevice failed: 0x%08X",
+                              info_.stream_id, static_cast<uint32_t>(hr));
+                return false;
+            }
 
             auto winrt_d3d_device = inspectable_device.as<
                 winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
@@ -1157,14 +1244,19 @@ private:
                 }
             }
 
-            // Detect mid-burst capture stalls (active <=25ms cadence suddenly stretching to 40..500ms)
-            if (prev_dirty_gap_ms_ > 0.1 && prev_dirty_gap_ms_ <= 25.0 &&
-                dirty_gap_ms >= 40.0 && dirty_gap_ms < 500.0) {
+            // Detect mid-burst capture stalls across both 60fps UI/drags (prev <= 25ms, gap >= 40ms)
+            // and 24-30fps video playback (prev <= 50ms, gap >= 65ms), up to 1500ms so 500ms+ freezes
+            // are never silently truncated.
+            const bool is_60fps_stall = (prev_dirty_gap_ms_ > 0.1 && prev_dirty_gap_ms_ <= 25.0 &&
+                                         dirty_gap_ms >= 40.0 && dirty_gap_ms < 1500.0);
+            const bool is_video_stall = (prev_dirty_gap_ms_ > 25.0 && prev_dirty_gap_ms_ <= 50.0 &&
+                                         dirty_gap_ms >= 65.0 && dirty_gap_ms < 1500.0);
+            if (is_60fps_stall || is_video_stall) {
                 perf_cap_stalls_40ms_.fetch_add(1, std::memory_order_relaxed);
                 uint64_t gap_us = static_cast<uint64_t>(dirty_gap_ms * 1000.0);
                 uint64_t cur_max = perf_cap_max_gap_us_.load(std::memory_order_relaxed);
                 while (gap_us > cur_max && !perf_cap_max_gap_us_.compare_exchange_weak(cur_max, gap_us, std::memory_order_relaxed)) {}
-                if (dirty_gap_ms >= 50.0 && (now_us - last_stall_log_us_) >= 2'000'000) {
+                if (dirty_gap_ms >= 55.0 && (now_us - last_stall_log_us_) >= 2'000'000) {
                     last_stall_log_us_ = now_us;
                     prev_gap_ms = prev_dirty_gap_ms_;
                     log_cap_stall = true;
@@ -1178,7 +1270,7 @@ private:
         }
 
         if (log_cap_stall) {
-            OMNI_LOG_CAP(LOG_LEVEL_DEBUG,
+            OMNI_LOG_CAP(LOG_LEVEL_INFO,
                           "[Stream %u] [CAP-STALL] gap=%.1fms (prev=%.1fms, backend=%s, copy=%.2fms, dwm_dt=%.1fms, timeouts=%u, mouse_only=%u, enc_busy=%d)",
                           info_.stream_id, dirty_gap_ms, prev_gap_ms, GetBackendName(),
                           static_cast<double>(copy_us) / 1000.0, dwm_delta_ms,

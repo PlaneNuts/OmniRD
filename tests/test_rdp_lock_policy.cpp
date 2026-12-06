@@ -2742,6 +2742,21 @@ void TestLowLatencyMotionAndConnectRecovery() {
     auto drag_stutter = content_tracker.ConsumeWindow(4, 0, 0, 0);
     OMNI_CHECK(drag_stutter.jank_25ms == 2 && drag_stutter.smoothness_pct == 50.0,
                "Both Host 60 Hz VSync drops and Client delivery stalls must be counted accurately on Stats HUD");
+
+    // 13. Persistent ClientTrayController stays active across tooltip/mode updates until Destroy()
+    {
+        omni::common::ClientTrayController tray;
+        OMNI_CHECK(!tray.IsIconActive(), "Fresh ClientTrayController starts inactive");
+        bool created = tray.EnsureCreated(false, "Omni Remote Desktop");
+        if (created) {
+            OMNI_CHECK(tray.IsIconActive(), "Tray icon must remain active after creation");
+            bool updated = tray.EnsureCreated(true, "Omni RD - Connected to 127.0.0.1");
+            OMNI_CHECK(updated && tray.IsIconActive(),
+                       "Updating tray tooltip/menu for active session must keep tray icon alive");
+            tray.Destroy();
+            OMNI_CHECK(!tray.IsIconActive(), "Destroy() must cleanly remove tray icon");
+        }
+    }
 }
 
 } // namespace

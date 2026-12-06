@@ -954,12 +954,15 @@ static bool LaunchUnifiedAppOnHostTab() {
 
 // Restores the Host Dashboard window (or opens the unified Omni_RD app Host tab)
 static void RestoreHostFromTray(HWND hwnd) {
-    RemoveTrayIcon();
-    if (LaunchUnifiedAppOnHostTab()) return;
+    if (LaunchUnifiedAppOnHostTab()) {
+        RemoveTrayIcon();
+        return;
+    }
     if (!hwnd) return;
+    AddOrUpdateTrayIcon(hwnd);
     ApplyHostTheme(hwnd, omni::common::LoadThemePreference(), false);
-    ShowWindow(hwnd, SW_SHOW);
-    ShowWindow(hwnd, SW_RESTORE);
+    if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
     SetForegroundWindow(hwnd);
 }
 
@@ -1978,17 +1981,30 @@ int main(int argc, char* argv[]) {
 
     auto last_vonly_retry_tp = std::chrono::steady_clock::time_point{};
     auto last_ad_idr_pulse_tp = std::chrono::steady_clock::time_point{};
+    auto last_guard_poll_tp = std::chrono::steady_clock::time_point{};
     int ad_idr_settle_pulses = 0;
     bool prev_desktop_was_winlogon = IsInputDesktopWinlogon();
     bool prev_session_locked = HostStartupManager::IsSessionLocked(HostStartupManager::GetCurrentSessionId());
     bool prev_rdp_active = false;
     auto check_rdp_session_guard = [&]() {
+        bool rdp_active = net_engine.IsRdpSessionActive();
+        bool has_wts_unlock = g_local_unlock_event.load(std::memory_order_acquire);
+        auto guard_now = std::chrono::steady_clock::now();
+        // Once an RDP Logon session is settled on the unlocked Default desktop with virtual isolation active,
+        // poll WTS/OpenInputDesktop at 500ms instead of 150ms (6.7x/sec) to avoid unnecessary Win32k desktop locks.
+        if (rdp_active && prev_rdp_active && !has_wts_unlock && !prev_session_locked &&
+            !prev_desktop_was_winlogon && ad_idr_settle_pulses == 0 && pipeline.IsVirtualOnlyActive() &&
+            last_guard_poll_tp.time_since_epoch().count() != 0 &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(guard_now - last_guard_poll_tp).count() < 500) {
+            return;
+        }
+        last_guard_poll_tp = guard_now;
+
         bool desktop_default = IsInputDesktopDefault();
         bool desktop_winlogon = IsInputDesktopWinlogon();
         DWORD cur_sid = HostStartupManager::GetCurrentSessionId();
         bool cur_locked = HostStartupManager::IsSessionLocked(cur_sid);
         bool wts_unlocked = g_local_unlock_event.exchange(false, std::memory_order_acq_rel);
-        bool rdp_active = net_engine.IsRdpSessionActive();
         if (!rdp_active) {
             prev_rdp_active = false;
             ad_idr_settle_pulses = 0;
@@ -2259,12 +2275,17 @@ int main(int argc, char* argv[]) {
             } else if (start_minimized_in_tray || initially_connected) {
                 MinimizeHostToTray(g_host_hwnd);
             } else {
+                AddOrUpdateTrayIcon(g_host_hwnd);
                 ShowWindow(g_host_hwnd, SW_SHOW);
                 UpdateWindow(g_host_hwnd);
             }
             SetTimer(g_host_hwnd, 1, 150, nullptr);
 
             bool was_connected = initially_connected;
+            bool cached_rdp_blocked = false;
+            auto last_ip_check_tp = std::chrono::steady_clock::time_point{};
+            auto last_topo_poll_tp = std::chrono::steady_clock::time_point{};
+            auto last_rdp_check_tp = std::chrono::steady_clock::time_point{};
             MSG msg;
             while (g_running.load(std::memory_order_relaxed) && GetMessageA(&msg, nullptr, 0, 0) > 0) {
                 if (msg.message == WM_TIMER && g_host_hwnd) {
@@ -2274,6 +2295,7 @@ int main(int argc, char* argv[]) {
                         DestroyWindow(g_host_hwnd);
                         continue;
                     }
+                    auto tick_now = std::chrono::steady_clock::now();
                     check_rdp_session_guard();
                     log_periodic_perf();
                     poll_ui_ipc_and_publish_state(false);
@@ -2288,18 +2310,26 @@ int main(int argc, char* argv[]) {
                         pipeline.EnsureStreams(pipeline.GetDesiredMonitors(), want_vonly);
                     }
 
-                    // 3. Refresh LAN IP if DHCP finished after boot
+                    // 3. Refresh LAN IP if DHCP finished after boot (throttled to every 5s so we never churn UDP sockets at 6.7 Hz)
                     bool beacon_dirty = false;
-                    std::string cur_ip = GetLocalLanIp();
-                    if (cur_ip != "127.0.0.1" && cur_ip != g_dash_info.lan_ip) {
-                        g_dash_info.lan_ip = cur_ip;
-                        beacon_dirty = true;
+                    if (last_ip_check_tp.time_since_epoch().count() == 0 ||
+                        std::chrono::duration_cast<std::chrono::milliseconds>(tick_now - last_ip_check_tp).count() >= 5000) {
+                        last_ip_check_tp = tick_now;
+                        std::string cur_ip = GetLocalLanIp();
+                        if (cur_ip != "127.0.0.1" && cur_ip != g_dash_info.lan_ip) {
+                            g_dash_info.lan_ip = cur_ip;
+                            beacon_dirty = true;
+                        }
                     }
 
                     // 4. Update monitor count label & LAN beacon if display count or IP changed
+                    //    (WM_DISPLAYCHANGE triggers immediate topology sync; background poll runs every 3s to avoid 6.7 Hz EnumDisplaySettingsW stalls)
                     const bool displays_awake = g_host_displays_awake.load(std::memory_order_acquire);
                     size_t active_mons = pipeline.GetActiveStreamsCount();
-                    if (active_mons > 0 && displays_awake) {
+                    if (active_mons > 0 && displays_awake &&
+                        (last_topo_poll_tp.time_since_epoch().count() == 0 ||
+                         std::chrono::duration_cast<std::chrono::milliseconds>(tick_now - last_topo_poll_tp).count() >= 3000)) {
+                        last_topo_poll_tp = tick_now;
                         pipeline.SyncTopologyFromDesktop(false);
                     }
                     std::string client_conn = net_engine.GetConnectedClientIp();
@@ -2311,10 +2341,9 @@ int main(int argc, char* argv[]) {
                         active_mons >= pipeline.GetDesiredMonitors() &&
                         IsInputDesktopDefault()) {
                         static auto s_last_win_guard = std::chrono::steady_clock::time_point{};
-                        auto guard_now = std::chrono::steady_clock::now();
                         if (s_last_win_guard.time_since_epoch().count() == 0 ||
-                            std::chrono::duration_cast<std::chrono::milliseconds>(guard_now - s_last_win_guard).count() >= 2500) {
-                            s_last_win_guard = guard_now;
+                            std::chrono::duration_cast<std::chrono::milliseconds>(tick_now - s_last_win_guard).count() >= 3000) {
+                            s_last_win_guard = tick_now;
                             auto srects = pipeline.GetStreamedRects();
                             if (!srects.empty()) {
                                 ParsecVddManager::EnforceWindowsInsideStreamedMonitors(srects);
@@ -2326,7 +2355,7 @@ int main(int argc, char* argv[]) {
                         g_dash_info.gpu_name = pipeline.GetGpuName();
                         std::string line3 = "Display & Encoder:    " + std::to_string(g_dash_info.monitor_count) +
                                             " Display(s) on " + g_dash_info.gpu_name;
-                        if (g_lbl_displays) {
+                        if (g_lbl_displays && IsWindowVisible(g_host_hwnd)) {
                             SetWindowTextA(g_lbl_displays, line3.c_str());
                         }
                         beacon_dirty = true;
@@ -2344,17 +2373,28 @@ int main(int argc, char* argv[]) {
                     }
 
                     // 5. Auto-Minimize Host Window to System Tray when a Client connects!
-                    bool rdp_blocked = ParsecVddManager::IsRemoteRdpSessionActive();
+                    //    Throttle EnumDisplayDevicesA RDP check to 2.5s (fast SM_REMOTESESSION check is instant).
+                    if (GetSystemMetrics(SM_REMOTESESSION) != 0) {
+                        cached_rdp_blocked = true;
+                    } else if (last_rdp_check_tp.time_since_epoch().count() == 0 ||
+                               std::chrono::duration_cast<std::chrono::milliseconds>(tick_now - last_rdp_check_tp).count() >= 2500) {
+                        last_rdp_check_tp = tick_now;
+                        cached_rdp_blocked = ParsecVddManager::IsRemoteRdpSessionActive();
+                    }
+                    bool rdp_blocked = cached_rdp_blocked;
+                    const bool dash_visible = IsWindowVisible(g_host_hwnd) != FALSE;
                     if (is_connected) {
-                        std::string st = "Status: Connected & Streaming to Client at " + client_conn;
-                        if (rdp_blocked && pipeline.GetDesiredMonitors() > active_mons) {
-                            st += " (RDP/Enhanced Session: Switch Host to Basic Session for Multi-Monitor)";
+                        if (dash_visible) {
+                            std::string st = "Status: Connected & Streaming to Client at " + client_conn;
+                            if (rdp_blocked && pipeline.GetDesiredMonitors() > active_mons) {
+                                st += " (RDP/Enhanced Session: Switch Host to Basic Session for Multi-Monitor)";
+                            }
+                            SetWindowTextA(g_lbl_status, st.c_str());
                         }
-                        SetWindowTextA(g_lbl_status, st.c_str());
-                        if (!was_connected && !is_agent_mode && IsWindowVisible(g_host_hwnd)) {
+                        if (!was_connected && !is_agent_mode && dash_visible) {
                             MinimizeHostToTray(g_host_hwnd);
                         }
-                    } else if (was_connected || rdp_blocked) {
+                    } else if (dash_visible && (was_connected || rdp_blocked)) {
                         std::string st = "Status: Listening for Client on UDP :48011 (Broadcasting LAN Beacon on :48012)...";
                         if (rdp_blocked) {
                             st = "Status: Listening (:48011) - RDP/Enhanced Session active (Multi-Monitor requires Basic Session)";
@@ -2363,15 +2403,17 @@ int main(int argc, char* argv[]) {
                     }
                     was_connected = is_connected;
 
-                    uint64_t total_enc = pipeline.GetTotalEncodedFrames();
-                    char stat_buf[256];
-                    std::snprintf(stat_buf, sizeof(stat_buf),
-                                  "Frames Encoded: %llu  |  Sent: %.2f MB  |  Mic Pkts: %llu  |  Gamepad Pkts: %llu",
-                                  static_cast<unsigned long long>(total_enc),
-                                  static_cast<double>(net_engine.GetBytesSent()) / (1024.0 * 1024.0),
-                                  static_cast<unsigned long long>(peripheral_mgr.GetMicPackets()),
-                                  static_cast<unsigned long long>(peripheral_mgr.GetGamepadPackets()));
-                    SetWindowTextA(g_lbl_stats, stat_buf);
+                    if (dash_visible && g_lbl_stats) {
+                        uint64_t total_enc = pipeline.GetTotalEncodedFrames();
+                        char stat_buf[256];
+                        std::snprintf(stat_buf, sizeof(stat_buf),
+                                      "Frames Encoded: %llu  |  Sent: %.2f MB  |  Mic Pkts: %llu  |  Gamepad Pkts: %llu",
+                                      static_cast<unsigned long long>(total_enc),
+                                      static_cast<double>(net_engine.GetBytesSent()) / (1024.0 * 1024.0),
+                                      static_cast<unsigned long long>(peripheral_mgr.GetMicPackets()),
+                                      static_cast<unsigned long long>(peripheral_mgr.GetGamepadPackets()));
+                        SetWindowTextA(g_lbl_stats, stat_buf);
+                    }
                 }
                 TranslateMessage(&msg);
                 DispatchMessageA(&msg);

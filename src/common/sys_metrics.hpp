@@ -291,7 +291,12 @@ private:
     }
 
     void SampleGpu(SystemMetricsSnapshot& out) {
-        if (pdh_query_ && pdh_gpu_counter_ && pfn_pdh_collect_ && pfn_pdh_array_) {
+        static const bool disable_gpu_pdh = []() {
+            char env_buf[16] = {};
+            DWORD n = GetEnvironmentVariableA("OMNI_DISABLE_GPU_PDH", env_buf, sizeof(env_buf));
+            return (n > 0 && (env_buf[0] == '1' || env_buf[0] == 't' || env_buf[0] == 'T'));
+        }();
+        if (!disable_gpu_pdh && pdh_query_ && pdh_gpu_counter_ && pfn_pdh_collect_ && pfn_pdh_array_) {
             if (pfn_pdh_collect_(pdh_query_) == ERROR_SUCCESS) {
                 DWORD buf_size = 0;
                 DWORD item_count = 0;
@@ -321,26 +326,41 @@ private:
             }
         }
 
-        // Query process & dedicated VRAM via DXGI 1.4
-        Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-        if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf())))) {
-            Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-            for (UINT i = 0; factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()) != DXGI_ERROR_NOT_FOUND; ++i) {
-                DXGI_ADAPTER_DESC1 desc = {};
-                adapter->GetDesc1(&desc);
-                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
-                Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
-                if (SUCCEEDED(adapter.As(&adapter3))) {
-                    DXGI_QUERY_VIDEO_MEMORY_INFO vmi = {};
-                    if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
-                        out.gpu_vram_proc_mb = vmi.CurrentUsage / (1024ULL * 1024ULL);
-                        uint64_t ded_mb = static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ULL * 1024ULL);
-                        uint64_t bud_mb = vmi.Budget / (1024ULL * 1024ULL);
-                        out.gpu_vram_total_mb = (ded_mb > 0) ? ded_mb : bud_mb;
-                        break;
+        // Query process & dedicated VRAM via cached IDXGIAdapter3 (avoids CreateDXGIFactory1 every 5s,
+        // which can trigger WDDM kernel sync stalls on older NVIDIA drivers alongside active DXGI capture).
+        if (!cached_dxgi_adapter_) {
+            Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+            if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf())))) {
+                Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+                for (UINT i = 0; factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()) != DXGI_ERROR_NOT_FOUND; ++i) {
+                    DXGI_ADAPTER_DESC1 desc = {};
+                    adapter->GetDesc1(&desc);
+                    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+                    Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
+                    if (SUCCEEDED(adapter.As(&adapter3)) && adapter3) {
+                        DXGI_QUERY_VIDEO_MEMORY_INFO vmi = {};
+                        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
+                            cached_dxgi_adapter_ = adapter3;
+                            cached_vram_ded_mb_ = static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ULL * 1024ULL);
+                            out.gpu_vram_proc_mb = vmi.CurrentUsage / (1024ULL * 1024ULL);
+                            uint64_t bud_mb = vmi.Budget / (1024ULL * 1024ULL);
+                            out.gpu_vram_total_mb = (cached_vram_ded_mb_ > 0) ? cached_vram_ded_mb_ : bud_mb;
+                            return;
+                        }
                     }
                 }
             }
+            return;
+        }
+
+        DXGI_QUERY_VIDEO_MEMORY_INFO vmi = {};
+        if (SUCCEEDED(cached_dxgi_adapter_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
+            out.gpu_vram_proc_mb = vmi.CurrentUsage / (1024ULL * 1024ULL);
+            uint64_t bud_mb = vmi.Budget / (1024ULL * 1024ULL);
+            out.gpu_vram_total_mb = (cached_vram_ded_mb_ > 0) ? cached_vram_ded_mb_ : bud_mb;
+        } else {
+            cached_dxgi_adapter_.Reset();
+            cached_vram_ded_mb_ = 0;
         }
     }
 
@@ -412,6 +432,8 @@ private:
     std::atomic<bool> async_busy_{false};
     std::atomic<bool> shutting_down_{false};
     std::thread async_worker_;
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> cached_dxgi_adapter_;
+    uint64_t cached_vram_ded_mb_ = 0;
     DWORD cpu_count_ = 1;
     bool apis_init_ = false;
 

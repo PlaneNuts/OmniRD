@@ -2212,21 +2212,31 @@ private:
 
     void ClipboardPollLoop() {
         bool was_client_active_for_clip = false;
+        int64_t last_desktop_check_ms = 0;
+        bool cached_default_desktop = false;
         while (running_.load(std::memory_order_relaxed)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
             if (!running_.load(std::memory_order_relaxed)) break;
             if (!has_active_client_.load(std::memory_order_relaxed)) {
                 was_client_active_for_clip = false;
+                last_desktop_check_ms = 0;
                 continue;
             }
-            if (!IsInputDesktopDefault()) continue;
-            SwitchThreadToInputDesktop();
+            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            // Throttle OpenInputDesktop / SetThreadDesktop transitions to every 2s instead of 16x/sec
+            if (!was_client_active_for_clip || (now_ms - last_desktop_check_ms) >= 2000) {
+                last_desktop_check_ms = now_ms;
+                cached_default_desktop = IsInputDesktopDefault();
+                if (cached_default_desktop) {
+                    SwitchThreadToInputDesktop();
+                }
+            }
+            if (!cached_default_desktop) continue;
 
             std::string local_clip;
             uint8_t local_fmt = omni::CLIPBOARD_FORMAT_TEXT;
             bool should_send = false;
-            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
             {
                 std::lock_guard<std::mutex> clk(clipboard_sync_mutex_);
                 if (!was_client_active_for_clip) {

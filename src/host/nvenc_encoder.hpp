@@ -1622,22 +1622,45 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         sample_to_feed->SetSampleDuration(166666);
 
         HRESULT hr_in = S_OK;
+        auto stage_vp_end = std::chrono::steady_clock::now();
+        double vp_ms = std::chrono::duration<double, std::milli>(stage_vp_end - enc_t0).count();
+        double wait_in_ms = 0.0;
+        double wait_out_ms = 0.0;
+        double drain_ms = 0.0;
         if (mf_is_async_hw_ && mf_async_cb_) {
             while (mf_async_cb_->ConsumeHaveOutput()) {
                 DrainMfOutput(frame_id, capture_qpc_us);
             }
             bool cb_err = false;
+            auto t_in0 = std::chrono::steady_clock::now();
             if (!mf_async_cb_->WaitNeedInput(40, cb_err) || cb_err) {
+                if (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000) {
+                    last_mf_err_log_us_ = capture_qpc_us;
+                    OMNI_LOG_ENC(LOG_LEVEL_WARN,
+                                  "[MF Stream %u] [ENC-STALL] WaitNeedInput(40ms) timed out/err (cb_err=%d, vp=%.1fms)",
+                                  stream_id_, cb_err ? 1 : 0, vp_ms);
+                }
                 return false;
             }
+            wait_in_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_in0).count();
             hr_in = mf_encoder_->ProcessInput(0, sample_to_feed.Get(), 0);
             if (SUCCEEDED(hr_in)) {
                 ++mf_frames_fed_;
-                if (mf_async_cb_->WaitHaveOutput(40, cb_err) && !cb_err) {
+                auto t_out0 = std::chrono::steady_clock::now();
+                bool got_out = mf_async_cb_->WaitHaveOutput(40, cb_err) && !cb_err;
+                wait_out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_out0).count();
+                if (got_out) {
+                    auto t_dr0 = std::chrono::steady_clock::now();
                     DrainMfOutput(frame_id, capture_qpc_us);
                     while (mf_async_cb_->ConsumeHaveOutput()) {
                         DrainMfOutput(frame_id, capture_qpc_us);
                     }
+                    drain_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dr0).count();
+                } else if (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000) {
+                    last_mf_err_log_us_ = capture_qpc_us;
+                    OMNI_LOG_ENC(LOG_LEVEL_WARN,
+                                  "[MF Stream %u] [ENC-STALL] WaitHaveOutput(40ms) timed out/err (cb_err=%d, vp=%.1fms, in=%.1fms)",
+                                  stream_id_, cb_err ? 1 : 0, vp_ms, wait_in_ms);
                 }
             }
         } else {
@@ -1655,6 +1678,13 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         }
         uint64_t enc_us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - enc_t0).count());
+        if (enc_us >= 25'000 && (capture_qpc_us - last_mf_err_log_us_ >= 3'000'000)) {
+            last_mf_err_log_us_ = capture_qpc_us;
+            OMNI_LOG_ENC(LOG_LEVEL_INFO,
+                          "[MF Stream %u] [ENC-STALL] total=%.1fms (vp=%.1fms, wait_in=%.1fms, wait_out=%.1fms, drain=%.1fms, backend=%s)",
+                          stream_id_, static_cast<double>(enc_us) / 1000.0,
+                          vp_ms, wait_in_ms, wait_out_ms, drain_ms, GetBackendName());
+        }
         perf_enc_us_.fetch_add(enc_us, std::memory_order_relaxed);
         return SUCCEEDED(hr_in);
     }

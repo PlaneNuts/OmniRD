@@ -2369,6 +2369,10 @@ int main(int argc, char* argv[]) {
 
         // 4.6 Install WH_KEYBOARD_LL hook when running interactive session so Win/Alt+Tab follow RDP rule
         omni::common::ClientTrayController session_tray;
+        if (is_interactive_gui) {
+            std::string tip = "Omni RD - Connected to " + host_ip;
+            session_tray.EnsureCreated(true, tip.c_str());
+        }
         {
             std::lock_guard<std::mutex> lk(g_winkey_ctx.mtx);
             g_winkey_ctx.net = &net_engine;
@@ -2737,27 +2741,30 @@ int main(int argc, char* argv[]) {
             prev_periph_us = 0;
             prev_present_us = 0;
             prev_wait_us = 0;
-            if (is_interactive_gui && single_instance.PollRestoreRequested()) {
-                session_tray.Destroy();
-                for (const auto& s : streams) {
-                    if (s->window) {
-                        SDL_ShowWindow(s->window);
-                        SDL_RestoreWindow(s->window);
-                        SDL_RaiseWindow(s->window);
-                    }
+            auto restore_session_windows = [&]() {
+                if (is_interactive_gui) {
+                    std::string tip = "Omni RD - Connected to " + host_ip;
+                    session_tray.EnsureCreated(true, tip.c_str());
                 }
+                for (const auto& s : streams) {
+                    if (!s->window) continue;
+                    SDL_WindowFlags wf = SDL_GetWindowFlags(s->window);
+                    if (wf & SDL_WINDOW_HIDDEN) {
+                        SDL_ShowWindow(s->window);
+                    }
+                    if (wf & SDL_WINDOW_MINIMIZED) {
+                        SDL_RestoreWindow(s->window);
+                    }
+                    SDL_RaiseWindow(s->window);
+                }
+            };
+            if (is_interactive_gui && single_instance.PollRestoreRequested()) {
+                restore_session_windows();
             }
             {
                 auto tray_act = session_tray.ConsumeAction();
                 if (tray_act == omni::common::ClientTrayAction::Restore) {
-                    session_tray.Destroy();
-                    for (const auto& s : streams) {
-                        if (s->window) {
-                            SDL_ShowWindow(s->window);
-                            SDL_RestoreWindow(s->window);
-                            SDL_RaiseWindow(s->window);
-                        }
-                    }
+                    restore_session_windows();
                 } else if (tray_act == omni::common::ClientTrayAction::Disconnect) {
                     net_engine.SendDisconnect();
                     disconnect_to_launcher = show_launcher_gui;

@@ -179,9 +179,10 @@ public:
         omni::common::ApplyControlThemeRecursive(hwnd, s_palette_.is_dark);
 
         s_tray_.SetNotifyTarget(hwnd, WM_TRAY_NOTIFY);
-        if (s_config_.start_in_tray) {
-            s_tray_.EnsureCreated(false, "Omni Remote Desktop (Click to Open)");
-        } else {
+        s_tray_.EnsureCreated(false, s_config_.start_in_tray
+            ? "Omni Remote Desktop (Click to Open)"
+            : "Omni Remote Desktop");
+        if (!s_config_.start_in_tray) {
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
         }
@@ -380,8 +381,8 @@ private:
     static bool HandleTrayAction(HWND hwnd) {
         auto tray_act = s_tray_.ConsumeAction();
         if (tray_act == omni::common::ClientTrayAction::Restore) {
-            s_tray_.Destroy();
-            ShowWindow(hwnd, SW_SHOW);
+            s_tray_.EnsureCreated(false, "Omni Remote Desktop");
+            if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
             return false;
@@ -2338,8 +2339,8 @@ private:
 
             case WM_TIMER:
                 if (s_single_instance_ && s_single_instance_->PollRestoreRequested()) {
-                    s_tray_.Destroy();
-                    ShowWindow(hwnd, SW_SHOW);
+                    s_tray_.EnsureCreated(false, "Omni Remote Desktop");
+                    if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
                     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
                     SetForegroundWindow(hwnd);
                 }
