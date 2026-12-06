@@ -26,40 +26,53 @@ Even if your office workstation has no physical monitors plugged in—or sits lo
 
 ---
 
-## 3. Establishing Your First Connection
+## 3. Step 1 (First-Time Setup): Generate a Connection String on the Host PC
+
+Before connecting from your laptop/client PC for the first time, generate a **Connection String** (`OMNI3-...`) on the **Host PC** (the workstation you want to connect **to**):
+
+![Quick Start: Generate a Connection String on the Host Tab](images/00_generate_connection_string_quick.png)
+
+1. **Open the `Host` tab** in the left sidebar on the Host PC and confirm the status says **`ACTIVE (Hosting)`** `(1)`. *(If it says `STOPPED`, click **`Start Host Server`**.)*
+2. **Choose how the key can be used `(2)`**:
+   - **Connecting permanently from your own laptop?** Uncheck **One-Time Use** and **Time Limit** so your laptop saves a **Perpetual** paired key (`[PAIRED | Perpetual]`).
+   - **One-off or temporary access?** Leave **One-Time Use** and/or **Time Limit** checked, and optionally check **Passcode** for extra encryption. *(See **Section 6** for the complete options matrix and revocation guide.)*
+3. **Click `Generate String` → `Copy String` `(3)`** and send the `OMNI3-...` text to your client PC (via Teams, Slack, email, etc.). If you set a **Passcode**, share the passcode as well.
+
+---
+
+## 4. Step 2: Establish Your First Connection on the Client PC
 
 ![Omni RD Connect Tab Guide](images/01_connect_guide.png)
 
-### Step-by-Step First Connection
+### Step-by-Step Instructions
 
-1. **Generate a Connection String on the Host PC (First Time Only)**
-   - On the computer you want to connect **to**, open Omni RD, select the **Host** tab, choose your key options (**One-Time Use**, **Time Limit**, optional **Passcode**), and click **`Generate String`** → **`Copy String`** (see Section 5).
-   - Send that `OMNI3-...` string to your laptop/client PC (via Teams, Slack, email, etc.). If a **Passcode** was set, also note the passcode.
-
-2. **Open Omni RD Client & Process the Key `(2)`**
-   - Launch **Omni RD Client** (it opens on the **Connect** tab).
-   - Paste the `OMNI3-...` string into the **`Conn. String:`** box and click **`Process Key`** `(2)`.
+1. **Paste the Key & Click `Process Key` `(2)`**
+   - Open **Omni RD Client** on your laptop/client PC (it opens on the **Connect** tab).
+   - Paste the `OMNI3-...` string from Step 1 into the **`Conn. String:`** box and click **`Process Key`** `(2)`.
    - If the key is passcode-protected, enter the passcode when prompted.
    - Omni RD fills in the **Custom Name**, **Host IP**, and key policy status (for example `Ready (Perpetual)`, `Ready (One-Time Key)`, or `Ready (Exp YYYY-MM-DD HH:MM)`), while keeping the Connection String visible in the box.
 
-3. **Enter Your Windows / AD Credentials `(3)`**
+2. **Enter Your Windows / AD Credentials `(3)`**
    - **`Windows / AD User Logon (Virtual Displays & Lock)`** is selected automatically.
    - Enter your **User / Domain** (for example `alex.morgan@company.com` or `DOMAIN\username`) and **Password** `(3)`.
    - *(Tip: Passwords saved on your profile are protected with Windows DPAPI encryption. Pressing **Enter** inside the Password field connects immediately, or click **`Save Host`** to store the profile first.)*
 
-4. **Review Saved Host Key Badges `(1)`**
-   - Every saved workstation in **SAVED HOST PROFILES** `(1)` displays its monitor count and current key/pairing status at a glance:
-     - **`[PAIRED | Perpetual]`** — Permanently paired; reconnect anytime until revoked on the Host.
-     - **`[PAIRED | Exp YYYY-MM-DD HH:MM]`** — Paired with a Host-set expiration date/time.
-     - **`[ONE-TIME]`** — Connected using a single-use key; a new Connection String will be needed next time.
-     - **`[EXPIRED]`** / **`[PAIR]`** — Needs a fresh Connection String from the Host.
+3. **Configure Monitors `(4)` and Passthrough `(5)` *(Optional)***
+   - Choose how many remote monitors to open and which local devices (audio, mic, webcam, clipboard, printers, gamepads) carry over—see Sections **4a** and **4b** below.
 
-5. **Click `CONNECT TO HOST` `(6)`**
+4. **Click `CONNECT TO HOST` `(6)`**
    - If another user—or an active Windows Remote Desktop session—is already signed in on the Host, Omni RD warns you and gives the Host 30 seconds to approve or deny (auto-approving after 30 seconds if unattended).
+
+5. **Reconnecting Later Using Saved Host Key Badges `(1)`**
+   - Every saved workstation in **SAVED HOST PROFILES** `(1)` shows its monitor count and key/pairing policy at a glance:
+     - **`[PAIRED | Perpetual]`** — Permanently paired; simply select it and click **`CONNECT TO HOST`**.
+     - **`[PAIRED | Exp YYYY-MM-DD HH:MM]`** — Paired with a Host-set expiration date/time.
+     - **`[ONE-TIME]`** — Connected using a single-use key; generate a fresh Connection String on the Host to connect again.
+     - **`[EXPIRED]`** / **`[PAIR]`** — Needs a new Connection String from the Host.
 
 ---
 
-### 3a. Managing How Many Monitors to Display `(4)`
+### 4a. Managing How Many Monitors to Display `(4)`
 
 Before connecting (or anytime you update a saved host profile), configure your multi-monitor setup in **PER-HOST DISPLAY & PERIPHERAL DEFAULTS** `(4)`:
 
@@ -75,7 +88,7 @@ Before connecting (or anytime you update a saved host profile), configure your m
 
 ---
 
-### 3b. Configuring Passthrough Options `(5)`
+### 4b. Configuring Passthrough Options `(5)`
 
 Click **`Passthrough Settings...`** `(5)` to choose which local devices and resources carry over into your remote session:
 
@@ -95,7 +108,7 @@ Click **`Apply & Save`** to store these defaults on the selected host profile.
 
 ---
 
-## 4. In-Session Controls: Using the Top Dropdown Pill
+## 5. Step 3: In-Session Controls & the Top Dropdown Pill
 
 While connected, a subtle **green pill** sits at the **top-center edge** of every remote monitor window. Move your mouse cursor onto that green pill `(1)` to slide open the floating session toolbar—and hover or click **`OPTIONS v`** `(5)` to open the live passthrough dropdown menu:
 
@@ -127,9 +140,9 @@ While connected, a subtle **green pill** sits at the **top-center edge** of ever
 
 ---
 
-## 5. Sharing Your PC & Managing Trusted Clients (Host Tab)
+## 6. Host Tab Deep Dive: Connection String Options & Trusted Clients
 
-Open the **Host** tab whenever you want to manage hosting on the computer you are sitting at, generate Connection Strings, or revoke access for paired clients:
+Open the **Host** tab whenever you want detailed control over hosting options, key expiration rules, or paired client access:
 
 ![Omni RD Host Tab and Connection String Guide](images/02_host_and_strings_guide.png)
 
@@ -163,7 +176,7 @@ The **TRUSTED CLIENTS & ACTIVE SESSIONS** table `(5)` shows all currently **conn
 
 ---
 
-## 6. Connection Log, Live Diagnostic Logs & Collecting Logs
+## 7. Connection Log, Live Diagnostic Logs & Collecting Logs
 
 Select the **Logs** tab in the left sidebar to inspect incoming Host connections and live diagnostic logs in a split view:
 
@@ -175,7 +188,7 @@ Select the **Logs** tab in the left sidebar to inspect incoming Host connections
 
 ---
 
-## 7. How to Disable Hosting
+## 8. How to Disable Hosting
 
 ### Option A: Stop Hosting Right Now
 1. Open the **Host** tab in the left sidebar.
@@ -188,7 +201,7 @@ Select the **Logs** tab in the left sidebar to inspect incoming Host connections
 
 ---
 
-## 8. Administrator Note: Console Mirror Mode (`-admin`)
+## 9. Administrator Note: Console Mirror Mode (`-admin`)
 
 For standard day-to-day remote work, Omni RD defaults exclusively to **`Windows / AD User Logon`** to protect user privacy and keep local workstation displays locked.
 
