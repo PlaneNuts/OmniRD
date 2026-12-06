@@ -874,23 +874,34 @@ void TestVirtualWebcamAndProtocol() {
                             Microsoft::WRL::ComPtr<IMFMediaTypeHandler> mth;
                             DWORD mt_cnt = 0;
                             bool has_1080p = false, has_720p = false, has_480p = false, has_360p = false;
+                            bool has_nv12 = false, has_yuy2 = false, has_rgb32 = false;
+                            Microsoft::WRL::ComPtr<IMFMediaType> yuy2_720p_mt;
                             if (SUCCEEDED(pd->GetStreamDescriptorByIndex(0, &sd_sel, &sd)) && sd &&
                                 SUCCEEDED(sd->GetMediaTypeHandler(&mth)) && mth &&
                                 SUCCEEDED(mth->GetMediaTypeCount(&mt_cnt))) {
                                 for (DWORD mi = 0; mi < mt_cnt; ++mi) {
                                     Microsoft::WRL::ComPtr<IMFMediaType> mt;
                                     UINT32 mw = 0, mh = 0;
+                                    GUID msub = GUID_NULL;
                                     if (SUCCEEDED(mth->GetMediaTypeByIndex(mi, &mt)) && mt &&
                                         SUCCEEDED(MFGetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, &mw, &mh))) {
+                                        mt->GetGUID(MF_MT_SUBTYPE, &msub);
                                         if (mw == 1920 && mh == 1080) has_1080p = true;
                                         if (mw == 1280 && mh == 720)  has_720p = true;
                                         if (mw == 640  && mh == 480)  has_480p = true;
                                         if (mw == 640  && mh == 360)  has_360p = true;
+                                        if (msub == MFVideoFormat_NV12)  has_nv12 = true;
+                                        if (msub == MFVideoFormat_YUY2)  has_yuy2 = true;
+                                        if (msub == MFVideoFormat_RGB32) has_rgb32 = true;
+                                        if (msub == MFVideoFormat_YUY2 && mw == 1280 && mh == 720 && !yuy2_720p_mt) {
+                                            yuy2_720p_mt = mt;
+                                        }
                                     }
                                 }
                             }
-                            OMNI_CHECK(mt_cnt >= 14 && has_1080p && has_720p && has_480p && has_360p,
-                                        "Omni RD Virtual Webcam must advertise 1080p, 720p, 480p, 360p and all standard modes");
+                            OMNI_CHECK(mt_cnt >= 21 && has_1080p && has_720p && has_480p && has_360p &&
+                                        has_nv12 && has_yuy2 && has_rgb32 && yuy2_720p_mt != nullptr,
+                                        "Omni RD Virtual Webcam must advertise NV12, YUY2, and RGB32 across 1080p/720p/480p/360p");
 
                             // pd defaults to raw_types[0] (1920x1080 NV12); verify Start delivers full 1080p NV12 sample
                             PROPVARIANT var;
@@ -944,11 +955,77 @@ void TestVirtualWebcamAndProtocol() {
                                 }
                                 OMNI_CHECK(got_sample && got_sample_len == (1920u * 1080u * 3u / 2u),
                                             "Virtual camera stream at 1080p must deliver full 1920x1080 NV12 IMFSample (not clamped to 640x480)");
+
+                                // Verify IMFMediaSource2::SetMediaType (YUY2 720p) + IMFMediaStream2::SetStreamState
+                                Microsoft::WRL::ComPtr<IMFMediaSource2> src2;
+                                Microsoft::WRL::ComPtr<IMFMediaStream2> stream2;
+                                OMNI_CHECK(SUCCEEDED(src.As(&src2)) && src2, "Virtual camera must implement IMFMediaSource2 for FrameServer/Teams");
+                                OMNI_CHECK(SUCCEEDED(stream.As(&stream2)) && stream2, "Virtual camera stream must implement IMFMediaStream2 for FrameServer/Teams");
+                                if (src2 && stream2 && yuy2_720p_mt) {
+                                    MF_STREAM_STATE st_state = MF_STREAM_STATE_STOPPED;
+                                    OMNI_CHECK(SUCCEEDED(stream2->GetStreamState(&st_state)) && st_state == MF_STREAM_STATE_RUNNING,
+                                                "Active stream must report MF_STREAM_STATE_RUNNING");
+                                    OMNI_CHECK(SUCCEEDED(src2->SetMediaType(0, yuy2_720p_mt.Get())),
+                                                "IMFMediaSource2::SetMediaType must accept 1280x720 YUY2");
+                                    OMNI_CHECK(SUCCEEDED(stream->RequestSample(nullptr)),
+                                                "RequestSample must succeed after switching to 720p YUY2");
+                                    bool got_yuy2 = false;
+                                    DWORD yuy2_len = 0;
+                                    for (int i = 0; i < 8 && !got_yuy2; ++i) {
+                                        Microsoft::WRL::ComPtr<IMFMediaEvent> sev;
+                                        if (SUCCEEDED(stream->GetEvent(0, &sev)) && sev) {
+                                            MediaEventType smet = MEUnknown;
+                                            sev->GetType(&smet);
+                                            if (smet == MEMediaSample) {
+                                                PROPVARIANT sval;
+                                                PropVariantInit(&sval);
+                                                if (SUCCEEDED(sev->GetValue(&sval)) && sval.vt == VT_UNKNOWN && sval.punkVal) {
+                                                    Microsoft::WRL::ComPtr<IMFSample> smp;
+                                                    if (SUCCEEDED(sval.punkVal->QueryInterface(__uuidof(IMFSample), &smp)) && smp) {
+                                                        smp->GetTotalLength(&yuy2_len);
+                                                        got_yuy2 = (yuy2_len == 1280u * 720u * 2u);
+                                                    }
+                                                }
+                                                PropVariantClear(&sval);
+                                            }
+                                        }
+                                    }
+                                    OMNI_CHECK(got_yuy2, "Virtual camera switched to 720p YUY2 must deliver exact 1280x720x2 byte YUY2 sample");
+
+                                    OMNI_CHECK(SUCCEEDED(stream2->SetStreamState(MF_STREAM_STATE_PAUSED)),
+                                                "SetStreamState(PAUSED) must succeed");
+                                    OMNI_CHECK(SUCCEEDED(stream2->GetStreamState(&st_state)) && st_state == MF_STREAM_STATE_PAUSED,
+                                                "Paused stream must report MF_STREAM_STATE_PAUSED");
+                                    OMNI_CHECK(SUCCEEDED(stream2->SetStreamState(MF_STREAM_STATE_RUNNING)),
+                                                "SetStreamState(RUNNING) from PAUSED must succeed");
+                                }
                             }
                             src->Stop();
                             OMNI_CHECK(!mgr.IsWebcamConsumerActive(), "Virtual camera Stop must clear active consumer demand");
                         }
                         src->Shutdown();
+                    }
+
+                    // Regression check for Teams probe -> Shutdown -> preview re-activation on the SAME IMFActivate:
+                    // ActivateObject() must transparently create a fresh MediaSource instead of returning MF_E_SHUTDOWN!
+                    {
+                        Microsoft::WRL::ComPtr<IMFActivate> act2;
+                        OMNI_CHECK(SUCCEEDED(cf->CreateInstance(nullptr, __uuidof(IMFActivate), &act2)) && act2,
+                                    "Class factory must instantiate reusable IMFActivate");
+                        if (act2) {
+                            Microsoft::WRL::ComPtr<IMFMediaSourceEx> s1, s2;
+                            OMNI_CHECK(SUCCEEDED(act2->ActivateObject(__uuidof(IMFMediaSourceEx), &s1)) && s1,
+                                        "First ActivateObject on IMFActivate must succeed");
+                            s1->Shutdown();
+                            s1.Reset();
+                            OMNI_CHECK(SUCCEEDED(act2->ActivateObject(__uuidof(IMFMediaSourceEx), &s2)) && s2,
+                                        "Second ActivateObject after prior source Shutdown must recreate fresh source");
+                            Microsoft::WRL::ComPtr<IMFPresentationDescriptor> pd2;
+                            OMNI_CHECK(s2 && SUCCEEDED(s2->CreatePresentationDescriptor(&pd2)) && pd2,
+                                        "Reactivated MediaSource must NOT return MF_E_SHUTDOWN (0xC00D3E85)");
+                            OMNI_CHECK(SUCCEEDED(act2->ShutdownObject()),
+                                        "IMFActivate::ShutdownObject must succeed");
+                        }
                     }
                 }
             }
