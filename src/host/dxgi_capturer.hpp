@@ -1425,7 +1425,7 @@ private:
         int consec_dxgi_errors = 0;
         int consec_rapid_dirty = 0;
         int consec_mouse_only = 0;
-        bool pending_settle_refresh = false;
+        int settle_refresh_stage = 0; // 2 -> 60ms settle capture; 1 -> 140ms pipeline flush + crisp text QP pass
         uint32_t timeouts_since_dirty = 0;
         uint32_t mouse_only_since_dirty = 0;
 
@@ -1499,19 +1499,22 @@ private:
                                        static_cast<uint64_t>(now_us), false);
                     perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
                     perf_dirty_frames_.fetch_add(1, std::memory_order_relaxed);
-                } else if (pending_settle_refresh &&
-                           (now_us - last_dirty_us_ >= 90'000) &&
-                           !IsEncodeWorkerBusy()) {
-                    // One-shot post-animation settle refresh (~90ms after a burst settles into static desktop):
-                    // Captures the live DWM desktop once (without baking a cursor) so the final frame of
-                    // minimize/maximize animations clears immediately even if DXGI_DD didn't emit a trailing
-                    // present after DWM unmapped the animation visual. Zero overhead during active motion.
-                    pending_settle_refresh = false;
+                } else if (settle_refresh_stage > 0 &&
+                           !IsEncodeWorkerBusy() &&
+                           ((settle_refresh_stage == 2 && (now_us - last_dirty_us_ >= 60'000)) ||
+                            (settle_refresh_stage == 1 && (now_us - last_dirty_us_ >= 140'000)))) {
+                    // Two-stage post-animation settle refresh (60ms and 140ms after a burst goes static):
+                    // Stage 2 (60ms): captures the true settled DWM desktop (without baking a cursor) to
+                    //   clear any minimize/maximize animation tail that didn't emit a final DXGI present.
+                    // Stage 1 (140ms): flushes any 1-frame MFT encoder/decoder pipeline buffer AND gives
+                    //   H.264 a crisp static-QP text refinement pass so maximized text is sharp without
+                    //   moving the mouse. Zero overhead during active video/dragging (<60ms) or deep idle.
+                    --settle_refresh_stage;
                     bool refreshed = false;
                     if (tex_desc_.Format == DXGI_FORMAT_B8G8R8A8_UNORM && IsInputDesktopDefault()) {
                         refreshed = CaptureDesktopViaGdiToTexture(nullptr, /*draw_cursor=*/false, /*force_upload=*/true);
                     }
-                    if (refreshed) {
+                    if (refreshed || settle_refresh_stage == 0) {
                         {
                             std::lock_guard<std::mutex> tlk(capture_timing_mutex_);
                             last_capture_us_ = now_us;
@@ -1613,7 +1616,7 @@ private:
             if (has_desktop_image) {
                 consec_mouse_only = 0;
                 if (desktop_pixels_updated) {
-                    pending_settle_refresh = true;
+                    settle_refresh_stage = 2;
                     int64_t now_us = QpcClock::NowMicroseconds();
                     int64_t min_interval_us = omni::common::ComputeDxgiBurstThrottleIntervalUs(
                         info_.refresh_hz, max_capture_fps_);

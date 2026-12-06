@@ -2244,20 +2244,17 @@ int main(int argc, char* argv[]) {
                 uint64_t capture_qpc_us,
                 bool is_p010_hdr10,
                 bool is_idle_heartbeat) {
-                uint32_t seen = state_ptr->cb_delivered_frames.fetch_add(1, std::memory_order_relaxed);
-                if (is_idle_heartbeat &&
-                    seen >= 5 &&
-                    state_ptr->has_rendered_dirty_frame.load(std::memory_order_acquire) &&
-                    is_p010_hdr10 == state_ptr->last_cb_p010.load(std::memory_order_relaxed) &&
-                    width == state_ptr->last_cb_w.load(std::memory_order_relaxed) &&
-                    height == state_ptr->last_cb_h.load(std::memory_order_relaxed)) {
-                    state_ptr->was_in_idle_heartbeat.store(true, std::memory_order_release);
-                    return;
-                }
+                state_ptr->cb_delivered_frames.fetch_add(1, std::memory_order_relaxed);
                 state_ptr->last_cb_w.store(width, std::memory_order_relaxed);
                 state_ptr->last_cb_h.store(height, std::memory_order_relaxed);
                 state_ptr->last_cb_p010.store(is_p010_hdr10, std::memory_order_relaxed);
-                if (!is_idle_heartbeat) {
+                // Always render decoded idle/settle frames (Host static keepalives are only 1 FPS,
+                // costing <0.03% GPU). Discarding is_idle_heartbeat frames here previously dropped
+                // final minimize/maximize animation frames flushed from MFT pipelines as well as
+                // post-maximize H.264 QP text-sharpening refinement frames until the mouse moved!
+                if (is_idle_heartbeat) {
+                    state_ptr->was_in_idle_heartbeat.store(true, std::memory_order_release);
+                } else {
                     state_ptr->has_rendered_dirty_frame.store(true, std::memory_order_release);
                 }
                 thread_local std::vector<uint8_t> tl_y;
