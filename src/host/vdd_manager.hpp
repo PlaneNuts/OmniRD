@@ -315,7 +315,7 @@ public:
     static std::string BuildMttConfigSignature(int monitor_count,
                                                bool hdr_enabled,
                                                const std::vector<std::pair<int, int>>& extra_resolutions) {
-        std::string sig = "v7_26123_hwc1_1080p_n=" + std::to_string(std::clamp(monitor_count, 1, 4)) +
+        std::string sig = "v8_26123_hwc1_1080p_n=" + std::to_string(std::clamp(monitor_count, 1, 4)) +
                           "_hdr=" + std::string(hdr_enabled ? "1" : "0");
         for (const auto& er : extra_resolutions) {
             if (er.first >= 640 && er.second >= 480) {
@@ -408,7 +408,7 @@ public:
         xml += "  <iddcx>\n";
         xml += "    <D3D12SwapChain>true</D3D12SwapChain>\n";
         xml += "    <VirtualI2c>false</VirtualI2c>\n";
-        xml += "    <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>\n";
+        xml += "    <StaticDesktopReencodeFrameCount>2</StaticDesktopReencodeFrameCount>\n";
         xml += "  </iddcx>\n";
         xml += "</vdd_settings>\n";
         return xml;
@@ -451,10 +451,12 @@ public:
             DWORD sdr10_dw = 0u;
             DWORD zero_dw = 0u;
             DWORD one_dw = 1u;
+            DWORD reencode_dw = 2u;
             RegSetValueExA(hKey, "HDRPLUS", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&hdr_dw), sizeof(hdr_dw));
             RegSetValueExA(hKey, "SDR10BIT", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&sdr10_dw), sizeof(sdr10_dw));
             RegSetValueExA(hKey, "HARDWARECURSOR", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one_dw), sizeof(one_dw));
             RegSetValueExA(hKey, "D3D12SWAPCHAIN", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one_dw), sizeof(one_dw));
+            RegSetValueExA(hKey, "STATICDESKTOPREENCODEFRAMECOUNT", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&reencode_dw), sizeof(reencode_dw));
             RegSetValueExA(hKey, "LOGS", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero_dw), sizeof(zero_dw));
             RegSetValueExA(hKey, "DEBUGLOGS", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero_dw), sizeof(zero_dw));
             RegSetValueExA(hKey, "SENDLOGSTHROUGHPIPE", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero_dw), sizeof(zero_dw));

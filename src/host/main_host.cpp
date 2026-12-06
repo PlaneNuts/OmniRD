@@ -1780,8 +1780,10 @@ int main(int argc, char* argv[]) {
     if (start_verbose_log) {
         omni::common::Logger::Instance().SetEnhancedLogging(true);
     }
-    OMNI_LOG_INFO("=== Omni RD Host Server v%s (PID: %lu, agent=%d, gui=%d) Started ===",
-                   OMNI_RD_VERSION_STR, GetCurrentProcessId(), is_agent_mode ? 1 : 0, show_gui ? 1 : 0);
+    auto priv = HostStartupManager::QueryCurrentProcessPrivileges();
+    OMNI_LOG_INFO("=== Omni RD Host Server v%s (PID: %lu, agent=%d, gui=%d, integrity=%s, elevated=%d, uiAccess=%d) Started ===",
+                   OMNI_RD_VERSION_STR, GetCurrentProcessId(), is_agent_mode ? 1 : 0, show_gui ? 1 : 0,
+                   priv.integrity.c_str(), priv.elevated ? 1 : 0, priv.ui_access ? 1 : 0);
 
     g_show_dash_event = HostStartupManager::CreateOrOpenGlobalEvent(
         HostStartupManager::kShowDashEventName, FALSE, FALSE);

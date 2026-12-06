@@ -829,6 +829,105 @@ private:
         return console_session;
     }
 
+public:
+    struct ProcessPrivilegeSummary {
+        std::string integrity = "Unknown";
+        bool elevated = false;
+        bool ui_access = false;
+    };
+
+    static ProcessPrivilegeSummary QueryCurrentProcessPrivileges() {
+        ProcessPrivilegeSummary out;
+        HANDLE hTok = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok) || !hTok) {
+            return out;
+        }
+        TOKEN_ELEVATION elev = {};
+        DWORD len = 0;
+        if (GetTokenInformation(hTok, TokenElevation, &elev, sizeof(elev), &len)) {
+            out.elevated = (elev.TokenIsElevated != 0);
+        }
+        DWORD ui_acc = 0;
+        if (GetTokenInformation(hTok, TokenUIAccess, &ui_acc, sizeof(ui_acc), &len)) {
+            out.ui_access = (ui_acc != 0);
+        }
+        DWORD il_len = 0;
+        GetTokenInformation(hTok, TokenIntegrityLevel, nullptr, 0, &il_len);
+        if (il_len > 0) {
+            std::vector<uint8_t> buf(il_len);
+            if (GetTokenInformation(hTok, TokenIntegrityLevel, buf.data(), il_len, &il_len)) {
+                auto* tml = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buf.data());
+                if (tml && tml->Label.Sid) {
+                    DWORD cnt = *GetSidSubAuthorityCount(tml->Label.Sid);
+                    if (cnt > 0) {
+                        DWORD rid = *GetSidSubAuthority(tml->Label.Sid, cnt - 1);
+                        if (rid >= SECURITY_MANDATORY_SYSTEM_RID)      out.integrity = "System";
+                        else if (rid >= SECURITY_MANDATORY_HIGH_RID)   out.integrity = "High";
+                        else if (rid >= SECURITY_MANDATORY_MEDIUM_RID) out.integrity = "Medium";
+                        else                                           out.integrity = "Low";
+                    }
+                }
+            }
+        }
+        CloseHandle(hTok);
+        return out;
+    }
+
+    // Upgrades a WTSQueryUserToken handle into a primary token capable of injecting SendInput()
+    // into elevated (High-Integrity) windows such as Admin PowerShell, Task Manager, and Regedit:
+    // 1. If the logged-in user is a UAC split-token administrator (TokenElevationTypeLimited),
+    //    duplicates their linked High-Integrity admin token (TokenLinkedToken) so input injection,
+    //    MttVDD PnP device control, and HKLM configuration work natively.
+    // 2. Enables TokenUIAccess=1 (authorized via LocalSystem's SE_TCB_NAME) so even non-admin
+    //    standard user sessions bypass Windows UIPI when interacting with elevated windows.
+    static bool PrepareElevatedUiAccessUserToken(HANDLE hUserToken,
+                                                 HANDLE& out_primary,
+                                                 bool& out_used_linked_admin,
+                                                 bool& out_ui_access_enabled) {
+        out_primary = nullptr;
+        out_used_linked_admin = false;
+        out_ui_access_enabled = false;
+        if (!hUserToken) return false;
+
+        HANDLE source_tok = hUserToken;
+        HANDLE linked_tok = nullptr;
+
+        TOKEN_ELEVATION_TYPE elev_type = TokenElevationTypeDefault;
+        DWORD ret_len = 0;
+        if (GetTokenInformation(hUserToken, TokenElevationType, &elev_type, sizeof(elev_type), &ret_len) &&
+            elev_type == TokenElevationTypeLimited) {
+            TOKEN_LINKED_TOKEN linked = {};
+            if (GetTokenInformation(hUserToken, TokenLinkedToken, &linked, sizeof(linked), &ret_len) &&
+                linked.LinkedToken != nullptr) {
+                linked_tok = linked.LinkedToken;
+                source_tok = linked_tok;
+                out_used_linked_admin = true;
+            }
+        }
+
+        if (!DuplicateTokenEx(source_tok, MAXIMUM_ALLOWED, nullptr,
+                              SecurityImpersonation, TokenPrimary, &out_primary)) {
+            out_primary = nullptr;
+            out_used_linked_admin = false;
+            // Fallback to duplicating the original filtered user token if linked token duplication failed
+            if (source_tok != hUserToken) {
+                DuplicateTokenEx(hUserToken, MAXIMUM_ALLOWED, nullptr,
+                                 SecurityImpersonation, TokenPrimary, &out_primary);
+            }
+        }
+        if (linked_tok) {
+            CloseHandle(linked_tok);
+        }
+        if (!out_primary) return false;
+
+        DWORD ui_access = 1;
+        if (SetTokenInformation(out_primary, TokenUIAccess, &ui_access, sizeof(ui_access))) {
+            out_ui_access_enabled = true;
+        }
+        return true;
+    }
+
+private:
     // Spawns `omni_host.exe --agent` inside the active Interactive / Console Session:
     // - When a Windows / Active Directory user is logged in and unlocked (`allow_user_token == true` and
     //   `WTSQueryUserToken` succeeds), spawns the Host Agent AS THE LOGGED-IN USER so it natively captures
@@ -863,12 +962,15 @@ private:
 
         std::string cmd = "\"" + std::string(exe_path) + "\" --agent";
 
-        // 1. Try launching as the logged-in User (Local or Active Directory user) when session is unlocked
+        // 1. Try launching as the logged-in User (Local or Active Directory user) when session is unlocked.
+        //    Upgrade UAC split-token admins via TokenLinkedToken + enable TokenUIAccess=1 so SendInput()
+        //    never gets blocked by Windows UIPI when an Admin PowerShell / elevated window is open!
         HANDLE hUserToken = nullptr;
         if (allow_user_token && WTSQueryUserToken(console_session_id, &hUserToken) && hUserToken != nullptr) {
             HANDLE hUserPrimary = nullptr;
-            if (!DuplicateTokenEx(hUserToken, MAXIMUM_ALLOWED, nullptr,
-                                  SecurityImpersonation, TokenPrimary, &hUserPrimary)) {
+            bool used_linked_admin = false;
+            bool ui_access_enabled = false;
+            if (!PrepareElevatedUiAccessUserToken(hUserToken, hUserPrimary, used_linked_admin, ui_access_enabled)) {
                 hUserPrimary = hUserToken;
                 hUserToken = nullptr;
             }
@@ -897,6 +999,26 @@ private:
                     work_dir.c_str(),
                     &si,
                     &pi);
+
+                // Safety fallback: if a restrictive GPO/AppLocker policy rejects TokenUIAccess on CreateProcessAsUserA,
+                // retry with TokenUIAccess=0 so the Host agent still launches cleanly.
+                if (!created && ui_access_enabled) {
+                    DWORD zero_ui = 0;
+                    SetTokenInformation(hUserPrimary, TokenUIAccess, &zero_ui, sizeof(zero_ui));
+                    ui_access_enabled = false;
+                    created = CreateProcessAsUserA(
+                        hUserPrimary,
+                        nullptr,
+                        mutable_cmd.data(),
+                        nullptr,
+                        nullptr,
+                        FALSE,
+                        creation_flags,
+                        env_block,
+                        work_dir.c_str(),
+                        &si,
+                        &pi);
+                }
 
                 if (env_block) DestroyEnvironmentBlock(env_block);
                 CloseHandle(hUserPrimary);

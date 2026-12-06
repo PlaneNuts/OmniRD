@@ -965,7 +965,9 @@ private:
         return hash;
     }
 
-    bool CaptureDesktopViaGdiToTexture(bool* out_content_changed = nullptr) {
+    bool CaptureDesktopViaGdiToTexture(bool* out_content_changed = nullptr,
+                                       bool draw_cursor = true,
+                                       bool force_upload = false) {
         if (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason())) {
             RecreateD3D11DeviceAndNotify();
         }
@@ -1113,24 +1115,27 @@ private:
             }
 
             uint64_t cursor_sig = 0;
-            // Draw the live Host Mouse Cursor directly onto the captured frame only if within this monitor's bounds
-            CURSORINFO ci = { sizeof(ci) };
-            if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)) {
-                int cur_x = ci.ptScreenPos.x - src_x;
-                int cur_y = ci.ptScreenPos.y - src_y;
-                if (cur_x >= 0 && cur_x < static_cast<int>(w) &&
-                    cur_y >= 0 && cur_y < static_cast<int>(h)) {
-                    cursor_sig = (static_cast<uint64_t>(static_cast<uint32_t>(cur_x)) << 32) ^
-                                 static_cast<uint64_t>(static_cast<uint32_t>(cur_y)) ^
-                                 reinterpret_cast<uintptr_t>(ci.hCursor);
-                    ICONINFO ii = {};
-                    if (GetIconInfo(ci.hCursor, &ii)) {
-                        DrawIconEx(gdi_hdc_mem_,
-                                   cur_x - static_cast<int>(ii.xHotspot),
-                                   cur_y - static_cast<int>(ii.yHotspot),
-                                   ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL | DI_DEFAULTSIZE);
-                        if (ii.hbmMask) DeleteObject(ii.hbmMask);
-                        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+            // Draw the live Host Mouse Cursor directly onto the captured frame only when requested
+            // (skipped for DXGI_DD post-animation settle refreshes so HardwareCursor never gets baked in).
+            if (draw_cursor) {
+                CURSORINFO ci = { sizeof(ci) };
+                if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)) {
+                    int cur_x = ci.ptScreenPos.x - src_x;
+                    int cur_y = ci.ptScreenPos.y - src_y;
+                    if (cur_x >= 0 && cur_x < static_cast<int>(w) &&
+                        cur_y >= 0 && cur_y < static_cast<int>(h)) {
+                        cursor_sig = (static_cast<uint64_t>(static_cast<uint32_t>(cur_x)) << 32) ^
+                                     static_cast<uint64_t>(static_cast<uint32_t>(cur_y)) ^
+                                     reinterpret_cast<uintptr_t>(ci.hCursor);
+                        ICONINFO ii = {};
+                        if (GetIconInfo(ci.hCursor, &ii)) {
+                            DrawIconEx(gdi_hdc_mem_,
+                                       cur_x - static_cast<int>(ii.xHotspot),
+                                       cur_y - static_cast<int>(ii.yHotspot),
+                                       ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL | DI_DEFAULTSIZE);
+                            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                            if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                        }
                     }
                 }
             }
@@ -1139,12 +1144,16 @@ private:
             GdiFlush();
 
             uint64_t cur_hash = ComputeSparseDibHash(static_cast<const uint8_t*>(gdi_dib_pixels_), w, h);
-            content_changed = (last_dib_hash_ == 0 || cur_hash != last_dib_hash_ || cursor_sig != last_cursor_sig_);
+            content_changed = (force_upload || last_dib_hash_ == 0 || cur_hash != last_dib_hash_ || cursor_sig != last_cursor_sig_);
             if (content_changed) {
                 last_dib_hash_ = cur_hash;
                 last_cursor_sig_ = cursor_sig;
+                std::lock_guard<std::mutex> exec_lk(dispatch_exec_mutex_);
                 std::lock_guard<std::mutex> clk(*GetContextMutex());
-                GetContext()->UpdateSubresource(target_texture_.Get(), 0, nullptr, gdi_dib_pixels_, w * 4, 0);
+                if (target_texture_ && tex_desc_.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+                    GetContext()->UpdateSubresource(target_texture_.Get(), 0, nullptr, gdi_dib_pixels_, w * 4, 0);
+                    GetContext()->Flush();
+                }
             }
         }
 
@@ -1416,6 +1425,7 @@ private:
         int consec_dxgi_errors = 0;
         int consec_rapid_dirty = 0;
         int consec_mouse_only = 0;
+        bool pending_settle_refresh = false;
         uint32_t timeouts_since_dirty = 0;
         uint32_t mouse_only_since_dirty = 0;
 
@@ -1489,6 +1499,31 @@ private:
                                        static_cast<uint64_t>(now_us), false);
                     perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
                     perf_dirty_frames_.fetch_add(1, std::memory_order_relaxed);
+                } else if (pending_settle_refresh &&
+                           (now_us - last_dirty_us_ >= 90'000) &&
+                           !IsEncodeWorkerBusy()) {
+                    // One-shot post-animation settle refresh (~90ms after a burst settles into static desktop):
+                    // Captures the live DWM desktop once (without baking a cursor) so the final frame of
+                    // minimize/maximize animations clears immediately even if DXGI_DD didn't emit a trailing
+                    // present after DWM unmapped the animation visual. Zero overhead during active motion.
+                    pending_settle_refresh = false;
+                    bool refreshed = false;
+                    if (tex_desc_.Format == DXGI_FORMAT_B8G8R8A8_UNORM && IsInputDesktopDefault()) {
+                        refreshed = CaptureDesktopViaGdiToTexture(nullptr, /*draw_cursor=*/false, /*force_upload=*/true);
+                    }
+                    if (refreshed) {
+                        {
+                            std::lock_guard<std::mutex> tlk(capture_timing_mutex_);
+                            last_capture_us_ = now_us;
+                        }
+                        uint64_t count = ++frame_counter_;
+                        EnqueueEncodeFrame(-1, tex_desc_.Width, tex_desc_.Height, count,
+                                           static_cast<uint64_t>(now_us), /*is_idle=*/true);
+                        perf_cap_frames_.fetch_add(1, std::memory_order_relaxed);
+                        perf_idle_frames_.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        EmitIdleKeepaliveIfDue(now_us);
+                    }
                 } else {
                     // Maintain brief active floor after real pixel activity, then relax to low keepalive
                     // so static/pointer-only monitors never steal CPU/GPU/network from active video.
@@ -1578,6 +1613,7 @@ private:
             if (has_desktop_image) {
                 consec_mouse_only = 0;
                 if (desktop_pixels_updated) {
+                    pending_settle_refresh = true;
                     int64_t now_us = QpcClock::NowMicroseconds();
                     int64_t min_interval_us = omni::common::ComputeDxgiBurstThrottleIntervalUs(
                         info_.refresh_hz, max_capture_fps_);

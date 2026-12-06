@@ -352,30 +352,32 @@ private:
     static constexpr int IDC_CHK_MIN_TRAY    = 3213;
 
     // Logs Tab IDs
-    static constexpr int IDC_EDIT_LOG_VIEW   = 3301;
-    static constexpr int IDC_BTN_REFRESH_LOG = 3302;
-    static constexpr int IDC_BTN_LOGS_DIR    = 3303;
-    static constexpr int IDC_BTN_CLEAR_LOGS  = 3304;
+    static constexpr int IDC_EDIT_LOG_VIEW    = 3301;
+    static constexpr int IDC_BTN_REFRESH_LOG  = 3302;
+    static constexpr int IDC_BTN_LOGS_DIR     = 3303;
+    static constexpr int IDC_BTN_CLEAR_LOGS   = 3304;
+    static constexpr int IDC_BTN_COLLECT_LOGS = 3305;
 
     // Host Server Tab IDs
-    static constexpr int IDC_LV_HOST_HISTORY       = 3401;
-    static constexpr int IDC_BTN_HOST_TOGGLE       = 3402;
+    static constexpr int IDC_LV_HOST_HISTORY        = 3401;
+    static constexpr int IDC_BTN_HOST_TOGGLE        = 3402;
     static constexpr int IDC_BTN_HOST_CLOSE_SESSION = 3403;
     static constexpr int IDC_BTN_HOST_REMOVE_CLIENT = 3404;
-    static constexpr int IDC_CHK_HOST_STARTUP      = 3405;
-    static constexpr int IDC_CHK_HOST_CONSOLE      = 3406;
-    static constexpr int IDC_CHK_HOST_VERBOSE      = 3407;
-    static constexpr int IDC_BTN_HOST_OPEN_LOG     = 3408;
-    static constexpr int IDC_BTN_HOST_REFRESH      = 3409;
-    static constexpr int IDC_BTN_HOST_CLOSE        = 3411;
-    static constexpr int IDC_CHK_HOST_ONETIME      = 3412;
-    static constexpr int IDC_CHK_HOST_EXPIRY       = 3413;
-    static constexpr int IDC_CMB_HOST_EXPIRY       = 3414;
-    static constexpr int IDC_CHK_HOST_PASSCODE     = 3415;
-    static constexpr int IDC_EDIT_HOST_PASSCODE    = 3416;
-    static constexpr int IDC_BTN_HOST_GEN_STR      = 3417;
-    static constexpr int IDC_EDIT_HOST_CONN_STR    = 3418;
-    static constexpr int IDC_BTN_HOST_COPY_STR     = 3419;
+    static constexpr int IDC_CHK_HOST_STARTUP       = 3405;
+    static constexpr int IDC_CHK_HOST_CONSOLE       = 3406;
+    static constexpr int IDC_CHK_HOST_VERBOSE       = 3407;
+    static constexpr int IDC_BTN_HOST_OPEN_LOG      = 3408;
+    static constexpr int IDC_BTN_HOST_REFRESH       = 3409;
+    static constexpr int IDC_BTN_HOST_CLOSE         = 3411;
+    static constexpr int IDC_CHK_HOST_ONETIME       = 3412;
+    static constexpr int IDC_CHK_HOST_EXPIRY        = 3413;
+    static constexpr int IDC_CMB_HOST_EXPIRY        = 3414;
+    static constexpr int IDC_CHK_HOST_PASSCODE      = 3415;
+    static constexpr int IDC_EDIT_HOST_PASSCODE     = 3416;
+    static constexpr int IDC_BTN_HOST_GEN_STR       = 3417;
+    static constexpr int IDC_EDIT_HOST_CONN_STR     = 3418;
+    static constexpr int IDC_BTN_HOST_COPY_STR      = 3419;
+    static constexpr int IDC_BTN_HOST_COLLECT_LOGS  = 3420;
     static constexpr UINT WM_TRAY_NOTIFY           = WM_APP + 78;
 
     static bool HandleTrayAction(HWND hwnd) {
@@ -1591,9 +1593,10 @@ private:
                                                206, 110, 622, 460, hwnd, reinterpret_cast<HMENU>(IDC_EDIT_LOG_VIEW), nullptr, nullptr));
         omni::common::SetCtrlFont(s_edit_log_view_, s_fonts_, omni::common::UiFontRole::Mono);
 
-        s_btn_refresh_log_ = reg(AddOwnerBtn(hwnd, "Refresh Preview",  IDC_BTN_REFRESH_LOG, 194, 606, 150, 38));
-        s_btn_logs_dir_    = reg(AddOwnerBtn(hwnd, "Open Logs Folder", IDC_BTN_LOGS_DIR,    354, 606, 165, 38));
-        s_btn_clear_logs_  = reg(AddOwnerBtn(hwnd, "Clear Logs",       IDC_BTN_CLEAR_LOGS,  529, 606, 130, 38));
+        s_btn_refresh_log_  = reg(AddOwnerBtn(hwnd, "Refresh Preview",  IDC_BTN_REFRESH_LOG,  194, 606, 140, 38));
+        s_btn_logs_dir_     = reg(AddOwnerBtn(hwnd, "Open Logs Folder", IDC_BTN_LOGS_DIR,     344, 606, 155, 38));
+        s_btn_collect_logs_ = reg(AddOwnerBtn(hwnd, "Collect Logs...",  IDC_BTN_COLLECT_LOGS, 509, 606, 155, 38));
+        s_btn_clear_logs_   = reg(AddOwnerBtn(hwnd, "Clear Logs",       IDC_BTN_CLEAR_LOGS,   674, 606, 125, 38));
     }
 
     static HWND AddEllipsisLabel(HWND parent, const char* text, int x, int y, int w, int h,
@@ -1679,7 +1682,8 @@ private:
         omni::common::TagControlSurface(s_chk_host_console_, 1);
         omni::common::TagControlSurface(s_chk_host_verbose_, 1);
 
-        s_btn_host_open_log_ = reg(AddOwnerBtn(hwnd, "Open Host Log", IDC_BTN_HOST_OPEN_LOG, 694, 316, 154, 34, omni::common::UiFontRole::Small));
+        s_btn_host_open_log_     = reg(AddOwnerBtn(hwnd, "Open Host Log",   IDC_BTN_HOST_OPEN_LOG,     694, 304, 154, 30, omni::common::UiFontRole::Small));
+        s_btn_host_collect_logs_ = reg(AddOwnerBtn(hwnd, "Collect Logs...", IDC_BTN_HOST_COLLECT_LOGS, 694, 340, 154, 30, omni::common::UiFontRole::Small));
 
         // Card 3: Trusted Clients & Active Sessions ({ 192, 392, main_r, ch - 88 })
         s_lv_host_history_ = reg(CreateWindowExA(
@@ -1818,7 +1822,8 @@ private:
         int act_x = lay.main_r - s(16) - act_w;
         mv(s_lbl_host_invite_info_, s(206), s(210), std::max(s(320), act_x - s(8) - s(206)), s(20));
         mv(s_lbl_host_action_msg_,  act_x,  s(210), act_w, s(20));
-        mv(s_btn_host_open_log_,    lay.main_r - s(170), s(316), s(154), s(34));
+        mv(s_btn_host_open_log_,     lay.main_r - s(170), s(304), s(154), s(30));
+        mv(s_btn_host_collect_logs_, lay.main_r - s(170), s(340), s(154), s(30));
 
         int lv_w = lay.main_w - s(28);
         int lv_h = std::max(s(120), static_cast<int>(lay.hs_card3.bottom - s(422) - s(48)));
@@ -1835,11 +1840,12 @@ private:
         mv(s_btn_save_set_,   lay.main_r - s(190), lay.footer_y, s(188), s(38));
 
         // 4. Logs Tab
-        mv(s_lbl_log_path_,    s(206), s(86),  lay.main_w - s(30), s(20));
-        mv(s_edit_log_view_,   s(206), s(110), lay.main_w - s(30), std::max(s(200), static_cast<int>(lay.l_card1.bottom - s(110) - s(14))));
-        mv(s_btn_refresh_log_, lay.main_x + s(2),   lay.footer_y, s(150), s(38));
-        mv(s_btn_logs_dir_,    lay.main_x + s(162), lay.footer_y, s(165), s(38));
-        mv(s_btn_clear_logs_,  lay.main_x + s(337), lay.footer_y, s(130), s(38));
+        mv(s_lbl_log_path_,     s(206), s(86),  lay.main_w - s(30), s(20));
+        mv(s_edit_log_view_,    s(206), s(110), lay.main_w - s(30), std::max(s(200), static_cast<int>(lay.l_card1.bottom - s(110) - s(14))));
+        mv(s_btn_refresh_log_,  lay.main_x + s(2),   lay.footer_y, s(140), s(38));
+        mv(s_btn_logs_dir_,     lay.main_x + s(152), lay.footer_y, s(155), s(38));
+        mv(s_btn_collect_logs_, lay.main_x + s(317), lay.footer_y, s(155), s(38));
+        mv(s_btn_clear_logs_,   lay.main_x + s(482), lay.footer_y, s(125), s(38));
 
         if (hdwp) EndDeferWindowPos(hdwp);
 
@@ -2367,6 +2373,10 @@ private:
                 if (s_clear_feedback_ticks_ > 0 && --s_clear_feedback_ticks_ == 0 && s_btn_clear_logs_) {
                     SetWindowTextA(s_btn_clear_logs_, "Clear Logs");
                 }
+                if (s_collect_feedback_ticks_ > 0 && --s_collect_feedback_ticks_ == 0) {
+                    if (s_btn_collect_logs_) SetWindowTextA(s_btn_collect_logs_, "Collect Logs...");
+                    if (s_btn_host_collect_logs_) SetWindowTextA(s_btn_host_collect_logs_, "Collect Logs...");
+                }
                 if (s_host_feedback_ticks_ > 0 && --s_host_feedback_ticks_ == 0 && s_lbl_host_action_msg_) {
                     SetWindowTextA(s_lbl_host_action_msg_, "");
                 }
@@ -2479,6 +2489,8 @@ private:
                 } else if (id == IDC_BTN_LOGS_DIR) {
                     OMNI_LOG_ACT("LauncherOpenLogsFolder");
                     omni::common::OpenLogsFolderInExplorer();
+                } else if (id == IDC_BTN_COLLECT_LOGS || id == IDC_BTN_HOST_COLLECT_LOGS) {
+                    HandleCollectLogsAction(hwnd);
                 } else if (id == IDC_BTN_CLEAR_LOGS) {
                     omni::common::ClearAllLogs();
                     OMNI_LOG_ACT("LauncherClearLogs");
@@ -2830,10 +2842,45 @@ private:
 
     static inline HWND s_lbl_log_path_ = nullptr;
     static inline HWND s_edit_log_view_ = nullptr;
+    static void HandleCollectLogsAction(HWND hwnd) {
+        std::string initial_dir = omni::common::GetUserDownloadsDirectory();
+        std::string chosen_dir;
+        if (!omni::common::PickDirectoryWithModernDialog(
+                hwnd, initial_dir, "Select Folder to Save Omni RD Logs ZIP", chosen_dir)) {
+            return;
+        }
+        std::string zip_path;
+        size_t file_count = 0;
+        std::string err;
+        bool ok = omni::common::CollectAndZipAllLogs(chosen_dir, zip_path, file_count, err);
+        if (ok) {
+            OMNI_LOG_ACT("LauncherCollectLogs: files=%zu zip='%s'", file_count, zip_path.c_str());
+            if (s_btn_collect_logs_) SetWindowTextA(s_btn_collect_logs_, "Logs Saved!");
+            if (s_btn_host_collect_logs_) SetWindowTextA(s_btn_host_collect_logs_, "Logs Saved!");
+            s_collect_feedback_ticks_ = 6;
+            if (s_lbl_host_action_msg_) {
+                SetWindowTextA(s_lbl_host_action_msg_, "Logs Zipped!");
+                s_host_feedback_ticks_ = 6;
+            }
+            std::string msg = "Collected " + std::to_string(file_count) + " diagnostic file(s) into:\n\n" +
+                              zip_path + "\n\nOpen the destination folder now?";
+            if (MessageBoxA(hwnd, msg.c_str(), "Omni RD - Logs Collected", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                std::string sel_arg = "/select,\"" + zip_path + "\"";
+                ShellExecuteA(hwnd, "open", "explorer.exe", sel_arg.c_str(), nullptr, SW_SHOWNORMAL);
+            }
+        } else {
+            OMNI_LOG_WARN("LauncherCollectLogs failed: %s", err.c_str());
+            std::string msg = "Could not collect Omni RD logs:\n\n" + err;
+            MessageBoxA(hwnd, msg.c_str(), "Omni RD - Collect Logs", MB_OK | MB_ICONWARNING);
+        }
+    }
+
     static inline HWND s_btn_refresh_log_ = nullptr;
     static inline HWND s_btn_logs_dir_ = nullptr;
+    static inline HWND s_btn_collect_logs_ = nullptr;
     static inline HWND s_btn_clear_logs_ = nullptr;
     static inline int s_clear_feedback_ticks_ = 0;
+    static inline int s_collect_feedback_ticks_ = 0;
 
     static inline HWND s_lbl_host_status_ = nullptr;
     static inline HWND s_lbl_host_ip_port_ = nullptr;
@@ -2854,6 +2901,7 @@ private:
     static inline HWND s_chk_host_console_ = nullptr;
     static inline HWND s_chk_host_verbose_ = nullptr;
     static inline HWND s_btn_host_open_log_ = nullptr;
+    static inline HWND s_btn_host_collect_logs_ = nullptr;
     static inline HWND s_lv_host_history_ = nullptr;
     static inline HWND s_btn_host_close_session_ = nullptr;
     static inline HWND s_btn_host_remove_client_ = nullptr;

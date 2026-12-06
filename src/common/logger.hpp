@@ -11,6 +11,8 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
 #include <share.h>
 #include <cstdarg>
 #include <cstdio>
@@ -25,6 +27,8 @@
 #include <vector>
 
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
 
 namespace omni::common {
 
@@ -195,6 +199,21 @@ public:
             WriteLineLocked(line_buf, static_cast<size_t>(written));
             if (file_) std::fflush(file_);
             mutex_.unlock();
+        }
+    }
+
+    void FlushSync() {
+        std::vector<std::string> batch;
+        {
+            std::lock_guard<std::mutex> qlock(queue_mutex_);
+            batch.swap(pending_lines_);
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& line : batch) {
+            WriteLineLocked(line.data(), line.size());
+        }
+        if (file_) {
+            std::fflush(file_);
         }
     }
 
@@ -579,6 +598,273 @@ private:
 
 inline ClearLogsStats ClearAllLogs() {
     return Logger::Instance().ClearAllLogs();
+}
+
+inline std::string GetUserDownloadsDirectory() {
+    PWSTR wpath = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &wpath)) && wpath) {
+        int needed = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, nullptr, 0, nullptr, nullptr);
+        std::string result;
+        if (needed > 1) {
+            result.resize(static_cast<size_t>(needed - 1));
+            WideCharToMultiByte(CP_UTF8, 0, wpath, -1, result.data(), needed, nullptr, nullptr);
+        }
+        CoTaskMemFree(wpath);
+        if (!result.empty() && GetFileAttributesA(result.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return result;
+        }
+    }
+    char profile[MAX_PATH] = {};
+    if (GetEnvironmentVariableA("USERPROFILE", profile, MAX_PATH) > 0 && profile[0] != '\0') {
+        std::string dl = std::string(profile) + "\\Downloads";
+        if (GetFileAttributesA(dl.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return dl;
+        }
+        return std::string(profile);
+    }
+    return "C:\\";
+}
+
+inline bool PickDirectoryWithModernDialog(HWND owner,
+                                          const std::string& initial_dir,
+                                          const std::string& title,
+                                          std::string& out_selected_dir) {
+    out_selected_dir.clear();
+    HRESULT hr_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool should_uninit = SUCCEEDED(hr_com);
+
+    IFileOpenDialog* dlg = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&dlg));
+    if (FAILED(hr) || !dlg) {
+        if (should_uninit) CoUninitialize();
+        return false;
+    }
+
+    DWORD opts = 0;
+    if (SUCCEEDED(dlg->GetOptions(&opts))) {
+        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    }
+    if (!title.empty()) {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, title.c_str(), -1, nullptr, 0);
+        if (wlen > 0) {
+            std::wstring wtitle(static_cast<size_t>(wlen - 1), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, title.c_str(), -1, wtitle.data(), wlen);
+            dlg->SetTitle(wtitle.c_str());
+        }
+    }
+    if (!initial_dir.empty()) {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, initial_dir.c_str(), -1, nullptr, 0);
+        if (wlen > 0) {
+            std::wstring wdir(static_cast<size_t>(wlen - 1), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, initial_dir.c_str(), -1, wdir.data(), wlen);
+            IShellItem* start_item = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(wdir.c_str(), nullptr, IID_PPV_ARGS(&start_item))) && start_item) {
+                dlg->SetFolder(start_item);
+                start_item->Release();
+            }
+        }
+    }
+
+    bool ok = false;
+    if (SUCCEEDED(dlg->Show(owner))) {
+        IShellItem* res = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&res)) && res) {
+            PWSTR wsel = nullptr;
+            if (SUCCEEDED(res->GetDisplayName(SIGDN_FILESYSPATH, &wsel)) && wsel) {
+                int needed = WideCharToMultiByte(CP_UTF8, 0, wsel, -1, nullptr, 0, nullptr, nullptr);
+                if (needed > 1) {
+                    out_selected_dir.resize(static_cast<size_t>(needed - 1));
+                    WideCharToMultiByte(CP_UTF8, 0, wsel, -1, out_selected_dir.data(), needed, nullptr, nullptr);
+                    ok = !out_selected_dir.empty();
+                }
+                CoTaskMemFree(wsel);
+            }
+            res->Release();
+        }
+    }
+
+    dlg->Release();
+    if (should_uninit) CoUninitialize();
+    return ok;
+}
+
+inline bool CopyFileSharedForLogCollect(const std::filesystem::path& src, const std::filesystem::path& dst) {
+    HANDLE hIn = CreateFileW(src.c_str(), GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hIn == INVALID_HANDLE_VALUE) return false;
+
+    std::error_code ec;
+    std::filesystem::create_directories(dst.parent_path(), ec);
+    HANDLE hOut = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hOut == INVALID_HANDLE_VALUE) {
+        CloseHandle(hIn);
+        return false;
+    }
+
+    std::vector<uint8_t> buf(65536);
+    DWORD rd = 0, wr = 0;
+    bool ok = true;
+    while (ReadFile(hIn, buf.data(), static_cast<DWORD>(buf.size()), &rd, nullptr) && rd > 0) {
+        if (!WriteFile(hOut, buf.data(), rd, &wr, nullptr) || wr != rd) {
+            ok = false;
+            break;
+        }
+    }
+    CloseHandle(hOut);
+    CloseHandle(hIn);
+    return ok;
+}
+
+inline bool RunHiddenProcessWait(const std::string& cmd, DWORD timeout_ms = 30000) {
+    STARTUPINFOA si = { sizeof(si) };
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    std::vector<char> mcmd(cmd.begin(), cmd.end());
+    mcmd.push_back('\0');
+    if (!CreateProcessA(nullptr, mcmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    DWORD wait_rc = WaitForSingleObject(pi.hProcess, timeout_ms);
+    DWORD exit_code = 1;
+    if (wait_rc == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (wait_rc == WAIT_OBJECT_0 && exit_code == 0);
+}
+
+// Collects all Omni RD logs (handling live open files via shared reads) and zips them into
+// <dest_dir>\Omni_RD_Logs_<COMPUTERNAME>_<YYYYMMDD_HHMMSS>.zip.
+inline bool CollectAndZipAllLogs(const std::string& dest_dir,
+                                 std::string& out_zip_path,
+                                 size_t& out_file_count,
+                                 std::string& out_error,
+                                 const std::string& override_source_dir = {}) {
+    out_zip_path.clear();
+    out_file_count = 0;
+    out_error.clear();
+
+    if (dest_dir.empty()) {
+        out_error = "Destination folder is empty.";
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dest_dir, ec);
+    if (!std::filesystem::exists(dest_dir, ec)) {
+        out_error = "Unable to access or create destination folder.";
+        return false;
+    }
+
+    Logger::Instance().FlushSync();
+
+    char tmp_root[MAX_PATH] = {};
+    if (GetTempPathA(MAX_PATH, tmp_root) == 0) {
+        out_error = "GetTempPathA failed.";
+        return false;
+    }
+    std::filesystem::path staging = std::filesystem::path(tmp_root) /
+        ("OmniRD_CollectLogs_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()));
+    std::filesystem::create_directories(staging, ec);
+
+    auto collect_dir = [&](const std::string& src_dir, const std::string& sub_name) {
+        if (src_dir.empty() || !std::filesystem::exists(src_dir, ec)) return;
+        for (const auto& entry : std::filesystem::directory_iterator(src_dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::string ext = entry.path().extension().string();
+            for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (ext == ".log" || ext == ".old" || ext == ".txt" || ext == ".ini" || ext == ".xml") {
+                std::filesystem::path target = staging / sub_name / entry.path().filename();
+                if (CopyFileSharedForLogCollect(entry.path(), target)) {
+                    ++out_file_count;
+                }
+            }
+        }
+    };
+
+    if (!override_source_dir.empty()) {
+        collect_dir(override_source_dir, "logs");
+    } else {
+        std::string primary_dir = GetLogsDirectory();
+        std::string fallback_dir = GetFallbackUserLogsDirectory();
+        collect_dir(primary_dir, "logs");
+        if (_stricmp(primary_dir.c_str(), fallback_dir.c_str()) != 0) {
+            collect_dir(fallback_dir, "user_logs");
+        }
+        char progdata[MAX_PATH] = {};
+        std::string pd = (GetEnvironmentVariableA("PROGRAMDATA", progdata, MAX_PATH) > 0 && progdata[0])
+            ? std::string(progdata) : std::string("C:\\ProgramData");
+        const std::pair<std::string, std::string> cfg_files[] = {
+            { pd + "\\Omni_RD\\stream_tuning.ini", "config\\stream_tuning.ini" },
+            { pd + "\\Omni_RD\\MttVDD\\vdd_settings.xml", "config\\vdd_settings.xml" }
+        };
+        for (const auto& cf : cfg_files) {
+            if (std::filesystem::exists(cf.first, ec) &&
+                CopyFileSharedForLogCollect(cf.first, staging / cf.second)) {
+                ++out_file_count;
+            }
+        }
+    }
+
+    if (out_file_count == 0) {
+        std::filesystem::remove_all(staging, ec);
+        out_error = "No Omni RD log files were found to collect.";
+        return false;
+    }
+
+    char comp[MAX_COMPUTERNAME_LENGTH + 1] = {};
+    DWORD comp_len = MAX_COMPUTERNAME_LENGTH + 1;
+    std::string host_tag = (GetComputerNameA(comp, &comp_len) && comp[0]) ? std::string(comp) : std::string("PC");
+    for (char& ch : host_tag) {
+        if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '-' && ch != '_') ch = '_';
+    }
+    auto now = std::chrono::system_clock::now();
+    auto now_c = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf = {};
+    localtime_s(&tm_buf, &now_c);
+    char ts[32] = {};
+    snprintf(ts, sizeof(ts), "%04d%02d%02d_%02d%02d%02d",
+             tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
+             tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+
+    std::filesystem::path zip_path = std::filesystem::path(dest_dir) / ("Omni_RD_Logs_" + host_tag + "_" + ts + ".zip");
+    std::string zip_str = zip_path.string();
+    std::string stage_str = staging.string();
+
+    // Primary: Windows built-in bsdtar ZIP archiver (fast, native, zero PowerShell startup latency)
+    std::string tar_cmd = "tar.exe -a -c -f \"" + zip_str + "\" -C \"" + stage_str + "\" .";
+    bool zipped = RunHiddenProcessWait(tar_cmd, 30000) &&
+                  std::filesystem::exists(zip_path, ec) &&
+                  std::filesystem::file_size(zip_path, ec) >= 22;
+
+    if (!zipped) {
+        auto ps_esc = [](const std::string& s) {
+            std::string r;
+            for (char c : s) { r.push_back(c); if (c == '\'') r.push_back('\''); }
+            return r;
+        };
+        std::string ps_cmd =
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+            "Compress-Archive -Path '" + ps_esc(stage_str) + "\\*' -DestinationPath '" + ps_esc(zip_str) + "' -Force\"";
+        zipped = RunHiddenProcessWait(ps_cmd, 45000) &&
+                 std::filesystem::exists(zip_path, ec) &&
+                 std::filesystem::file_size(zip_path, ec) >= 22;
+    }
+
+    std::filesystem::remove_all(staging, ec);
+
+    if (!zipped) {
+        out_error = "Failed to create ZIP archive in destination folder.";
+        return false;
+    }
+    out_zip_path = zip_str;
+    return true;
 }
 
 } // namespace omni::common

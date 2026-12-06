@@ -2224,6 +2224,8 @@ void TestMttVddConfigAndAllResolutions() {
     OMNI_CHECK(content.find("<SDR10bit>false</SDR10bit>") != std::string::npos, "SDR10bit must stay false to avoid HDRPlus conflict");
     OMNI_CHECK(content.find("<D3D12SwapChain>true</D3D12SwapChain>") != std::string::npos,
                "XML must enable D3D12SwapChain on IddCx 1.11 (with automatic D3D11 fallback)");
+    OMNI_CHECK(content.find("<StaticDesktopReencodeFrameCount>2</StaticDesktopReencodeFrameCount>") != std::string::npos,
+               "XML must request 2 static desktop reencode frames so minimize/maximize tails settle cleanly");
     OMNI_CHECK(content.find("<width>1920</width>") != std::string::npos, "XML must support 1080p");
     OMNI_CHECK(content.find("<width>3440</width>") != std::string::npos, "XML must support 21:9 ultrawide 3440x1440");
     OMNI_CHECK(content.find("<width>5120</width>") != std::string::npos, "XML must support 32:9 super-ultrawide 5120x1440");
@@ -2781,6 +2783,59 @@ void TestLowLatencyMotionAndConnectRecovery() {
             tray.Destroy();
             OMNI_CHECK(!tray.IsIconActive(), "Destroy() must cleanly remove tray icon");
         }
+    }
+
+    // 14. Verify HostStartupManager privilege summary & CollectAndZipAllLogs (including live open log files)
+    {
+        auto priv = omni::host::HostStartupManager::QueryCurrentProcessPrivileges();
+        OMNI_CHECK(!priv.integrity.empty() && priv.integrity != "Unknown",
+                   "QueryCurrentProcessPrivileges must report valid Windows process integrity level");
+
+        std::string dl_dir = omni::common::GetUserDownloadsDirectory();
+        OMNI_CHECK(!dl_dir.empty() && GetFileAttributesA(dl_dir.c_str()) != INVALID_FILE_ATTRIBUTES,
+                   "GetUserDownloadsDirectory must resolve an existing initial folder");
+
+        char tmp_dir[MAX_PATH] = {};
+        GetTempPathA(MAX_PATH, tmp_dir);
+        std::filesystem::path src_dir = std::filesystem::path(tmp_dir) / "omni_rd_test_collect_src";
+        std::filesystem::path dst_dir = std::filesystem::path(tmp_dir) / "omni_rd_test_collect_dst";
+        std::error_code ec;
+        std::filesystem::remove_all(src_dir, ec);
+        std::filesystem::remove_all(dst_dir, ec);
+        std::filesystem::create_directories(src_dir, ec);
+        std::filesystem::create_directories(dst_dir, ec);
+
+        // Create two logs, keeping one actively open for write (simulating live omni_host.log)
+        {
+            std::ofstream f1((src_dir / "omni_client_test.log").string());
+            f1 << "client log line 1\n";
+        }
+        HANDLE hLive = CreateFileA((src_dir / "omni_host.log").string().c_str(),
+                                   GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hLive != INVALID_HANDLE_VALUE) {
+            const char* line = "live open host log line\n";
+            DWORD wr = 0;
+            WriteFile(hLive, line, static_cast<DWORD>(std::strlen(line)), &wr, nullptr);
+            FlushFileBuffers(hLive);
+        }
+
+        std::string zip_path, err;
+        size_t collected = 0;
+        bool zipped = omni::common::CollectAndZipAllLogs(dst_dir.string(), zip_path, collected, err, src_dir.string());
+        if (hLive != INVALID_HANDLE_VALUE) CloseHandle(hLive);
+
+        OMNI_CHECK(zipped && collected == 2 && !zip_path.empty(),
+                   "CollectAndZipAllLogs must zip both closed and actively open log files into destination folder");
+        if (zipped) {
+            std::ifstream zin(zip_path, std::ios::binary);
+            char sig[4] = {};
+            zin.read(sig, 4);
+            OMNI_CHECK(sig[0] == 'P' && sig[1] == 'K' && sig[2] == 3 && sig[3] == 4,
+                       "CollectAndZipAllLogs output must be a valid PK ZIP archive");
+        }
+        std::filesystem::remove_all(src_dir, ec);
+        std::filesystem::remove_all(dst_dir, ec);
     }
 }
 
