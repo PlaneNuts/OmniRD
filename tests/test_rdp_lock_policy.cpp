@@ -220,11 +220,11 @@ void TestCapturePacingIntervals() {
     OMNI_CHECK(pace120 >= 7000 && pace120 <= 8334, "120 Hz pacing interval must support ~120 FPS");
 
     OMNI_CHECK(ComputeIdleFloorIntervalUs(20'000) == 250'000,
-               "Active motion (<250ms) suppresses duplicate Idle encodes so real Dirty VBlanks get 100% VEnc headroom");
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(1'500'000) == 200'000,
-               "Static desktop (>=250ms) uses lightweight 5 FPS FLAG_IDLE_HEARTBEAT keepalive");
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(12'000'000) == 200'000,
-               "Deep idle desktop maintains 5 FPS FLAG_IDLE_HEARTBEAT keepalive (<0.03 Mbps)");
+               "Active motion (<500ms) suppresses duplicate Idle encodes so real Dirty VBlanks get 100% VEnc headroom");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(1'500'000) == 1'000'000,
+               "Static desktop (>=500ms) relaxes to lightweight 1 FPS FLAG_IDLE_HEARTBEAT keepalive");
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(12'000'000) == 1'000'000,
+               "Deep idle desktop maintains 1 FPS FLAG_IDLE_HEARTBEAT keepalive without contending on NVENC");
 
     // Remote mouse/key input keeps AcquireNextFrame responsive while avoiding duplicate encodes without dirty pixels
     int64_t no_input_age = ComputeEffectiveActivityAgeUs(15'000'000, 1'000'000, 0);
@@ -2214,16 +2214,30 @@ void TestMttVddConfigAndAllResolutions() {
     DeleteFileA(xml_path.c_str());
     RemoveDirectoryA(test_vdd_dir.c_str());
     OMNI_CHECK(content.find("<count>2</count>") != std::string::npos, "XML must match exact requested monitor count");
-    OMNI_CHECK(content.find("<options>") != std::string::npos, "XML must use v25.7.23 <options> block");
+    OMNI_CHECK(content.find("<cursor>") != std::string::npos && content.find("<colour>") != std::string::npos &&
+               content.find("<iddcx>") != std::string::npos,
+               "XML must emit MttVDD 26.12.3 <cursor>, <colour>, and <iddcx> sections");
+    OMNI_CHECK(content.find("<SendLogsThroughPipe>false</SendLogsThroughPipe>") != std::string::npos,
+               "XML must disable MttVDD pipe logging to keep hot frame path overhead zero");
     OMNI_CHECK(content.find("<HardwareCursor>true</HardwareCursor>") != std::string::npos,
-                "XML must enable HardwareCursor so the Host cursor never trails behind the local Client cursor");
+               "XML must enable HardwareCursor so the Host cursor never trails behind the local Client cursor");
     OMNI_CHECK(content.find("<SDR10bit>false</SDR10bit>") != std::string::npos, "SDR10bit must stay false to avoid HDRPlus conflict");
+    OMNI_CHECK(content.find("<D3D12SwapChain>true</D3D12SwapChain>") != std::string::npos,
+               "XML must enable D3D12SwapChain on IddCx 1.11 (with automatic D3D11 fallback)");
     OMNI_CHECK(content.find("<width>1920</width>") != std::string::npos, "XML must support 1080p");
     OMNI_CHECK(content.find("<width>3440</width>") != std::string::npos, "XML must support 21:9 ultrawide 3440x1440");
     OMNI_CHECK(content.find("<width>5120</width>") != std::string::npos, "XML must support 32:9 super-ultrawide 5120x1440");
     OMNI_CHECK(content.find("<width>1720</width>") != std::string::npos, "XML must inject custom client resolutions");
     OMNI_CHECK(content.find("<g_refresh_rate>240</g_refresh_rate>") == std::string::npos,
-                "Refresh rates must stay <= 144Hz so pixelRate never overflows MttVDD v25.7.23 32-bit math");
+               "Refresh rates must stay <= 144Hz so pixelRate stays safe across all GPUs");
+
+    // Verify MttVDD driver version comparison catches legacy 24.12.24 (11.30.4.434) for auto-upgrade to 26.12.3
+    OMNI_CHECK(!ParsecVddManager::IsDriverVersionAtLeast("11.30.4.434", 26, 12),
+               "Legacy MttVDD 24.12.24 (11.30.4.434) must be flagged as older than 26.12");
+    OMNI_CHECK(ParsecVddManager::IsDriverVersionAtLeast("26.12.3.103", 26, 12),
+               "MttVDD 26.12.3.103 must satisfy minimum 26.12 requirement");
+    OMNI_CHECK(!ParsecVddManager::IsDriverVersionAtLeast("", 26, 12),
+               "Empty driver version string must return false");
 
     // Verify runtime stream_tuning.ini parsing & WGC-on-VDD Auto backend selection policy
     {
@@ -2427,9 +2441,9 @@ void TestLargeClipboardAndMultiLaunchContinuity() {
     OMNI_CHECK(m0_cnt == 15 && m1_cnt == 15,
                 "All 30 windows across Launches 2..4 must resolve deterministically back to original monitors");
 
-    // 4. Verify deep static idle relaxes cleanly to 5 FPS (200ms) FLAG_IDLE_HEARTBEAT keepalive
-    OMNI_CHECK(ComputeIdleFloorIntervalUs(60'000'000) == 200'000,
-                "After 60s static idle, stream emits lightweight 5 FPS FLAG_IDLE_HEARTBEAT keepalive without wasting GPU/LAN");
+    // 4. Verify deep static idle relaxes cleanly to 1 FPS (1000ms) FLAG_IDLE_HEARTBEAT keepalive
+    OMNI_CHECK(ComputeIdleFloorIntervalUs(60'000'000) == 1'000'000,
+                "After 60s static idle, stream emits lightweight 1 FPS FLAG_IDLE_HEARTBEAT keepalive without wasting GPU/LAN");
 
     // 5. Verify persisted multi-row taskbars are protected against collapsed Windows RDP startups
     //    and mid-session Explorer 1-row snapbacks, while allowing intentional user multi-row tweaks.
@@ -2608,12 +2622,12 @@ void TestLowLatencyMotionAndConnectRecovery() {
                "120 Hz active motion must also suppress duplicate keepalive encodes");
 
     // 6. Verify smart idle bandwidth relaxation + DXGI acquire timeout scaling
-    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(500'000, 500'000, 60) == 200'000,
-               "Static desktop (>=250ms) emits lightweight 5 FPS FLAG_IDLE_HEARTBEAT keepalive");
-    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(5'000'000, 5'000'000, 60) == 200'000,
-               "Deep static monitor maintains 5 FPS keepalive");
-    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(20'000, 5'000'000, 60) == 200'000,
-               "Hover/drag input on a static monitor must not trigger 60 FPS duplicate encodes without dirty pixels");
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(500'000, 500'000, 60) == 1'000'000,
+               "Static desktop (>=500ms) emits lightweight 1 FPS FLAG_IDLE_HEARTBEAT keepalive");
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(5'000'000, 5'000'000, 60) == 1'000'000,
+               "Deep static monitor maintains 1 FPS keepalive");
+    OMNI_CHECK(omni::common::ComputeRefreshAwareIdleFloorIntervalUs(20'000, 5'000'000, 60) == 1'000'000,
+               "Hover/drag input on a static monitor must not trigger duplicate encodes without dirty pixels");
 
     OMNI_CHECK(omni::common::ComputeDxgiAcquireTimeoutMs(200'000, 200'000) == 2u,
                "Active capture polls event-driven AcquireNextFrame with 2ms timeout");
@@ -2742,6 +2756,17 @@ void TestLowLatencyMotionAndConnectRecovery() {
     auto drag_stutter = content_tracker.ConsumeWindow(4, 0, 0, 0);
     OMNI_CHECK(drag_stutter.jank_25ms == 2 && drag_stutter.smoothness_pct == 50.0,
                "Both Host 60 Hz VSync drops and Client delivery stalls must be counted accurately on Stats HUD");
+
+    // 12b. Verify 260-600ms mid-video freezes on both 60fps and 24-30fps streams are counted as stalls/freezes (not treated as idle!)
+    content_tracker.ResetCadence();
+    content_tracker.RecordPresentInterval(16.67, 16.67);
+    content_tracker.RecordPresentInterval(280.0, 280.0); // 280ms Host capture freeze mid-60fps playback
+    content_tracker.RecordPresentInterval(33.33, 33.33);
+    content_tracker.RecordPresentInterval(33.33, 33.33);
+    content_tracker.RecordPresentInterval(560.0, 560.0); // 560ms Host capture freeze mid-30fps YouTube video
+    auto vid_freeze = content_tracker.ConsumeWindow(5, 0, 0, 0);
+    OMNI_CHECK(vid_freeze.jank_25ms == 2 && vid_freeze.freeze_50ms == 2 && vid_freeze.smoothness_pct < 70.0,
+               "Mid-video 280ms and 560ms Host freezes must be reported truthfully on Stats HUD");
 
     // 13. Persistent ClientTrayController stays active across tooltip/mode updates until Destroy()
     {

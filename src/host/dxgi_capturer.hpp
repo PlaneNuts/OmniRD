@@ -1611,11 +1611,13 @@ private:
                 ++mouse_only_since_dirty;
                 // Ignore pure LastMouseUpdateTime ticks as dirty frames. Re-enter AcquireNextFrame
                 // immediately on the first few ticks so we never sleep past a DWM VBlank present during
-                // window drags; only yield briefly (500 us) if high-rate SendInput spins back-to-back.
+                // window drags; once 4+ consecutive pointer-only ticks arrive with zero pixel updates,
+                // yield cleanly for 2ms (note: SleepUntilQpcUs ignores <2ms, so sleep_for(2ms) is required
+                // to stop AcquireNextFrame/ReleaseFrame from spinning tightly on static secondary monitors).
                 int64_t idle_now_us = QpcClock::NowMicroseconds();
                 if (!EmitIdleKeepaliveIfDue(idle_now_us)) {
                     if (++consec_mouse_only >= 4) {
-                        SleepUntilQpcUs(idle_now_us + 500);
+                        std::this_thread::sleep_for(2ms);
                     }
                 }
             }

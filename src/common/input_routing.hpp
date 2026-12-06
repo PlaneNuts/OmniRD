@@ -183,15 +183,14 @@ inline int64_t ComputeMouseMotionFlushIntervalUs(bool is_relative) {
 }
 
 // Adaptive idle heartbeat interval:
-// When pixels are static, do NOT spam 60 FPS duplicate encodes (which steal single-NVENC VBlanks
+// When pixels are static, do NOT spam duplicate encodes (which steal single-NVENC VBlanks
 // on multi-monitor hosts and disguise mid-drag stalls as 60 FPS on the Client Stats HUD).
-// Instead, hold off duplicate heartbeats for 250ms so:
-//   1. 100% of GPU VEnc headroom goes to real DWM Dirty frames during drags & minimize/maximize animations,
-//   2. Any 25..250ms mid-motion VSync miss is truthfully measured as Jank/Stall on the Client HUD, and
-//   3. Genuine idle periods (>=250ms) emit lightweight 4-5 FPS FLAG_IDLE_HEARTBEAT keepalives (<0.03 Mbps).
+// Hold off duplicate heartbeats for 250ms immediately after dirty motion, then relax
+// genuinely static displays (>=500ms idle) to 1 FPS (1000ms) FLAG_IDLE_HEARTBEAT keepalives
+// so static secondary monitors never collide with active video streams on single-NVENC GPUs.
 inline int64_t ComputeIdleFloorIntervalUs(int64_t us_since_last_dirty) {
-    if (us_since_last_dirty < 250'000) return 250'000;
-    return 200'000;
+    if (us_since_last_dirty < 500'000) return 250'000;
+    return 1'000'000;
 }
 
 inline int64_t ComputeRefreshAwareIdleFloorIntervalUs(int64_t /*us_since_last_activity*/,

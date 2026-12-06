@@ -688,13 +688,19 @@ static void PerformInstallationThread(InstallOptions opts) {
         ConfigureFirewallNative(opts.install_host, opts.install_client);
     }
 
-    // 3. Provision Virtual Display Driver (MttVDD HDR / IddCx 1.10) (Host)
+    // 3. Provision Virtual Display Driver (MttVDD 26.12.3 / IddCx 1.11 HDR) (Host)
     if (opts.install_host && opts.install_vdd) {
-        PostStatus(60, "Extracting & provisioning Virtual Display Driver (MttVDD HDR)...");
+        PostStatus(60, "Extracting & provisioning Virtual Display Driver (MttVDD 26.12.3)...");
 
         std::string vdd_zip = install_dir + "\\mtt-vdd-driver.zip";
         std::string vdd_dir = install_dir + "\\mttvdd";
         CreateDirectoryA(vdd_dir.c_str(), nullptr);
+
+        // Clear any stale legacy driver files so upgrading from MttVDD 24.12.24 -> 26.12.3 is clean
+        DeleteFileA((vdd_dir + "\\driver\\MttVDD.dll").c_str());
+        DeleteFileA((vdd_dir + "\\driver\\MttVDD.inf").c_str());
+        DeleteFileA((vdd_dir + "\\driver\\MttVDD.cat").c_str());
+        DeleteFileA((vdd_dir + "\\driver\\mttvdd.cat").c_str());
 
         bool zip_extracted = ExtractEmbeddedOrCopyFile(IDR_PAYLOAD_MTTVDD_ZIP, src_dir + "\\mtt-vdd-driver.zip", vdd_zip);
         if (zip_extracted && GetFileAttributesA(vdd_zip.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -704,7 +710,10 @@ static void PerformInstallationThread(InstallOptions opts) {
 
         std::string nefcon   = vdd_dir + "\\nefconw.exe";
         std::string inf_path = vdd_dir + "\\driver\\MttVDD.inf";
-        std::string cat_path = vdd_dir + "\\driver\\mttvdd.cat";
+        std::string cat_path = vdd_dir + "\\driver\\MttVDD.cat";
+        if (GetFileAttributesA(cat_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            cat_path = vdd_dir + "\\driver\\mttvdd.cat";
+        }
 
         // Import SignPath Foundation certificate from mttvdd.cat into LocalMachine\TrustedPublisher for silent install
         if (GetFileAttributesA(cat_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -767,11 +776,19 @@ static void PerformInstallationThread(InstallOptions opts) {
                                        reinterpret_cast<const BYTE*>(mtt_cfg_dir.c_str()),
                                        static_cast<DWORD>(mtt_cfg_dir.size() + 1));
                         DWORD one = 1u, zero = 0u;
+                        RegSetValueExA(hVdd, "HARDWARECURSOR", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
+                        RegSetValueExA(hVdd, "D3D12SWAPCHAIN", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
+                        RegSetValueExA(hVdd, "HDRPLUS", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+                        RegSetValueExA(hVdd, "SDR10BIT", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+                        RegSetValueExA(hVdd, "LOGS", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+                        RegSetValueExA(hVdd, "DEBUGLOGS", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+                        RegSetValueExA(hVdd, "SENDLOGSTHROUGHPIPE", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
                         RegSetValueExA(hVdd, "HardwareCursor", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
                         RegSetValueExA(hVdd, "HardwareCursorEnabled", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
                         RegSetValueExA(hVdd, "HDRPlus", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
                         RegSetValueExA(hVdd, "SDR10bit", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
                         const char* fmt = "RGB";
+                        RegSetValueExA(hVdd, "COLOURFORMAT", 0, REG_SZ, reinterpret_cast<const BYTE*>(fmt), 4);
                         RegSetValueExA(hVdd, "ColourFormat", 0, REG_SZ, reinterpret_cast<const BYTE*>(fmt), 4);
                         RegCloseKey(hVdd);
                     }
@@ -876,7 +893,7 @@ static LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             omni::common::TagControlSurface(lbl_suite, 1);
 
             // Card 2: Automated Driver & System Provisioning
-            g_chk_vdd       = add_chk("Install Virtual Display Driver (MttVDD HDR / IddCx 1.10)",          36, 194, 528, IDC_CHK_VDD);
+            g_chk_vdd       = add_chk("Install Virtual Display Driver (MttVDD 26.12.3 / IddCx 1.11 HDR)", 36, 194, 528, IDC_CHK_VDD);
             g_chk_vigem     = add_chk("Install ViGEmBus Kernel Driver v1.22 (Virtual Xbox 360 Gamepads)",      36, 220, 528, IDC_CHK_VIGEM);
             g_chk_vbcable   = add_chk("Install VB-Audio Virtual Cable (Virtual Microphone Passthrough)",       36, 246, 528, IDC_CHK_VBCABLE);
             g_chk_startup   = add_chk("Launch Host at Windows Boot (Pre-logon startup before user logs in)",   36, 272, 528, IDC_CHK_STARTUP);

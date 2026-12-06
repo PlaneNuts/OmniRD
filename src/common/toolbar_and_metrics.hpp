@@ -355,9 +355,13 @@ public:
         } else {
             // 1. Pipeline / network / decoder / render delivery stall: Client interval stretched >10ms beyond Host capture spacing
             bool delivery_stall = (interval_ms > 25.0) && ((interval_ms - host_cap_dt_ms) > 10.0);
-            // 2. Host VSync / capture drop mid-burst: active ~60+ Hz cadence (<=21.5ms) suddenly stalled >26.5ms
-            bool host_vsync_drop = (prev_host_cap_dt_ms_ > 0.1 && prev_host_cap_dt_ms_ <= 21.5) &&
-                                   (host_cap_dt_ms > 26.5 && host_cap_dt_ms < 220.0);
+            // 2a. Host VSync / capture drop mid-60+Hz burst: active <=21.5ms cadence suddenly stalled >26.5ms (up to 1500ms freeze)
+            bool host_vsync_drop_60 = (prev_host_cap_dt_ms_ > 0.1 && prev_host_cap_dt_ms_ <= 21.5) &&
+                                      (host_cap_dt_ms > 26.5 && host_cap_dt_ms < 1500.0);
+            // 2b. Host capture freeze mid-24/30fps video: active 21.5..46ms cadence suddenly stalled >60ms (up to 1500ms freeze)
+            bool host_vsync_drop_video = (prev_host_cap_dt_ms_ > 21.5 && prev_host_cap_dt_ms_ <= 46.0) &&
+                                         (host_cap_dt_ms > 60.0 && host_cap_dt_ms < 1500.0);
+            bool host_vsync_drop = host_vsync_drop_60 || host_vsync_drop_video;
             is_jank = delivery_stall || host_vsync_drop;
             is_freeze = (interval_ms > 50.0) &&
                         (((interval_ms - host_cap_dt_ms) > 25.0) || (host_vsync_drop && host_cap_dt_ms > 50.0));

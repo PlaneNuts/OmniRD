@@ -125,6 +125,63 @@ public:
         return found;
     }
 
+    static std::string QueryInstalledMttDriverVersion() {
+        HDEVINFO dev_info = SetupDiGetClassDevsA(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, DIGCF_PRESENT);
+        if (dev_info == INVALID_HANDLE_VALUE) {
+            dev_info = SetupDiGetClassDevsA(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, 0);
+        }
+        if (dev_info == INVALID_HANDLE_VALUE) return {};
+
+        std::string version;
+        SP_DEVINFO_DATA dev_data = {};
+        dev_data.cbSize = sizeof(dev_data);
+        for (DWORD idx = 0; SetupDiEnumDeviceInfo(dev_info, idx, &dev_data); ++idx) {
+            char hw_buf[512] = {};
+            bool is_mtt = false;
+            if (SetupDiGetDeviceRegistryPropertyA(dev_info, &dev_data, SPDRP_HARDWAREID, nullptr,
+                                                  reinterpret_cast<PBYTE>(hw_buf), sizeof(hw_buf) - 1, nullptr)) {
+                for (const char* p = hw_buf; *p; p += std::strlen(p) + 1) {
+                    if (ContainsCaseInsensitive(p, "MttVDD")) {
+                        is_mtt = true;
+                        break;
+                    }
+                }
+            }
+            if (!is_mtt) continue;
+
+            char drv_key[256] = {};
+            if (SetupDiGetDeviceRegistryPropertyA(dev_info, &dev_data, SPDRP_DRIVER, nullptr,
+                                                  reinterpret_cast<PBYTE>(drv_key), sizeof(drv_key) - 1, nullptr) &&
+                drv_key[0] != '\0') {
+                std::string reg_path = std::string("SYSTEM\\CurrentControlSet\\Control\\Class\\") + drv_key;
+                HKEY hKey = nullptr;
+                if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, reg_path.c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS && hKey) {
+                    char ver_buf[128] = {};
+                    DWORD sz = sizeof(ver_buf);
+                    DWORD type = 0;
+                    if (RegQueryValueExA(hKey, "DriverVersion", nullptr, &type,
+                                         reinterpret_cast<LPBYTE>(ver_buf), &sz) == ERROR_SUCCESS &&
+                        (type == REG_SZ || type == REG_EXPAND_SZ) && ver_buf[0] != '\0') {
+                        version = ver_buf;
+                    }
+                    RegCloseKey(hKey);
+                }
+            }
+            break;
+        }
+        SetupDiDestroyDeviceInfoList(dev_info);
+        return version;
+    }
+
+    static bool IsDriverVersionAtLeast(const std::string& ver, int req_major, int req_minor) {
+        if (ver.empty()) return false;
+        int maj = 0, min = 0;
+        if (sscanf_s(ver.c_str(), "%d.%d", &maj, &min) < 2) {
+            return false;
+        }
+        return (maj > req_major) || (maj == req_major && min >= req_minor);
+    }
+
     static VddDeviceStatus QueryMttDeviceStatus() {
         DEVINST devinst = 0;
         if (!FindMttVddDevInst(devinst)) {
@@ -258,7 +315,7 @@ public:
     static std::string BuildMttConfigSignature(int monitor_count,
                                                bool hdr_enabled,
                                                const std::vector<std::pair<int, int>>& extra_resolutions) {
-        std::string sig = "v6_25723_hwc1_1080p_n=" + std::to_string(std::clamp(monitor_count, 1, 4)) +
+        std::string sig = "v7_26123_hwc1_1080p_n=" + std::to_string(std::clamp(monitor_count, 1, 4)) +
                           "_hdr=" + std::string(hdr_enabled ? "1" : "0");
         for (const auto& er : extra_resolutions) {
             if (er.first >= 640 && er.second >= 480) {
@@ -268,9 +325,9 @@ public:
         return sig;
     }
 
-    // Generates the exact MttVDD v25.7.23-compatible vdd_settings.xml payload.
-    // Keeps total modes compact (<= 45) and max pixelRate strictly < 2.0 GHz (avoids 32-bit
-    // pixel-clock / mode-table overflow in MttVDD v25.7.23 that caused IddCxMonitorArrival to fail).
+    // Generates the official MttVDD 26.12.3 (IddCx 1.11 / multi-monitor per-display swapchain)
+    // vdd_settings.xml payload. Keeps total modes compact (<= 45) and max refresh <= 144 Hz
+    // for safe pixel-clock calculations across both HDR10 and non-HDR GPUs.
     static std::string BuildMttSettingsXmlContent(int monitor_count,
                                                   bool hdr_enabled,
                                                   const std::vector<std::pair<int, int>>& extra_resolutions = {}) {
@@ -301,7 +358,7 @@ public:
         }
 
         std::string xml;
-        xml.reserve(2048);
+        xml.reserve(2560);
         xml += "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
         xml += "<vdd_settings>\n";
         xml += "  <monitors>\n";
@@ -324,17 +381,35 @@ public:
             xml += "    </resolution>\n";
         }
         xml += "  </resolutions>\n";
-        // Match official MttVDD v25.7.23 <options> block (note: SDR10bit and HDRPlus are mutually exclusive!)
-        xml += "  <options>\n";
-        xml += "    <CustomEdid>false</CustomEdid>\n";
-        xml += "    <PreventSpoof>false</PreventSpoof>\n";
-        xml += "    <EdidCeaOverride>false</EdidCeaOverride>\n";
-        xml += "    <HardwareCursor>true</HardwareCursor>\n";
-        xml += "    <SDR10bit>false</SDR10bit>\n";
-        xml += std::string("    <HDRPlus>") + (hdr_enabled ? "true" : "false") + "</HDRPlus>\n";
+        // Match official MttVDD 26.12.3 XML sections (also backwards-compatible with EnabledQuery local-name lookup)
+        xml += "  <logging>\n";
+        xml += "    <SendLogsThroughPipe>false</SendLogsThroughPipe>\n";
         xml += "    <logging>false</logging>\n";
         xml += "    <debuglogging>false</debuglogging>\n";
-        xml += "  </options>\n";
+        xml += "  </logging>\n";
+        xml += "  <colour>\n";
+        xml += "    <SDR10bit>false</SDR10bit>\n";
+        xml += std::string("    <HDRPlus>") + (hdr_enabled ? "true" : "false") + "</HDRPlus>\n";
+        xml += "    <ColourFormat>RGB</ColourFormat>\n";
+        xml += "  </colour>\n";
+        xml += "  <cursor>\n";
+        xml += "    <HardwareCursor>true</HardwareCursor>\n";
+        xml += "    <CursorMaxX>128</CursorMaxX>\n";
+        xml += "    <CursorMaxY>128</CursorMaxY>\n";
+        xml += "    <AlphaCursorSupport>true</AlphaCursorSupport>\n";
+        xml += "    <XorCursorSupportLevel>2</XorCursorSupportLevel>\n";
+        xml += "  </cursor>\n";
+        xml += "  <edid>\n";
+        xml += "    <CustomEdid>false</CustomEdid>\n";
+        xml += "    <CustomDisplayId>false</CustomDisplayId>\n";
+        xml += "    <PreventSpoof>false</PreventSpoof>\n";
+        xml += "    <EdidCeaOverride>false</EdidCeaOverride>\n";
+        xml += "  </edid>\n";
+        xml += "  <iddcx>\n";
+        xml += "    <D3D12SwapChain>true</D3D12SwapChain>\n";
+        xml += "    <VirtualI2c>false</VirtualI2c>\n";
+        xml += "    <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>\n";
+        xml += "  </iddcx>\n";
         xml += "</vdd_settings>\n";
         return xml;
     }
@@ -364,9 +439,9 @@ public:
         f.write(xml_content.data(), static_cast<std::streamsize>(xml_content.size()));
         f.close();
 
-        // Mirror exact v25.7.23 registry keys (HDRPlus and SDR10bit are mutually exclusive;
-        // HardwareCursor=1 keeps the Host cursor off the captured desktop plane so the remote
-        // pointer never trails behind the local Client cursor).
+        // Mirror MttVDD 26.12.3 registry keys (HDRPLUS and SDR10BIT are mutually exclusive;
+        // HARDWARECURSOR=1 keeps the Host cursor off the captured desktop plane so the remote
+        // pointer never trails behind the local Client cursor; disable hot-path logging/pipe).
         if (!override_dir.empty()) {
             return true;
         }
@@ -374,12 +449,21 @@ public:
         if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, kMttVddRegPath, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS && hKey) {
             DWORD hdr_dw = hdr_enabled ? 1u : 0u;
             DWORD sdr10_dw = 0u;
-            DWORD hw_cursor_dw = 1u;
+            DWORD zero_dw = 0u;
+            DWORD one_dw = 1u;
+            RegSetValueExA(hKey, "HDRPLUS", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&hdr_dw), sizeof(hdr_dw));
+            RegSetValueExA(hKey, "SDR10BIT", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&sdr10_dw), sizeof(sdr10_dw));
+            RegSetValueExA(hKey, "HARDWARECURSOR", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one_dw), sizeof(one_dw));
+            RegSetValueExA(hKey, "D3D12SWAPCHAIN", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one_dw), sizeof(one_dw));
+            RegSetValueExA(hKey, "LOGS", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero_dw), sizeof(zero_dw));
+            RegSetValueExA(hKey, "DEBUGLOGS", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero_dw), sizeof(zero_dw));
+            RegSetValueExA(hKey, "SENDLOGSTHROUGHPIPE", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero_dw), sizeof(zero_dw));
             RegSetValueExA(hKey, "HDRPlus", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&hdr_dw), sizeof(hdr_dw));
             RegSetValueExA(hKey, "SDR10bit", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&sdr10_dw), sizeof(sdr10_dw));
-            RegSetValueExA(hKey, "HardwareCursor", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&hw_cursor_dw), sizeof(hw_cursor_dw));
-            RegSetValueExA(hKey, "HardwareCursorEnabled", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&hw_cursor_dw), sizeof(hw_cursor_dw));
+            RegSetValueExA(hKey, "HardwareCursor", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one_dw), sizeof(one_dw));
+            RegSetValueExA(hKey, "HardwareCursorEnabled", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one_dw), sizeof(one_dw));
             const char* fmt = "RGB";
+            RegSetValueExA(hKey, "COLOURFORMAT", 0, REG_SZ, reinterpret_cast<const BYTE*>(fmt), 4);
             RegSetValueExA(hKey, "ColourFormat", 0, REG_SZ, reinterpret_cast<const BYTE*>(fmt), 4);
             RegCloseKey(hKey);
         }
@@ -1178,16 +1262,11 @@ public:
 
     bool Initialize() {
         auto dev_status = QueryMttDeviceStatus();
-        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Initializing MttVDD (pre-check status=%s)",
-                      VddDeviceStatusToString(dev_status));
+        std::string installed_ver = QueryInstalledMttDriverVersion();
+        OMNI_LOG_VDD(LOG_LEVEL_INFO, "Initializing MttVDD (pre-check status=%s, driver_ver='%s')",
+                      VddDeviceStatusToString(dev_status),
+                      installed_ver.empty() ? "none" : installed_ver.c_str());
 
-        if (dev_status == VddDeviceStatus::DEVICE_OK || dev_status == VddDeviceStatus::DEVICE_DISABLED) {
-            running_.store(true, std::memory_order_release);
-            OMNI_LOG_VDD(LOG_LEVEL_INFO, "MttVDD device node present (status=%s).", VddDeviceStatusToString(dev_status));
-            return true;
-        }
-
-        // Auto-provision MttVDD from local .\mttvdd\ payload if present
         char exe_path[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exe_path, MAX_PATH);
         char* last_slash = std::strrchr(exe_path, '\\');
@@ -1197,9 +1276,51 @@ public:
         std::string vdd_work_dir = dir + "\\mttvdd";
         std::string nefcon = vdd_work_dir + "\\nefconw.exe";
         std::string inf = vdd_work_dir + "\\driver\\MttVDD.inf";
-        std::string cat = vdd_work_dir + "\\driver\\mttvdd.cat";
-
+        std::string cat = vdd_work_dir + "\\driver\\MttVDD.cat";
+        if (GetFileAttributesA(cat.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            cat = vdd_work_dir + "\\driver\\mttvdd.cat";
+        }
         bool has_inf = (GetFileAttributesA(inf.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+        if (dev_status == VddDeviceStatus::DEVICE_OK || dev_status == VddDeviceStatus::DEVICE_DISABLED) {
+            // Legacy MttVDD 24.12.24 (DriverVer 11.30.4.434) used a single global SwapChainProcessor
+            // across all virtual displays (Issue #449 / PR #482), causing severe dual-monitor stalls.
+            // If an older driver is installed and the bundled 26.12.3 INF is present, upgrade in place.
+            if (has_inf && !installed_ver.empty() && !IsDriverVersionAtLeast(installed_ver, 26, 12)) {
+                OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                              "Legacy MttVDD driver '%s' detected (< 26.12); upgrading in place from '%s'...",
+                              installed_ver.c_str(), inf.c_str());
+                if (GetFileAttributesA(cat.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    std::string cert_cmd =
+                        "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \""
+                        "$sig = Get-AuthenticodeSignature '" + cat + "'; "
+                        "if ($sig -and $sig.SignerCertificate) { "
+                        "$store = New-Object System.Security.Cryptography.X509Certificates.X509Store('TrustedPublisher','LocalMachine'); "
+                        "$store.Open('ReadWrite'); $store.Add($sig.SignerCertificate); $store.Close() }\"";
+                    RunSilentCommand(cert_cmd, vdd_work_dir.c_str());
+                }
+                DWORD rc_pnp = 0, rc_nef = 0;
+                RunSilentCommand("pnputil.exe /add-driver \"" + inf + "\" /install", vdd_work_dir.c_str(), &rc_pnp);
+                if (GetFileAttributesA(nefcon.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    RunSilentCommand("\"" + nefcon + "\" --install-driver --inf-path \"" + inf + "\"",
+                                     vdd_work_dir.c_str(), &rc_nef);
+                }
+                std::this_thread::sleep_for(500ms);
+                installed_ver = QueryInstalledMttDriverVersion();
+                dev_status = QueryMttDeviceStatus();
+                OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                              "MttVDD in-place upgrade finished: pnp=%lu nefcon=%lu -> status=%s driver_ver='%s'",
+                              rc_pnp, rc_nef, VddDeviceStatusToString(dev_status),
+                              installed_ver.empty() ? "unknown" : installed_ver.c_str());
+            }
+            running_.store(true, std::memory_order_release);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "MttVDD device node present (status=%s, driver_ver='%s').",
+                          VddDeviceStatusToString(dev_status),
+                          installed_ver.empty() ? "unknown" : installed_ver.c_str());
+            return true;
+        }
+
+        // Auto-provision MttVDD from local .\mttvdd\ payload if present
         if (has_inf) {
             OMNI_LOG_VDD(LOG_LEVEL_INFO, "Auto-provisioning MttVDD driver from '%s'...", inf.c_str());
             if (GetFileAttributesA(cat.c_str()) != INVALID_FILE_ATTRIBUTES) {
