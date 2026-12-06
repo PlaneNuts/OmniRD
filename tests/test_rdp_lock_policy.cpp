@@ -2989,6 +2989,16 @@ void TestSavedHostKeyBadgeAndTrustedFilter() {
     rec.token_expires_epoch = now_ep + 3600;
     OMNI_CHECK(IsTrustedClientRecordActiveOrValid(rec, false, now_ep),
                "Unexpired timed trusted client must appear in Host tab");
+
+    // Verify granular Host Connection String expiry presets are strictly ascending from 5m to 30d
+    OMNI_CHECK(kHostExpiryPresetCount >= 12, "Host Time Limit dropdown must offer granular presets (5m to 30d)");
+    OMNI_CHECK(kHostExpiryPresets[0].ttl_seconds == 300 &&
+               kHostExpiryPresets[kHostExpiryPresetCount - 1].ttl_seconds == 2592000,
+               "Host Time Limit presets must span 5 min (300s) to 30 days (2592000s)");
+    for (size_t i = 1; i < kHostExpiryPresetCount; ++i) {
+        OMNI_CHECK(kHostExpiryPresets[i].ttl_seconds > kHostExpiryPresets[i - 1].ttl_seconds,
+                   "Host Time Limit presets must be strictly ascending");
+    }
 }
 
 int main() {

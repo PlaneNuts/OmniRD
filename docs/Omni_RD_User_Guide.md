@@ -1,6 +1,6 @@
 # Omni Remote Desktop (Omni RD) — User Guide
 
-> **Version:** Omni RD v3.0.48 (Windows 10 / 11)  
+> **Version:** Omni RD v3.0.49 (Windows 10 / 11)  
 > **Intended Audience:** Employees, designers, engineers, and remote team members using Omni RD to work remotely or share a Windows PC safely.
 
 ---
@@ -153,7 +153,7 @@ Before clicking **`Generate String`** `(3)`, use the checkboxes in `(2)` to cont
 | Option | What It Does | When to Use It |
 | :--- | :--- | :--- |
 | **One-Time Use** | Allows **only one connection**. Once the client disconnects, neither the Connection String **nor** any saved token can reconnect—a brand-new string must be generated. | One-off IT assistance, vendor demos, or temporary access. |
-| **Time Limit** (`5 min`, `15 min`, `1 hour`, `24 hours`) | Sets a strict expiration deadline on **both** the Connection String and the paired client trust token. Once expired, any reconnect attempt is rejected. | Time-boxed access windows (such as a 1-hour session or 24-hour workday). |
+| **Time Limit** (`5 min`, `15 min`, `30 min`, `1 hour`, `2 hours`, `4 hours`, `8 hours`, `12 hours`, `24 hours`, `3 days`, `7 days`, `30 days`) | Sets a strict expiration deadline on **both** the Connection String and the paired client trust token. Once expired, any reconnect attempt is rejected. | Time-boxed access windows (from a quick 5-minute check or 8-hour workday up to 30-day project access). |
 | **Passcode** | Encrypts the Connection String using AES-256-GCM. The client must enter this passcode when clicking **`Process Key`**. *(Passcode only unlocks the key text—it does not change use limits or Windows passwords.)* | Extra protection when sharing a key over chat or email. |
 
 #### Quick Combination Matrix

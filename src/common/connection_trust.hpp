@@ -34,6 +34,28 @@ namespace omni::common {
 constexpr const char* kConnStringPrefix = "OMNI3-";
 constexpr uint32_t kConnStringPbkdf2Iters = 10000;
 
+struct HostExpiryPreset {
+    const char* label;
+    int64_t     ttl_seconds;
+};
+
+inline constexpr HostExpiryPreset kHostExpiryPresets[] = {
+    { "5 min",    300 },
+    { "15 min",   900 },
+    { "30 min",   1800 },
+    { "1 hour",   3600 },
+    { "2 hours",  7200 },
+    { "4 hours",  14400 },
+    { "8 hours",  28800 },
+    { "12 hours", 43200 },
+    { "24 hours", 86400 },
+    { "3 days",   259200 },
+    { "7 days",   604800 },
+    { "30 days",  2592000 },
+};
+inline constexpr size_t kHostExpiryPresetCount = sizeof(kHostExpiryPresets) / sizeof(kHostExpiryPresets[0]);
+inline constexpr int    kHostExpiryDefaultIdx  = 1; // 15 min
+
 struct ConnectionStringOptions {
     std::string host_name;
     std::string host_ip;
@@ -876,7 +898,9 @@ inline bool CreateAndStoreHostInvite(const ConnectionStringOptions& opts,
 
     std::string sum = opts.one_time ? "One-Time" : "Reusable";
     if (opts.ttl_seconds > 0) {
-        if (opts.ttl_seconds >= 3600) {
+        if (opts.ttl_seconds >= 2 * 86400 && (opts.ttl_seconds % 86400) == 0) {
+            sum += " | " + std::to_string(opts.ttl_seconds / 86400) + "d";
+        } else if (opts.ttl_seconds >= 3600) {
             sum += " | " + std::to_string(opts.ttl_seconds / 3600) + "h";
         } else {
             sum += " | " + std::to_string(std::max<int64_t>(1, opts.ttl_seconds / 60)) + "m";

@@ -1797,8 +1797,8 @@ private:
                                                     368, 137, 112, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_HOST_ONETIME), nullptr, nullptr));
         s_chk_host_expiry_    = reg(CreateWindowExA(0, "BUTTON", "Time Limit:", WS_CHILD | BS_AUTOCHECKBOX | WS_TABSTOP,
                                                     486, 137, 88, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_HOST_EXPIRY), nullptr, nullptr));
-        s_cmb_host_expiry_    = reg(CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | CBS_DROPDOWNLIST | WS_TABSTOP,
-                                                    576, 135, 86, 120, hwnd, reinterpret_cast<HMENU>(IDC_CMB_HOST_EXPIRY), nullptr, nullptr));
+        s_cmb_host_expiry_    = reg(CreateWindowExA(0, "COMBOBOX", nullptr, WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+                                                    576, 135, 86, 240, hwnd, reinterpret_cast<HMENU>(IDC_CMB_HOST_EXPIRY), nullptr, nullptr));
         s_chk_host_passcode_  = reg(CreateWindowExA(0, "BUTTON", "Passcode:", WS_CHILD | BS_AUTOCHECKBOX | WS_TABSTOP,
                                                     670, 137, 84, 22, hwnd, reinterpret_cast<HMENU>(IDC_CHK_HOST_PASSCODE), nullptr, nullptr));
         s_edit_host_passcode_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "", WS_CHILD | ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP,
@@ -1815,11 +1815,11 @@ private:
         SendMessageA(s_chk_host_expiry_,   BM_SETCHECK, BST_CHECKED, 0);
         SendMessageA(s_chk_host_passcode_, BM_SETCHECK, BST_UNCHECKED, 0);
         EnableWindow(s_edit_host_passcode_, FALSE);
-        SendMessageA(s_cmb_host_expiry_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("5 min"));
-        SendMessageA(s_cmb_host_expiry_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("15 min"));
-        SendMessageA(s_cmb_host_expiry_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("1 hour"));
-        SendMessageA(s_cmb_host_expiry_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("24 hours"));
-        SendMessageA(s_cmb_host_expiry_, CB_SETCURSEL, 1, 0);
+        for (size_t i = 0; i < omni::common::kHostExpiryPresetCount; ++i) {
+            SendMessageA(s_cmb_host_expiry_, CB_ADDSTRING, 0,
+                         reinterpret_cast<LPARAM>(omni::common::kHostExpiryPresets[i].label));
+        }
+        SendMessageA(s_cmb_host_expiry_, CB_SETCURSEL, omni::common::kHostExpiryDefaultIdx, 0);
 
         s_btn_host_gen_str_   = reg(AddOwnerBtn(hwnd, "Generate String", IDC_BTN_HOST_GEN_STR, 206, 172, 146, 28, omni::common::UiFontRole::Small));
         s_edit_host_conn_str_ = reg(CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
@@ -1990,7 +1990,7 @@ private:
         mv(s_btn_host_toggle_,    s(206), s(134), s(152), s(28));
         mv(s_chk_host_onetime_,   s(368), s(137), s(112), s(22));
         mv(s_chk_host_expiry_,    s(486), s(137), s(88),  s(22));
-        mv(s_cmb_host_expiry_,    s(576), s(135), s(86),  s(120));
+        mv(s_cmb_host_expiry_,    s(576), s(135), s(86),  s(240));
         mv(s_chk_host_passcode_,  s(670), s(137), s(84),  s(22));
         mv(s_edit_host_passcode_, s(756), s(135), std::max(s(86), lay.main_r - s(16) - s(756)), s(24));
 
@@ -2750,9 +2750,9 @@ private:
                     opts.one_time = (s_chk_host_onetime_ && SendMessageA(s_chk_host_onetime_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     bool use_exp = (s_chk_host_expiry_ && SendMessageA(s_chk_host_expiry_, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     if (use_exp && s_cmb_host_expiry_) {
-                        static constexpr int64_t kTtlSecs[] = { 300, 900, 3600, 86400 };
-                        int esel = std::clamp(static_cast<int>(SendMessageA(s_cmb_host_expiry_, CB_GETCURSEL, 0, 0)), 0, 3);
-                        opts.ttl_seconds = kTtlSecs[esel];
+                        int max_idx = static_cast<int>(omni::common::kHostExpiryPresetCount) - 1;
+                        int esel = std::clamp(static_cast<int>(SendMessageA(s_cmb_host_expiry_, CB_GETCURSEL, 0, 0)), 0, max_idx);
+                        opts.ttl_seconds = omni::common::kHostExpiryPresets[esel].ttl_seconds;
                     } else {
                         opts.ttl_seconds = 0;
                     }
