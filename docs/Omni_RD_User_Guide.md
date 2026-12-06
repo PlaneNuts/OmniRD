@@ -1,6 +1,6 @@
 # Omni Remote Desktop (Omni RD) — User Guide
 
-> **Version:** Omni RD v3.0.49 (Windows 10 / 11)  
+> **Version:** Omni RD v4.0.51 (Windows 10 / 11)  
 > **Intended Audience:** Employees, designers, engineers, and remote team members using Omni RD to work remotely or share a Windows PC safely.
 
 ---
@@ -42,39 +42,43 @@ Before connecting from your laptop/client PC for the first time, generate a **Co
 
 ## 4. Step 2: Establish Your First Connection on the Client PC
 
+### Step 2A: Create a Profile From Your Connection String
+
+![Add a New Profile Using a Connection String](images/01_connect_new_profile.png)
+
+1. Open **Omni RD Client** on your laptop/client PC (it opens on the **Connect** tab).
+   - If you already have saved computers, click **`+ New`** `(1)` under **SAVED HOST PROFILES** to switch to the clean **NEW PROFILE - CONNECTION STRING** view. *(If this is your very first time opening Omni RD with no saved profiles, this view is shown automatically.)*
+2. Paste the `OMNI3-...` string from Step 1 into **`Conn. String:`** and click **`Process Key`** `(2)` *(or press **Enter**)*.
+   - If the key is passcode-protected, enter the passcode when prompted.
+   - Omni RD automatically **creates and saves a new entry** in **SAVED HOST PROFILES**, selects it, hides the Connection String input, and populates **TARGET IDENTITY** with the Host's name, IP address, and key policy.
+
+### Step 2B: Sign In, Choose Monitors & Connect
+
 ![Omni RD Connect Tab Guide](images/01_connect_guide.png)
 
-### Step-by-Step Instructions
+1. **Enter Your Windows / AD Credentials `(2)`**
+   - **`Windows / AD User Logon (Virtual Displays & Lock)`** is selected automatically, and your decoded **Custom Name**, **Host IP**, and key policy status (for example `Paired (Perpetual)`, `Ready (One-Time Key)`, or `Paired (Exp YYYY-MM-DD HH:MM)`) are already filled in.
+   - Enter your **User / Domain** (for example `alex.morgan@company.com` or `DOMAIN\username`) and **Password** `(2)`.
+   - *(Tip: Passwords saved on your profile are protected with Windows DPAPI encryption. Pressing **Enter** inside the Password field connects immediately, or click **`Save Host`** to store changes to the profile first.)*
 
-1. **Paste the Key & Click `Process Key` `(2)`**
-   - Open **Omni RD Client** on your laptop/client PC (it opens on the **Connect** tab).
-   - Paste the `OMNI3-...` string from Step 1 into the **`Conn. String:`** box and click **`Process Key`** `(2)`.
-   - If the key is passcode-protected, enter the passcode when prompted.
-   - Omni RD fills in the **Custom Name**, **Host IP**, and key policy status (for example `Ready (Perpetual)`, `Ready (One-Time Key)`, or `Ready (Exp YYYY-MM-DD HH:MM)`), while keeping the Connection String visible in the box.
-
-2. **Enter Your Windows / AD Credentials `(3)`**
-   - **`Windows / AD User Logon (Virtual Displays & Lock)`** is selected automatically.
-   - Enter your **User / Domain** (for example `alex.morgan@company.com` or `DOMAIN\username`) and **Password** `(3)`.
-   - *(Tip: Passwords saved on your profile are protected with Windows DPAPI encryption. Pressing **Enter** inside the Password field connects immediately, or click **`Save Host`** to store the profile first.)*
-
-3. **Configure Monitors `(4)` and Passthrough `(5)` *(Optional)***
+2. **Configure Monitors `(3)` and Passthrough `(4)` *(Optional)***
    - Choose how many remote monitors to open and which local devices (audio, mic, webcam, clipboard, printers, gamepads) carry over—see Sections **4a** and **4b** below.
 
-4. **Click `CONNECT TO HOST` `(6)`**
+3. **Click `CONNECT TO HOST` `(5)`**
    - If another user—or an active Windows Remote Desktop session—is already signed in on the Host, Omni RD warns you and gives the Host 30 seconds to approve or deny (auto-approving after 30 seconds if unattended).
 
-5. **Reconnecting Later Using Saved Host Key Badges `(1)`**
-   - Every saved workstation in **SAVED HOST PROFILES** `(1)` shows its monitor count and key/pairing policy at a glance:
+4. **Reconnecting Later Using Saved Host Key Badges `(1)`**
+   - Every saved workstation in **SAVED HOST PROFILES** `(1)` shows its monitor count and key/pairing policy at a glance (and hides the Connection String row when selected so your view stays clutter-free):
      - **`[PAIRED | Perpetual]`** — Permanently paired; simply select it and click **`CONNECT TO HOST`**.
      - **`[PAIRED | Exp YYYY-MM-DD HH:MM]`** — Paired with a Host-set expiration date/time.
-     - **`[ONE-TIME]`** — Connected using a single-use key; generate a fresh Connection String on the Host to connect again.
-     - **`[EXPIRED]`** / **`[PAIR]`** — Needs a new Connection String from the Host.
+     - **`[ONE-TIME]`** — Connected using a single-use key; click **`+ New`** with a fresh Connection String from the Host to connect again.
+     - **`[EXPIRED]`** / **`[PAIR]`** — Needs a new Connection String from the Host via **`+ New`**.
 
 ---
 
-### 4a. Managing How Many Monitors to Display `(4)`
+### 4a. Managing How Many Monitors to Display `(3)`
 
-Before connecting (or anytime you update a saved host profile), configure your multi-monitor setup in **PER-HOST DISPLAY & PERIPHERAL DEFAULTS** `(4)`:
+Before connecting (or anytime you update a saved host profile), configure your multi-monitor setup in **PER-HOST DISPLAY & PERIPHERAL DEFAULTS** `(3)`:
 
 - **`Monitors to Open`**: Choose **`1 Monitor`**, **`2 Monitors`**, **`3 Monitors`**, or **`4 Monitors`**.
   - Omni RD opens one independent remote desktop window per monitor so you can drag each window onto a different physical screen at your desk.
@@ -83,14 +87,14 @@ Before connecting (or anytime you update a saved host profile), configure your m
   - **`Match Host Native (1:1)`**: Matches each remote monitor's native resolution without scaling.
   - **`Full Screen Borderless`**: Automatically fills your local monitor edge-to-edge and dynamically matches the remote virtual display to your local monitor's resolution.
   - **Fixed Window Presets** (`1280 x 720`, `1366 x 768`, `1600 x 900`, `1920 x 1080`): Opens smart-sized resizable windows.
-- **`Borderless Windows`**: Removes standard Windows titlebars for a cleaner look (drag windows anytime with `Alt + Drag` or the top-center toolbar grip).
+- **`Borderless Windows`** `(4)`: Removes standard Windows titlebars for a cleaner look (drag windows anytime with `Alt + Drag` or the top-center toolbar grip).
 - Click **`Save Host`** to remember your monitor count and display mode for that computer.
 
 ---
 
-### 4b. Configuring Passthrough Options `(5)`
+### 4b. Configuring Passthrough Options `(4)`
 
-Click **`Passthrough Settings...`** `(5)` to choose which local devices and resources carry over into your remote session:
+Click **`Passthrough Settings...`** `(4)` to choose which local devices and resources carry over into your remote session:
 
 ![Omni RD Passthrough Settings Modal](images/omni_rd_passthrough_modal.png)
 
