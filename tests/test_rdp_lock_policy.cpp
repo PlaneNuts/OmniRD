@@ -2785,8 +2785,19 @@ void TestLowLatencyMotionAndConnectRecovery() {
         }
     }
 
-    // 14. Verify HostStartupManager privilege summary & CollectAndZipAllLogs (including live open log files)
+    // 14. Verify HostStartupManager privilege summary, PrivacyCurtain click-through style,
+    //     watchdog sweep cadence (no lcm(4,7)=42s bug), and CollectAndZipAllLogs (including live open log files)
     {
+        DWORD curtain_ex = omni::host::ParsecVddManager::GetPrivacyCurtainExStyle();
+        OMNI_CHECK((curtain_ex & WS_EX_TRANSPARENT) != 0 && (curtain_ex & WS_EX_LAYERED) != 0 &&
+                   (curtain_ex & WS_EX_TOPMOST) != 0 && (curtain_ex & WS_EX_NOACTIVATE) != 0,
+                   "LocalPrivacyCurtain must include WS_EX_TRANSPARENT so it never swallows remote clicks on Monitor 1");
+        OMNI_CHECK(omni::host::ParsecVddManager::ShouldRunWatchdogLedgerSweep(8, true) &&
+                   !omni::host::ParsecVddManager::ShouldRunWatchdogLedgerSweep(4, true),
+                   "Virtual watchdog ledger sweep must align with 4-tick cadence (every 8 ticks = 12s, not lcm(4,7)=42s)");
+        OMNI_CHECK(omni::host::ParsecVddManager::ShouldRunWatchdogLedgerSweep(7, false),
+                   "Native watchdog ledger sweep must run every 7 ticks (10.5s)");
+
         auto priv = omni::host::HostStartupManager::QueryCurrentProcessPrivileges();
         OMNI_CHECK(!priv.integrity.empty() && priv.integrity != "Unknown",
                    "QueryCurrentProcessPrivileges must report valid Windows process integrity level");

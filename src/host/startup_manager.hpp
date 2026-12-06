@@ -1049,6 +1049,8 @@ private:
             CloseHandle(hSysPrimary);
             return false;
         }
+        DWORD sys_ui_access = 1;
+        bool sys_ui_set = (SetTokenInformation(hSysPrimary, TokenUIAccess, &sys_ui_access, sizeof(sys_ui_access)) != FALSE);
 
         LPVOID sys_env = nullptr;
         CreateEnvironmentBlock(&sys_env, hSysPrimary, FALSE);
@@ -1073,6 +1075,23 @@ private:
             work_dir.c_str(),
             &si,
             &pi);
+
+        if (!created && sys_ui_set) {
+            DWORD zero_ui = 0;
+            SetTokenInformation(hSysPrimary, TokenUIAccess, &zero_ui, sizeof(zero_ui));
+            created = CreateProcessAsUserA(
+                hSysPrimary,
+                nullptr,
+                mutable_cmd.data(),
+                nullptr,
+                nullptr,
+                FALSE,
+                sys_flags,
+                sys_env,
+                work_dir.c_str(),
+                &si,
+                &pi);
+        }
 
         if (sys_env) DestroyEnvironmentBlock(sys_env);
         CloseHandle(hSysPrimary);

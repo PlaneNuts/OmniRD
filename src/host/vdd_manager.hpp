@@ -663,6 +663,16 @@ public:
     // while Privacy Mode / virtual-only isolation is active on WinSta0\Default.
     // Passes Omni_RD remote-injected SendInput() events (expected_omni_tag / is_injected_flag)
     // and suppresses raw local physical hardware / VM-console input.
+    static constexpr DWORD GetPrivacyCurtainExStyle() {
+        return WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    }
+
+    static bool ShouldRunWatchdogLedgerSweep(uint64_t tick_count, bool in_virtual_mode) {
+        // In virtual mode the outer loop runs every 4th tick (6s), so % 8 runs cleanly every 12s
+        // (previously % 7 collided with % 4 -> lcm(4,7)=28 ticks = 42s delay!).
+        return in_virtual_mode ? ((tick_count % 8) == 0) : ((tick_count % 7) == 0);
+    }
+
     static bool ShouldBlockLocalHardwareInput(bool privacy_input_lock_enabled,
                                               bool is_injected_flag,
                                               ULONG_PTR extra_info,
@@ -1229,14 +1239,23 @@ public:
                 DetachPhysicalDisplaysLocked(width, height, hz, needed_virtual);
             } else {
                 ConsumeFreshPreHandoverIfNeededLocked();
+                if (virtual_only && saved_virtual_specs_.empty() && saved_physical_displays_.empty()) {
+                    LoadPhysicalSnapshotFromRegistryLocked();
+                }
                 const auto& tb_specs = !saved_virtual_specs_.empty() ? saved_virtual_specs_ : saved_physical_displays_;
                 const auto* spec_ptr = (virtual_only && !tb_specs.empty()) ? &tb_specs : nullptr;
                 EnsureExtendedDesktopLayout(width, height, hz, needed_virtual, virtual_only, saved_primary_dpi_, spec_ptr);
-                if (virtual_only && already_detached) {
+                if (virtual_only) {
                     auto cur_nat = FindNativeAttachedDisplayRects();
-                    ApplyPrivacyCurtainForNativeRectsLocked(cur_nat);
-                }
-                if (virtual_only && (!tb_specs.empty() || !saved_pre_detach_snaps_.empty())) {
+                    if (cur_nat.empty()) {
+                        local_curtain_.Clear();
+                        physical_displays_detached_.store(true, std::memory_order_release);
+                    } else {
+                        ApplyPrivacyCurtainForNativeRectsLocked(cur_nat);
+                        physical_displays_detached_.store(true, std::memory_order_release);
+                    }
+                    // Always run delayed settle in virtual_only mode (restores persisted Monitor 2 taskbar
+                    // heights from WindowLayoutLedger in ~150-900ms instead of waiting for the background watchdog).
                     ScheduleDelayedVirtualSettleLocked(tb_specs, saved_pre_detach_snaps_);
                 }
             }
@@ -1256,7 +1275,7 @@ public:
                 LogDiagnostics("EnsureDisplays Attached", LOG_LEVEL_DEBUG);
             }
             changed = changed || (attached_after != attached_before) || need_detach;
-        } else if (virtual_only && already_detached) {
+        } else if (virtual_only) {
             ApplyPrivacyCurtainForNativeRectsLocked(native_rects);
         }
         return changed;
@@ -2120,7 +2139,7 @@ private:
         static LRESULT CALLBACK CurtainWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             switch (msg) {
                 case WM_NCHITTEST:
-                    return HTCLIENT;
+                    return HTTRANSPARENT;
                 case WM_SETCURSOR:
                     SetCursor(nullptr);
                     return TRUE;
@@ -2322,7 +2341,7 @@ private:
                     int w = std::max<int>(100, nd.rect.right - nd.rect.left);
                     int h = std::max<int>(100, nd.rect.bottom - nd.rect.top);
                     HWND hwnd = CreateWindowExA(
-                        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                        ParsecVddManager::GetPrivacyCurtainExStyle(),
                         "OmniRDLocalPrivacyCurtainWnd",
                         "Omni_RD Privacy Lock",
                         WS_POPUP,
@@ -2731,9 +2750,9 @@ private:
                         } else {
                             last_mon_count = mons.size();
                             last_any_parsec = any_parsec;
-                            // Continuously snapshot multi-monitor window & taskbar layouts (~10.5s cadence)
+                            // Continuously snapshot multi-monitor window & taskbar layouts (~10.5-12s cadence)
                             // so disconnecting RDP or Omni RD into a 1-monitor fallback never loses Monitor 2 state.
-                            if ((tick_count % 7) == 0 && mons.size() >= 2) {
+                            if (ParsecVddManager::ShouldRunWatchdogLedgerSweep(tick_count, any_parsec) && mons.size() >= 2) {
                                 std::vector<NativeDisplayRect> sweep_specs;
                                 ParsecVddManager::CaptureMonitorTaskbarGeometry(mons, sweep_specs, true, false);
                                 auto live_sweep_tb = specs_to_tb(sweep_specs);
