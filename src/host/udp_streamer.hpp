@@ -40,6 +40,10 @@
 #include "../common/input_routing.hpp"
 #include "../common/logger.hpp"
 
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+
 #pragma comment(lib, "ws2_32.lib")
 
 namespace omni::host {
@@ -160,6 +164,7 @@ public:
             active_client_raw_ip_.clear();
             connected_client_id_.clear();
             expected_rdp_user_.clear();
+            client_uses_symmetric_udp_ = false;
         }
         has_active_client_.store(false, std::memory_order_release);
         bool was_rdp = is_rdp_session_active_.exchange(false);
@@ -222,6 +227,7 @@ public:
             active_client_raw_ip_.clear();
             connected_client_id_.clear();
             expected_rdp_user_.clear();
+            client_uses_symmetric_udp_ = false;
         }
         has_active_client_.store(false, std::memory_order_release);
         bool was_rdp = is_rdp_session_active_.exchange(false);
@@ -278,6 +284,7 @@ public:
             active_client_raw_ip_.clear();
             connected_client_id_.clear();
             expected_rdp_user_.clear();
+            client_uses_symmetric_udp_ = false;
         }
         ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
         HostStartupManager::ClearActiveClientSession();
@@ -364,31 +371,24 @@ public:
             return false;
         }
 
-        // 1. Create UDP Video Transmit Socket
-        video_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (video_sock_ == INVALID_SOCKET) {
-            std::printf("[Net] Failed to create video UDP socket.\n");
-            return false;
-        }
-
-        int send_buf_size = 16 * 1024 * 1024;
-        setsockopt(video_sock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&send_buf_size), sizeof(send_buf_size));
-
-        ZeroMemory(&client_video_addr_, sizeof(client_video_addr_));
-        client_video_addr_.sin_family = AF_INET;
-        client_video_addr_.sin_port = htons(video_port);
-        inet_pton(AF_INET, target_client_ip.c_str(), &client_video_addr_.sin_addr);
-        default_video_port_ = htons(video_port);
-
-        // 2. Create UDP Input / Peripheral Receive Socket
+        // 1. Create single full-duplex UDP socket bound to input_port (48011) so Host replies & video
+        //    originate from the exact same port that received the Client's packets (stateful firewall / NAT safe).
         input_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (input_sock_ == INVALID_SOCKET) {
-            std::printf("[Net] Failed to create input UDP socket.\n");
+            std::printf("[Net] Failed to create Host UDP socket.\n");
             return false;
         }
+
+        BOOL connreset_behavior = FALSE;
+        DWORD connreset_bytes = 0;
+        WSAIoctl(input_sock_, SIO_UDP_CONNRESET, &connreset_behavior, sizeof(connreset_behavior),
+                 nullptr, 0, &connreset_bytes, nullptr, nullptr);
 
         BOOL reuse_opt = TRUE;
         setsockopt(input_sock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse_opt), sizeof(reuse_opt));
+
+        int send_buf_size = 16 * 1024 * 1024;
+        setsockopt(input_sock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&send_buf_size), sizeof(send_buf_size));
 
         int recv_buf_size = 4 * 1024 * 1024;
         setsockopt(input_sock_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&recv_buf_size), sizeof(recv_buf_size));
@@ -414,6 +414,15 @@ public:
             std::printf("[Net] Error: could not bind input port %u (error %d).\n", input_port, bind_err);
             OMNI_LOG_NET(LOG_LEVEL_ERROR, "Failed to bind input UDP port %u after retries (err=%d)", input_port, bind_err);
         }
+
+        // Alias video_sock_ to the bound input_sock_ so all Host -> Client traffic uses source port input_port
+        video_sock_ = input_sock_;
+
+        ZeroMemory(&client_video_addr_, sizeof(client_video_addr_));
+        client_video_addr_.sin_family = AF_INET;
+        client_video_addr_.sin_port = htons(video_port);
+        inet_pton(AF_INET, target_client_ip.c_str(), &client_video_addr_.sin_addr);
+        default_video_port_ = htons(video_port);
 
         // 3. Create UDP LAN Discovery & Beacon Socket (Port 48012)
         disc_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -969,10 +978,10 @@ public:
         if (disc_thread_.joinable()) {
             disc_thread_.join();
         }
-        if (video_sock_ != INVALID_SOCKET) {
+        if (video_sock_ != INVALID_SOCKET && video_sock_ != input_sock_) {
             closesocket(video_sock_);
-            video_sock_ = INVALID_SOCKET;
         }
+        video_sock_ = INVALID_SOCKET;
         if (input_sock_ != INVALID_SOCKET) {
             closesocket(input_sock_);
             input_sock_ = INVALID_SOCKET;
@@ -1090,6 +1099,7 @@ private:
                     active_client_raw_ip_.clear();
                     connected_client_id_.clear();
                     expected_rdp_user_.clear();
+                    client_uses_symmetric_udp_ = false;
                 }
                 HostStartupManager::ClearActiveClientSession();
                 ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
@@ -1148,6 +1158,7 @@ private:
                     std::string invite_id;
                     std::string invite_secret;
                     uint8_t request_access = 0;
+                    uint8_t transport_flags = 0;
                     if (recvd >= static_cast<int>(offsetof(SessionAuthExtendedPacket, request_access))) {
                         const auto& ext = *reinterpret_cast<const SessionAuthExtendedPacket*>(buf);
                         auto copy_z = [](const char* src, size_t max_len) -> std::string {
@@ -1164,20 +1175,23 @@ private:
                         invite_secret   = copy_z(ext.invite_secret, 48);
                         if (recvd >= static_cast<int>(sizeof(SessionAuthExtendedPacket))) {
                             request_access = ext.request_access;
+                            transport_flags = ext.reserved_v4[0];
                         }
                     }
-                    OMNI_LOG_NET(LOG_LEVEL_INFO, "Connection request from %s (%s, Mode: %s, User: '%s', Port: %u, ClientId: '%s')",
-                                  sender_ip_str, client_hostname.empty() ? "unknown" : client_hostname.c_str(),
+                    const uint16_t sender_port = ntohs(sender_addr.sin_port);
+                    const bool client_advertised_sym = ((transport_flags & AUTH_TRANSPORT_SYMMETRIC_UDP) != 0);
+                    const uint16_t reply_port = omni::common::ResolveHostReplyUdpPort(
+                        sender_port, req.client_video_port, ntohs(default_video_port_), client_advertised_sym);
+                    OMNI_LOG_NET(LOG_LEVEL_INFO, "Connection request from %s:%u (%s, Mode: %s, User: '%s', ReplyPort: %u, Sym: %d, ClientId: '%s')",
+                                  sender_ip_str, sender_port, client_hostname.empty() ? "unknown" : client_hostname.c_str(),
                                   (req.session_mode == SESSION_MODE_RDP_LOGON) ? "RDP_LOGON" : "MIRROR",
-                                  req.username, req.client_video_port,
+                                  req.username, reply_port, client_advertised_sym ? 1 : 0,
                                   client_id.empty() ? "none" : client_id.c_str());
 
                     sockaddr_in reply_video_addr = {};
                     reply_video_addr.sin_family = AF_INET;
                     reply_video_addr.sin_addr = sender_addr.sin_addr;
-                    reply_video_addr.sin_port = (req.client_video_port > 0)
-                        ? htons(req.client_video_port)
-                        : default_video_port_;
+                    reply_video_addr.sin_port = htons(reply_port);
 
                     auto send_auth_reply_direct = [&](const SessionAuthResponseExtendedPacket& ext_resp) {
                         std::lock_guard<std::mutex> lock(send_mutex_);
@@ -1191,8 +1205,12 @@ private:
                         hdr->total_fragments = 1;
                         hdr->capture_qpc_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
                         std::memcpy(pkt_out + sizeof(VideoPacketHeader), &ext_resp, sizeof(SessionAuthResponseExtendedPacket));
-                        sendto(video_sock_, reinterpret_cast<const char*>(pkt_out), sizeof(pkt_out), 0,
-                               reinterpret_cast<const sockaddr*>(&reply_video_addr), sizeof(reply_video_addr));
+                        int sent = sendto(video_sock_, reinterpret_cast<const char*>(pkt_out), sizeof(pkt_out), 0,
+                                          reinterpret_cast<const sockaddr*>(&reply_video_addr), sizeof(reply_video_addr));
+                        if (sent == SOCKET_ERROR) {
+                            OMNI_LOG_NET(LOG_LEVEL_WARN, "Failed sending auth response to %s:%u (WSA err=%d)",
+                                         sender_ip_str, reply_port, WSAGetLastError());
+                        }
                     };
 
                     uint8_t req_mons = std::clamp<uint8_t>(req.requested_monitors >= 1 ? req.requested_monitors : 1, 1, 3);
@@ -1534,10 +1552,11 @@ private:
                         }
                     }
 
-                    uint16_t vport = req.client_video_port > 0 ? req.client_video_port : ntohs(default_video_port_);
+                    uint16_t vport = reply_port;
                     {
                         std::lock_guard<std::mutex> lock(send_mutex_);
                         client_video_addr_ = reply_video_addr;
+                        client_uses_symmetric_udp_ = client_advertised_sym || (sender_port == reply_port);
                         active_client_raw_ip_ = sender_ip_str;
                         connected_client_id_ = client_id;
                         if (req.session_mode == SESSION_MODE_RDP_LOGON) {
@@ -1784,6 +1803,7 @@ private:
                     active_client_raw_ip_.clear();
                     connected_client_id_.clear();
                     expected_rdp_user_.clear();
+                    client_uses_symmetric_udp_ = false;
                 }
                 HostStartupManager::ClearActiveClientSession();
                 ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
@@ -1913,12 +1933,17 @@ private:
                         connected_client_ip_ = ip_buf;
                     }
 
-                    if (pkt.virtual_x > 0 && pkt.virtual_x < 65536) {
-                        vport = static_cast<uint16_t>(pkt.virtual_x);
-                        client_video_addr_.sin_port = htons(vport);
-                    } else {
-                        client_video_addr_.sin_port = default_video_port_;
+                    uint16_t declared_vport = (pkt.virtual_x > 0 && pkt.virtual_x < 65536)
+                        ? static_cast<uint16_t>(pkt.virtual_x) : 0;
+                    bool hello_sym = (pkt.msg_type == INPUT_MSG_CLIENT_HELLO) &&
+                                     ((pkt.button_or_state & AUTH_TRANSPORT_SYMMETRIC_UDP) != 0);
+                    if (hello_sym) {
+                        client_uses_symmetric_udp_ = true;
                     }
+                    vport = omni::common::ResolveHostReplyUdpPort(
+                        ntohs(sender_addr.sin_port), declared_vport, ntohs(default_video_port_),
+                        client_uses_symmetric_udp_);
+                    client_video_addr_.sin_port = htons(vport);
                 }
                 // Arm active streaming, topology, cursor & IDR immediately (<1ms) so Monitor 0 starts rendering without waiting for VDD hot-plug!
                 has_active_client_.store(true, std::memory_order_release);
@@ -2294,6 +2319,7 @@ private:
     SOCKET input_sock_ = INVALID_SOCKET;
     SOCKET disc_sock_  = INVALID_SOCKET;
     sockaddr_in client_video_addr_{};
+    bool client_uses_symmetric_udp_ = false;
     uint16_t default_video_port_ = 0;
 
     std::mutex send_mutex_;

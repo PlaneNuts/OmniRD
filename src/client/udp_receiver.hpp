@@ -22,8 +22,13 @@
 #include <vector>
 
 #include "clipboard_sync.hpp"
+#include "logger.hpp"
 #include "protocol.h"
 #include "time_utils.h"
+
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -229,13 +234,22 @@ public:
             sm.store(0, std::memory_order_relaxed);
         }
 
-        // 1. Create UDP Video Receive Socket
+        // 1. Create single full-duplex UDP socket (symmetric UDP: send & receive on the same port
+        //    so stateful firewalls, inter-VLAN ACLs, VPNs, and NATs allow Host replies on the same 5-tuple)
         video_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (video_sock_ == INVALID_SOCKET) return false;
 
-        // Set 8MB socket receive buffer: handles multi-monitor 240 FPS + I-frame bursts cleanly
+        // Disable Windows ICMP WSAECONNRESET (10054) errors on recvfrom after a failed sendto
+        BOOL connreset_behavior = FALSE;
+        DWORD connreset_bytes = 0;
+        WSAIoctl(video_sock_, SIO_UDP_CONNRESET, &connreset_behavior, sizeof(connreset_behavior),
+                 nullptr, 0, &connreset_bytes, nullptr, nullptr);
+
+        // Set 8MB receive buffer & 4MB transmit buffer for multi-monitor 240 FPS + peripheral bursts
         int recv_buf_size = 8 * 1024 * 1024;
         setsockopt(video_sock_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&recv_buf_size), sizeof(recv_buf_size));
+        int send_buf_size = 4 * 1024 * 1024;
+        setsockopt(video_sock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&send_buf_size), sizeof(send_buf_size));
 
         DWORD recv_timeout_ms = 50;
         setsockopt(video_sock_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&recv_timeout_ms), sizeof(recv_timeout_ms));
@@ -246,15 +260,27 @@ public:
         bind_addr.sin_port = htons(listen_video_port);
 
         if (bind(video_sock_, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) == SOCKET_ERROR) {
-            std::printf("[ClientNet] Failed to bind UDP video port %u (error %d)\n", listen_video_port, WSAGetLastError());
-            return false;
+            int bind_err = WSAGetLastError();
+            // Fallback to OS-assigned ephemeral port if listen_video_port is already in use locally
+            bind_addr.sin_port = 0;
+            if (bind(video_sock_, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) == SOCKET_ERROR) {
+                std::printf("[ClientNet] Failed to bind UDP video port %u (error %d)\n", listen_video_port, bind_err);
+                closesocket(video_sock_);
+                video_sock_ = INVALID_SOCKET;
+                return false;
+            }
+            sockaddr_in actual_addr = {};
+            int actual_len = sizeof(actual_addr);
+            if (getsockname(video_sock_, reinterpret_cast<sockaddr*>(&actual_addr), &actual_len) == 0) {
+                listen_port_ = ntohs(actual_addr.sin_port);
+                OMNI_LOG_NET(LOG_LEVEL_INFO, "[ClientNet] UDP port %u busy (err=%d); bound symmetric UDP socket on ephemeral port %u",
+                             listen_video_port, bind_err, listen_port_);
+            }
         }
 
-        // 2. Create UDP Input / Control Transmit Socket
-        input_sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (input_sock_ == INVALID_SOCKET) return false;
-        int input_send_buf = 4 * 1024 * 1024;
-        setsockopt(input_sock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&input_send_buf), sizeof(input_send_buf));
+        // Reuse the same bound UDP socket for all Client -> Host packets (symmetric 5-tuple)
+        input_sock_ = video_sock_;
+        unexpected_src_logged_.store(false, std::memory_order_relaxed);
 
         ZeroMemory(&host_input_addr_, sizeof(host_input_addr_));
         host_input_addr_.sin_family = AF_INET;
@@ -288,10 +314,17 @@ public:
                sizeof(host_input_addr_));
     }
 
+    uint16_t GetLocalVideoPort() const {
+        return listen_port_;
+    }
+
     void SendControlMessage(InputMessageType msg_type, uint8_t requested_monitors = 0) {
         ClientInputPacket pkt = {};
         pkt.msg_type = msg_type;
         pkt.stream_id = (requested_monitors > 0) ? requested_monitors : initial_monitors_;
+        if (msg_type == INPUT_MSG_CLIENT_HELLO) {
+            pkt.button_or_state = AUTH_TRANSPORT_SYMMETRIC_UDP;
+        }
         pkt.virtual_x = static_cast<int32_t>(listen_port_);
         pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
         SendInputPacket(pkt);
@@ -361,13 +394,13 @@ public:
         if (recv_thread_.joinable()) {
             recv_thread_.join();
         }
+        if (input_sock_ != INVALID_SOCKET && input_sock_ != video_sock_) {
+            closesocket(input_sock_);
+        }
+        input_sock_ = INVALID_SOCKET;
         if (video_sock_ != INVALID_SOCKET) {
             closesocket(video_sock_);
             video_sock_ = INVALID_SOCKET;
-        }
-        if (input_sock_ != INVALID_SOCKET) {
-            closesocket(input_sock_);
-            input_sock_ = INVALID_SOCKET;
         }
         WSACleanup();
     }
@@ -622,6 +655,14 @@ private:
             // Security: reject spoofed LAN UDP packets not originating from the connected Host IP
             if (host_input_addr_.sin_addr.s_addr != 0 &&
                 from_addr.sin_addr.s_addr != host_input_addr_.sin_addr.s_addr) {
+                if (!unexpected_src_logged_.exchange(true, std::memory_order_relaxed)) {
+                    char got_ip[INET_ADDRSTRLEN] = {};
+                    char exp_ip[INET_ADDRSTRLEN] = {};
+                    inet_ntop(AF_INET, &from_addr.sin_addr, got_ip, sizeof(got_ip));
+                    inet_ntop(AF_INET, &host_input_addr_.sin_addr, exp_ip, sizeof(exp_ip));
+                    OMNI_LOG_NET(LOG_LEVEL_WARN, "[ClientNet] Dropped UDP packet from unexpected IP %s:%u (expected Host %s)",
+                                 got_ip, ntohs(from_addr.sin_port), exp_ip);
+                }
                 continue;
             }
             bytes_received_.fetch_add(static_cast<uint64_t>(bytes), std::memory_order_relaxed);
@@ -778,6 +819,7 @@ private:
         frame_cb_(stream_id, slot.frame_buffer.data(), total_bytes, slot.frame_id, slot.capture_qpc_us, slot.codec_flags);
     }
 
+    std::atomic<bool> unexpected_src_logged_{false};
     SOCKET video_sock_ = INVALID_SOCKET;
     SOCKET input_sock_ = INVALID_SOCKET;
     sockaddr_in host_input_addr_{};

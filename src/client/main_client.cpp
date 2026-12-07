@@ -1587,7 +1587,7 @@ int main(int argc, char* argv[]) {
         auth_req.session_mode = rdp_user_logon
             ? static_cast<uint8_t>(SESSION_MODE_RDP_LOGON)
             : static_cast<uint8_t>(SESSION_MODE_MIRROR);
-        auth_req.client_video_port = video_port;
+        auth_req.client_video_port = net_engine.GetLocalVideoPort();
         auth_req.requested_monitors = static_cast<uint8_t>(std::clamp(num_windows, 1, 4));
         std::snprintf(auth_req.username, sizeof(auth_req.username), "%s", win_username.c_str());
         std::snprintf(auth_req.password, sizeof(auth_req.password), "%s", win_password.c_str());
@@ -1608,6 +1608,7 @@ int main(int argc, char* argv[]) {
         std::snprintf(auth_ext.invite_id, sizeof(auth_ext.invite_id), "%s", invite_id.c_str());
         std::snprintf(auth_ext.invite_secret, sizeof(auth_ext.invite_secret), "%s", invite_secret.c_str());
         auth_ext.request_access = 0;
+        auth_ext.reserved_v4[0] = AUTH_TRANSPORT_SYMMETRIC_UDP;
 
         net_engine.SendAuthRequest(auth_ext);
 

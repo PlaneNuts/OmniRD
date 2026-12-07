@@ -361,6 +361,23 @@ inline uint32_t EncodeLowLevelWireScanCode(uint32_t vk, uint32_t raw_scan_code, 
     return low | (is_ext ? 0xE000u : 0x0100u);
 }
 
+// Selects the UDP destination port the Host should reply to:
+// - Symmetric UDP clients (v4.0.53+ sending & receiving on the same UDP socket) ALWAYS get
+//   replies back on their observed UDP source port (sender_port), preserving the exact 5-tuple
+//   across stateful firewalls, inter-VLAN ACLs, VPN gateways, and port-translating NATs.
+// - Legacy asymmetric clients (v4.0.52 and earlier) sent from an unbound ephemeral socket while
+//   listening on declared_video_port (e.g. 48010), so keep replying to declared_video_port.
+inline uint16_t ResolveHostReplyUdpPort(
+    uint16_t sender_port,
+    uint16_t declared_video_port,
+    uint16_t default_video_port,
+    bool client_advertised_symmetric) {
+    if (sender_port != 0 && (client_advertised_symmetric || sender_port == declared_video_port)) {
+        return sender_port;
+    }
+    return (declared_video_port != 0) ? declared_video_port : default_video_port;
+}
+
 inline bool IsStandardExtendedKeyVk(uint32_t vk) {
     return vk == VK_LEFT || vk == VK_RIGHT ||
            vk == VK_UP || vk == VK_DOWN ||

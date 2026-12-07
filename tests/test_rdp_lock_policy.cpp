@@ -1562,6 +1562,18 @@ void TestRdpResourcesParityAndSingleInstance() {
     OMNI_CHECK(f12_wire == 0x0158u && !ShouldSetExtendedKeyFlag(VK_F12, f12_wire),
                 "Function key F12 must preserve non-extended wire scan code");
 
+    // 1c. Symmetric single-port UDP reply resolution (stateful firewalls / VPN / NAT + legacy fallback)
+    OMNI_CHECK(ResolveHostReplyUdpPort(48010, 48010, 48010, true) == 48010,
+                "Direct symmetric UDP client must receive replies on its bound port");
+    OMNI_CHECK(ResolveHostReplyUdpPort(52341, 48010, 48010, true) == 52341,
+                "NAT-translated symmetric UDP client must receive replies on observed NAT source port");
+    OMNI_CHECK(ResolveHostReplyUdpPort(54321, 48010, 48010, false) == 48010,
+                "Legacy asymmetric client must still receive replies on declared client_video_port");
+    OMNI_CHECK(ResolveHostReplyUdpPort(48130, 48130, 48010, false) == 48130,
+                "Raw symmetric probe (sender_port == declared) must receive replies on sender_port");
+    OMNI_CHECK(ResolveHostReplyUdpPort(0, 0, 48010, false) == 48010,
+                "Fallback must use default_video_port when both sender and declared ports are 0");
+
     // 2. Drive Path Sandboxing (anti-traversal & strict allowlist)
     std::string mapped;
     bool is_root = false;

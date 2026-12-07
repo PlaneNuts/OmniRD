@@ -127,6 +127,8 @@ struct SessionAuthRequestPacket {
     uint8_t  requested_monitors;// Client requested monitor count (1..4)
 };
 
+constexpr uint8_t AUTH_TRANSPORT_SYMMETRIC_UDP = 0x01; // Client sends & receives on the same UDP socket (stateful firewall / NAT safe)
+
 // Optional extended authentication payload identifying the connecting Client PC & v3.0.0 Trust/Invite credentials
 struct SessionAuthExtendedPacket {
     SessionAuthRequestPacket base;
@@ -138,7 +140,7 @@ struct SessionAuthExtendedPacket {
     char     invite_id[20];       // Connection String invite ID (16 hex chars when pairing)
     char     invite_secret[48];   // Connection String invite secret (32 hex chars when pairing)
     uint8_t  request_access;      // 1 = client explicitly requested access over active signed-in user conflict
-    uint8_t  reserved_v4[3];
+    uint8_t  reserved_v4[3];      // reserved_v4[0]: transport flags (AUTH_TRANSPORT_SYMMETRIC_UDP)
 };
 
 struct SessionAuthResponsePacket {
