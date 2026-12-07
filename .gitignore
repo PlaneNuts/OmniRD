@@ -7,3 +7,8 @@ build/
 1-Client_Logs/
 *.log
 Stomtropper_Host.log
+
+# Local editor and agent configuration (keep local only)
+.agents/
+.vscode/
+AGENTS.md
