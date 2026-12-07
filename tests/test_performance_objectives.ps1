@@ -19,7 +19,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Split-Path -Parent $PSScriptRoot
 $ReleaseDir = Join-Path $RepoRoot "build\Release"
 $TestExe = Join-Path $ReleaseDir "omni_rd_tests.exe"
 $HostExe = Join-Path $ReleaseDir "omni_host.exe"

@@ -14,7 +14,7 @@ Follow these steps in order after making code changes to Omni RD:
 
 2. **Run C++ Unit Tests & Live Handshake Check**
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\test_rdp_lock_and_privacy.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\test_rdp_lock_and_privacy.ps1
    ```
    - Confirm exit code `0`, `ALL C++ RDP-Lock, Theme, Multi-Host & Routing unit tests PASSED!`, and live `SESSION_MODE_RDP_LOGON` wire handshake success.
 

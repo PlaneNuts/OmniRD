@@ -1,12 +1,12 @@
 param(
-    [string]$BinDir = (Join-Path $PSScriptRoot "build\Release"),
+    [string]$BinDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "build\Release"),
     [int]$VideoPort = 48130,
     [int]$InputPort = 48131
 )
 
 $ErrorActionPreference = "Stop"
 
-$root = $PSScriptRoot
+$root = Split-Path -Parent $PSScriptRoot
 $cmake = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 if (-not (Test-Path $cmake)) { $cmake = "cmake.exe" }
 

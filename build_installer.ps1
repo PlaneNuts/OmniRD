@@ -52,7 +52,7 @@ if ($LASTEXITCODE -ne 0) { throw "omni_host / omni_client / omni_vcam / omni_cre
 
 if (-not $SkipSmokeTest) {
     Write-Host "[1.5/3] Running automated 127.0.0.1 loopback smoke test..." -ForegroundColor Cyan
-    & (Join-Path $root "test_loopback.ps1") -BinDir (Join-Path $root "build\Release")
+    & (Join-Path $root "tests\test_loopback.ps1") -BinDir (Join-Path $root "build\Release")
     if ($LASTEXITCODE -ne 0) { throw "Loopback smoke test failed with exit code $LASTEXITCODE" }
 }
 

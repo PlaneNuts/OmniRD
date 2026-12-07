@@ -1,5 +1,5 @@
 param(
-    [string]$BinDir = (Join-Path $PSScriptRoot "build\Release"),
+    [string]$BinDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "build\Release"),
     [int]$DurationSeconds = 10,
     [int]$VideoPort = 48140,
     [int]$InputPort = 48141
