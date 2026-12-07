@@ -8,7 +8,7 @@
 
 1. **Phase 1 — Multi-Monitor Zero-Copy Capture (`src/host/dxgi_capturer.hpp`, `src/host/vdd_manager.hpp`)**:
    - Captures multiple monitors concurrently on isolated high-priority threads directly into GPU-resident `ID3D11Texture2D` (`D3D11_USAGE_DEFAULT`) surfaces via `IDXGIOutputDuplication` (`DuplicateOutput1` / `DuplicateOutput`) with automatic fallback to zero-copy `Windows.Graphics.Capture` (`Direct3D11CaptureFramePool`).
-   - Integrates **Parsec Virtual Display Driver (`parsec-vdd.h`)** with a `<100ms` background heartbeat thread to automatically hot-plug secondary virtual monitors (`1920x1080@60Hz`) when fewer than 2 physical monitors are attached.
+   - Integrates **Virtual Display Driver (MttVDD)** to automatically manage virtual monitors (`1–4` displays) and restore physical displays and window positions on disconnect.
 2. **Phase 2 — Zero-Latency Hardware NVENC Encoding (`src/host/nvenc_encoder.hpp`)**:
    - Dynamically loads `nvEncodeAPI64.dll` and registers each monitor's `ID3D11Texture2D` directly (`nvEncRegisterResource` with `NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX`).
    - Configured with `NV_ENC_PRESET_P1_GUID`, `NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY`, `NV_ENC_PARAMS_RC_CBR`, `frameIntervalP = 1` (0 B-frames), 1-frame VBV buffer, and periodic Intra-Refresh (`enableIntraRefresh = 1`) to eliminate I-frame network spikes.
@@ -33,7 +33,7 @@
 - **Windows 10 / 11 (x64)**
 - **Visual Studio 2022 / 2026 Build Tools** (Desktop development with C++ workload & Windows 10/11 SDK)
 - **NVIDIA GPU** (Kepler or newer with `nvEncodeAPI64.dll` installed by standard NVIDIA drivers)
-- *(Included in `third_party/`)*: `nvEncodeAPI.h`, `ViGEm/Client.h`, `SDL3-3.4.20-VC`, and `parsec-vdd.h`.
+- *(Included in `third_party/`)*: `nvEncodeAPI.h`, `ViGEm/Client.h`, and `SDL3-3.4.20-VC`.
 
 ### Build Commands (PowerShell)
 ```powershell
@@ -57,7 +57,7 @@ Instead of manually copying files, installing virtual drivers, or opening firewa
 ### What `Omni_RD_Setup.exe` Does Automatically:
 1. **Role Selection & Custom Installation Directory**: Choose **Full Suite (Host & Client)**, **Host PC Only**, or **Client PC Only**, and choose any custom installation folder via the editable path box or **Browse...** folder picker (or run unattended via `--silent-all [--install-dir "D:\Omni_RD"]`).
 2. **Embedded Binary Extraction**: Extracts `omni_host.exe` (with `ViGEmClient` and MSVC runtime statically linked inside), `omni_client.exe`, `SDL3.dll`, and `omni_rd.ico` directly into your chosen installation directory.
-3. **Automated Driver Provisioning (Host)**: Downloads and silently installs **Parsec Virtual Display Driver v0.45**, **ViGEmBus v1.22.0**, and **VB-Audio Virtual Cable** in the background.
+3. **Automated Driver Provisioning (Host)**: Installs **Virtual Display Driver (MttVDD)**, **ViGEmBus v1.22.0**, and **VB-Audio Virtual Cable** in the background.
 4. **Automatic Firewall Configuration**: Adds inbound UDP rules for ports `48010`, `48011`, and `48012` (LAN Auto-Discovery).
 5. **Desktop Shortcuts**: Creates one-click **Omni RD Host Server** and **Omni RD Client** shortcuts with the custom high-speed Omni icon on the Desktop.
 6. **Toggleable Debug Console (No CMD Taskbar Icon)**: Both Host and Client run as pure Windows GUI applications with the CMD debug output hidden by default and no extra taskbar icon. Check **Show Debug Console Window (CMD Output)** in the Host Dashboard or Client Connection Dialog (or press `F12` in session) anytime you want to inspect live capture/encode/network logs.
