@@ -1,6 +1,6 @@
 # Omni Remote Desktop (Omni RD) — User Guide
 
-> **Version:** Omni RD v4.0.51 (Windows 10 / 11)  
+> **Version:** Omni RD v4.0.52 (Windows 10 / 11)  
 > **Intended Audience:** Employees, designers, engineers, and remote team members using Omni RD to work remotely or share a Windows PC safely.
 
 ---
@@ -102,7 +102,7 @@ Click **`Passthrough Settings...`** `(4)` to choose which local devices and reso
 | :--- | :--- |
 | **Play Host computer audio on this computer** | Streams remote system audio (meetings, notifications, media) to your local speakers or headset. |
 | **Record from this computer's microphone (Mic Passthrough)** | Redirects your local headset/mic to the remote PC so you can speak in remote Teams/Zoom calls; automatically restores the Host's original mic on disconnect. |
-| **Keyboard — Apply Windows key combinations** | Choose whether shortcuts like `Win+E`, `Alt+Tab`, or `Win+Shift+S` apply **Only when using the full screen**, **On the remote computer**, or **On this computer**. |
+| **Keyboard — Apply Windows key combinations** | Choose whether Windows key shortcuts (`Win+E`, `Alt+Tab`, `Win+Shift+S`, `Alt+F4`) apply **Only when using the full screen**, **On the remote computer**, or **On this computer**. Whenever remote key capture is active (such as in full screen), **all keys**—including **Print Screen**, special/media keys, and **function keys (`F1`–`F24`)**—are routed directly to the remote computer instead of triggering local shortcuts. |
 | **Clipboard (Text, Images & Files)** | Enables two-way copy/paste between your local PC and the remote workstation. **Built-in transfer limits** (to keep sessions responsive and prevent unintended bulk transfers): **16 MB** total per copy for files/folders (uncompressed) or images (PNG), and **4 MB** for plain text. Selections larger than 16 MB are skipped automatically. |
 | **Printers (Silent PDF Redirection)** | Lets you print from apps on the remote workstation directly to your local printer or PDF viewer. |
 | **Webcam** | Shares your selected local camera (or **Auto** for the first physical camera) as **`Omni RD Virtual Webcam`** on the Host—compatible with **Microsoft Teams**, **Zoom**, and **Windows Camera**. The camera stays off on your local PC until a remote app opens it. |
@@ -131,6 +131,8 @@ While connected, a subtle **green pill** sits at the **top-center edge** of ever
 | `(7)` | **`DISCONNECT`** | Cleanly closes the remote session, restores the Host's original mic/display layout, keeps the Host safely locked, and returns you to the launcher. |
 
 ### Useful Keyboard Shortcuts
+
+> **Note:** When **Apply Windows key combinations** is active (default: while in **Full Screen**), **all keys**—including **Print Screen**, special/media keys, and **`F1`–`F24`**—are forwarded directly to the remote PC so remote apps receive them normally. Use the **top-center green dropdown pill** `(1)` to toggle Fullscreen, Stats, Options, or Disconnect while in Full Screen, or use the function-key shortcuts below in windowed mode (or when Windows key combinations are set to **On this computer**).
 
 | Shortcut | Action |
 | :--- | :--- |

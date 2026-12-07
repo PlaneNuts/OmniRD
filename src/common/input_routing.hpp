@@ -303,8 +303,8 @@ enum class WinKeyRedirectMode : int {
 };
 
 inline bool IsSystemKeyComboVk(uint32_t vk, bool alt_down, bool ctrl_down) {
-    if (vk == VK_LWIN || vk == VK_RWIN) return true;
-    if (alt_down && (vk == VK_TAB || vk == VK_ESCAPE)) return true;
+    if (vk == VK_LWIN || vk == VK_RWIN || vk == VK_SNAPSHOT) return true;
+    if (alt_down && (vk == VK_TAB || vk == VK_ESCAPE || vk == VK_F4 || vk == VK_SPACE)) return true;
     if (ctrl_down && vk == VK_ESCAPE) return true;
     return false;
 }
@@ -318,6 +318,47 @@ inline bool ShouldForwardSystemKeyCombo(
     if (win_key_mode == static_cast<int>(WinKeyRedirectMode::AlwaysLocal)) return false;
     if (win_key_mode == static_cast<int>(WinKeyRedirectMode::AlwaysRemote)) return true;
     return stream_is_fullscreen;
+}
+
+// When Windows key redirection is active (FullscreenOnly in fullscreen, or AlwaysRemote),
+// route ALL keys (including Print Screen, special/media keys, system combos, and function
+// keys F1-F24) directly to the remote Host instead of letting the local OS or client
+// hotkeys consume them.
+inline bool ShouldCaptureAllKeysForRemote(
+    int win_key_mode,
+    bool has_foreground_stream,
+    bool stream_is_fullscreen,
+    bool input_locked) {
+    return ShouldForwardSystemKeyCombo(win_key_mode, has_foreground_stream, stream_is_fullscreen, input_locked);
+}
+
+// Decides whether WH_KEYBOARD_LL should intercept and forward a physical key directly
+// to the remote Host. Preserves F8 only as an escape hatch when Relative Mouse Mode is
+// already active (so the user cannot be trapped without access to the top toolbar pill).
+inline bool ShouldLowLevelHookInterceptKey(
+    uint32_t vk,
+    bool capture_all_remote,
+    bool alt_down,
+    bool ctrl_down,
+    bool relative_mouse_mode) {
+    (void)alt_down;
+    (void)ctrl_down;
+    if (vk == 0 || vk >= 256 || vk == VK_PACKET) return false;
+    if (!capture_all_remote) return false;
+    if (relative_mouse_mode && vk == VK_F8) return false;
+    return true;
+}
+
+// Encodes KBDLLHOOKSTRUCT scanCode + LLKHF_EXTENDED into Omni's wire scan_code format
+// (0xE000 prefix for extended keys, 0x0100 prefix for explicitly non-extended keys).
+inline uint32_t EncodeLowLevelWireScanCode(uint32_t vk, uint32_t raw_scan_code, bool llkhf_extended) {
+    uint32_t low = raw_scan_code & 0xFFu;
+    bool is_ext = llkhf_extended;
+    // Standard Print Screen uses extended 0xE037; Alt+PrintScreen uses non-extended SysRq 0x54.
+    if (vk == VK_SNAPSHOT && (low == 0x37u || low == 0u)) {
+        is_ext = true;
+    }
+    return low | (is_ext ? 0xE000u : 0x0100u);
 }
 
 inline bool IsStandardExtendedKeyVk(uint32_t vk) {

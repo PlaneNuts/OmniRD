@@ -15,6 +15,7 @@
 #pragma comment(lib, "synchronization.lib")
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -962,6 +963,9 @@ static uint32_t SdlKeyToWin32Vk(SDL_Scancode scancode, SDL_Keycode key, uint16_t
     if (scancode >= SDL_SCANCODE_F1 && scancode <= SDL_SCANCODE_F12) {
         return static_cast<uint32_t>(VK_F1 + (scancode - SDL_SCANCODE_F1));
     }
+    if (scancode >= SDL_SCANCODE_F13 && scancode <= SDL_SCANCODE_F24) {
+        return static_cast<uint32_t>(VK_F13 + (scancode - SDL_SCANCODE_F13));
+    }
     if (scancode >= SDL_SCANCODE_KP_1 && scancode <= SDL_SCANCODE_KP_9) {
         return static_cast<uint32_t>(VK_NUMPAD1 + (scancode - SDL_SCANCODE_KP_1));
     }
@@ -997,6 +1001,10 @@ static uint32_t SdlKeyToWin32Vk(SDL_Scancode scancode, SDL_Keycode key, uint16_t
         case SDL_SCANCODE_NUMLOCKCLEAR: return VK_NUMLOCK;
         case SDL_SCANCODE_PRINTSCREEN:  return VK_SNAPSHOT;
         case SDL_SCANCODE_PAUSE:        return VK_PAUSE;
+        case SDL_SCANCODE_MUTE:         return VK_VOLUME_MUTE;
+        case SDL_SCANCODE_VOLUMEUP:     return VK_VOLUME_UP;
+        case SDL_SCANCODE_VOLUMEDOWN:   return VK_VOLUME_DOWN;
+        case SDL_SCANCODE_SLEEP:        return VK_SLEEP;
         case SDL_SCANCODE_KP_0:         return VK_NUMPAD0;
         case SDL_SCANCODE_KP_PERIOD:    return VK_DECIMAL;
         case SDL_SCANCODE_KP_DIVIDE:    return VK_DIVIDE;
@@ -1021,43 +1029,105 @@ struct LowLevelWinKeyHookContext {
     std::mutex mtx;
     ClientNetworkEngine* net = nullptr;
     omni::common::WinKeyRedirectMode mode = omni::common::WinKeyRedirectMode::FullscreenOnly;
-    bool input_locked = false;
-    bool is_fullscreen = false;
-    uint8_t focused_stream_id = 0;
+    bool relative_mouse_mode = false;
     std::vector<HWND> stream_hwnds;
+    std::vector<bool> stream_is_fullscreen;
+    std::vector<bool> stream_input_locked;
+    std::array<bool, 256> remote_keys_down{};
+    std::array<uint8_t, 256> remote_key_stream_id{};
+    std::array<uint32_t, 256> remote_key_scan_code{};
     HHOOK hook = nullptr;
 };
 static LowLevelWinKeyHookContext g_winkey_ctx;
 
+static void FlushHeldRemoteKeysFromHook() {
+    std::vector<ClientInputPacket> release_pkts;
+    ClientNetworkEngine* net_ptr = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_winkey_ctx.mtx);
+        net_ptr = g_winkey_ctx.net;
+        if (net_ptr) {
+            for (uint32_t vk = 1; vk < 256; ++vk) {
+                if (g_winkey_ctx.remote_keys_down[vk]) {
+                    g_winkey_ctx.remote_keys_down[vk] = false;
+                    ClientInputPacket pkt{};
+                    pkt.msg_type = INPUT_MSG_KEY;
+                    pkt.stream_id = g_winkey_ctx.remote_key_stream_id[vk];
+                    pkt.button_or_state = 0;
+                    pkt.vk_code = vk;
+                    pkt.scan_code = g_winkey_ctx.remote_key_scan_code[vk];
+                    pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
+                    release_pkts.push_back(pkt);
+                }
+            }
+        } else {
+            g_winkey_ctx.remote_keys_down.fill(false);
+        }
+    }
+    if (net_ptr) {
+        for (const auto& pkt : release_pkts) {
+            net_ptr->SendInputPacket(pkt);
+        }
+    }
+}
+
 static LRESULT CALLBACK OmniLowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION && lParam) {
         const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-        uint32_t vk = kb->vkCode;
-        bool is_win_combo = (vk == VK_LWIN || vk == VK_RWIN || vk == VK_TAB || vk == VK_ESCAPE);
-        if (is_win_combo) {
-            bool is_down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
-            bool alt_down = (kb->flags & LLKHF_ALTDOWN) != 0 || (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-            bool ctrl_down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        const uint32_t vk = kb->vkCode;
+        const bool is_down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+        const bool is_up   = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+        if ((is_down || is_up) && vk > 0 && vk < 256) {
+            const bool alt_down  = (kb->flags & LLKHF_ALTDOWN) != 0 || (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+            const bool ctrl_down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            const uint32_t wire_scan = omni::common::EncodeLowLevelWireScanCode(
+                vk, kb->scanCode, (kb->flags & LLKHF_EXTENDED) != 0);
 
             ClientNetworkEngine* net_ptr = nullptr;
             uint8_t stream_id = 0;
             bool forward = false;
             {
                 std::lock_guard<std::mutex> lk(g_winkey_ctx.mtx);
-                HWND fg = GetForegroundWindow();
-                bool focused = false;
-                for (size_t i = 0; i < g_winkey_ctx.stream_hwnds.size(); ++i) {
-                    if (g_winkey_ctx.stream_hwnds[i] && g_winkey_ctx.stream_hwnds[i] == fg) {
-                        focused = true;
-                        stream_id = static_cast<uint8_t>(i);
-                        break;
+                if (g_winkey_ctx.net) {
+                    HWND fg = GetForegroundWindow();
+                    bool focused = false;
+                    bool focused_fs = false;
+                    bool focused_locked = false;
+                    for (size_t i = 0; i < g_winkey_ctx.stream_hwnds.size(); ++i) {
+                        if (g_winkey_ctx.stream_hwnds[i] && g_winkey_ctx.stream_hwnds[i] == fg) {
+                            focused = true;
+                            stream_id = static_cast<uint8_t>(i);
+                            focused_fs = (i < g_winkey_ctx.stream_is_fullscreen.size())
+                                ? g_winkey_ctx.stream_is_fullscreen[i] : false;
+                            focused_locked = (i < g_winkey_ctx.stream_input_locked.size())
+                                ? g_winkey_ctx.stream_input_locked[i] : false;
+                            break;
+                        }
                     }
-                }
-                if (focused && g_winkey_ctx.net &&
-                    omni::common::IsSystemKeyComboVk(vk, alt_down, ctrl_down)) {
-                    forward = omni::common::ShouldForwardSystemKeyCombo(
-                        static_cast<int>(g_winkey_ctx.mode), true, g_winkey_ctx.is_fullscreen, g_winkey_ctx.input_locked);
-                    net_ptr = g_winkey_ctx.net;
+
+                    if (is_up && g_winkey_ctx.remote_keys_down[vk]) {
+                        // Always deliver matching keyup to remote for any key whose keydown we intercepted,
+                        // even if focus or fullscreen changed while the key was held.
+                        g_winkey_ctx.remote_keys_down[vk] = false;
+                        stream_id = g_winkey_ctx.remote_key_stream_id[vk];
+                        net_ptr = g_winkey_ctx.net;
+                        forward = true;
+                    } else if (focused) {
+                        const bool capture_all = omni::common::ShouldCaptureAllKeysForRemote(
+                            static_cast<int>(g_winkey_ctx.mode), true, focused_fs, focused_locked);
+                        if (omni::common::ShouldLowLevelHookInterceptKey(
+                                vk, capture_all, alt_down, ctrl_down, g_winkey_ctx.relative_mouse_mode)) {
+                            if (is_down) {
+                                g_winkey_ctx.remote_keys_down[vk] = true;
+                                g_winkey_ctx.remote_key_stream_id[vk] = stream_id;
+                                g_winkey_ctx.remote_key_scan_code[vk] = wire_scan;
+                                net_ptr = g_winkey_ctx.net;
+                                forward = true;
+                            }
+                            // For an unpaired keyup (key pressed before entering remote focus), allow
+                            // CallNextHookEx to run so local Windows never leaves a modifier stuck down.
+                        }
+                    }
                 }
             }
 
@@ -1067,10 +1137,10 @@ static LRESULT CALLBACK OmniLowLevelKeyboardProc(int nCode, WPARAM wParam, LPARA
                 pkt.stream_id = stream_id;
                 pkt.button_or_state = is_down ? 1 : 0;
                 pkt.vk_code = vk;
-                pkt.scan_code = kb->scanCode;
+                pkt.scan_code = wire_scan;
                 pkt.client_time_us = static_cast<uint64_t>(QpcClock::NowMicroseconds());
                 net_ptr->SendInputPacket(pkt);
-                return 1; // Intercept so local Windows Start / Alt+Tab doesn't steal focus
+                return 1; // Intercept so local Windows (PrintScreen, Win combos, Alt+F4, F-keys, media keys) never steals it
             }
         }
     }
@@ -2403,15 +2473,21 @@ int main(int argc, char* argv[]) {
             std::lock_guard<std::mutex> lk(g_winkey_ctx.mtx);
             g_winkey_ctx.net = &net_engine;
             g_winkey_ctx.mode = static_cast<omni::common::WinKeyRedirectMode>(std::clamp(win_key_mode, 0, 2));
+            g_winkey_ctx.relative_mouse_mode = false;
             g_winkey_ctx.stream_hwnds.clear();
+            g_winkey_ctx.stream_is_fullscreen.clear();
+            g_winkey_ctx.stream_input_locked.clear();
+            g_winkey_ctx.remote_keys_down.fill(false);
+            g_winkey_ctx.remote_key_stream_id.fill(0);
+            g_winkey_ctx.remote_key_scan_code.fill(0);
             for (const auto& s : streams) {
                 HWND h = static_cast<HWND>(SDL_GetPointerProperty(
                     SDL_GetWindowProperties(s->window),
                     SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
                 g_winkey_ctx.stream_hwnds.push_back(h);
+                g_winkey_ctx.stream_is_fullscreen.push_back(s->is_fullscreen);
+                g_winkey_ctx.stream_input_locked.push_back(s->input_locked);
             }
-            g_winkey_ctx.is_fullscreen = start_fullscreen;
-            g_winkey_ctx.input_locked = false;
         }
         if (duration_seconds == 0 && win_key_mode != 2) {
             g_winkey_ctx.hook = SetWindowsHookExA(WH_KEYBOARD_LL, OmniLowLevelKeyboardProc, GetModuleHandleA(nullptr), 0);
@@ -2804,14 +2880,18 @@ int main(int argc, char* argv[]) {
                 }
             }
             {
-                bool any_fs = false, all_locked = !streams.empty();
-                for (const auto& s : streams) {
-                    if (s->is_fullscreen) any_fs = true;
-                    if (!s->input_locked) all_locked = false;
-                }
                 std::lock_guard<std::mutex> lk(g_winkey_ctx.mtx);
-                g_winkey_ctx.is_fullscreen = any_fs;
-                g_winkey_ctx.input_locked = all_locked;
+                g_winkey_ctx.relative_mouse_mode = relative_mouse_mode;
+                if (g_winkey_ctx.stream_is_fullscreen.size() != streams.size()) {
+                    g_winkey_ctx.stream_is_fullscreen.resize(streams.size(), false);
+                }
+                if (g_winkey_ctx.stream_input_locked.size() != streams.size()) {
+                    g_winkey_ctx.stream_input_locked.resize(streams.size(), false);
+                }
+                for (size_t i = 0; i < streams.size(); ++i) {
+                    g_winkey_ctx.stream_is_fullscreen[i] = streams[i]->is_fullscreen;
+                    g_winkey_ctx.stream_input_locked[i] = streams[i]->input_locked;
+                }
             }
             if (remote_disconnect_triggered.load(std::memory_order_acquire)) {
                 disconnect_to_launcher = show_launcher_gui;
@@ -2962,76 +3042,109 @@ int main(int argc, char* argv[]) {
                         break;
                     }
 
+                    case SDL_EVENT_WINDOW_FOCUS_LOST: {
+                        HWND fg = GetForegroundWindow();
+                        bool focus_still_on_stream = false;
+                        {
+                            std::lock_guard<std::mutex> lk(g_winkey_ctx.mtx);
+                            for (HWND h : g_winkey_ctx.stream_hwnds) {
+                                if (h && h == fg) {
+                                    focus_still_on_stream = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!focus_still_on_stream) {
+                            FlushHeldRemoteKeysFromHook();
+                        }
+                        break;
+                    }
+
                     case SDL_EVENT_KEY_DOWN:
                     case SDL_EVENT_KEY_UP: {
                         bool is_down = (ev.type == SDL_EVENT_KEY_DOWN);
                         int win_idx = find_stream_by_window_id(ev.key.windowID);
                         if (win_idx < 0) break;
-                        if (is_down && ev.key.key == SDLK_F5 && (ev.key.mod & (SDL_KMOD_ALT | SDL_KMOD_CTRL)) == 0) {
-                            sharpen_enabled = !sharpen_enabled;
-                            std::printf("[Client] Luma Edge Sharpening: %s\n", sharpen_enabled ? "ON" : "OFF");
-                            OMNI_LOG_ACT("SharpenToggle: %s (hotkey=F5)", sharpen_enabled ? "ON" : "OFF");
-                            break;
-                        }
-                        if (is_down && ev.key.key == SDLK_F6) {
-                            ToggleStreamFullscreen(streams[win_idx].get(), borderless, net_engine);
-                            streams[win_idx]->ui_dirty = true;
-                            break;
-                        }
-                        if (is_down && ev.key.key == SDLK_F7) {
-                            show_fps_hud = !show_fps_hud;
-                            std::printf("[Client] Developer FPS & Latency HUD: %s\n", show_fps_hud ? "ON" : "OFF");
-                            OMNI_LOG_ACT("StatsHud: %s (hotkey=F7 stream=%d)", show_fps_hud ? "ON" : "OFF", win_idx);
-                            for (auto& s : streams) s->ui_dirty = true;
-                            break;
-                        }
-                        if (is_down && ev.key.key == SDLK_F8) {
-                            relative_mouse_mode = !relative_mouse_mode;
-                            for (auto& s : streams) {
-                                s->relative_mouse_mode = relative_mouse_mode;
-                                if (relative_mouse_mode) {
-                                    s->toolbar_open = false;
-                                    s->options_menu_open = false;
-                                    s->hovered_option = omni::common::SessionOptionId::None;
+                        const bool capture_all_remote = omni::common::ShouldCaptureAllKeysForRemote(
+                            win_key_mode, true, streams[win_idx]->is_fullscreen, streams[win_idx]->input_locked);
+                        if (!capture_all_remote) {
+                            if (is_down && ev.key.key == SDLK_F5 && (ev.key.mod & (SDL_KMOD_ALT | SDL_KMOD_CTRL)) == 0) {
+                                sharpen_enabled = !sharpen_enabled;
+                                std::printf("[Client] Luma Edge Sharpening: %s\n", sharpen_enabled ? "ON" : "OFF");
+                                OMNI_LOG_ACT("SharpenToggle: %s (hotkey=F5)", sharpen_enabled ? "ON" : "OFF");
+                                break;
+                            }
+                            if (is_down && ev.key.key == SDLK_F6) {
+                                ToggleStreamFullscreen(streams[win_idx].get(), borderless, net_engine);
+                                streams[win_idx]->ui_dirty = true;
+                                break;
+                            }
+                            if (is_down && ev.key.key == SDLK_F7) {
+                                show_fps_hud = !show_fps_hud;
+                                std::printf("[Client] Developer FPS & Latency HUD: %s\n", show_fps_hud ? "ON" : "OFF");
+                                OMNI_LOG_ACT("StatsHud: %s (hotkey=F7 stream=%d)", show_fps_hud ? "ON" : "OFF", win_idx);
+                                for (auto& s : streams) s->ui_dirty = true;
+                                break;
+                            }
+                            if (is_down && ev.key.key == SDLK_F8) {
+                                relative_mouse_mode = !relative_mouse_mode;
+                                for (auto& s : streams) {
+                                    s->relative_mouse_mode = relative_mouse_mode;
+                                    if (relative_mouse_mode) {
+                                        s->toolbar_open = false;
+                                        s->options_menu_open = false;
+                                        s->hovered_option = omni::common::SessionOptionId::None;
+                                    }
+                                    SDL_SetWindowRelativeMouseMode(s->window, relative_mouse_mode);
+                                    s->ui_dirty = true;
                                 }
-                                SDL_SetWindowRelativeMouseMode(s->window, relative_mouse_mode);
-                                s->ui_dirty = true;
+                                std::printf("[Input] Relative Mouse Mode: %s\n", relative_mouse_mode ? "ON" : "OFF");
+                                OMNI_LOG_ACT("RelativeMouseLock: %s (hotkey=F8)", relative_mouse_mode ? "ON" : "OFF");
+                                break;
                             }
-                            std::printf("[Input] Relative Mouse Mode: %s\n", relative_mouse_mode ? "ON" : "OFF");
-                            OMNI_LOG_ACT("RelativeMouseLock: %s (hotkey=F8)", relative_mouse_mode ? "ON" : "OFF");
-                            break;
-                        }
-                        if (is_down && ev.key.key == SDLK_F9) {
-                            if (ev.key.mod & SDL_KMOD_SHIFT) {
-                                net_engine.SendControlMessage(INPUT_MSG_REQUEST_IDR);
-                                std::printf("[Input] Sent Force-IDR request to Host (Shift+F9).\n");
-                                OMNI_LOG_ACT("ForceIdrRequest: hotkey=Shift+F9");
-                            } else {
-                                OMNI_LOG_ACT("OpenLogsFolder: hotkey=F9");
-                                omni::common::OpenLogsFolderInExplorer();
+                            if (is_down && ev.key.key == SDLK_F9) {
+                                if (ev.key.mod & SDL_KMOD_SHIFT) {
+                                    net_engine.SendControlMessage(INPUT_MSG_REQUEST_IDR);
+                                    std::printf("[Input] Sent Force-IDR request to Host (Shift+F9).\n");
+                                    OMNI_LOG_ACT("ForceIdrRequest: hotkey=Shift+F9");
+                                } else {
+                                    OMNI_LOG_ACT("OpenLogsFolder: hotkey=F9");
+                                    omni::common::OpenLogsFolderInExplorer();
+                                }
+                                break;
                             }
-                            break;
-                        }
-                        if (is_down && ev.key.key == SDLK_F10) {
-                            peripherals.ToggleWebcam();
-                            bool cam_on = peripherals.IsWebcamEnabled();
+                            if (is_down && ev.key.key == SDLK_F10) {
+                                peripherals.ToggleWebcam();
+                                bool cam_on = peripherals.IsWebcamEnabled();
+                                for (auto& s : streams) {
+                                    s->webcam_enabled = cam_on;
+                                    s->ui_dirty = true;
+                                }
+                                OMNI_LOG_ACT("WebcamToggle: %s (hotkey=F10)", cam_on ? "ON" : "OFF");
+                                break;
+                            }
+                            if (is_down && ev.key.key == SDLK_F11) {
+                                toggle_borderless_all();
+                                for (auto& s : streams) s->ui_dirty = true;
+                                break;
+                            }
+                            if (is_down && ev.key.key == SDLK_F12) {
+                                bool new_vis = !DebugConsole::IsVisible();
+                                DebugConsole::SetVisible(new_vis);
+                                OMNI_LOG_ACT("DebugConsole: %s (hotkey=F12)", new_vis ? "ON" : "OFF");
+                                for (auto& s : streams) s->ui_dirty = true;
+                                break;
+                            }
+                        } else if (relative_mouse_mode && is_down && ev.key.key == SDLK_F8) {
+                            // Safety escape when Relative Mouse Mode hid the top toolbar pill
+                            relative_mouse_mode = false;
                             for (auto& s : streams) {
-                                s->webcam_enabled = cam_on;
+                                s->relative_mouse_mode = false;
+                                SDL_SetWindowRelativeMouseMode(s->window, false);
                                 s->ui_dirty = true;
                             }
-                            OMNI_LOG_ACT("WebcamToggle: %s (hotkey=F10)", cam_on ? "ON" : "OFF");
-                            break;
-                        }
-                        if (is_down && ev.key.key == SDLK_F11) {
-                            toggle_borderless_all();
-                            for (auto& s : streams) s->ui_dirty = true;
-                            break;
-                        }
-                        if (is_down && ev.key.key == SDLK_F12) {
-                            bool new_vis = !DebugConsole::IsVisible();
-                            DebugConsole::SetVisible(new_vis);
-                            OMNI_LOG_ACT("DebugConsole: %s (hotkey=F12)", new_vis ? "ON" : "OFF");
-                            for (auto& s : streams) s->ui_dirty = true;
+                            std::printf("[Input] Relative Mouse Mode: OFF (F8 escape)\n");
+                            OMNI_LOG_ACT("RelativeMouseLock: OFF (hotkey=F8 escape)");
                             break;
                         }
 
@@ -3779,6 +3892,7 @@ int main(int argc, char* argv[]) {
                     static_cast<unsigned long long>(peripherals.GetWebcamFramesSent()));
         std::printf("====================================================================\n");
 
+        FlushHeldRemoteKeysFromHook();
         if (g_winkey_ctx.hook) {
             UnhookWindowsHookEx(g_winkey_ctx.hook);
             g_winkey_ctx.hook = nullptr;
@@ -3787,6 +3901,9 @@ int main(int argc, char* argv[]) {
             std::lock_guard<std::mutex> lk(g_winkey_ctx.mtx);
             g_winkey_ctx.net = nullptr;
             g_winkey_ctx.stream_hwnds.clear();
+            g_winkey_ctx.stream_is_fullscreen.clear();
+            g_winkey_ctx.stream_input_locked.clear();
+            g_winkey_ctx.remote_keys_down.fill(false);
         }
         session_tray.Destroy();
         tcp_res_client.Stop();

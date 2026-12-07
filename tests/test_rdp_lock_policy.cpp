@@ -1518,6 +1518,50 @@ void TestRdpResourcesParityAndSingleInstance() {
     OMNI_CHECK(!ShouldForwardSystemKeyCombo(static_cast<int>(WinKeyRedirectMode::AlwaysRemote), false, true, false),
                 "Unfocused Omni window must never intercept system keys");
 
+    // 1b. Full remote keyboard capture (PrintScreen, special/media keys, and function keys F1-F24)
+    OMNI_CHECK(IsSystemKeyComboVk(VK_SNAPSHOT, false, false),
+                "Print Screen (VK_SNAPSHOT) must be recognized as a system key");
+    OMNI_CHECK(IsSystemKeyComboVk(VK_F4, true, false),
+                "Alt+F4 must be recognized as a system key combo");
+    OMNI_CHECK(ShouldCaptureAllKeysForRemote(static_cast<int>(WinKeyRedirectMode::FullscreenOnly), true, true, false),
+                "FullscreenOnly in fullscreen must capture all keys for remote");
+    OMNI_CHECK(!ShouldCaptureAllKeysForRemote(static_cast<int>(WinKeyRedirectMode::FullscreenOnly), true, false, false),
+                "FullscreenOnly in windowed mode must not capture all keys");
+    OMNI_CHECK(ShouldCaptureAllKeysForRemote(static_cast<int>(WinKeyRedirectMode::AlwaysRemote), true, false, false),
+                "AlwaysRemote must capture all keys even in windowed mode");
+    OMNI_CHECK(!ShouldCaptureAllKeysForRemote(static_cast<int>(WinKeyRedirectMode::AlwaysLocal), true, true, false),
+                "AlwaysLocal must never capture system/special keys");
+    OMNI_CHECK(ShouldLowLevelHookInterceptKey(VK_SNAPSHOT, true, false, false, false),
+                "WH_KEYBOARD_LL must intercept Print Screen in remote full-key capture mode");
+    OMNI_CHECK(ShouldLowLevelHookInterceptKey(VK_F5, true, false, false, false) &&
+                ShouldLowLevelHookInterceptKey(VK_F6, true, false, false, false) &&
+                ShouldLowLevelHookInterceptKey(VK_F8, true, false, false, false) &&
+                ShouldLowLevelHookInterceptKey(VK_F11, true, false, false, false) &&
+                ShouldLowLevelHookInterceptKey(VK_F12, true, false, false, false) &&
+                ShouldLowLevelHookInterceptKey(VK_F24, true, false, false, false),
+                "WH_KEYBOARD_LL must intercept all function keys (F1-F24) in remote full-key capture mode");
+    OMNI_CHECK(ShouldLowLevelHookInterceptKey(VK_VOLUME_UP, true, false, false, false) &&
+                ShouldLowLevelHookInterceptKey(VK_MEDIA_PLAY_PAUSE, true, false, false, false) &&
+                ShouldLowLevelHookInterceptKey(VK_APPS, true, false, false, false) &&
+                ShouldLowLevelHookInterceptKey(VK_PAUSE, true, false, false, false),
+                "WH_KEYBOARD_LL must intercept special/media keys in remote full-key capture mode");
+    OMNI_CHECK(!ShouldLowLevelHookInterceptKey(VK_F8, true, false, false, true),
+                "F8 must stay local when Relative Mouse Mode is active so user can release cursor");
+    OMNI_CHECK(!ShouldLowLevelHookInterceptKey(VK_SNAPSHOT, false, false, false, false),
+                "WH_KEYBOARD_LL must not intercept keys when full-key capture is inactive");
+    OMNI_CHECK(!ShouldLowLevelHookInterceptKey(VK_PACKET, true, false, false, false) &&
+                !ShouldLowLevelHookInterceptKey(0, true, false, false, false),
+                "WH_KEYBOARD_LL must ignore invalid/VK_PACKET keycodes");
+    const uint32_t prtsc_wire = EncodeLowLevelWireScanCode(VK_SNAPSHOT, 0x37u, true);
+    OMNI_CHECK(prtsc_wire == 0xE037u && ShouldSetExtendedKeyFlag(VK_SNAPSHOT, prtsc_wire),
+                "Print Screen must encode extended 0xE037 so Host sets KEYEVENTF_EXTENDEDKEY");
+    const uint32_t alt_prtsc_wire = EncodeLowLevelWireScanCode(VK_SNAPSHOT, 0x54u, false);
+    OMNI_CHECK(alt_prtsc_wire == 0x0154u && !ShouldSetExtendedKeyFlag(VK_SNAPSHOT, alt_prtsc_wire),
+                "Alt+PrintScreen SysRq must preserve non-extended 0x0154 scan code");
+    const uint32_t f12_wire = EncodeLowLevelWireScanCode(VK_F12, 0x58u, false);
+    OMNI_CHECK(f12_wire == 0x0158u && !ShouldSetExtendedKeyFlag(VK_F12, f12_wire),
+                "Function key F12 must preserve non-extended wire scan code");
+
     // 2. Drive Path Sandboxing (anti-traversal & strict allowlist)
     std::string mapped;
     bool is_root = false;
