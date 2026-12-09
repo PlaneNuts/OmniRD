@@ -57,7 +57,8 @@ using DecodedFrameCallback = std::function<void(
     uint32_t height,
     uint64_t capture_qpc_us,
     bool is_p010_hdr10,
-    bool is_idle_heartbeat)>;
+    bool is_idle_heartbeat,
+    uint8_t sdr_color_flags)>;
 
 struct DecoderPerfStats {
     bool hardware_accelerated = false;
@@ -318,11 +319,12 @@ public:
     }
 
     bool DecodeAccessUnit(const uint8_t* nal_data, size_t nal_size, uint64_t capture_qpc_us,
-                          bool is_idle_heartbeat = false) {
+                          bool is_idle_heartbeat = false, uint8_t sdr_color_flags = 0) {
         if (!initialized_ || !nal_data || nal_size == 0) return false;
 
         bool is_idr = IsIdrAnnexB(nal_data, nal_size, hevc_mode_);
         current_au_idle_ = is_idle_heartbeat && !is_idr;
+        current_au_color_flags_ = sdr_color_flags;
         if (awaiting_idr_) {
             if (!is_idr) {
                 return false;
@@ -933,7 +935,7 @@ private:
                                 frame_cb_(stream_id_, y_plane, static_cast<int>(mapped.RowPitch),
                                           uv_plane, static_cast<int>(mapped.RowPitch), width_, height_, qpc_us,
                                           output_is_p010_ || (gdesc.Format == DXGI_FORMAT_P010),
-                                          current_au_idle_);
+                                          current_au_idle_, current_au_color_flags_);
                             }
                             d3d_ctx_->Unmap(staging_tex_.Get(), 0);
                             return;
@@ -968,7 +970,7 @@ private:
             if (frame_cb_) {
                 frame_cb_(stream_id_, y_plane, static_cast<int>(pitch),
                           uv_plane, static_cast<int>(pitch), width_, height_, qpc_us,
-                          output_is_p010_, current_au_idle_);
+                          output_is_p010_, current_au_idle_, current_au_color_flags_);
             }
             buf_2d->Unlock2D();
         } else {
@@ -987,7 +989,7 @@ private:
                 if (frame_cb_) {
                     frame_cb_(stream_id_, y_plane, eff_pitch,
                               uv_plane, eff_pitch, width_, height_, qpc_us,
-                              output_is_p010_, current_au_idle_);
+                              output_is_p010_, current_au_idle_, current_au_color_flags_);
                 }
                 buf->Unlock();
             }
@@ -1118,6 +1120,7 @@ private:
     std::atomic<uint64_t> perf_frames_{0};
     std::atomic<uint64_t> perf_decode_us_{0};
     bool current_au_idle_ = false;
+    uint8_t current_au_color_flags_ = 0;
 
     ComPtr<ID3D11Device> d3d_dev_;
     ComPtr<ID3D11DeviceContext> d3d_ctx_;
@@ -1278,7 +1281,8 @@ private:
                     decoder_.Initialize(1920, 1080, want_hevc, want_hdr10);
                 }
                 bool is_idle_hb = (pf.codec_flags & omni::FLAG_IDLE_HEARTBEAT) != 0;
-                decoder_.DecodeAccessUnit(pf.data.data(), pf.data.size(), pf.qpc_us, is_idle_hb);
+                uint8_t color_flags = pf.codec_flags & (omni::FLAG_COLOR_FULL_709 | omni::FLAG_COLOR_LIMITED_709);
+                decoder_.DecodeAccessUnit(pf.data.data(), pf.data.size(), pf.qpc_us, is_idle_hb, color_flags);
             }
         }
     }

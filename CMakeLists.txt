@@ -176,6 +176,7 @@ target_include_directories(omni_rd_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/common
     ${CMAKE_CURRENT_SOURCE_DIR}/src/host
     ${CMAKE_CURRENT_SOURCE_DIR}/src/client
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvenc
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vigem
 )
 

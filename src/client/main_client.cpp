@@ -61,6 +61,7 @@ struct StreamRenderState {
     uint32_t tex_width = 0;
     uint32_t tex_height = 0;
     bool tex_is_p010 = false;
+    uint8_t tex_sdr_color_flags = 0xFF;
     bool tex_is_nearest = false;
     std::atomic<bool> should_cpu_sharpen{true};
 
@@ -108,6 +109,7 @@ struct StreamRenderState {
     std::mutex frame_mutex;
     bool has_new_frame = false;
     bool frame_is_p010 = false;
+    uint8_t frame_sdr_color_flags = 0;
     bool pending_is_idle = false;
     bool render_is_idle = false;
     uint32_t frame_width = 1920;
@@ -2343,7 +2345,8 @@ int main(int argc, char* argv[]) {
                 uint32_t height,
                 uint64_t capture_qpc_us,
                 bool is_p010_hdr10,
-                bool is_idle_heartbeat) {
+                bool is_idle_heartbeat,
+                uint8_t sdr_color_flags) {
                 state_ptr->cb_delivered_frames.fetch_add(1, std::memory_order_relaxed);
                 state_ptr->last_cb_w.store(width, std::memory_order_relaxed);
                 state_ptr->last_cb_h.store(height, std::memory_order_relaxed);
@@ -2382,6 +2385,7 @@ int main(int argc, char* argv[]) {
                     state_ptr->uv_pitch = uv_pitch;
                     state_ptr->capture_qpc_us = capture_qpc_us;
                     state_ptr->frame_is_p010 = is_p010_hdr10;
+                    state_ptr->frame_sdr_color_flags = sdr_color_flags;
                     state_ptr->pending_is_idle = is_idle_heartbeat;
                     state_ptr->pending_y.swap(tl_y);
                     state_ptr->pending_uv.swap(tl_uv);
@@ -2600,6 +2604,7 @@ int main(int argc, char* argv[]) {
         auto present_decoded_frame = [&](StreamRenderState* s) -> bool {
             bool got_frame = false;
             bool is_p010 = false;
+            uint8_t sdr_color_flags = 0;
             uint64_t cap_qpc = 0;
             uint32_t fw = 0, fh = 0;
             int yp = 0, uvp = 0;
@@ -2614,6 +2619,7 @@ int main(int argc, char* argv[]) {
                     uvp = s->uv_pitch;
                     cap_qpc = s->capture_qpc_us;
                     is_p010 = s->frame_is_p010;
+                    sdr_color_flags = s->frame_sdr_color_flags;
                     s->render_is_idle = s->pending_is_idle;
                     s->has_new_frame = false;
                     s->rendered_count++;
@@ -2623,7 +2629,8 @@ int main(int argc, char* argv[]) {
             if (!got_frame) return false;
 
             auto ren_t0 = std::chrono::steady_clock::now();
-            if (!s->nv12_texture || s->tex_width != fw || s->tex_height != fh || s->tex_is_p010 != is_p010) {
+            if (!s->nv12_texture || s->tex_width != fw || s->tex_height != fh ||
+                s->tex_is_p010 != is_p010 || (!is_p010 && s->tex_sdr_color_flags != sdr_color_flags)) {
                 if (s->nv12_texture) SDL_DestroyTexture(s->nv12_texture);
                 if (is_p010) {
                     SDL_PropertiesID tprops = SDL_CreateProperties();
@@ -2635,12 +2642,25 @@ int main(int argc, char* argv[]) {
                     s->nv12_texture = SDL_CreateTextureWithProperties(s->renderer, tprops);
                     SDL_DestroyProperties(tprops);
                 } else {
-                    s->nv12_texture = SDL_CreateTexture(
-                        s->renderer,
-                        SDL_PIXELFORMAT_NV12,
-                        SDL_TEXTUREACCESS_STREAMING,
-                        static_cast<int>(fw),
-                        static_cast<int>(fh));
+                    SDL_Colorspace nv12_cs = SDL_COLORSPACE_BT601_LIMITED;
+                    const char* cs_name = "BT601_LIMITED (legacy)";
+                    if (sdr_color_flags & omni::FLAG_COLOR_FULL_709) {
+                        nv12_cs = SDL_COLORSPACE_BT709_FULL;
+                        cs_name = "BT709_FULL (0-255)";
+                    } else if (sdr_color_flags & omni::FLAG_COLOR_LIMITED_709) {
+                        nv12_cs = SDL_COLORSPACE_BT709_LIMITED;
+                        cs_name = "BT709_LIMITED (16-235)";
+                    }
+                    SDL_PropertiesID tprops = SDL_CreateProperties();
+                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, SDL_PIXELFORMAT_NV12);
+                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STREAMING);
+                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, static_cast<Sint64>(fw));
+                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, static_cast<Sint64>(fh));
+                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, nv12_cs);
+                    s->nv12_texture = SDL_CreateTextureWithProperties(s->renderer, tprops);
+                    SDL_DestroyProperties(tprops);
+                    OMNI_LOG_DEC(LOG_LEVEL_INFO, "[Stream %u] Created NV12 texture %ux%u colorspace=%s",
+                                 s->stream_id, fw, fh, cs_name);
                 }
                 if (s->nv12_texture) {
                     SDL_SetTextureScaleMode(s->nv12_texture, SDL_SCALEMODE_LINEAR);
@@ -2649,6 +2669,7 @@ int main(int argc, char* argv[]) {
                 s->tex_width = fw;
                 s->tex_height = fh;
                 s->tex_is_p010 = is_p010;
+                s->tex_sdr_color_flags = sdr_color_flags;
             }
 
             if (s->nv12_texture) {

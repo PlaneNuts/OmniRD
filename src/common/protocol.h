@@ -35,8 +35,10 @@ enum PacketFlags : uint8_t {
     FLAG_END_OF_FRAME   = 1 << 1, // Last fragment of current frame
     FLAG_FEC_PARITY     = 1 << 2, // XOR FEC parity packet for the frame group
     FLAG_CODEC_HEVC     = 1 << 3, // Bitstream is HEVC/H.265 (0 = H.264 AVC)
-    FLAG_HDR10_PQ       = 1 << 4, // Color space is HDR10 BT.2020 SMPTE 2084 PQ 10-bit (0 = SDR BT.709 8-bit)
-    FLAG_IDLE_HEARTBEAT = 1 << 5, // Unchanged static monitor keepalive frame (client keeps DPB synced without idle re-upload)
+    FLAG_HDR10_PQ          = 1 << 4, // Color space is HDR10 BT.2020 SMPTE 2084 PQ 10-bit (0 = SDR 8-bit)
+    FLAG_IDLE_HEARTBEAT    = 1 << 5, // Unchanged static monitor keepalive frame (client keeps DPB synced without idle re-upload)
+    FLAG_COLOR_FULL_709    = 1 << 6, // SDR NV12 is Full-Range (0-255) BT.709
+    FLAG_COLOR_LIMITED_709 = 1 << 7, // SDR NV12 is Studio/Limited-Range (16-235) BT.709
 };
 
 // 16-Byte Multiplexed Wire Header for UDP Video, Webcam, & Audio Transport

@@ -508,9 +508,11 @@ public:
         FrameReassemblySlot& slot = s.slots[hdr->frame_id & kSlotMask];
         if (!slot.active || slot.frame_id != hdr->frame_id) {
             slot.Reset(hdr->frame_id, hdr->total_fragments, hdr->capture_qpc_us, pkt_is_keyframe);
-            slot.codec_flags = hdr->flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ | FLAG_IDLE_HEARTBEAT);
+            slot.codec_flags = hdr->flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ | FLAG_IDLE_HEARTBEAT |
+                                             FLAG_COLOR_FULL_709 | FLAG_COLOR_LIMITED_709);
         } else {
-            slot.codec_flags |= (hdr->flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ | FLAG_IDLE_HEARTBEAT));
+            slot.codec_flags |= (hdr->flags & (FLAG_CODEC_HEVC | FLAG_HDR10_PQ | FLAG_IDLE_HEARTBEAT |
+                                               FLAG_COLOR_FULL_709 | FLAG_COLOR_LIMITED_709));
             if (pkt_is_keyframe) slot.is_keyframe = true;
         }
 

@@ -8,7 +8,7 @@
 #endif
 
 #include <windows.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mftransform.h>
@@ -201,7 +201,11 @@ public:
     uint8_t GetStreamFlags() const {
         uint8_t f = 0;
         if (is_hevc_.load(std::memory_order_acquire))  f |= omni::FLAG_CODEC_HEVC;
-        if (is_hdr10_.load(std::memory_order_acquire)) f |= omni::FLAG_HDR10_PQ;
+        if (is_hdr10_.load(std::memory_order_acquire)) {
+            f |= omni::FLAG_HDR10_PQ;
+        } else {
+            f |= sdr_color_flag_.load(std::memory_order_acquire);
+        }
         if (emitting_idle_frame_.load(std::memory_order_acquire)) f |= omni::FLAG_IDLE_HEARTBEAT;
         return f;
     }
@@ -443,7 +447,7 @@ public:
         encode_config_.rcParams.enableMinQP = 1;
         encode_config_.rcParams.minQP = { 10, 12, 14 };
         encode_config_.rcParams.enableMaxQP = 1;
-        encode_config_.rcParams.maxQP = { 26, 28, 32 };
+        encode_config_.rcParams.maxQP = { 22, 24, 28 };
         encode_config_.rcParams.lowDelayKeyFrameScale = 1;
         encode_config_.rcParams.zeroReorderDelay = 1;
 
@@ -462,7 +466,8 @@ public:
             hevc.hevcVUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
             hevc.hevcVUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
         } else {
-            // H.264 Specific: Repeat SPS/PPS headers on clean IDR keyframes & keep in-loop deblocking active
+            // H.264 Specific: Repeat SPS/PPS headers on clean IDR keyframes & signal exact Full-Range BT.709
+            // so NVENC's hardware ARGB->NV12 conversion preserves 0-255 highlights and thin light-grey UI borders.
             auto& h264 = encode_config_.encodeCodecConfig.h264Config;
             h264.repeatSPSPPS = 1;
             h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
@@ -470,6 +475,14 @@ public:
             h264.sliceMode = 0;
             h264.disableDeblockingFilterIDC = 0;
             h264.chromaFormatIDC = 1;          // 4:2:0
+            h264.h264VUIParameters.videoSignalTypePresentFlag = 1;
+            h264.h264VUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+            h264.h264VUIParameters.videoFullRangeFlag = 1; // Full range (0-255) for exact desktop sRGB accuracy
+            h264.h264VUIParameters.colourDescriptionPresentFlag = 1;
+            h264.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+            h264.h264VUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+            h264.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+            sdr_color_flag_.store(omni::FLAG_COLOR_FULL_709, std::memory_order_release);
         }
 
         // 4. Initialize Encoder
@@ -666,8 +679,11 @@ public:
         out_avg_kb = (out_frames > 0) ? (static_cast<double>(total_b) / (static_cast<double>(out_frames) * 1024.0)) : 0.0;
     }
 
-    // Converts tightly-aligned or pitched BGRA32 surface directly to planar NV12 using SSE2 SIMD.
-    // Exposed for unit/benchmark verification as well as hot-path MF encoding.
+    // Converts tightly-aligned or pitched BGRA32 surface directly to planar Full-Range (0-255) BT.709 NV12 using SSE2 SIMD.
+    // Exact fixed-point weights (scaled by 256):
+    //   Y  = ( 54*R + 183*G +  19*B + 128) >> 8                 (54+183+19 = 256 -> white=255, black=0)
+    //   Cb = (-29*R -  99*G + 128*B + 128 + (128<<8)) >> 8      (-29-99+128 = 0  -> neutral grey=128)
+    //   Cr = (128*R - 116*G -  12*B + 128 + (128<<8)) >> 8      (128-116-12 = 0  -> neutral grey=128)
     static void ConvertBgraToNv12Sse2(
         const uint8_t* src_bgra,
         uint32_t src_pitch,
@@ -679,15 +695,17 @@ public:
 
         const __m128i mask_00ff_32 = _mm_set1_epi32(0x00FF00FF);
         const __m128i mask_000000ff = _mm_set1_epi32(0x000000FF);
-        const __m128i y_br_coef = _mm_set_epi16(66, 25, 66, 25, 66, 25, 66, 25);
-        const __m128i y_g_coef = _mm_set_epi16(0, 129, 0, 129, 0, 129, 0, 129);
-        const __m128i y_bias = _mm_set1_epi32(128 + (16 << 8));
-        const __m128i u_br_coef = _mm_set_epi16(-38, 112, -38, 112, -38, 112, -38, 112);
-        const __m128i u_g_coef = _mm_set_epi16(0, -74, 0, -74, 0, -74, 0, -74);
-        const __m128i v_br_coef = _mm_set_epi16(112, -18, 112, -18, 112, -18, 112, -18);
-        const __m128i v_g_coef = _mm_set_epi16(0, -94, 0, -94, 0, -94, 0, -94);
+        const __m128i y_br_coef = _mm_set_epi16(54, 19, 54, 19, 54, 19, 54, 19);
+        const __m128i y_g_coef = _mm_set_epi16(0, 183, 0, 183, 0, 183, 0, 183);
+        const __m128i y_bias = _mm_set1_epi32(128);
+        const __m128i u_br_coef = _mm_set_epi16(-29, 128, -29, 128, -29, 128, -29, 128);
+        const __m128i u_g_coef = _mm_set_epi16(0, -99, 0, -99, 0, -99, 0, -99);
+        const __m128i v_br_coef = _mm_set_epi16(128, -12, 128, -12, 128, -12, 128, -12);
+        const __m128i v_g_coef = _mm_set_epi16(0, -116, 0, -116, 0, -116, 0, -116);
         const __m128i uv_bias = _mm_set1_epi32(128 + (128 << 8));
         const __m128i two_16 = _mm_set1_epi16(2);
+        const __m128i zero_16 = _mm_setzero_si128();
+        const __m128i max255_16 = _mm_set1_epi16(255);
 
         for (uint32_t y = 0; y + 1 < height; y += 2) {
             const uint8_t* row0 = src_bgra + static_cast<size_t>(y) * src_pitch;
@@ -754,8 +772,8 @@ public:
                 const __m128i v32 = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(
                     _mm_madd_epi16(br_avg, v_br_coef), _mm_madd_epi16(g_avg, v_g_coef)), uv_bias), 8);
 
-                const __m128i u16 = _mm_packs_epi32(u32, u32);
-                const __m128i v16 = _mm_packs_epi32(v32, v32);
+                const __m128i u16 = _mm_min_epi16(_mm_max_epi16(_mm_packs_epi32(u32, u32), zero_16), max255_16);
+                const __m128i v16 = _mm_min_epi16(_mm_max_epi16(_mm_packs_epi32(v32, v32), zero_16), max255_16);
                 const __m128i uv16 = _mm_or_si128(u16, _mm_slli_epi16(v16, 8));
                 _mm_storel_epi64(reinterpret_cast<__m128i*>(uv_row + x), uv16);
             }
@@ -767,16 +785,16 @@ public:
                 int b2 = row1[x * 4 + 0], g2 = row1[x * 4 + 1], r2 = row1[x * 4 + 2];
                 int b3 = row1[(x + 1) * 4 + 0], g3 = row1[(x + 1) * 4 + 1], r3 = row1[(x + 1) * 4 + 2];
 
-                y_row0[x]     = static_cast<uint8_t>(((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16);
-                y_row0[x + 1] = static_cast<uint8_t>(((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16);
-                y_row1[x]     = static_cast<uint8_t>(((66 * r2 + 129 * g2 + 25 * b2 + 128) >> 8) + 16);
-                y_row1[x + 1] = static_cast<uint8_t>(((66 * r3 + 129 * g3 + 25 * b3 + 128) >> 8) + 16);
+                y_row0[x]     = static_cast<uint8_t>(std::clamp((54 * r0 + 183 * g0 + 19 * b0 + 128) >> 8, 0, 255));
+                y_row0[x + 1] = static_cast<uint8_t>(std::clamp((54 * r1 + 183 * g1 + 19 * b1 + 128) >> 8, 0, 255));
+                y_row1[x]     = static_cast<uint8_t>(std::clamp((54 * r2 + 183 * g2 + 19 * b2 + 128) >> 8, 0, 255));
+                y_row1[x + 1] = static_cast<uint8_t>(std::clamp((54 * r3 + 183 * g3 + 19 * b3 + 128) >> 8, 0, 255));
 
                 int r_avg = (r0 + r1 + r2 + r3 + 2) >> 2;
                 int g_avg = (g0 + g1 + g2 + g3 + 2) >> 2;
                 int b_avg = (b0 + b1 + b2 + b3 + 2) >> 2;
-                uv_row[x]     = static_cast<uint8_t>(((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128);
-                uv_row[x + 1] = static_cast<uint8_t>(((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128);
+                uv_row[x]     = static_cast<uint8_t>(std::clamp(((-29 * r_avg - 99 * g_avg + 128 * b_avg + 128) >> 8) + 128, 0, 255));
+                uv_row[x + 1] = static_cast<uint8_t>(std::clamp(((128 * r_avg - 116 * g_avg - 12 * b_avg + 128) >> 8) + 128, 0, 255));
             }
         }
     }
@@ -1080,11 +1098,11 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                 VARIANT v_qvs = {}; v_qvs.vt = VT_UI4; v_qvs.ulVal = 0; // Ultra-low latency speed bias
                 api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);
 
-                // Prefer Quality-mode VBR (Quality=74 + MaxQP=34) so static desktops emit tiny P-skip frames (<0.1 Mbps)
-                // while complex wallpapers stay ~200 KB on keyframes instead of 678 KB IDR bursts.
+                // Prefer Quality-mode VBR (Quality=86 + MaxQP=26) so static desktops emit tiny P-skip frames (<0.1 Mbps)
+                // while subtle 1px light-grey UI borders (#DEE2E6) and pale section headers stay crisp instead of washing to white.
                 VARIANT v_rc = {}; v_rc.vt = VT_UI4; v_rc.ulVal = eAVEncCommonRateControlMode_Quality;
                 if (SUCCEEDED(api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc))) {
-                    VARIANT v_qual = {}; v_qual.vt = VT_UI4; v_qual.ulVal = 74;
+                    VARIANT v_qual = {}; v_qual.vt = VT_UI4; v_qual.ulVal = 86;
                     api->SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
                     VARIANT v_max = {}; v_max.vt = VT_UI4; v_max.ulVal = bitrate_bps;
                     api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
@@ -1094,7 +1112,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                         v_rc.ulVal = eAVEncCommonRateControlMode_CBR;
                         api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
                     }
-                    VARIANT v_qual = {}; v_qual.vt = VT_UI4; v_qual.ulVal = 74;
+                    VARIANT v_qual = {}; v_qual.vt = VT_UI4; v_qual.ulVal = 86;
                     api->SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
                     VARIANT v_br = {}; v_br.vt = VT_UI4;
                     v_br.ulVal = std::clamp<UINT32>(bitrate_bps / 5, 4'000'000u, 10'000'000u);
@@ -1102,7 +1120,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
                     VARIANT v_max = {}; v_max.vt = VT_UI4; v_max.ulVal = bitrate_bps;
                     api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
                 }
-                VARIANT v_max_qp = {}; v_max_qp.vt = VT_UI4; v_max_qp.ulVal = 34;
+                VARIANT v_max_qp = {}; v_max_qp.vt = VT_UI4; v_max_qp.ulVal = 26;
                 api->SetValue(&CODECAPI_AVEncVideoMaxQP, &v_max_qp);
                 VARIANT v_buf = {}; v_buf.vt = VT_UI4; v_buf.ulVal = std::max<UINT32>(bitrate_bps / 5, 4'000'000u);
                 api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v_buf);
@@ -1110,6 +1128,18 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             if (SUCCEEDED(mft.As(&capi)) && capi) {
                 apply_mf_hw_capi(capi.Get());
             }
+
+            if (!zero_copy_ready) {
+                sdr_color_flag_.store(omni::FLAG_COLOR_FULL_709, std::memory_order_release);
+            }
+            const bool use_full_range_709 = (sdr_color_flag_.load(std::memory_order_acquire) == omni::FLAG_COLOR_FULL_709);
+            auto set_bt709_attrs = [&](IMFMediaType* mt) {
+                if (!mt) return;
+                mt->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, use_full_range_709 ? MFNominalRange_0_255 : MFNominalRange_16_235);
+                mt->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+                mt->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+                mt->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+            };
 
             ComPtr<IMFMediaType> out_type;
             MFCreateMediaType(out_type.GetAddressOf());
@@ -1122,7 +1152,14 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, enc_w_, enc_h_);
             MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, mf_fps, 1);
             MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-            if (FAILED(mft->SetOutputType(0, out_type.Get(), 0))) continue;
+            set_bt709_attrs(out_type.Get());
+            if (FAILED(mft->SetOutputType(0, out_type.Get(), 0))) {
+                out_type->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
+                out_type->DeleteItem(MF_MT_YUV_MATRIX);
+                out_type->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+                out_type->DeleteItem(MF_MT_TRANSFER_FUNCTION);
+                if (FAILED(mft->SetOutputType(0, out_type.Get(), 0))) continue;
+            }
 
             ComPtr<IMFMediaType> in_type;
             MFCreateMediaType(in_type.GetAddressOf());
@@ -1132,7 +1169,14 @@ float4 main(float4 pos : SV_Position) : SV_Target {
             MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, enc_w_, enc_h_);
             MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, mf_fps, 1);
             MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-            if (FAILED(mft->SetInputType(0, in_type.Get(), 0))) continue;
+            set_bt709_attrs(in_type.Get());
+            if (FAILED(mft->SetInputType(0, in_type.Get(), 0))) {
+                in_type->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
+                in_type->DeleteItem(MF_MT_YUV_MATRIX);
+                in_type->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+                in_type->DeleteItem(MF_MT_TRANSFER_FUNCTION);
+                if (FAILED(mft->SetInputType(0, in_type.Get(), 0))) continue;
+            }
 
             // Re-assert strict 0-B-frame / VBR / GOP settings AFTER media type negotiation
             // so hardware MFT drivers (e.g. NVIDIA Maxwell H.264 MFT) never revert to 30 Mbps filler or 300-frame GOP.
@@ -1287,6 +1331,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
 
         uint32_t vm_bitrate = std::clamp<uint32_t>(bitrate_bps, 10'000'000, 32'000'000);
 
+        sdr_color_flag_.store(omni::FLAG_COLOR_FULL_709, std::memory_order_release);
         // Configure Output Type (H.264 High Profile with 0 B-frame delay for crisp desktop text)
         ComPtr<IMFMediaType> out_type;
         MFCreateMediaType(out_type.GetAddressOf());
@@ -1298,12 +1343,22 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 100); // eAVEncH264VProfile_High
         out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, 150);
+        out_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255);
+        out_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        out_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        out_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
         if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) {
-            out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 66); // Fallback to Baseline if High not supported
-            if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) return false;
+            out_type->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
+            out_type->DeleteItem(MF_MT_YUV_MATRIX);
+            out_type->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+            out_type->DeleteItem(MF_MT_TRANSFER_FUNCTION);
+            if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) {
+                out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 66); // Fallback to Baseline if High not supported
+                if (FAILED(mf_encoder_->SetOutputType(0, out_type.Get(), 0))) return false;
+            }
         }
 
-        // Configure Input Type (NV12)
+        // Configure Input Type (NV12 Full-Range BT.709)
         ComPtr<IMFMediaType> in_type;
         MFCreateMediaType(in_type.GetAddressOf());
         in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -1311,7 +1366,17 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, enc_w_, enc_h_);
         MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, mf_fps, 1);
         in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        if (FAILED(mf_encoder_->SetInputType(0, in_type.Get(), 0))) return false;
+        in_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255);
+        in_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        in_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        in_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+        if (FAILED(mf_encoder_->SetInputType(0, in_type.Get(), 0))) {
+            in_type->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
+            in_type->DeleteItem(MF_MT_YUV_MATRIX);
+            in_type->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+            in_type->DeleteItem(MF_MT_TRANSFER_FUNCTION);
+            if (FAILED(mf_encoder_->SetInputType(0, in_type.Get(), 0))) return false;
+        }
 
         // Extract SPS/PPS sequence header if exposed by MFT output media type
         ComPtr<IMFMediaType> cur_out;
@@ -1484,6 +1549,144 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         if (FAILED(video_dev_->CreateVideoProcessor(video_proc_enum_.Get(), 0, video_proc_.ReleaseAndGetAddressOf())) || !video_proc_) {
             return false;
         }
+
+        // Disable driver automatic video enhancement (dynamic contrast / edge boost) so desktop colors & borders stay exact
+        video_ctx_->VideoProcessorSetStreamAutoProcessingMode(video_proc_.Get(), 0, FALSE);
+
+        // Explicitly lock BGRA sRGB (0-255, BT.709) -> NV12 YCbCr Full-Range (0-255, BT.709)
+        bool vp_supports_full_709 = true;
+        ComPtr<ID3D11VideoProcessorEnumerator1> vpenum1;
+        if (SUCCEEDED(video_proc_enum_.As(&vpenum1)) && vpenum1) {
+            BOOL supp = FALSE;
+            if (SUCCEEDED(vpenum1->CheckVideoProcessorFormatConversion(
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    DXGI_FORMAT_NV12, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, &supp))) {
+                vp_supports_full_709 = (supp == TRUE);
+            }
+        }
+        ComPtr<ID3D11VideoContext1> vctx1;
+        if (SUCCEEDED(video_ctx_.As(&vctx1)) && vctx1) {
+            vctx1->VideoProcessorSetStreamColorSpace1(video_proc_.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            vctx1->VideoProcessorSetOutputColorSpace1(
+                video_proc_.Get(),
+                vp_supports_full_709 ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+                                     : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+        } else {
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE cs = {};
+            cs.Usage = 0; // Playback
+            cs.RGB_Range = 0; // Full range (0-255)
+            cs.YCbCr_Matrix = 1; // BT.709
+            cs.YCbCr_xvYCC = 0;
+            cs.Nominal_Range = vp_supports_full_709 ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
+                                                    : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+            video_ctx_->VideoProcessorSetStreamColorSpace(video_proc_.Get(), 0, &cs);
+            video_ctx_->VideoProcessorSetOutputColorSpace(video_proc_.Get(), &cs);
+        }
+
+        // Self-calibrate actual GPU VideoProcessor output range with a 1-time 16x16 black/white probe (<0.2 ms)
+        // so Host & Client can never disagree on Full (0-255) vs Studio (16-235) regardless of GPU driver quirks.
+        uint8_t verified_flag = vp_supports_full_709 ? omni::FLAG_COLOR_FULL_709 : omni::FLAG_COLOR_LIMITED_709;
+        {
+            constexpr UINT kPW = 16, kPH = 16;
+            uint32_t probe_bgra[kPW * kPH];
+            for (UINT py = 0; py < kPH; ++py) {
+                for (UINT px = 0; px < kPW; ++px) {
+                    probe_bgra[py * kPW + px] = (px < kPW / 2) ? 0xFF000000u : 0xFFFFFFFFu;
+                }
+            }
+            D3D11_TEXTURE2D_DESC psrc_d = {};
+            psrc_d.Width = kPW; psrc_d.Height = kPH; psrc_d.MipLevels = 1; psrc_d.ArraySize = 1;
+            psrc_d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; psrc_d.SampleDesc.Count = 1;
+            psrc_d.Usage = D3D11_USAGE_DEFAULT; psrc_d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA psrc_init = { probe_bgra, kPW * 4, 0 };
+
+            D3D11_TEXTURE2D_DESC pdst_d = {};
+            pdst_d.Width = kPW; pdst_d.Height = kPH; pdst_d.MipLevels = 1; pdst_d.ArraySize = 1;
+            pdst_d.Format = DXGI_FORMAT_NV12; pdst_d.SampleDesc.Count = 1;
+            pdst_d.Usage = D3D11_USAGE_DEFAULT; pdst_d.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+            D3D11_TEXTURE2D_DESC pstg_d = pdst_d;
+            pstg_d.Usage = D3D11_USAGE_STAGING; pstg_d.BindFlags = 0; pstg_d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+            D3D11_VIDEO_PROCESSOR_CONTENT_DESC pcd = {};
+            pcd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+            pcd.InputWidth = kPW; pcd.InputHeight = kPH; pcd.OutputWidth = kPW; pcd.OutputHeight = kPH;
+            pcd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+            ComPtr<ID3D11Texture2D> psrc, pdst, pstg;
+            ComPtr<ID3D11VideoProcessorEnumerator> penum;
+            ComPtr<ID3D11VideoProcessor> pproc;
+            ComPtr<ID3D11VideoProcessorInputView> pinv;
+            ComPtr<ID3D11VideoProcessorOutputView> poutv;
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC pivd = {};
+            pivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC povd = {};
+            povd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+
+            if (SUCCEEDED(d3d_device_->CreateTexture2D(&psrc_d, &psrc_init, psrc.GetAddressOf())) &&
+                SUCCEEDED(d3d_device_->CreateTexture2D(&pdst_d, nullptr, pdst.GetAddressOf())) &&
+                SUCCEEDED(d3d_device_->CreateTexture2D(&pstg_d, nullptr, pstg.GetAddressOf())) &&
+                SUCCEEDED(video_dev_->CreateVideoProcessorEnumerator(&pcd, penum.GetAddressOf())) &&
+                SUCCEEDED(video_dev_->CreateVideoProcessor(penum.Get(), 0, pproc.GetAddressOf())) &&
+                SUCCEEDED(video_dev_->CreateVideoProcessorInputView(psrc.Get(), penum.Get(), &pivd, pinv.GetAddressOf())) &&
+                SUCCEEDED(video_dev_->CreateVideoProcessorOutputView(pdst.Get(), penum.Get(), &povd, poutv.GetAddressOf()))) {
+                video_ctx_->VideoProcessorSetStreamAutoProcessingMode(pproc.Get(), 0, FALSE);
+                if (vctx1) {
+                    vctx1->VideoProcessorSetStreamColorSpace1(pproc.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+                    vctx1->VideoProcessorSetOutputColorSpace1(
+                        pproc.Get(),
+                        vp_supports_full_709 ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+                                             : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+                } else {
+                    D3D11_VIDEO_PROCESSOR_COLOR_SPACE cs = {};
+                    cs.RGB_Range = 0; cs.YCbCr_Matrix = 1;
+                    cs.Nominal_Range = vp_supports_full_709 ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
+                                                            : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+                    video_ctx_->VideoProcessorSetStreamColorSpace(pproc.Get(), 0, &cs);
+                    video_ctx_->VideoProcessorSetOutputColorSpace(pproc.Get(), &cs);
+                }
+                D3D11_VIDEO_PROCESSOR_STREAM pstream = {};
+                pstream.Enable = TRUE;
+                pstream.pInputSurface = pinv.Get();
+                HRESULT hr_p = S_OK;
+                D3D11_MAPPED_SUBRESOURCE pmapped = {};
+                if (shared_ctx_mutex_) {
+                    std::lock_guard<std::mutex> clk(*shared_ctx_mutex_);
+                    hr_p = video_ctx_->VideoProcessorBlt(pproc.Get(), poutv.Get(), 0, 1, &pstream);
+                    if (SUCCEEDED(hr_p)) {
+                        d3d_context_->CopyResource(pstg.Get(), pdst.Get());
+                        hr_p = d3d_context_->Map(pstg.Get(), 0, D3D11_MAP_READ, 0, &pmapped);
+                        if (SUCCEEDED(hr_p)) {
+                            const uint8_t* row = static_cast<const uint8_t*>(pmapped.pData) + (kPH / 2) * pmapped.RowPitch;
+                            uint8_t y_blk = row[4];
+                            uint8_t y_wht = row[12];
+                            verified_flag = (y_wht >= 248 && y_blk <= 6) ? omni::FLAG_COLOR_FULL_709 : omni::FLAG_COLOR_LIMITED_709;
+                            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[MF-HW Stream %u] GPU VideoProcessor color probe: Y(black)=%u Y(white)=%u -> %s",
+                                         stream_id_, y_blk, y_wht,
+                                         verified_flag == omni::FLAG_COLOR_FULL_709 ? "BT.709 Full (0-255)" : "BT.709 Limited (16-235)");
+                            d3d_context_->Unmap(pstg.Get(), 0);
+                        }
+                    }
+                } else {
+                    hr_p = video_ctx_->VideoProcessorBlt(pproc.Get(), poutv.Get(), 0, 1, &pstream);
+                    if (SUCCEEDED(hr_p)) {
+                        d3d_context_->CopyResource(pstg.Get(), pdst.Get());
+                        hr_p = d3d_context_->Map(pstg.Get(), 0, D3D11_MAP_READ, 0, &pmapped);
+                        if (SUCCEEDED(hr_p)) {
+                            const uint8_t* row = static_cast<const uint8_t*>(pmapped.pData) + (kPH / 2) * pmapped.RowPitch;
+                            uint8_t y_blk = row[4];
+                            uint8_t y_wht = row[12];
+                            verified_flag = (y_wht >= 248 && y_blk <= 6) ? omni::FLAG_COLOR_FULL_709 : omni::FLAG_COLOR_LIMITED_709;
+                            OMNI_LOG_ENC(LOG_LEVEL_INFO, "[MF-HW Stream %u] GPU VideoProcessor color probe: Y(black)=%u Y(white)=%u -> %s",
+                                         stream_id_, y_blk, y_wht,
+                                         verified_flag == omni::FLAG_COLOR_FULL_709 ? "BT.709 Full (0-255)" : "BT.709 Limited (16-235)");
+                            d3d_context_->Unmap(pstg.Get(), 0);
+                        }
+                    }
+                }
+            }
+        }
+        sdr_color_flag_.store(verified_flag, std::memory_order_release);
 
         D3D11_TEXTURE2D_DESC ndesc = {};
         ndesc.Width = enc_w_;
@@ -1700,6 +1903,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     std::atomic<bool> emitting_idle_frame_{false};
     std::atomic<bool> is_hevc_{false};
     std::atomic<bool> is_hdr10_{false};
+    std::atomic<uint8_t> sdr_color_flag_{omni::FLAG_COLOR_FULL_709};
     bool input_is_fp16_ = false;
     bool use_mf_fallback_ = false;
     bool mf_started_ = false;

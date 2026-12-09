@@ -15,6 +15,7 @@
 #include "host_state.hpp"
 #include "input_routing.hpp"
 #include "logger.hpp"
+#include "nvenc_encoder.hpp"
 #include "peripheral_receiver.hpp"
 #include "power_policy.hpp"
 #include "protocol.h"
@@ -3057,6 +3058,59 @@ void TestSavedHostKeyBadgeAndTrustedFilter() {
     }
 }
 
+void TestBt709FullRangeBgraToNv12Accuracy() {
+    using omni::host::NvencD3D11Encoder;
+    // 10x2 surface exercises BOTH the 8-pixel SSE2 fast path (x=0..7) AND the 2-pixel scalar tail (x=8..9)
+    constexpr uint32_t W = 10, H = 2;
+    auto test_solid = [&](uint8_t r, uint8_t g, uint8_t b, uint8_t& y0, uint8_t& u0, uint8_t& v0,
+                          uint8_t& y_tail, uint8_t& u_tail, uint8_t& v_tail) {
+        std::vector<uint8_t> bgra(W * H * 4, 0);
+        for (uint32_t i = 0; i < W * H; ++i) {
+            bgra[i * 4 + 0] = b;
+            bgra[i * 4 + 1] = g;
+            bgra[i * 4 + 2] = r;
+            bgra[i * 4 + 3] = 255;
+        }
+        std::vector<uint8_t> nv12(W * H * 3 / 2, 0);
+        NvencD3D11Encoder::ConvertBgraToNv12Sse2(bgra.data(), W * 4, nv12.data(), W, H);
+        y0 = nv12[0];
+        y_tail = nv12[8];
+        u0 = nv12[W * H + 0];
+        v0 = nv12[W * H + 1];
+        u_tail = nv12[W * H + 8];
+        v_tail = nv12[W * H + 9];
+    };
+
+    uint8_t y = 0, u = 0, v = 0, yt = 0, ut = 0, vt = 0;
+    // Pure white (255,255,255) -> full-range Y=255, neutral UV=(128,128)
+    test_solid(255, 255, 255, y, u, v, yt, ut, vt);
+    OMNI_CHECK(y == 255 && u == 128 && v == 128 && yt == 255 && ut == 128 && vt == 128,
+               "BT.709 Full-Range white (255,255,255) must produce exact Y=255, U=128, V=128");
+
+    // Pure black (0,0,0) -> full-range Y=0, neutral UV=(128,128)
+    test_solid(0, 0, 0, y, u, v, yt, ut, vt);
+    OMNI_CHECK(y == 0 && u == 128 && v == 128 && yt == 0 && ut == 128 && vt == 128,
+               "BT.709 Full-Range black (0,0,0) must produce exact Y=0, U=128, V=128");
+
+    // Subtle GLPI/Bootstrap light-grey input border #DEE2E6 (222,226,230) must stay distinct from white
+    test_solid(222, 226, 230, y, u, v, yt, ut, vt);
+    OMNI_CHECK(y >= 224 && y <= 228 && y == yt && u == ut && v == vt,
+               "Light-grey UI border #DEE2E6 must map cleanly to ~226 without highlight clipping");
+
+    // Pale-blue section header #E9EFF5 (233,239,245) must stay distinct from pure white
+    test_solid(233, 239, 245, y, u, v, yt, ut, vt);
+    OMNI_CHECK(y >= 237 && y <= 240 && u > 128 && v < 128 && y == yt && u == ut && v == vt,
+               "Pale-blue UI banner #E9EFF5 must retain subtle luma (~238) and cool tint");
+
+    // Saturated blue (0,0,255) and red (255,0,0) must clamp U/V cleanly to [0,255] without SSE2 bleed
+    test_solid(0, 0, 255, y, u, v, yt, ut, vt);
+    OMNI_CHECK(u == 255 && v >= 114 && v <= 118 && y == yt && u == ut && v == vt,
+               "Pure blue (0,0,255) must clamp U=255 cleanly without overflowing into V");
+    test_solid(255, 0, 0, y, u, v, yt, ut, vt);
+    OMNI_CHECK(v == 255 && u >= 97 && u <= 101 && y == yt && u == ut && v == vt,
+               "Pure red (255,0,0) must clamp V=255 cleanly without overflowing into U");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     TestComputeRdpConnectPolicy();
@@ -3094,6 +3148,7 @@ int main() {
     TestLargeClipboardAndMultiLaunchContinuity();
     TestLowLatencyMotionAndConnectRecovery();
     TestSavedHostKeyBadgeAndTrustedFilter();
+    TestBt709FullRangeBgraToNv12Accuracy();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;
