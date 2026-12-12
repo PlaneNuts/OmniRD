@@ -836,11 +836,18 @@ private:
 
         HMODULE hCompiler = LoadLibraryA("d3dcompiler_47.dll");
         if (!hCompiler) return false;
+        // Keep d3dcompiler_47.dll mapped until AFTER vs_blob/ps_blob/err_blob are used and Released!
+        // Unloading before ID3DBlob::GetBufferSize/Release causes 0xC0000005 access violation when
+        // d3dcompiler_47.dll had refcount 1 (e.g. MttVDD FP16 displays on Hosts without prior loader ref).
+        struct CompilerDllGuard {
+            HMODULE mod = nullptr;
+            ~CompilerDllGuard() { if (mod) FreeLibrary(mod); }
+        } compiler_guard{ hCompiler };
+
         using PfnD3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*,
                                                ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
         auto pCompile = reinterpret_cast<PfnD3DCompile>(GetProcAddress(hCompiler, "D3DCompile"));
         if (!pCompile) {
-            FreeLibrary(hCompiler);
             return false;
         }
 
@@ -901,7 +908,6 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         const char* ps_src = output_hdr10_pq ? kHlslPsPq : kHlslPsSdr;
         HRESULT hr_ps = pCompile(ps_src, std::strlen(ps_src), "hdr_ps", nullptr, nullptr, "main", "ps_4_0",
                                  D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, ps_blob.GetAddressOf(), err_blob.ReleaseAndGetAddressOf());
-        FreeLibrary(hCompiler);
         if (FAILED(hr_vs) || !vs_blob || FAILED(hr_ps) || !ps_blob) return false;
 
         if (FAILED(d3d_device_->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, hdr_vs_.GetAddressOf())) ||

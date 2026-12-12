@@ -3109,6 +3109,38 @@ void TestBt709FullRangeBgraToNv12Accuracy() {
     test_solid(255, 0, 0, y, u, v, yt, ut, vt);
     OMNI_CHECK(v == 255 && u >= 97 && u <= 101 && y == yt && u == ut && v == vt,
                "Pure red (255,0,0) must clamp V=255 cleanly without overflowing into U");
+
+    // Regression test: FP16 HDR surface -> SDR tone-map shader init (d3dcompiler_47.dll must NOT be
+    // FreeLibrary'd before ID3DBlob::GetBufferSize/Release, which caused 0xC0000005 on MttVDD FP16 hosts).
+    {
+        Microsoft::WRL::ComPtr<ID3D11Device> dev;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                       D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1,
+                                       D3D11_SDK_VERSION, dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
+        if (FAILED(hr)) {
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1,
+                                   D3D11_SDK_VERSION, dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
+        }
+        if (SUCCEEDED(hr) && dev) {
+            D3D11_TEXTURE2D_DESC td = {};
+            td.Width = 640; td.Height = 360; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> fp16_tex;
+            if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, fp16_tex.GetAddressOf())) && fp16_tex) {
+                NvencD3D11Encoder enc(0);
+                enc.SetEncoderBackendPreference(omni::common::EncoderBackendPreference::Software);
+                bool init_ok = enc.Initialize(dev.Get(), fp16_tex.Get(), 640, 360, 60, 10'000'000, false);
+                OMNI_CHECK(init_ok, "NvencD3D11Encoder must initialize FP16->SDR tone-map pipeline cleanly without crashing");
+                enc.Shutdown();
+            }
+        }
+    }
 }
 
 int main() {
