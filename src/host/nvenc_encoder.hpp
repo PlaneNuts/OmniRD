@@ -947,7 +947,10 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         ID3D11ShaderResourceView* srvs[1] = { hdr_srv_.Get() };
         d3d_context_->IASetInputLayout(nullptr);
         d3d_context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        d3d_context_->RSSetState(nullptr);
         d3d_context_->RSSetViewports(1, &vp);
+        d3d_context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+        d3d_context_->OMSetDepthStencilState(nullptr, 0);
         d3d_context_->OMSetRenderTargets(1, rtvs, nullptr);
         d3d_context_->VSSetShader(hdr_vs_.Get(), nullptr, 0);
         d3d_context_->PSSetShader(hdr_ps_.Get(), nullptr, 0);

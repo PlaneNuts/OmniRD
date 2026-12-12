@@ -146,8 +146,9 @@ public:
             use_wgc_ = false;
             use_gdi_ = false;
             OMNI_LOG_CAP(LOG_LEVEL_INFO,
-                          "[Stream %u] Capture backend: DXGI Desktop Duplication (%ux%u @ %u Hz, pref=%s, vdd=%d)",
+                          "[Stream %u] Capture backend: DXGI Desktop Duplication (%ux%u @ %u Hz, fmt=%u, pref=%s, vdd=%d)",
                           info_.stream_id, tex_desc_.Width, tex_desc_.Height, info_.refresh_hz,
+                          static_cast<unsigned>(tex_desc_.Format),
                           omni::common::CaptureBackendPreferenceName(capture_pref_),
                           info_.is_parsec_vdd ? 1 : 0);
             return true;
@@ -460,6 +461,16 @@ private:
         return true;
     }
 
+    // Resolves the exact D3D11 target texture format for DXGI Desktop Duplication.
+    // IDXGIOutput5::DuplicateOutput1 with {B8G8R8A8_UNORM} and IDXGIOutput1::DuplicateOutput
+    // ALWAYS produce B8G8R8A8_UNORM frames in AcquireNextFrame even if dupl_desc.ModeDesc.Format
+    // reports R16G16B16A16_FLOAT on an HDR-capable virtual display (e.g. MttVDD 26.12.3).
+    // Matching target_texture_ to FP16 when AcquireNextFrame delivers BGRA8 causes CopyResource
+    // to silently fail (all-black screen).
+    static DXGI_FORMAT ResolveDxgiTargetFormat(bool requested_fp16_dupl1, DXGI_FORMAT dupl_mode_format) {
+        return omni::common::ResolveDxgiCaptureFormat(requested_fp16_dupl1, dupl_mode_format);
+    }
+
     bool InitDxgiDuplication() {
         duplication_.Reset();
 
@@ -502,14 +513,18 @@ private:
         }
 
         HRESULT hr = E_FAIL;
+        bool requested_fp16_dupl1 = false;
 
-        // Try IDXGIOutput5::DuplicateOutput1 first (request FP16 when output is in HDR10)
+        // Try IDXGIOutput5::DuplicateOutput1 first (request FP16 ONLY when output is actively in HDR10)
         ComPtr<IDXGIOutput5> output5;
         if (SUCCEEDED(output.As(&output5))) {
             if (output_is_hdr) {
                 const DXGI_FORMAT hdr_formats[] = { DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM };
                 hr = output5->DuplicateOutput1(
                     d3d_device_.Get(), 0, ARRAYSIZE(hdr_formats), hdr_formats, duplication_.GetAddressOf());
+                if (SUCCEEDED(hr)) {
+                    requested_fp16_dupl1 = true;
+                }
             } else {
                 const DXGI_FORMAT sdr_formats[] = { DXGI_FORMAT_B8G8R8A8_UNORM };
                 hr = output5->DuplicateOutput1(
@@ -517,8 +532,9 @@ private:
             }
         }
 
-        // Fallback to IDXGIOutput1::DuplicateOutput
+        // Fallback to IDXGIOutput1::DuplicateOutput (always delivers B8G8R8A8_UNORM)
         if (FAILED(hr)) {
+            requested_fp16_dupl1 = false;
             ComPtr<IDXGIOutput1> output1;
             if (SUCCEEDED(output.As(&output1))) {
                 hr = output1->DuplicateOutput(d3d_device_.Get(), duplication_.GetAddressOf());
@@ -532,9 +548,7 @@ private:
         DXGI_OUTDUPL_DESC dupl_desc = {};
         duplication_->GetDesc(&dupl_desc);
 
-        DXGI_FORMAT target_fmt = (dupl_desc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
-            ? DXGI_FORMAT_R16G16B16A16_FLOAT
-            : DXGI_FORMAT_B8G8R8A8_UNORM;
+        DXGI_FORMAT target_fmt = ResolveDxgiTargetFormat(requested_fp16_dupl1, dupl_desc.ModeDesc.Format);
         bool now_hdr = (target_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) && output_is_hdr;
         bool prev_hdr = is_hdr_active_.exchange(now_hdr, std::memory_order_release);
 
@@ -1585,7 +1599,40 @@ private:
                 if (SUCCEEDED(desktop_resource.As(&acquired_texture))) {
                     D3D11_TEXTURE2D_DESC acq_desc = {};
                     acquired_texture->GetDesc(&acq_desc);
-                    if (acq_desc.Width == tex_desc_.Width && acq_desc.Height == tex_desc_.Height && target_texture_) {
+                    if (acq_desc.Width == tex_desc_.Width &&
+                        acq_desc.Height == tex_desc_.Height &&
+                        acq_desc.Format != tex_desc_.Format &&
+                        (acq_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                         acq_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+                        // Self-heal any runtime DXGI format mismatch before CopyResource so a mismatch
+                        // can never silently no-op and stream pure black frames!
+                        OMNI_LOG_CAP(LOG_LEVEL_WARN,
+                                     "[Stream %u] DXGI acquired frame format (%u) != target (%u); adapting target texture & encoder...",
+                                     info_.stream_id, static_cast<unsigned>(acq_desc.Format),
+                                     static_cast<unsigned>(tex_desc_.Format));
+                        bool realloc_ok = false;
+                        {
+                            std::lock_guard<std::mutex> exec_lk(dispatch_exec_mutex_);
+                            {
+                                std::lock_guard<std::mutex> slk(encode_slot_mutex_);
+                                pending_encode_.valid = false;
+                                active_encode_slot_ = -1;
+                            }
+                            std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
+                            realloc_ok = AllocateTargetTexture(acq_desc.Width, acq_desc.Height, acq_desc.Format);
+                            if (realloc_ok) {
+                                is_hdr_active_.store(acq_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                                     std::memory_order_release);
+                            }
+                        }
+                        if (realloc_ok && res_change_callback_) {
+                            res_change_callback_(info_.stream_id, acq_desc.Width, acq_desc.Height);
+                        }
+                    }
+                    if (acq_desc.Width == tex_desc_.Width &&
+                        acq_desc.Height == tex_desc_.Height &&
+                        acq_desc.Format == tex_desc_.Format &&
+                        target_texture_) {
                         int64_t copy_t0 = QpcClock::NowMicroseconds();
                         int slot_idx = AcquireFreeCaptureSlot();
                         std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);

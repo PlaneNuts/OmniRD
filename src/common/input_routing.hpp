@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <dxgiformat.h>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -376,6 +377,19 @@ inline uint16_t ResolveHostReplyUdpPort(
         return sender_port;
     }
     return (declared_video_port != 0) ? declared_video_port : default_video_port;
+}
+
+// Resolves the exact D3D11 target texture format for DXGI Desktop Duplication.
+// IDXGIOutput5::DuplicateOutput1({B8G8R8A8_UNORM}) and IDXGIOutput1::DuplicateOutput ALWAYS
+// deliver B8G8R8A8_UNORM in AcquireNextFrame even when dupl_desc.ModeDesc.Format reports
+// R16G16B16A16_FLOAT on an HDR-capable virtual display (e.g. MttVDD 26.12.3). Allocating
+// target_texture_ as FP16 when AcquireNextFrame delivers BGRA8 causes D3D11 CopyResource to
+// silently no-op (all-black stream).
+inline DXGI_FORMAT ResolveDxgiCaptureFormat(bool requested_fp16_dupl1, DXGI_FORMAT dupl_mode_format) {
+    if (requested_fp16_dupl1 && dupl_mode_format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    }
+    return DXGI_FORMAT_B8G8R8A8_UNORM;
 }
 
 inline bool IsStandardExtendedKeyVk(uint32_t vk) {

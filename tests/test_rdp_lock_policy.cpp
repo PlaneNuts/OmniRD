@@ -3110,6 +3110,15 @@ void TestBt709FullRangeBgraToNv12Accuracy() {
     OMNI_CHECK(v == 255 && u >= 97 && u <= 101 && y == yt && u == ut && v == vt,
                "Pure red (255,0,0) must clamp V=255 cleanly without overflowing into U");
 
+    // Regression test: DXGI DuplicateOutput1({B8G8R8A8}) / DuplicateOutput v1 must ALWAYS allocate
+    // B8G8R8A8_UNORM even if dupl_desc.ModeDesc.Format reports R16G16B16A16_FLOAT on HDR-capable MttVDD.
+    OMNI_CHECK(omni::common::ResolveDxgiCaptureFormat(false, DXGI_FORMAT_R16G16B16A16_FLOAT) == DXGI_FORMAT_B8G8R8A8_UNORM,
+               "SDR DuplicateOutput1 / v1 fallback must never allocate FP16 target texture (prevents black CopyResource)");
+    OMNI_CHECK(omni::common::ResolveDxgiCaptureFormat(true, DXGI_FORMAT_R16G16B16A16_FLOAT) == DXGI_FORMAT_R16G16B16A16_FLOAT,
+               "HDR DuplicateOutput1 with FP16 mode must allocate FP16 target texture");
+    OMNI_CHECK(omni::common::ResolveDxgiCaptureFormat(true, DXGI_FORMAT_B8G8R8A8_UNORM) == DXGI_FORMAT_B8G8R8A8_UNORM,
+               "HDR DuplicateOutput1 with BGRA8 mode must allocate BGRA8 target texture");
+
     // Regression test: FP16 HDR surface -> SDR tone-map shader init (d3dcompiler_47.dll must NOT be
     // FreeLibrary'd before ID3DBlob::GetBufferSize/Release, which caused 0xC0000005 on MttVDD FP16 hosts).
     {
