@@ -511,6 +511,10 @@ private:
                  tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
 
         current_log_path_ = dir + "\\" + app_name_ + "_" + file_stamp + ".log";
+        if (GetFileAttributesA(current_log_path_.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            current_log_path_ = dir + "\\" + app_name_ + "_" + file_stamp + "_p" +
+                                std::to_string(GetCurrentProcessId()) + ".log";
+        }
 
         // Open with _fsopen using _SH_DENYNO so other processes (Notepad, VS Code, tail tools)
         // can open and read the log simultaneously without "file in use by another process" errors!

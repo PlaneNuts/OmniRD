@@ -1825,6 +1825,107 @@ void TestRdpResourcesParityAndSingleInstance() {
         primary.Release();
     }
 
+    // 6b. Multi-Instance Single-Tray Coordinator (Exclusive Tray Ownership, Failover & Broadcast Signaling)
+    {
+        std::string tray_mtx = "Local\\OmniRDTestTrayOwner_" + std::to_string(GetCurrentProcessId());
+        std::string tray_shm = "Local\\OmniRDTestTrayShm_" + std::to_string(GetCurrentProcessId());
+
+        ClientTrayCoordinator primary;
+        OMNI_CHECK(primary.Initialize(tray_mtx.c_str(), tray_shm.c_str()),
+                   "Primary tray coordinator must initialize");
+        OMNI_CHECK(primary.TryAcquireTrayOwnership() && primary.OwnsTray(),
+                   "Primary instance must acquire exclusive single-tray icon ownership");
+
+        // Second concurrent instance on another thread/process must NOT acquire a second tray icon
+        bool secondary_acquired_while_held = true;
+        bool secondary_saw_restore = false;
+        bool secondary_saw_restore_twice = true;
+        bool secondary_saw_close = false;
+        bool secondary_woke_hidden = false;
+        bool secondary_woke_visible = true;
+        bool secondary_woke_stale = true;
+        bool secondary_failover_ok = false;
+
+        std::atomic<bool> phase1_done{false};
+        std::atomic<bool> signals_sent{false};
+        std::atomic<bool> signals_checked{false};
+        std::atomic<bool> primary_released{false};
+
+        std::thread sec_thread([&]() {
+            ClientTrayCoordinator secondary;
+            secondary.Initialize(tray_mtx.c_str(), tray_shm.c_str());
+            secondary_acquired_while_held = secondary.TryAcquireTrayOwnership();
+            phase1_done.store(true, std::memory_order_release);
+
+            while (!signals_sent.load(std::memory_order_acquire)) Sleep(1);
+            secondary_saw_restore = secondary.PollRestoreAllRequested();
+            secondary_saw_restore_twice = secondary.PollRestoreAllRequested();
+            secondary_saw_close = secondary.PollCloseAllRequested();
+
+            // Primary marked itself as hidden idle launcher -> waking must succeed
+            secondary_woke_hidden = secondary.TryWakeHiddenIdleLauncher(GetCurrentProcessId() + 999);
+            signals_checked.store(true, std::memory_order_release);
+
+            while (!primary_released.load(std::memory_order_acquire)) Sleep(1);
+            // Primary cleared hidden flag and released tray ownership -> failover must succeed
+            secondary_woke_visible = secondary.TryWakeHiddenIdleLauncher(GetCurrentProcessId() + 999);
+            secondary.SetHiddenIdleLauncher(true, 0x7FFFFFF0u); // non-existent stale PID
+            secondary_woke_stale = secondary.TryWakeHiddenIdleLauncher(GetCurrentProcessId() + 999);
+            secondary_failover_ok = secondary.TryAcquireTrayOwnership() && secondary.OwnsTray();
+            secondary.Release();
+        });
+
+        while (!phase1_done.load(std::memory_order_acquire)) Sleep(1);
+        primary.SignalRestoreAll();
+        primary.SignalCloseAll();
+        primary.SetHiddenIdleLauncher(true);
+        OMNI_CHECK(!primary.PollRestoreAllRequested() && !primary.PollCloseAllRequested(),
+                   "SignalRestoreAll/SignalCloseAll must not spuriously re-trigger on signaling instance");
+        signals_sent.store(true, std::memory_order_release);
+
+        while (!signals_checked.load(std::memory_order_acquire)) Sleep(1);
+        OMNI_CHECK(primary.PollRestoreAllRequested(),
+                   "Hidden idle launcher must receive restore wake from secondary launch");
+        primary.SetHiddenIdleLauncher(false);
+        primary.Release();
+        primary_released.store(true, std::memory_order_release);
+        sec_thread.join();
+
+        OMNI_CHECK(!secondary_acquired_while_held,
+                   "Second concurrent client instance must NOT create a duplicate system tray icon");
+        OMNI_CHECK(secondary_saw_restore && !secondary_saw_restore_twice,
+                   "Secondary instance must receive broadcast Restore signal once");
+        OMNI_CHECK(secondary_saw_close,
+                   "Secondary instance must receive broadcast Close-All signal");
+        OMNI_CHECK(secondary_woke_hidden,
+                   "Launching client while an idle tray-hidden launcher exists must wake it");
+        OMNI_CHECK(!secondary_woke_visible,
+                   "Launching client when no idle tray-hidden launcher exists must open a new window");
+        OMNI_CHECK(!secondary_woke_stale,
+                   "Stale dead PID in hidden idle launcher slot must be ignored and cleared");
+        OMNI_CHECK(secondary_failover_ok,
+                   "Secondary instance must seamlessly take over single tray icon when primary exits");
+
+        // Crash / abandoned mutex failover test: thread acquires tray mutex and exits without ReleaseMutex
+        {
+            std::thread crash_thread([&]() {
+                HANDLE h = CreateMutexA(nullptr, FALSE, tray_mtx.c_str());
+                if (h) {
+                    WaitForSingleObject(h, 0);
+                    // Intentionally exit thread without ReleaseMutex to simulate process crash
+                    CloseHandle(h);
+                }
+            });
+            crash_thread.join();
+
+            ClientTrayCoordinator survivor;
+            OMNI_CHECK(survivor.Initialize(tray_mtx.c_str(), tray_shm.c_str()) &&
+                       survivor.TryAcquireTrayOwnership() && survivor.OwnsTray(),
+                       "Surviving client instance must recover tray ownership after WAIT_ABANDONED crash");
+            survivor.Release();
+        }
+    }
+
     // 7. Passthrough Defaults (Everything enabled except Drives)
     {
         ClientAppSettings def_app;

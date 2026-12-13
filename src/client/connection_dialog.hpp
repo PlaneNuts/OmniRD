@@ -87,10 +87,12 @@ struct ClientConnectionConfig {
 class ClientLauncherDialog {
 public:
     static bool Show(ClientConnectionConfig& config,
-                     omni::common::ClientSingleInstanceGuard* single_instance = nullptr) {
+                     omni::common::ClientTrayCoordinator* tray_coord = nullptr,
+                     omni::common::ClientTrayController* tray_ctrl = nullptr) {
         s_config_ = config;
         s_config_.accepted = false;
-        s_single_instance_ = single_instance;
+        s_tray_coord_ = tray_coord;
+        s_tray_ = tray_ctrl;
         switch (config.initial_tab) {
             case 1:  s_active_tab_ = Tab::HostServer; break;
             case 2:  s_active_tab_ = Tab::Settings;   break;
@@ -183,13 +185,18 @@ public:
         omni::common::ApplyModernWindowChrome(hwnd, s_palette_, omni::common::ScaleDpi(14, s_dpi_), true);
         omni::common::ApplyControlThemeRecursive(hwnd, s_palette_.is_dark);
 
-        s_tray_.SetNotifyTarget(hwnd, WM_TRAY_NOTIFY);
-        s_tray_.EnsureCreated(false, s_config_.start_in_tray
-            ? "Omni Remote Desktop (Click to Open)"
-            : "Omni Remote Desktop");
+        if (s_tray_ && (!s_tray_coord_ || s_tray_coord_->OwnsTray())) {
+            s_tray_->SetNotifyTarget(hwnd, WM_TRAY_NOTIFY);
+            s_tray_->EnsureCreated(false, s_config_.start_in_tray
+                ? "Omni Remote Desktop (Click to Open)"
+                : "Omni Remote Desktop");
+        }
         if (!s_config_.start_in_tray) {
+            if (s_tray_coord_) s_tray_coord_->SetHiddenIdleLauncher(false);
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
+        } else {
+            if (s_tray_coord_) s_tray_coord_->SetHiddenIdleLauncher(true);
         }
 
         SetTimer(hwnd, 1, 250, nullptr);
@@ -220,7 +227,10 @@ public:
             }
         }
 
-        s_tray_.Destroy();
+        if (s_tray_coord_) s_tray_coord_->SetHiddenIdleLauncher(false);
+        if (s_tray_) s_tray_->SetNotifyTarget(nullptr, 0);
+        s_tray_ = nullptr;
+        s_tray_coord_ = nullptr;
         s_hwnd_ = nullptr;
         config = s_config_;
         return s_config_.accepted;
@@ -401,15 +411,31 @@ private:
     static constexpr UINT WM_TRAY_NOTIFY           = WM_APP + 78;
 
     static bool HandleTrayAction(HWND hwnd) {
-        auto tray_act = s_tray_.ConsumeAction();
+        if (!s_tray_ || (s_tray_coord_ && !s_tray_coord_->OwnsTray())) {
+            return false;
+        }
+        auto tray_act = s_tray_->ConsumeAction();
         if (tray_act == omni::common::ClientTrayAction::Restore) {
-            s_tray_.EnsureCreated(false, "Omni Remote Desktop");
+            if (s_tray_coord_) {
+                s_tray_coord_->SignalRestoreAll();
+                s_tray_coord_->SetHiddenIdleLauncher(false);
+            }
+            s_tray_->EnsureCreated(false, "Omni Remote Desktop");
             if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
             return false;
         }
+        if (tray_act == omni::common::ClientTrayAction::NewWindow) {
+            OMNI_LOG_ACT("TrayNewConnectionWindow");
+            omni::common::LaunchNewClientInstance(s_config_.allow_mirror_mode);
+            return false;
+        }
         if (tray_act == omni::common::ClientTrayAction::Exit) {
+            if (s_tray_coord_) {
+                s_tray_coord_->SignalCloseAll();
+                s_tray_coord_->SetHiddenIdleLauncher(false);
+            }
             s_config_.accepted = false;
             DestroyWindow(hwnd);
             return true;
@@ -1585,9 +1611,22 @@ private:
         return true;
     }
 
-    static void MinimizeLauncherToTray(HWND hwnd) {
+    static void HideLauncherToTray(HWND hwnd) {
         ShowWindow(hwnd, SW_HIDE);
-        s_tray_.EnsureCreated(false, "Omni Remote Desktop (Click to Open)");
+        if (s_tray_coord_) s_tray_coord_->SetHiddenIdleLauncher(true);
+        if (s_tray_ && (!s_tray_coord_ || s_tray_coord_->OwnsTray())) {
+            s_tray_->EnsureCreated(false, "Omni Remote Desktop (Click to Open)");
+        }
+    }
+
+    static void HandleLauncherCloseOrCancel(HWND hwnd) {
+        if (s_tray_coord_ && s_tray_coord_->OwnsTray()) {
+            HideLauncherToTray(hwnd);
+        } else {
+            if (s_tray_coord_) s_tray_coord_->SetHiddenIdleLauncher(false);
+            s_config_.accepted = false;
+            DestroyWindow(hwnd);
+        }
     }
 
     static void CreateHostsControls(HWND hwnd) {
@@ -2476,10 +2515,10 @@ private:
                 POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
                 auto hit = omni::common::HitTestTopBarButtons(top_lay, pt);
                 if (hit == omni::common::TopBarBtn::Close) {
-                    MinimizeLauncherToTray(hwnd);
+                    HandleLauncherCloseOrCancel(hwnd);
                 } else if (hit == omni::common::TopBarBtn::Minimize) {
                     if (s_store_.app_settings.minimize_to_tray) {
-                        MinimizeLauncherToTray(hwnd);
+                        HideLauncherToTray(hwnd);
                     } else {
                         ShowWindow(hwnd, SW_MINIMIZE);
                     }
@@ -2614,8 +2653,7 @@ private:
 
             case WM_SYSCOMMAND:
                 if ((wparam & 0xFFF0) == SC_MINIMIZE && s_store_.app_settings.minimize_to_tray) {
-                    ShowWindow(hwnd, SW_HIDE);
-                    s_tray_.EnsureCreated(false, "Omni Remote Desktop (Click to Open)");
+                    HideLauncherToTray(hwnd);
                     return 0;
                 }
                 break;
@@ -2625,11 +2663,29 @@ private:
                 return 0;
 
             case WM_TIMER:
-                if (s_single_instance_ && s_single_instance_->PollRestoreRequested()) {
-                    s_tray_.EnsureCreated(false, "Omni Remote Desktop");
+                if (s_tray_coord_ && s_tray_coord_->PollCloseAllRequested()) {
+                    s_tray_coord_->SetHiddenIdleLauncher(false);
+                    s_config_.accepted = false;
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+                if (s_tray_coord_ && s_tray_coord_->PollRestoreAllRequested()) {
+                    s_tray_coord_->SetHiddenIdleLauncher(false);
+                    if (s_tray_ && s_tray_coord_->OwnsTray()) {
+                        s_tray_->EnsureCreated(false, "Omni Remote Desktop");
+                    }
                     if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
                     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
                     SetForegroundWindow(hwnd);
+                }
+                if (s_tray_coord_ && s_tray_ && !s_tray_coord_->OwnsTray()) {
+                    if (s_tray_coord_->TryAcquireTrayOwnership()) {
+                        s_tray_->SetNotifyTarget(hwnd, WM_TRAY_NOTIFY);
+                        s_tray_->EnsureCreated(false, IsWindowVisible(hwnd)
+                            ? "Omni Remote Desktop"
+                            : "Omni Remote Desktop (Click to Open)");
+                        OMNI_LOG_INFO("Acquired single system tray icon ownership (launcher)");
+                    }
                 }
                 if (HandleTrayAction(hwnd)) {
                     return 0;
@@ -2997,8 +3053,8 @@ private:
                         s_host_feedback_ticks_ = 6;
                     }
                 } else if (id == IDC_BTN_CANCEL || id == IDC_BTN_HOST_CLOSE) {
-                    OMNI_LOG_ACT("LauncherMinimizeToTrayFromButton");
-                    MinimizeLauncherToTray(hwnd);
+                    OMNI_LOG_ACT("LauncherCloseOrMinimizeFromButton");
+                    HandleLauncherCloseOrCancel(hwnd);
                 } else if (id == IDC_BTN_LOCAL_RES) {
                     ShowLocalResourcesModal(hwnd);
                 } else if (id == IDC_CHK_MIN_TRAY) {
@@ -3105,12 +3161,13 @@ private:
             }
 
             case WM_CLOSE:
-                OMNI_LOG_ACT("LauncherCloseMinimizeToTray");
-                MinimizeLauncherToTray(hwnd);
+                OMNI_LOG_ACT("LauncherCloseRequested");
+                HandleLauncherCloseOrCancel(hwnd);
                 return 0;
 
             case WM_DESTROY:
-                s_tray_.Destroy();
+                if (s_tray_coord_) s_tray_coord_->SetHiddenIdleLauncher(false);
+                if (s_tray_) s_tray_->SetNotifyTarget(nullptr, 0);
                 s_tab_hosts_ctrls_.clear();
                 s_tab_host_srv_ctrls_.clear();
                 s_tab_settings_ctrls_.clear();
@@ -3211,8 +3268,8 @@ private:
     static inline HWND s_chk_console_ = nullptr;
     static inline HWND s_chk_enhanced_log_ = nullptr;
     static inline HWND s_chk_min_tray_ = nullptr;
-    static inline omni::common::ClientSingleInstanceGuard* s_single_instance_ = nullptr;
-    static inline omni::common::ClientTrayController s_tray_{};
+    static inline omni::common::ClientTrayCoordinator* s_tray_coord_ = nullptr;
+    static inline omni::common::ClientTrayController* s_tray_ = nullptr;
     static inline HWND s_lbl_set_status_ = nullptr;
     static inline HWND s_btn_save_set_ = nullptr;
 

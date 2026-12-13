@@ -1184,6 +1184,7 @@ int main(int argc, char* argv[]) {
     bool minimize_to_tray = false;
     bool start_in_tray = false;
     bool allow_multiple = false;
+    bool force_new_window = false;
     bool admin_mode = false;
     bool show_debug_console = false;
     bool show_fps_hud = false;
@@ -1244,6 +1245,8 @@ int main(int argc, char* argv[]) {
             minimize_to_tray = true;
         } else if (arg == "--tray") {
             start_in_tray = true;
+        } else if (arg == "--new-window") {
+            force_new_window = true;
         } else if (arg == "--allow-multiple") {
             allow_multiple = true;
         } else if (_stricmp(arg.c_str(), "-admin") == 0 || _stricmp(arg.c_str(), "--admin") == 0) {
@@ -1278,16 +1281,26 @@ int main(int argc, char* argv[]) {
     }
 
     const bool is_interactive_gui = (duration_seconds == 0 && !allow_multiple);
-    omni::common::ClientSingleInstanceGuard single_instance;
-    if (is_interactive_gui &&
-        !single_instance.AcquireOrSignalExisting(
-            omni::common::kClientGuiMutexName,
-            omni::common::kClientGuiRestoreEv,
-            !start_in_tray)) {
-        OMNI_LOG_INFO("Another Omni RD Client GUI instance is already open; %s and exiting.",
-                      start_in_tray ? "skipping tray duplicate" : "signaled restore");
-        timeEndPeriod(1);
-        return 0;
+    // Destroy order matters: app_tray (NIM_DELETE) runs BEFORE tray_coord releases the mutex
+    // so there is zero overlap of two system tray icons during ownership failover.
+    omni::common::ClientTrayCoordinator tray_coord;
+    omni::common::ClientTrayController app_tray;
+    if (is_interactive_gui) {
+        tray_coord.Initialize();
+        bool owns_tray = tray_coord.TryAcquireTrayOwnership();
+        if (start_in_tray && !owns_tray) {
+            OMNI_LOG_INFO("Another Omni RD instance already owns the system tray icon; skipping duplicate --tray launch.");
+            timeEndPeriod(1);
+            return 0;
+        }
+        if (!owns_tray && !start_in_tray && !force_new_window && show_launcher_gui &&
+            tray_coord.TryWakeHiddenIdleLauncher()) {
+            OMNI_LOG_INFO("Signaled existing idle tray Launcher window to restore and exiting.");
+            timeEndPeriod(1);
+            return 0;
+        }
+        OMNI_LOG_INFO("Multi-instance client ready (tray_owner=%s, force_new_window=%s)",
+                      owns_tray ? "YES" : "NO", force_new_window ? "YES" : "NO");
     }
 
     if (duration_seconds > 0) {
@@ -1381,7 +1394,10 @@ int main(int argc, char* argv[]) {
             cfg.initial_tab = initial_tab;
             initial_tab = 0; // subsequent disconnects return to Connect tab by default
 
-            if (!ClientLauncherDialog::Show(cfg, is_interactive_gui ? &single_instance : nullptr)) {
+            if (!ClientLauncherDialog::Show(
+                    cfg,
+                    is_interactive_gui ? &tray_coord : nullptr,
+                    is_interactive_gui ? &app_tray : nullptr)) {
                 break; // User clicked Cancel or closed the Launcher Dialog
             }
 
@@ -1425,6 +1441,11 @@ int main(int argc, char* argv[]) {
             win_password = cfg.win_password;
             conn_string_input = cfg.conn_string_input;
             DebugConsole::SetVisible(cfg.show_debug_console);
+        }
+
+        if (is_interactive_gui && tray_coord.OwnsTray()) {
+            std::string tip = "Omni RD - Connecting to " + host_ip + "...";
+            app_tray.EnsureCreated(false, tip.c_str());
         }
 
         const omni::common::ThemePalette session_palette = omni::common::GetActiveThemePalette();
@@ -2469,10 +2490,9 @@ int main(int argc, char* argv[]) {
         }
 
         // 4.6 Install WH_KEYBOARD_LL hook when running interactive session so Win/Alt+Tab follow RDP rule
-        omni::common::ClientTrayController session_tray;
-        if (is_interactive_gui) {
+        if (is_interactive_gui && tray_coord.OwnsTray()) {
             std::string tip = "Omni RD - Connected to " + host_ip;
-            session_tray.EnsureCreated(true, tip.c_str());
+            app_tray.EnsureCreated(true, tip.c_str());
         }
         {
             std::lock_guard<std::mutex> lk(g_winkey_ctx.mtx);
@@ -2498,7 +2518,8 @@ int main(int argc, char* argv[]) {
             g_winkey_ctx.hook = SetWindowsHookExA(WH_KEYBOARD_LL, OmniLowLevelKeyboardProc, GetModuleHandleA(nullptr), 0);
         }
 
-        std::printf("[Client] Listening on UDP :%u | Connected to Host %s:%u\n", video_port, host_ip.c_str(), input_port);
+        std::printf("[Client] Listening on UDP :%u | Connected to Host %s:%u\n",
+                    net_engine.GetLocalVideoPort(), host_ip.c_str(), input_port);
         std::printf("[Client] Hotkeys: F5=Crisp Sharpen | F6=FullScreen | F7=FPS/Latency HUD | F8=Mouse Lock | F9=Force Keyframe | F11=Borderless | F12=Debug Console\n\n");
 
         // 5. Main Low-Latency SDL3 Event & Render Loop
@@ -2837,6 +2858,7 @@ int main(int argc, char* argv[]) {
         last_main_loop_us.store(QpcClock::NowMicroseconds(), std::memory_order_relaxed);
         int64_t prev_pump_us = 0, prev_periph_us = 0, prev_present_us = 0, prev_wait_us = 0;
         int64_t last_stall_log_us = 0;
+        auto last_tray_owner_poll_tp = std::chrono::steady_clock::now();
 
         while (running) {
             int64_t loop_tick_us = QpcClock::NowMicroseconds();
@@ -2866,9 +2888,9 @@ int main(int argc, char* argv[]) {
             prev_present_us = 0;
             prev_wait_us = 0;
             auto restore_session_windows = [&]() {
-                if (is_interactive_gui) {
+                if (is_interactive_gui && tray_coord.OwnsTray()) {
                     std::string tip = "Omni RD - Connected to " + host_ip;
-                    session_tray.EnsureCreated(true, tip.c_str());
+                    app_tray.EnsureCreated(true, tip.c_str());
                 }
                 for (const auto& s : streams) {
                     if (!s->window) continue;
@@ -2882,23 +2904,49 @@ int main(int argc, char* argv[]) {
                     SDL_RaiseWindow(s->window);
                 }
             };
-            if (is_interactive_gui && single_instance.PollRestoreRequested()) {
-                restore_session_windows();
-            }
-            {
-                auto tray_act = session_tray.ConsumeAction();
-                if (tray_act == omni::common::ClientTrayAction::Restore) {
-                    restore_session_windows();
-                } else if (tray_act == omni::common::ClientTrayAction::Disconnect) {
-                    net_engine.SendDisconnect();
-                    disconnect_to_launcher = show_launcher_gui;
-                    running = false;
-                    break;
-                } else if (tray_act == omni::common::ClientTrayAction::Exit) {
+            if (is_interactive_gui) {
+                if (tray_coord.PollCloseAllRequested()) {
+                    OMNI_LOG_ACT("SessionDisconnect: reason=tray_close_all");
                     net_engine.SendDisconnect();
                     disconnect_to_launcher = false;
                     running = false;
                     break;
+                }
+                if (tray_coord.PollRestoreAllRequested()) {
+                    restore_session_windows();
+                }
+                if (!tray_coord.OwnsTray()) {
+                    auto tray_poll_now = std::chrono::steady_clock::now();
+                    if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                            tray_poll_now - last_tray_owner_poll_tp).count() >= 250) {
+                        last_tray_owner_poll_tp = tray_poll_now;
+                        if (tray_coord.TryAcquireTrayOwnership()) {
+                            std::string tip = "Omni RD - Connected to " + host_ip;
+                            app_tray.EnsureCreated(true, tip.c_str());
+                            OMNI_LOG_INFO("Acquired single system tray icon ownership (session: %s)", host_ip.c_str());
+                        }
+                    }
+                }
+                if (tray_coord.OwnsTray()) {
+                    auto tray_act = app_tray.ConsumeAction();
+                    if (tray_act == omni::common::ClientTrayAction::Restore) {
+                        tray_coord.SignalRestoreAll();
+                        restore_session_windows();
+                    } else if (tray_act == omni::common::ClientTrayAction::NewWindow) {
+                        OMNI_LOG_ACT("TrayNewConnectionWindow");
+                        omni::common::LaunchNewClientInstance(admin_mode);
+                    } else if (tray_act == omni::common::ClientTrayAction::Disconnect) {
+                        net_engine.SendDisconnect();
+                        disconnect_to_launcher = show_launcher_gui;
+                        running = false;
+                        break;
+                    } else if (tray_act == omni::common::ClientTrayAction::Exit) {
+                        tray_coord.SignalCloseAll();
+                        net_engine.SendDisconnect();
+                        disconnect_to_launcher = false;
+                        running = false;
+                        break;
+                    }
                 }
             }
             {
@@ -2991,8 +3039,10 @@ int main(int argc, char* argv[]) {
                             for (const auto& s : streams) {
                                 if (s->window) SDL_HideWindow(s->window);
                             }
-                            std::string tip = "Omni RD - Connected to " + host_ip;
-                            session_tray.EnsureCreated(true, tip.c_str());
+                            if (is_interactive_gui && tray_coord.OwnsTray()) {
+                                std::string tip = "Omni RD - Connected to " + host_ip;
+                                app_tray.EnsureCreated(true, tip.c_str());
+                            }
                             OMNI_LOG_ACT("SessionMinimizedToTray");
                         }
                         break;
@@ -3927,7 +3977,9 @@ int main(int argc, char* argv[]) {
             g_winkey_ctx.stream_input_locked.clear();
             g_winkey_ctx.remote_keys_down.fill(false);
         }
-        session_tray.Destroy();
+        if (is_interactive_gui && tray_coord.OwnsTray() && disconnect_to_launcher && show_launcher_gui) {
+            app_tray.EnsureCreated(false, "Omni Remote Desktop");
+        }
         tcp_res_client.Stop();
         peripherals.Shutdown();
 

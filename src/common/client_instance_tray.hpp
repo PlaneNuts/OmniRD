@@ -17,8 +17,170 @@
 
 namespace omni::common {
 
-constexpr const char* kClientGuiMutexName   = "Local\\OmniRDClientGuiSingleton";
-constexpr const char* kClientGuiRestoreEv   = "Local\\OmniRDClientRestoreEvent";
+constexpr const char* kClientGuiMutexName        = "Local\\OmniRDClientGuiSingleton";
+constexpr const char* kClientGuiRestoreEv        = "Local\\OmniRDClientRestoreEvent";
+constexpr const char* kClientTrayOwnerMutexName  = "Local\\OmniRDClientTrayOwner";
+constexpr const char* kClientTraySharedMemName   = "Local\\OmniRDClientTraySharedState";
+
+struct ClientTraySharedState {
+    volatile LONG restore_all_seq;
+    volatile LONG close_all_seq;
+    volatile LONG hidden_idle_launcher_pid;
+    volatile LONG reserved[5];
+};
+
+// Coordinates multiple concurrent interactive Omni RD client processes while guaranteeing
+// that at most ONE process owns the Windows System Tray icon at any time, with automatic
+// failover if the tray-owning instance exits and cross-instance Restore / Close signaling.
+class ClientTrayCoordinator {
+public:
+    ClientTrayCoordinator() = default;
+    ~ClientTrayCoordinator() { Release(); }
+
+    ClientTrayCoordinator(const ClientTrayCoordinator&) = delete;
+    ClientTrayCoordinator& operator=(const ClientTrayCoordinator&) = delete;
+
+    bool Initialize(const char* owner_mutex_name = kClientTrayOwnerMutexName,
+                    const char* shared_mem_name = kClientTraySharedMemName) {
+        Release();
+        tray_mutex_ = CreateMutexA(nullptr, FALSE, owner_mutex_name);
+        shared_map_ = CreateFileMappingA(
+            INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+            static_cast<DWORD>(sizeof(ClientTraySharedState)), shared_mem_name);
+        if (shared_map_) {
+            shared_ = static_cast<ClientTraySharedState*>(
+                MapViewOfFile(shared_map_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ClientTraySharedState)));
+            if (shared_) {
+                last_restore_seq_ = InterlockedCompareExchange(&shared_->restore_all_seq, 0, 0);
+                last_close_seq_   = InterlockedCompareExchange(&shared_->close_all_seq, 0, 0);
+            }
+        }
+        return tray_mutex_ != nullptr;
+    }
+
+    // Attempts to claim exclusive ownership of the single system tray icon without blocking.
+    // Returns true if this process now owns the tray icon (either previously acquired or newly acquired).
+    bool TryAcquireTrayOwnership() {
+        if (owns_tray_) return true;
+        if (!tray_mutex_) return false;
+        DWORD wr = WaitForSingleObject(tray_mutex_, 0);
+        if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED) {
+            owns_tray_ = true;
+            owner_tid_ = GetCurrentThreadId();
+            return true;
+        }
+        return false;
+    }
+
+    bool OwnsTray() const { return owns_tray_; }
+
+    // Records whether this process is currently an idle Launcher hidden in the system tray.
+    void SetHiddenIdleLauncher(bool hidden, DWORD pid_override = 0) {
+        if (!shared_) return;
+        LONG my_pid = static_cast<LONG>(pid_override ? pid_override : GetCurrentProcessId());
+        if (hidden) {
+            InterlockedExchange(&shared_->hidden_idle_launcher_pid, my_pid);
+        } else {
+            InterlockedCompareExchange(&shared_->hidden_idle_launcher_pid, 0, my_pid);
+        }
+    }
+
+    // If another live process is currently an idle hidden-in-tray Launcher, signals it to show
+    // and returns true. Cleans up stale PIDs automatically if the process no longer exists.
+    bool TryWakeHiddenIdleLauncher(DWORD self_pid_override = 0) {
+        if (!shared_) return false;
+        DWORD my_pid = self_pid_override ? self_pid_override : GetCurrentProcessId();
+        LONG raw_pid = InterlockedCompareExchange(&shared_->hidden_idle_launcher_pid, 0, 0);
+        DWORD target_pid = static_cast<DWORD>(raw_pid);
+        if (target_pid == 0 || target_pid == my_pid) {
+            return false;
+        }
+        HANDLE hp = OpenProcess(SYNCHRONIZE, FALSE, target_pid);
+        bool alive = false;
+        if (hp) {
+            alive = (WaitForSingleObject(hp, 0) == WAIT_TIMEOUT);
+            CloseHandle(hp);
+        }
+        if (!alive) {
+            InterlockedCompareExchange(&shared_->hidden_idle_launcher_pid, 0, raw_pid);
+            return false;
+        }
+        SignalRestoreAll();
+        return true;
+    }
+
+    void SignalRestoreAll() {
+        if (!shared_) return;
+        last_restore_seq_ = InterlockedIncrement(&shared_->restore_all_seq);
+    }
+
+    bool PollRestoreAllRequested() {
+        if (!shared_) return false;
+        LONG cur = InterlockedCompareExchange(&shared_->restore_all_seq, 0, 0);
+        if (cur != last_restore_seq_) {
+            last_restore_seq_ = cur;
+            return true;
+        }
+        return false;
+    }
+
+    void SignalCloseAll() {
+        if (!shared_) return;
+        last_close_seq_ = InterlockedIncrement(&shared_->close_all_seq);
+    }
+
+    bool PollCloseAllRequested() {
+        if (!shared_) return false;
+        LONG cur = InterlockedCompareExchange(&shared_->close_all_seq, 0, 0);
+        if (cur != last_close_seq_) {
+            last_close_seq_ = cur;
+            return true;
+        }
+        return false;
+    }
+
+    void Release() {
+        SetHiddenIdleLauncher(false);
+        if (owns_tray_ && tray_mutex_) {
+            if (owner_tid_ == GetCurrentThreadId()) {
+                ReleaseMutex(tray_mutex_);
+            }
+            owns_tray_ = false;
+            owner_tid_ = 0;
+        }
+        if (shared_) {
+            UnmapViewOfFile(shared_);
+            shared_ = nullptr;
+        }
+        if (shared_map_) {
+            CloseHandle(shared_map_);
+            shared_map_ = nullptr;
+        }
+        if (tray_mutex_) {
+            CloseHandle(tray_mutex_);
+            tray_mutex_ = nullptr;
+        }
+    }
+
+private:
+    HANDLE tray_mutex_ = nullptr;
+    HANDLE shared_map_ = nullptr;
+    ClientTraySharedState* shared_ = nullptr;
+    bool owns_tray_ = false;
+    DWORD owner_tid_ = 0;
+    LONG last_restore_seq_ = 0;
+    LONG last_close_seq_ = 0;
+};
+
+inline bool LaunchNewClientInstance(bool admin_mode = false) {
+    char exe_path[MAX_PATH] = {};
+    if (GetModuleFileNameA(nullptr, exe_path, MAX_PATH) == 0) {
+        return false;
+    }
+    std::string args = admin_mode ? "--new-window -admin" : "--new-window";
+    HINSTANCE res = ShellExecuteA(nullptr, "open", exe_path, args.c_str(), nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<INT_PTR>(res) > 32;
+}
 
 class ClientSingleInstanceGuard {
 public:
@@ -78,7 +240,8 @@ enum class ClientTrayAction : int {
     None = 0,
     Restore = 1,
     Disconnect = 2,
-    Exit = 3
+    Exit = 3,
+    NewWindow = 4
 };
 
 class ClientTrayController {
@@ -171,6 +334,7 @@ private:
     static constexpr UINT kCmdRestore      = 1001;
     static constexpr UINT kCmdDisconnect   = 1002;
     static constexpr UINT kCmdExit         = 1003;
+    static constexpr UINT kCmdNewWindow    = 1004;
 
     void QueueAction(ClientTrayAction act) {
         pending_action_.store(static_cast<int>(act), std::memory_order_release);
@@ -199,7 +363,8 @@ private:
                 GetCursorPos(&pt);
                 HMENU menu = CreatePopupMenu();
                 if (menu) {
-                    AppendMenuA(menu, MF_STRING, kCmdRestore, "Open / Restore Omni RD Window");
+                    AppendMenuA(menu, MF_STRING, kCmdRestore, "Open / Restore Omni RD Windows");
+                    AppendMenuA(menu, MF_STRING, kCmdNewWindow, "New Connection Window");
                     if (self->show_disconnect_) {
                         AppendMenuA(menu, MF_STRING, kCmdDisconnect, "Disconnect Session");
                     }
@@ -210,6 +375,8 @@ private:
                     DestroyMenu(menu);
                     if (cmd == kCmdRestore) {
                         self->QueueAction(ClientTrayAction::Restore);
+                    } else if (cmd == kCmdNewWindow) {
+                        self->QueueAction(ClientTrayAction::NewWindow);
                     } else if (cmd == kCmdDisconnect) {
                         self->QueueAction(ClientTrayAction::Disconnect);
                     } else if (cmd == kCmdExit) {
