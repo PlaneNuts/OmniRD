@@ -1503,26 +1503,34 @@ public:
         return parsec_devs;
     }
 
-    // Builds a valid DEVMODEA for a display adapter (even when currently detached from desktop).
-    static bool BuildTargetDevMode(const char* dev_name, int width, int height, int hz, LONG pos_x, LONG pos_y, DEVMODEA& out_dm) {
+    // Builds a valid DEVMODEA for a display adapter (even when currently detached from desktop),
+    // supporting both Landscape (DMDO_DEFAULT) and Portrait (DMDO_90 / DMDO_270) orientations.
+    static bool BuildTargetDevMode(const char* dev_name, int width, int height, int hz,
+                                   LONG pos_x, LONG pos_y, DEVMODEA& out_dm,
+                                   DWORD orientation = DMDO_DEFAULT) {
         ZeroMemory(&out_dm, sizeof(out_dm));
         out_dm.dmSize = sizeof(out_dm);
 
         DEVMODEA exact_mode = {};
         DEVMODEA same_res_60 = {};
+        DEVMODEA swapped_mode = {};
         DEVMODEA first_valid = {};
         bool has_exact = false;
         bool has_res60 = false;
+        bool has_swapped = false;
         bool has_first = false;
+        const bool is_90_or_270 = (orientation == DMDO_90 || orientation == DMDO_270);
 
         DEVMODEA cand = {};
         cand.dmSize = sizeof(cand);
-        for (DWORD m = 0; EnumDisplaySettingsA(dev_name, m, &cand); ++m) {
-            if (!has_first && cand.dmPelsWidth >= 640 && cand.dmPelsHeight >= 480) {
+        for (DWORD m = 0; EnumDisplaySettingsExA(dev_name, m, &cand, EDS_ROTATEDMODE); ++m) {
+            if (!has_first && cand.dmPelsWidth >= 480 && cand.dmPelsHeight >= 480) {
                 first_valid = cand;
                 has_first = true;
             }
-            if (static_cast<int>(cand.dmPelsWidth) == width && static_cast<int>(cand.dmPelsHeight) == height) {
+            if (static_cast<int>(cand.dmPelsWidth) == width &&
+                static_cast<int>(cand.dmPelsHeight) == height &&
+                cand.dmDisplayOrientation == orientation) {
                 if (static_cast<int>(cand.dmDisplayFrequency) == hz) {
                     exact_mode = cand;
                     has_exact = true;
@@ -1533,6 +1541,14 @@ public:
                     has_res60 = true;
                 }
             }
+            if (is_90_or_270 && !has_swapped &&
+                static_cast<int>(cand.dmPelsWidth) == height &&
+                static_cast<int>(cand.dmPelsHeight) == width &&
+                cand.dmDisplayOrientation == DMDO_DEFAULT &&
+                (static_cast<int>(cand.dmDisplayFrequency) == hz || cand.dmDisplayFrequency == 60)) {
+                swapped_mode = cand;
+                has_swapped = true;
+            }
             ZeroMemory(&cand, sizeof(cand));
             cand.dmSize = sizeof(cand);
         }
@@ -1541,30 +1557,40 @@ public:
             out_dm = exact_mode;
         } else if (has_res60) {
             out_dm = same_res_60;
-        } else if (EnumDisplaySettingsA(dev_name, ENUM_CURRENT_SETTINGS, &out_dm) && out_dm.dmPelsWidth >= 640) {
+        } else if (has_swapped) {
+            out_dm = swapped_mode;
+            out_dm.dmPelsWidth = static_cast<DWORD>(width);
+            out_dm.dmPelsHeight = static_cast<DWORD>(height);
+            out_dm.dmDisplayOrientation = orientation;
+        } else if (EnumDisplaySettingsA(dev_name, ENUM_CURRENT_SETTINGS, &out_dm) && out_dm.dmPelsWidth >= 480) {
             out_dm.dmPelsWidth = static_cast<DWORD>(width);
             out_dm.dmPelsHeight = static_cast<DWORD>(height);
             out_dm.dmDisplayFrequency = static_cast<DWORD>(hz);
-        } else if (EnumDisplaySettingsA(dev_name, ENUM_REGISTRY_SETTINGS, &out_dm) && out_dm.dmPelsWidth >= 640) {
+            out_dm.dmDisplayOrientation = orientation;
+        } else if (EnumDisplaySettingsA(dev_name, ENUM_REGISTRY_SETTINGS, &out_dm) && out_dm.dmPelsWidth >= 480) {
             out_dm.dmPelsWidth = static_cast<DWORD>(width);
             out_dm.dmPelsHeight = static_cast<DWORD>(height);
             out_dm.dmDisplayFrequency = static_cast<DWORD>(hz);
+            out_dm.dmDisplayOrientation = orientation;
         } else if (has_first) {
             out_dm = first_valid;
+            out_dm.dmDisplayOrientation = orientation;
         }
 
         out_dm.dmSize = sizeof(out_dm);
         out_dm.dmPosition.x = pos_x;
         out_dm.dmPosition.y = pos_y;
         out_dm.dmBitsPerPel = 32;
-        if (out_dm.dmPelsWidth < 640 || out_dm.dmPelsHeight < 480) {
+        out_dm.dmDisplayOrientation = orientation;
+        if (out_dm.dmPelsWidth < 480 || out_dm.dmPelsHeight < 480) {
             out_dm.dmPelsWidth = static_cast<DWORD>(width);
             out_dm.dmPelsHeight = static_cast<DWORD>(height);
         }
         if (out_dm.dmDisplayFrequency == 0) {
             out_dm.dmDisplayFrequency = static_cast<DWORD>(hz > 0 ? hz : 60);
         }
-        out_dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+        out_dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL |
+                          DM_DISPLAYFREQUENCY | DM_DISPLAYORIENTATION;
         return true;
     }
 
@@ -1822,16 +1848,17 @@ public:
         win_event_tracker_.Start();
     }
 
-    // Dynamically switches the target streamed monitor's resolution on the live interactive desktop
-    // (works post-tscon & on MttVDD) while keeping adjacent monitors cleanly packed without overlap.
+    // Dynamically switches the target streamed monitor's resolution & orientation (Landscape/Portrait)
+    // on the live interactive desktop while preserving other monitors' orientations and packing without overlap.
     bool SetDisplayResolution(uint8_t stream_id, uint32_t target_w, uint32_t target_h) {
-        if (target_w < 640 || target_h < 480) return false;
+        if (target_w < 480 || target_h < 480) return false;
         bool ok = false;
         RunOnInteractiveDesktop([&]() {
             struct MonItem {
                 std::string dev;
                 RECT rc{};
                 DWORD hz = 60;
+                DWORD orientation = DMDO_DEFAULT;
                 bool pri = false;
                 bool is_parsec = false;
             };
@@ -1851,6 +1878,7 @@ public:
                     mi.pri = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
                     mi.is_parsec = is_p;
                     mi.hz = adm.dmDisplayFrequency > 0 ? adm.dmDisplayFrequency : 60;
+                    mi.orientation = adm.dmDisplayOrientation;
                     mi.rc = { adm.dmPosition.x, adm.dmPosition.y,
                               adm.dmPosition.x + static_cast<LONG>(adm.dmPelsWidth),
                               adm.dmPosition.y + static_cast<LONG>(adm.dmPelsHeight) };
@@ -1867,25 +1895,54 @@ public:
             LONG cur_w = mons[idx].rc.right - mons[idx].rc.left;
             LONG cur_h = mons[idx].rc.bottom - mons[idx].rc.top;
             if (cur_w == static_cast<LONG>(target_w) && cur_h == static_cast<LONG>(target_h)) {
-                OMNI_LOG_ACT("ResolutionMatch: device='%s' stream=%u already=%ux%u",
-                              mons[idx].dev.c_str(), stream_id, target_w, target_h);
+                OMNI_LOG_ACT("ResolutionMatch: device='%s' stream=%u already=%ux%u (ori=%lu)",
+                              mons[idx].dev.c_str(), stream_id, target_w, target_h,
+                              static_cast<unsigned long>(mons[idx].orientation));
                 ok = true;
                 return;
             }
 
-            // Stage target resolution + re-pack all monitors horizontally so no gap/overlap breaks commit
+            // Stage target resolution/orientation + re-pack all monitors horizontally so no gap/overlap breaks commit
             LONG next_x = 0;
             bool all_staged = true;
+            DWORD applied_ori = mons[idx].orientation;
             for (size_t i = 0; i < mons.size(); ++i) {
                 int w = (i == idx) ? static_cast<int>(target_w) : static_cast<int>(mons[i].rc.right - mons[i].rc.left);
                 int h = (i == idx) ? static_cast<int>(target_h) : static_cast<int>(mons[i].rc.bottom - mons[i].rc.top);
                 int hz = static_cast<int>(mons[i].hz);
+                DWORD ori = mons[i].orientation;
+                if (i == idx) {
+                    ori = (target_h > target_w)
+                        ? ((mons[i].orientation == DMDO_270) ? DMDO_270 : DMDO_90)
+                        : DMDO_DEFAULT;
+                    applied_ori = ori;
+                }
                 DEVMODEA dm = {};
-                BuildTargetDevMode(mons[i].dev.c_str(), w, h, hz, next_x, 0, dm);
+                BuildTargetDevMode(mons[i].dev.c_str(), w, h, hz, next_x, 0, dm, ori);
                 DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (mons[i].pri ? CDS_SET_PRIMARY : 0);
                 LONG rc = ChangeDisplaySettingsExA(mons[i].dev.c_str(), &dm, nullptr, flags, nullptr);
                 if (rc != DISP_CHANGE_SUCCESSFUL && hz != 60) {
-                    BuildTargetDevMode(mons[i].dev.c_str(), w, h, 60, next_x, 0, dm);
+                    BuildTargetDevMode(mons[i].dev.c_str(), w, h, 60, next_x, 0, dm, ori);
+                    rc = ChangeDisplaySettingsExA(mons[i].dev.c_str(), &dm, nullptr, flags, nullptr);
+                }
+                if (rc != DISP_CHANGE_SUCCESSFUL && i == idx && target_h > target_w) {
+                    // Fallback: try DMDO_270 or native portrait mode with DMDO_DEFAULT
+                    DWORD alt_oris[2] = {
+                        static_cast<DWORD>(ori == DMDO_90 ? DMDO_270 : DMDO_90),
+                        static_cast<DWORD>(DMDO_DEFAULT)
+                    };
+                    for (DWORD alt_ori : alt_oris) {
+                        BuildTargetDevMode(mons[i].dev.c_str(), w, h, 60, next_x, 0, dm, alt_ori);
+                        rc = ChangeDisplaySettingsExA(mons[i].dev.c_str(), &dm, nullptr, flags, nullptr);
+                        if (rc == DISP_CHANGE_SUCCESSFUL) {
+                            applied_ori = alt_ori;
+                            break;
+                        }
+                    }
+                }
+                if (rc != DISP_CHANGE_SUCCESSFUL && ori == DMDO_DEFAULT) {
+                    // Driver fallback: retry without DM_DISPLAYORIENTATION flag
+                    dm.dmFields &= ~DM_DISPLAYORIENTATION;
                     rc = ChangeDisplaySettingsExA(mons[i].dev.c_str(), &dm, nullptr, flags, nullptr);
                 }
                 if (rc != DISP_CHANGE_SUCCESSFUL) {
@@ -1896,8 +1953,9 @@ public:
             LONG commit_rc = all_staged
                 ? ChangeDisplaySettingsExA(nullptr, nullptr, nullptr, 0, nullptr)
                 : DISP_CHANGE_FAILED;
-            OMNI_LOG_ACT("ResolutionMatch: device='%s' stream=%u from=%ldx%ld to=%ux%u rc=%ld (%s)",
+            OMNI_LOG_ACT("ResolutionMatch: device='%s' stream=%u from=%ldx%ld to=%ux%u ori=%lu rc=%ld (%s)",
                           mons[idx].dev.c_str(), stream_id, cur_w, cur_h, target_w, target_h,
+                          static_cast<unsigned long>(applied_ori),
                           commit_rc, (commit_rc == DISP_CHANGE_SUCCESSFUL) ? "OK" : "FAILED");
             ok = (commit_rc == DISP_CHANGE_SUCCESSFUL);
         });

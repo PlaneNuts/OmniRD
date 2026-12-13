@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <wtsapi32.h>
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -87,6 +88,7 @@ public:
     ~DxgiDisplayCapturer() {
         StopWgc();
         FreeGdiResources();
+        ReleaseRotateResourcesLocked();
     }
 
     void SetFrameCallback(FrameCapturedCallback cb) {
@@ -230,6 +232,21 @@ public:
         force_idr_wake_.store(true, std::memory_order_release);
     }
 
+    // Unit-test helper: executes the live D3D11 GPU un-rotation shader on caller-provided textures.
+    bool TestUnrotateTextureOnDevice(ID3D11Device* dev,
+                                     ID3D11DeviceContext* ctx,
+                                     ID3D11Texture2D* src_tex,
+                                     ID3D11Texture2D* dst_tex,
+                                     DXGI_MODE_ROTATION rot) {
+        d3d_device_ = dev;
+        d3d_context_ = ctx;
+        bool ok = UnrotateTextureGpuLocked(src_tex, dst_tex, rot);
+        ReleaseRotateResourcesLocked();
+        d3d_device_.Reset();
+        d3d_context_.Reset();
+        return ok;
+    }
+
     void ConsumePerfWindow(uint64_t& out_frames, double& out_avg_cap_ms, uint64_t& out_dirty, uint64_t& out_idle) {
         out_frames = perf_cap_frames_.exchange(0, std::memory_order_relaxed);
         uint64_t total_us = perf_cap_us_.exchange(0, std::memory_order_relaxed);
@@ -371,6 +388,7 @@ private:
             duplication_.Reset();
             StopWgc();
             FreeGdiResources();
+            ReleaseRotateResourcesLocked();
             cross_device_slots_ready_ = false;
             for (size_t i = 0; i < kCaptureSlotCount; ++i) {
                 encode_slot_views_[i].Reset();
@@ -551,18 +569,29 @@ private:
         DXGI_FORMAT target_fmt = ResolveDxgiTargetFormat(requested_fp16_dupl1, dupl_desc.ModeDesc.Format);
         bool now_hdr = (target_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) && output_is_hdr;
         bool prev_hdr = is_hdr_active_.exchange(now_hdr, std::memory_order_release);
+        dupl_rotation_ = dupl_desc.Rotation;
 
         if (dupl_desc.ModeDesc.RefreshRate.Denominator > 0) {
             uint32_t hz = dupl_desc.ModeDesc.RefreshRate.Numerator / dupl_desc.ModeDesc.RefreshRate.Denominator;
             info_.refresh_hz = std::clamp<uint32_t>(hz, 60, 240);
         }
 
+        uint32_t desk_w = (info_.desktop_coords.right > info_.desktop_coords.left)
+            ? static_cast<uint32_t>(info_.desktop_coords.right - info_.desktop_coords.left) : 0u;
+        uint32_t desk_h = (info_.desktop_coords.bottom > info_.desktop_coords.top)
+            ? static_cast<uint32_t>(info_.desktop_coords.bottom - info_.desktop_coords.top) : 0u;
+        auto rot_plan = omni::common::ComputeDxgiRotationPlan(
+            dupl_desc.ModeDesc.Width, dupl_desc.ModeDesc.Height,
+            desk_w, desk_h, static_cast<uint32_t>(dupl_desc.Rotation));
+        UINT target_w = rot_plan.upright_w;
+        UINT target_h = rot_plan.upright_h;
+
         bool res_changed = false;
         UINT prev_w = tex_desc_.Width;
         UINT prev_h = tex_desc_.Height;
         DXGI_FORMAT prev_fmt = tex_desc_.Format;
-        if (tex_desc_.Width != dupl_desc.ModeDesc.Width ||
-            tex_desc_.Height != dupl_desc.ModeDesc.Height ||
+        if (tex_desc_.Width != target_w ||
+            tex_desc_.Height != target_h ||
             tex_desc_.Format != target_fmt ||
             !target_texture_) {
             std::lock_guard<std::mutex> exec_lk(dispatch_exec_mutex_);
@@ -573,19 +602,20 @@ private:
             }
             {
                 std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                if (!AllocateTargetTexture(dupl_desc.ModeDesc.Width, dupl_desc.ModeDesc.Height, target_fmt)) {
+                if (!AllocateTargetTexture(target_w, target_h, target_fmt)) {
                     return false;
                 }
                 if (prev_w > 0 && prev_h > 0 &&
-                    (prev_w != dupl_desc.ModeDesc.Width || prev_h != dupl_desc.ModeDesc.Height ||
+                    (prev_w != target_w || prev_h != target_h ||
                      prev_fmt != target_fmt || prev_hdr != now_hdr)) {
                     res_changed = true;
                     FreeGdiResources();
                 }
             }
             if (res_changed) {
-                OMNI_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] DXGI display resolution changed from %ux%u to %ux%u. Adapting encoder...",
-                              info_.stream_id, prev_w, prev_h, tex_desc_.Width, tex_desc_.Height);
+                OMNI_LOG_CAP(LOG_LEVEL_INFO, "[Stream %u] DXGI display resolution changed from %ux%u to %ux%u (rot=%u, gpu_unrot=%d). Adapting encoder...",
+                              info_.stream_id, prev_w, prev_h, tex_desc_.Width, tex_desc_.Height,
+                              static_cast<unsigned>(dupl_desc.Rotation), rot_plan.needs_gpu_unrotate ? 1 : 0);
                 if (res_change_callback_) {
                     res_change_callback_(info_.stream_id, tex_desc_.Width, tex_desc_.Height);
                 }
@@ -593,11 +623,12 @@ private:
         }
 
         std::lock_guard<std::mutex> lock(console_mutex_);
-        std::printf("[Stream %u] Initialized DXGI Duplication (%ux%u @ %u Hz) -> GPU Texture %p\n",
+        std::printf("[Stream %u] Initialized DXGI Duplication (%ux%u @ %u Hz, rot=%u) -> GPU Texture %p\n",
                     info_.stream_id,
                     tex_desc_.Width,
                     tex_desc_.Height,
                     info_.refresh_hz,
+                    static_cast<unsigned>(dupl_desc.Rotation),
                     static_cast<void*>(target_texture_.Get()));
         return true;
     }
@@ -1599,8 +1630,12 @@ private:
                 if (SUCCEEDED(desktop_resource.As(&acquired_texture))) {
                     D3D11_TEXTURE2D_DESC acq_desc = {};
                     acquired_texture->GetDesc(&acq_desc);
-                    if (acq_desc.Width == tex_desc_.Width &&
-                        acq_desc.Height == tex_desc_.Height &&
+                    auto frame_rot = omni::common::ComputeDxgiRotationPlan(
+                        acq_desc.Width, acq_desc.Height,
+                        tex_desc_.Width, tex_desc_.Height,
+                        static_cast<uint32_t>(dupl_rotation_));
+                    if (frame_rot.upright_w == tex_desc_.Width &&
+                        frame_rot.upright_h == tex_desc_.Height &&
                         acq_desc.Format != tex_desc_.Format &&
                         (acq_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
                          acq_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)) {
@@ -1619,18 +1654,18 @@ private:
                                 active_encode_slot_ = -1;
                             }
                             std::lock_guard<std::mutex> ctx_lk(ctx_mutex_);
-                            realloc_ok = AllocateTargetTexture(acq_desc.Width, acq_desc.Height, acq_desc.Format);
+                            realloc_ok = AllocateTargetTexture(frame_rot.upright_w, frame_rot.upright_h, acq_desc.Format);
                             if (realloc_ok) {
                                 is_hdr_active_.store(acq_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT,
                                                      std::memory_order_release);
                             }
                         }
                         if (realloc_ok && res_change_callback_) {
-                            res_change_callback_(info_.stream_id, acq_desc.Width, acq_desc.Height);
+                            res_change_callback_(info_.stream_id, frame_rot.upright_w, frame_rot.upright_h);
                         }
                     }
-                    if (acq_desc.Width == tex_desc_.Width &&
-                        acq_desc.Height == tex_desc_.Height &&
+                    if (frame_rot.upright_w == tex_desc_.Width &&
+                        frame_rot.upright_h == tex_desc_.Height &&
                         acq_desc.Format == tex_desc_.Format &&
                         target_texture_) {
                         int64_t copy_t0 = QpcClock::NowMicroseconds();
@@ -1640,15 +1675,22 @@ private:
                             ? capture_slots_[slot_idx].Get()
                             : (cross_device_slots_ready_ ? nullptr : target_texture_.Get());
                         if (dst_tex) {
-                            d3d_context_->CopyResource(dst_tex, acquired_texture.Get());
-                            if (cross_device_slots_ready_) {
-                                d3d_context_->Flush();
+                            bool copy_ok = true;
+                            if (frame_rot.needs_gpu_unrotate) {
+                                copy_ok = UnrotateTextureGpuLocked(acquired_texture.Get(), dst_tex, dupl_rotation_);
+                            } else {
+                                d3d_context_->CopyResource(dst_tex, acquired_texture.Get());
                             }
-                            captured_slot_idx = (slot_idx >= 0 && capture_slots_[slot_idx]) ? slot_idx : -1;
-                            has_desktop_image = true;
+                            if (copy_ok) {
+                                if (cross_device_slots_ready_) {
+                                    d3d_context_->Flush();
+                                }
+                                captured_slot_idx = (slot_idx >= 0 && capture_slots_[slot_idx]) ? slot_idx : -1;
+                                has_desktop_image = true;
+                            }
                         }
                         copy_us = static_cast<uint64_t>(std::max<int64_t>(0, QpcClock::NowMicroseconds() - copy_t0));
-                    } else if (acq_desc.Width >= 640 && acq_desc.Height >= 480) {
+                    } else if (acq_desc.Width >= 480 && acq_desc.Height >= 480) {
                         duplication_->ReleaseFrame();
                         duplication_.Reset();
                         continue;
@@ -1866,6 +1908,178 @@ private:
             }
         }
     }
+
+    void ReleaseRotateResourcesLocked() {
+        rotate_vs_.Reset();
+        rotate_ps_.Reset();
+        rotate_cb_.Reset();
+        rotate_src_tex_.Reset();
+        rotate_src_w_ = 0;
+        rotate_src_h_ = 0;
+        rotate_src_fmt_ = DXGI_FORMAT_UNKNOWN;
+    }
+
+    struct RotateShaderParams {
+        uint32_t rot_mode;
+        uint32_t dst_w;
+        uint32_t dst_h;
+        uint32_t pad0;
+    };
+
+    bool EnsureRotatePipelineLocked() {
+        if (rotate_vs_ && rotate_ps_ && rotate_cb_) return true;
+        if (!d3d_device_) return false;
+
+        // RAII guard declared BEFORE ID3DBlob objects so d3dcompiler_47.dll stays loaded
+        // until after every ID3DBlob::Release() finishes!
+        struct CompilerDllGuard {
+            HMODULE mod = nullptr;
+            ~CompilerDllGuard() { if (mod) FreeLibrary(mod); }
+        } compiler_guard;
+
+        compiler_guard.mod = LoadLibraryA("d3dcompiler_47.dll");
+        if (!compiler_guard.mod) return false;
+        using PfnD3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*,
+                                               ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT,
+                                               ID3DBlob**, ID3DBlob**);
+        auto pCompile = reinterpret_cast<PfnD3DCompile>(GetProcAddress(compiler_guard.mod, "D3DCompile"));
+        if (!pCompile) return false;
+
+        static const char* kRotVs = R"HLSL(
+float4 main(uint vid : SV_VertexID) : SV_Position {
+    float2 pos = float2((vid == 1) ? 3.0f : -1.0f, (vid == 2) ? -3.0f : 1.0f);
+    return float4(pos, 0.0f, 1.0f);
+}
+)HLSL";
+
+        static const char* kRotPs = R"HLSL(
+cbuffer RotParams : register(b0) {
+    uint rot_mode;
+    uint dst_w;
+    uint dst_h;
+    uint pad0;
+};
+Texture2D<float4> srcTex : register(t0);
+float4 main(float4 pos : SV_Position) : SV_Target {
+    uint dx = (uint)pos.x;
+    uint dy = (uint)pos.y;
+    uint sx = dx;
+    uint sy = dy;
+    if (rot_mode == 2u) {
+        sx = dy;
+        sy = (dst_w - 1u) - dx;
+    } else if (rot_mode == 3u) {
+        sx = (dst_w - 1u) - dx;
+        sy = (dst_h - 1u) - dy;
+    } else if (rot_mode == 4u) {
+        sx = (dst_h - 1u) - dy;
+        sy = dx;
+    }
+    return srcTex.Load(int3(sx, sy, 0));
+}
+)HLSL";
+
+        ComPtr<ID3DBlob> vs_blob, ps_blob, err_blob;
+        HRESULT hr_vs = pCompile(kRotVs, std::strlen(kRotVs), "dxgi_rot_vs", nullptr, nullptr, "main", "vs_4_0",
+                                 D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, vs_blob.GetAddressOf(), err_blob.GetAddressOf());
+        HRESULT hr_ps = pCompile(kRotPs, std::strlen(kRotPs), "dxgi_rot_ps", nullptr, nullptr, "main", "ps_4_0",
+                                 D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, ps_blob.GetAddressOf(), err_blob.ReleaseAndGetAddressOf());
+        if (FAILED(hr_vs) || !vs_blob || FAILED(hr_ps) || !ps_blob) {
+            return false;
+        }
+        if (FAILED(d3d_device_->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, rotate_vs_.GetAddressOf())) ||
+            FAILED(d3d_device_->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, rotate_ps_.GetAddressOf()))) {
+            ReleaseRotateResourcesLocked();
+            return false;
+        }
+        D3D11_BUFFER_DESC cbd = {};
+        cbd.ByteWidth = sizeof(RotateShaderParams);
+        cbd.Usage = D3D11_USAGE_DEFAULT;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(d3d_device_->CreateBuffer(&cbd, nullptr, rotate_cb_.GetAddressOf()))) {
+            ReleaseRotateResourcesLocked();
+            return false;
+        }
+        return true;
+    }
+
+    bool UnrotateTextureGpuLocked(ID3D11Texture2D* src_tex,
+                                  ID3D11Texture2D* dst_tex,
+                                  DXGI_MODE_ROTATION rot) {
+        if (!src_tex || !dst_tex || !d3d_device_ || !d3d_context_) return false;
+        if (!EnsureRotatePipelineLocked()) return false;
+
+        D3D11_TEXTURE2D_DESC sd = {}, dd = {};
+        src_tex->GetDesc(&sd);
+        dst_tex->GetDesc(&dd);
+
+        ID3D11Texture2D* srv_tex = src_tex;
+        if ((sd.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0) {
+            if (!rotate_src_tex_ || rotate_src_w_ != sd.Width || rotate_src_h_ != sd.Height || rotate_src_fmt_ != sd.Format) {
+                rotate_src_tex_.Reset();
+                D3D11_TEXTURE2D_DESC copy_d = {};
+                copy_d.Width = sd.Width;
+                copy_d.Height = sd.Height;
+                copy_d.MipLevels = 1;
+                copy_d.ArraySize = 1;
+                copy_d.Format = sd.Format;
+                copy_d.SampleDesc.Count = 1;
+                copy_d.Usage = D3D11_USAGE_DEFAULT;
+                copy_d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                if (FAILED(d3d_device_->CreateTexture2D(&copy_d, nullptr, rotate_src_tex_.GetAddressOf())) || !rotate_src_tex_) {
+                    return false;
+                }
+                rotate_src_w_ = sd.Width;
+                rotate_src_h_ = sd.Height;
+                rotate_src_fmt_ = sd.Format;
+            }
+            d3d_context_->CopyResource(rotate_src_tex_.Get(), src_tex);
+            srv_tex = rotate_src_tex_.Get();
+        }
+
+        ComPtr<ID3D11ShaderResourceView> srv;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        if (FAILED(d3d_device_->CreateShaderResourceView(srv_tex, nullptr, srv.GetAddressOf())) ||
+            FAILED(d3d_device_->CreateRenderTargetView(dst_tex, nullptr, rtv.GetAddressOf()))) {
+            return false;
+        }
+
+        RotateShaderParams params{ static_cast<uint32_t>(rot), dd.Width, dd.Height, 0u };
+        d3d_context_->UpdateSubresource(rotate_cb_.Get(), 0, nullptr, &params, 0, 0);
+
+        D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(dd.Width), static_cast<float>(dd.Height), 0.0f, 1.0f };
+        ID3D11RenderTargetView* rtvs[1] = { rtv.Get() };
+        ID3D11ShaderResourceView* srvs[1] = { srv.Get() };
+        ID3D11Buffer* cbs[1] = { rotate_cb_.Get() };
+        d3d_context_->OMSetRenderTargets(1, rtvs, nullptr);
+        d3d_context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+        d3d_context_->OMSetDepthStencilState(nullptr, 0);
+        d3d_context_->RSSetState(nullptr);
+        d3d_context_->RSSetViewports(1, &vp);
+        d3d_context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        d3d_context_->IASetInputLayout(nullptr);
+        d3d_context_->VSSetShader(rotate_vs_.Get(), nullptr, 0);
+        d3d_context_->PSSetShader(rotate_ps_.Get(), nullptr, 0);
+        d3d_context_->PSSetConstantBuffers(0, 1, cbs);
+        d3d_context_->PSSetShaderResources(0, 1, srvs);
+        d3d_context_->Draw(3, 0);
+
+        ID3D11ShaderResourceView* null_srv[1] = { nullptr };
+        ID3D11RenderTargetView* null_rtv[1] = { nullptr };
+        d3d_context_->PSSetShaderResources(0, 1, null_srv);
+        d3d_context_->OMSetRenderTargets(1, null_rtv, nullptr);
+        return true;
+    }
+
+    // Cached GPU un-rotation resources for Portrait / Rotated DXGI outputs
+    DXGI_MODE_ROTATION dupl_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
+    ComPtr<ID3D11VertexShader> rotate_vs_;
+    ComPtr<ID3D11PixelShader> rotate_ps_;
+    ComPtr<ID3D11Buffer> rotate_cb_;
+    ComPtr<ID3D11Texture2D> rotate_src_tex_;
+    UINT rotate_src_w_ = 0;
+    UINT rotate_src_h_ = 0;
+    DXGI_FORMAT rotate_src_fmt_ = DXGI_FORMAT_UNKNOWN;
 
     // Cached GDI fallback resources (avoids kernel CreateDIBSection allocation per frame)
     HDC gdi_hdc_mem_ = nullptr;

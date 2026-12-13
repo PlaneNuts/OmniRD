@@ -530,4 +530,57 @@ inline HostStreamTuning LoadHostStreamTuning(
     return tuning;
 }
 
+// Plans upright desktop capture dimensions and GPU un-rotation for DXGI Desktop Duplication.
+// On Windows 10/11, AcquireNextFrame for ROTATE90/ROTATE270 outputs delivers a landscape scanout
+// surface (e.g. 1920x1080) with rotated pixels while DesktopCoordinates is portrait (1080x1920).
+// If a driver already returns an upright surface matching DesktopCoordinates, skips GPU rotation.
+struct DxgiRotationPlan {
+    uint32_t upright_w = 0;
+    uint32_t upright_h = 0;
+    uint32_t rotation = 1; // DXGI_MODE_ROTATION (1=IDENTITY, 2=ROTATE90, 3=ROTATE180, 4=ROTATE270)
+    bool needs_gpu_unrotate = false;
+};
+
+inline DxgiRotationPlan ComputeDxgiRotationPlan(
+    uint32_t surface_w,
+    uint32_t surface_h,
+    uint32_t desktop_w,
+    uint32_t desktop_h,
+    uint32_t dxgi_rotation) {
+    DxgiRotationPlan p{};
+    p.rotation = dxgi_rotation;
+    const bool has_desktop = (desktop_w >= 480 && desktop_h >= 480);
+    const bool is_90_or_270 = (dxgi_rotation == 2u /* ROTATE90 */ || dxgi_rotation == 4u /* ROTATE270 */);
+    const bool is_180 = (dxgi_rotation == 3u /* ROTATE180 */);
+
+    if (is_90_or_270) {
+        if (has_desktop && surface_w == desktop_h && surface_h == desktop_w) {
+            p.upright_w = desktop_w;
+            p.upright_h = desktop_h;
+            p.needs_gpu_unrotate = true;
+            return p;
+        }
+        if (has_desktop && surface_w == desktop_w && surface_h == desktop_h) {
+            p.upright_w = surface_w;
+            p.upright_h = surface_h;
+            p.needs_gpu_unrotate = false;
+            return p;
+        }
+        p.upright_w = surface_h;
+        p.upright_h = surface_w;
+        p.needs_gpu_unrotate = true;
+        return p;
+    }
+    if (is_180) {
+        p.upright_w = surface_w;
+        p.upright_h = surface_h;
+        p.needs_gpu_unrotate = true;
+        return p;
+    }
+    p.upright_w = surface_w;
+    p.upright_h = surface_h;
+    p.needs_gpu_unrotate = false;
+    return p;
+}
+
 } // namespace omni::common

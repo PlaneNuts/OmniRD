@@ -251,9 +251,14 @@ public:
         dm.dmSize = sizeof(dm);
         dm.dmPelsWidth = target_w;
         dm.dmPelsHeight = target_h;
-        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        dm.dmDisplayOrientation = (target_h > target_w) ? DMDO_90 : DMDO_DEFAULT;
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION;
 
         LONG res = ChangeDisplaySettingsExA(dev_ptr, &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+        if (res != DISP_CHANGE_SUCCESSFUL && target_h <= target_w) {
+            dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+            res = ChangeDisplaySettingsExA(dev_ptr, &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+        }
         OMNI_LOG_ACT("ResolutionMatch: device='%s' stream=%u from=%ux%u to=%ux%u rc=%ld (%s)",
                       dev_ptr ? dev_ptr : "Primary", stream_id, old_w, old_h, target_w, target_h,
                       res, (res == DISP_CHANGE_SUCCESSFUL) ? "OK" : "FAILED");

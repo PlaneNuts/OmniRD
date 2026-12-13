@@ -12,6 +12,7 @@
 #include "connection_dialog.hpp"
 #include "credprov_shared.h"
 #include "display_migration.hpp"
+#include "dxgi_capturer.hpp"
 #include "host_state.hpp"
 #include "input_routing.hpp"
 #include "logger.hpp"
@@ -340,8 +341,8 @@ void TestToolbarLayoutStrictPillAndMetrics() {
     using namespace omni::common;
 
     const int kWinW = 1920;
-    auto lay = ComputeSessionToolbarLayout(kWinW, false, false, false, false);
-    OMNI_CHECK(lay.button_count == 6, "Top session toolbar must contain 6 buttons (with unified OPTIONS dropdown)");
+    auto lay = ComputeSessionToolbarLayout(kWinW, false, false, false, false, false);
+    OMNI_CHECK(lay.button_count == 7, "Top session toolbar must contain 7 buttons (including ROTATE and OPTIONS dropdown)");
 
     // Verify CMD / LOGS / CAM / PAD removed and all labels have >= 8px left/right padding
     float grip_w_text = static_cast<float>(std::strlen(lay.grip_label)) * SessionToolbarLayout::kFontCharW;
@@ -380,10 +381,26 @@ void TestToolbarLayoutStrictPillAndMetrics() {
                 "Collapsed toolbar must never intercept top-edge clicks");
     OMNI_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[1].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Border,
                 "Expanded toolbar accurately hits BORDER (F11) button");
-    OMNI_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[3].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Options,
+    OMNI_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[2].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Rotate,
+                "Expanded toolbar accurately hits ROTATE button");
+    OMNI_CHECK(std::string(lay.buttons[2].label) == "ROTATE" && !lay.buttons[2].active,
+                "ROTATE button must display 'ROTATE' and stay inactive in Landscape mode");
+    OMNI_CHECK(HitTestSessionToolbarButton(lay, true, lay.buttons[4].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Options,
                 "Expanded toolbar accurately hits OPTIONS button");
-    OMNI_CHECK(std::string(lay.buttons[3].label) == "OPTIONS v",
+    OMNI_CHECK(std::string(lay.buttons[4].label) == "OPTIONS v",
                 "Options button must display 'OPTIONS v'");
+
+    // Portrait 1080px monitor uses full layout cleanly and highlights ROTATE active; narrow 640px uses compact layout
+    auto port1080 = ComputeSessionToolbarLayout(1080, true, false, false, false, true);
+    OMNI_CHECK(port1080.bar_rect.x >= 0.0f && (port1080.bar_rect.x + port1080.bar_rect.w) <= 1080.0f,
+               "Full toolbar with ROTATE button must fit cleanly inside a 1080px Portrait monitor");
+    OMNI_CHECK(port1080.buttons[2].action == SessionToolbarAction::Rotate && port1080.buttons[2].active,
+               "ROTATE button must highlight active when stream is in Portrait mode");
+    auto narrow640 = ComputeSessionToolbarLayout(640, false, false, false, false, true);
+    OMNI_CHECK(narrow640.bar_rect.x >= 0.0f && (narrow640.bar_rect.x + narrow640.bar_rect.w) <= 640.0f,
+               "Compact toolbar must fit cleanly inside narrow 640px windowed portrait view without clipping");
+    OMNI_CHECK(HitTestSessionToolbarButton(narrow640, true, narrow640.buttons[2].rect.x + 5.0f, 12.0f) == SessionToolbarAction::Rotate,
+               "Compact toolbar accurately hits ROTATE button");
 
     auto opt_lay = ComputeSessionOptionsMenuLayout(lay, true, false, true, false, true, true);
     OMNI_CHECK(std::string(opt_lay.items[0].label) == "Gamepad" && opt_lay.items[0].enabled, "Item 0 is Gamepad");
@@ -395,7 +412,7 @@ void TestToolbarLayoutStrictPillAndMetrics() {
 
     bool tb_o = false, opt_o = false;
     UpdateToolbarAndOptionsOpenState(true, false, false, kWinW,
-                                     lay.buttons[3].rect.x + 12.0f, 16.0f, tb_o, opt_o);
+                                     lay.buttons[4].rect.x + 12.0f, 16.0f, tb_o, opt_o);
     OMNI_CHECK(tb_o && opt_o, "Hovering over OPTIONS button must open Options dropdown menu");
     UpdateToolbarAndOptionsOpenState(true, true, false, kWinW,
                                      opt_lay.items[4].rect.x + 20.0f, opt_lay.items[4].rect.y + 10.0f, tb_o, opt_o);
@@ -3253,6 +3270,125 @@ void TestBt709FullRangeBgraToNv12Accuracy() {
     }
 }
 
+void TestDisplayRotationGpuShaderAndTaskbarTitles() {
+    using namespace omni::common;
+
+    // 1. Hostname-first taskbar / window titles
+    std::string t_single = FormatStreamWindowTitle("PARWKS0011", 0, 1, "4.0.58", 1920, 1080, 1920, 1080, false);
+    OMNI_CHECK(t_single.rfind("PARWKS0011 - Omni RD v4.0.58", 0) == 0,
+               "Single-monitor active title must begin with the connected hostname for taskbar visibility");
+    std::string t_multi = FormatStreamWindowTitle("SOF-W-WKS-0028", 1, 2, "4.0.58", 1080, 1920, 1080, 1920, false);
+    OMNI_CHECK(t_multi.rfind("SOF-W-WKS-0028 (M2) - Omni RD v4.0.58 (1080x1920 -> Native 1:1 1080x1920)", 0) == 0,
+               "Multi-monitor active title must begin with hostname and 1-based monitor tag (M2)");
+    std::string t_conn = FormatStreamWindowTitle("PARWKS0011", 0, 2, "4.0.58", 0, 0, 0, 0, true);
+    OMNI_CHECK(t_conn.rfind("PARWKS0011 (M1) - Connecting...", 0) == 0,
+               "Connecting window title must also show hostname first in the taskbar");
+
+    // 2. Rotated window sizing helper (swaps aspect ratio and clamps cleanly into monitor work area)
+    int rw = 0, rh = 0;
+    ComputeRotatedWindowSize(1280, 720, 1920, 1040, rw, rh);
+    OMNI_CHECK(rw < rh && rh <= 1040 && rw >= 360,
+               "Rotating 1280x720 landscape window must produce a portrait window fitting within 1040px work height");
+    ComputeRotatedWindowSize(720, 1280, 1920, 1040, rw, rh);
+    OMNI_CHECK(rw == 1280 && rh == 720,
+               "Rotating portrait window back to landscape restores exact 1280x720 size");
+
+    // 3. DXGI Rotation Plan logic
+    auto p_id = ComputeDxgiRotationPlan(1920, 1080, 1920, 1080, DXGI_MODE_ROTATION_IDENTITY);
+    OMNI_CHECK(p_id.upright_w == 1920 && p_id.upright_h == 1080 && !p_id.needs_gpu_unrotate,
+               "IDENTITY output must use zero-overhead direct CopyResource");
+    auto p_90 = ComputeDxgiRotationPlan(1920, 1080, 1080, 1920, DXGI_MODE_ROTATION_ROTATE90);
+    OMNI_CHECK(p_90.upright_w == 1080 && p_90.upright_h == 1920 && p_90.needs_gpu_unrotate,
+               "ROTATE90 landscape scanout on 1080x1920 desktop must un-rotate on GPU to 1080x1920");
+    auto p_already_up = ComputeDxgiRotationPlan(1080, 1920, 1080, 1920, DXGI_MODE_ROTATION_ROTATE90);
+    OMNI_CHECK(p_already_up.upright_w == 1080 && p_already_up.upright_h == 1920 && !p_already_up.needs_gpu_unrotate,
+               "Driver already delivering upright 1080x1920 surface must NOT double-rotate");
+    auto p_180 = ComputeDxgiRotationPlan(1920, 1080, 1920, 1080, DXGI_MODE_ROTATION_ROTATE180);
+    OMNI_CHECK(p_180.upright_w == 1920 && p_180.upright_h == 1080 && p_180.needs_gpu_unrotate,
+               "ROTATE180 must un-rotate on GPU at 1920x1080");
+
+    // 4. Live D3D11 GPU Un-Rotation Shader Pixel Verification (ROTATE90, ROTATE180, ROTATE270)
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+    D3D_FEATURE_LEVEL fl{};
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                                   nullptr, 0, D3D11_SDK_VERSION,
+                                   dev.GetAddressOf(), &fl, ctx.GetAddressOf());
+    if (FAILED(hr) || !dev) {
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+                               nullptr, 0, D3D11_SDK_VERSION,
+                               dev.GetAddressOf(), &fl, ctx.GetAddressOf());
+    }
+    OMNI_CHECK(SUCCEEDED(hr) && dev && ctx, "D3D11 device must initialize for live GPU un-rotation test");
+    if (SUCCEEDED(hr) && dev && ctx) {
+        constexpr UINT SW = 64, SH = 32;
+        constexpr uint32_t kTL = 0xFFFF0000u; // Red   at src (0, 0)
+        constexpr uint32_t kTR = 0xFF00FF00u; // Green at src (SW-1, 0)
+        constexpr uint32_t kBL = 0xFF0000FFu; // Blue  at src (0, SH-1)
+        constexpr uint32_t kBR = 0xFFFFFFFFu; // White at src (SW-1, SH-1)
+        std::vector<uint32_t> src_px(SW * SH, 0xFF202020u);
+        src_px[0 * SW + 0]          = kTL;
+        src_px[0 * SW + (SW - 1)]   = kTR;
+        src_px[(SH - 1) * SW + 0]   = kBL;
+        src_px[(SH - 1) * SW + (SW - 1)] = kBR;
+
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = SW; sd.Height = SH; sd.MipLevels = 1; sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_DEFAULT; sd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init_d{ src_px.data(), SW * 4u, 0u };
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> src_tex;
+        OMNI_CHECK(SUCCEEDED(dev->CreateTexture2D(&sd, &init_d, src_tex.GetAddressOf())) && src_tex,
+                   "Create 64x32 source texture for GPU un-rotation test");
+
+        auto run_rot_check = [&](DXGI_MODE_ROTATION rot, UINT dw, UINT dh,
+                                 uint32_t exp_tl, uint32_t exp_tr, uint32_t exp_bl, uint32_t exp_br,
+                                 const char* label) {
+            D3D11_TEXTURE2D_DESC dd = sd;
+            dd.Width = dw; dd.Height = dh;
+            dd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> dst_tex;
+            OMNI_CHECK(SUCCEEDED(dev->CreateTexture2D(&dd, nullptr, dst_tex.GetAddressOf())) && dst_tex, label);
+            omni::host::DisplayTargetInfo di{};
+            omni::host::DxgiDisplayCapturer cap(di);
+            bool ok = cap.TestUnrotateTextureOnDevice(dev.Get(), ctx.Get(), src_tex.Get(), dst_tex.Get(), rot);
+            OMNI_CHECK(ok, label);
+
+            D3D11_TEXTURE2D_DESC stg_d = dd;
+            stg_d.Usage = D3D11_USAGE_STAGING;
+            stg_d.BindFlags = 0;
+            stg_d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> stg;
+            if (SUCCEEDED(dev->CreateTexture2D(&stg_d, nullptr, stg.GetAddressOf())) && stg) {
+                ctx->CopyResource(stg.Get(), dst_tex.Get());
+                D3D11_MAPPED_SUBRESOURCE mr{};
+                if (SUCCEEDED(ctx->Map(stg.Get(), 0, D3D11_MAP_READ, 0, &mr))) {
+                    auto px_at = [&](UINT x, UINT y) -> uint32_t {
+                        return *reinterpret_cast<const uint32_t*>(
+                            static_cast<const uint8_t*>(mr.pData) + y * mr.RowPitch + x * 4u);
+                    };
+                    OMNI_CHECK(px_at(0, 0) == exp_tl &&
+                               px_at(dw - 1, 0) == exp_tr &&
+                               px_at(0, dh - 1) == exp_bl &&
+                               px_at(dw - 1, dh - 1) == exp_br,
+                               label);
+                    ctx->Unmap(stg.Get(), 0);
+                }
+            }
+        };
+
+        // ROTATE90 (90 deg CW to upright 32x64): BL->TL, TL->TR, BR->BL, TR->BR
+        run_rot_check(DXGI_MODE_ROTATION_ROTATE90, SH, SW, kBL, kTL, kBR, kTR,
+                      "GPU un-rotate shader must accurately map all 4 corners for DXGI_MODE_ROTATION_ROTATE90");
+        // ROTATE180 (180 deg to upright 64x32): BR->TL, BL->TR, TR->BL, TL->BR
+        run_rot_check(DXGI_MODE_ROTATION_ROTATE180, SW, SH, kBR, kBL, kTR, kTL,
+                      "GPU un-rotate shader must accurately map all 4 corners for DXGI_MODE_ROTATION_ROTATE180");
+        // ROTATE270 (90 deg CCW to upright 32x64): TR->TL, BR->TR, TL->BL, BL->BR
+        run_rot_check(DXGI_MODE_ROTATION_ROTATE270, SH, SW, kTR, kBR, kTL, kBL,
+                      "GPU un-rotate shader must accurately map all 4 corners for DXGI_MODE_ROTATION_ROTATE270");
+    }
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     TestComputeRdpConnectPolicy();
@@ -3291,6 +3427,7 @@ int main() {
     TestLowLatencyMotionAndConnectRecovery();
     TestSavedHostKeyBadgeAndTrustedFilter();
     TestBt709FullRangeBgraToNv12Accuracy();
+    TestDisplayRotationGpuShaderAndTaskbarTitles();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

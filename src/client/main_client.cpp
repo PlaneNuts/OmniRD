@@ -181,7 +181,7 @@ static bool IsStreamInConnectingStage(const StreamRenderState* s,
     return false;
 }
 
-static void UpdateStreamWindowTitle(StreamRenderState* s, const std::string& host_ip) {
+static void UpdateStreamWindowTitle(StreamRenderState* s, const std::string& host_name, size_t total_monitors = 1) {
     if (!s || !s->window) return;
     int cur_w = 0, cur_h = 0;
     SDL_GetWindowSize(s->window, &cur_w, &cur_h);
@@ -193,16 +193,10 @@ static void UpdateStreamWindowTitle(StreamRenderState* s, const std::string& hos
     s->last_title_h = cur_h;
     s->last_title_fw = s->frame_width;
     s->last_title_fh = s->frame_height;
-    bool is_1to1 = (static_cast<uint32_t>(cur_w) == s->frame_width &&
-                    static_cast<uint32_t>(cur_h) == s->frame_height);
-    char title_buf[192];
-    std::snprintf(title_buf, sizeof(title_buf),
-                  "Omni RD v%s Monitor %u - Connected to %s (%ux%u -> %s %dx%d)",
-                  OMNI_RD_VERSION_STR, s->stream_id, host_ip.c_str(),
-                  s->frame_width, s->frame_height,
-                  is_1to1 ? "Native 1:1" : "Smart-Sized",
-                  cur_w, cur_h);
-    SDL_SetWindowTitle(s->window, title_buf);
+    std::string title_str = omni::common::FormatStreamWindowTitle(
+        host_name, s->stream_id, total_monitors, OMNI_RD_VERSION_STR,
+        s->frame_width, s->frame_height, cur_w, cur_h, false);
+    SDL_SetWindowTitle(s->window, title_str.c_str());
 }
 
 // Translates Host cursor types into local SDL3 system cursors for dynamic synchronization
@@ -819,8 +813,9 @@ static void RenderStreamWindow(StreamRenderState* s,
     }
 
     // Draw Top-Center Floating Session Control Bar using shared layout geometry & strict pill hover
+    const bool is_portrait = (s->frame_height > s->frame_width && s->frame_width > 0);
     auto tb_lay = omni::common::ComputeSessionToolbarLayout(
-        win_w, s->is_fullscreen, show_fps_hud, s->input_locked, s->options_menu_open);
+        win_w, s->is_fullscreen, show_fps_hud, s->input_locked, s->options_menu_open, is_portrait);
     bool show_expanded_bar = (!s->relative_mouse_mode && s->toolbar_open);
 
     if (show_expanded_bar) {
@@ -1444,7 +1439,7 @@ int main(int argc, char* argv[]) {
         }
 
         if (is_interactive_gui && tray_coord.OwnsTray()) {
-            std::string tip = "Omni RD - Connecting to " + host_ip + "...";
+            std::string tip = "Omni RD - Connecting to " + host_node_name + "...";
             app_tray.EnsureCreated(false, tip.c_str());
         }
 
@@ -2251,15 +2246,16 @@ int main(int argc, char* argv[]) {
             state->last_known_w = win_width;
             state->last_known_h = win_height;
 
-            char title[96];
-            std::snprintf(title, sizeof(title), "Omni RD v%s - Monitor %d", OMNI_RD_VERSION_STR, i);
+            std::string init_title = omni::common::FormatStreamWindowTitle(
+                host_node_name, static_cast<uint32_t>(i), static_cast<size_t>(num_windows),
+                OMNI_RD_VERSION_STR, 0, 0, 0, 0, true);
 
             SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
             if (borderless) {
                 flags |= SDL_WINDOW_BORDERLESS;
             }
 
-            state->window = SDL_CreateWindow(title, win_width, win_height, flags);
+            state->window = SDL_CreateWindow(init_title.c_str(), win_width, win_height, flags);
             if (!state->window) {
                 std::printf("[Client] SDL_CreateWindow failed for stream %d: %s\n", i, SDL_GetError());
                 SDL_Quit();
@@ -2491,7 +2487,7 @@ int main(int argc, char* argv[]) {
 
         // 4.6 Install WH_KEYBOARD_LL hook when running interactive session so Win/Alt+Tab follow RDP rule
         if (is_interactive_gui && tray_coord.OwnsTray()) {
-            std::string tip = "Omni RD - Connected to " + host_ip;
+            std::string tip = "Omni RD - Connected to " + host_node_name;
             app_tray.EnsureCreated(true, tip.c_str());
         }
         {
@@ -2889,7 +2885,7 @@ int main(int argc, char* argv[]) {
             prev_wait_us = 0;
             auto restore_session_windows = [&]() {
                 if (is_interactive_gui && tray_coord.OwnsTray()) {
-                    std::string tip = "Omni RD - Connected to " + host_ip;
+                    std::string tip = "Omni RD - Connected to " + host_node_name;
                     app_tray.EnsureCreated(true, tip.c_str());
                 }
                 for (const auto& s : streams) {
@@ -2921,9 +2917,9 @@ int main(int argc, char* argv[]) {
                             tray_poll_now - last_tray_owner_poll_tp).count() >= 250) {
                         last_tray_owner_poll_tp = tray_poll_now;
                         if (tray_coord.TryAcquireTrayOwnership()) {
-                            std::string tip = "Omni RD - Connected to " + host_ip;
+                            std::string tip = "Omni RD - Connected to " + host_node_name;
                             app_tray.EnsureCreated(true, tip.c_str());
-                            OMNI_LOG_INFO("Acquired single system tray icon ownership (session: %s)", host_ip.c_str());
+                            OMNI_LOG_INFO("Acquired single system tray icon ownership (session: %s)", host_node_name.c_str());
                         }
                     }
                 }
@@ -3040,7 +3036,7 @@ int main(int argc, char* argv[]) {
                                 if (s->window) SDL_HideWindow(s->window);
                             }
                             if (is_interactive_gui && tray_coord.OwnsTray()) {
-                                std::string tip = "Omni RD - Connected to " + host_ip;
+                                std::string tip = "Omni RD - Connected to " + host_node_name;
                                 app_tray.EnsureCreated(true, tip.c_str());
                             }
                             OMNI_LOG_ACT("SessionMinimizedToTray");
@@ -3064,7 +3060,7 @@ int main(int argc, char* argv[]) {
                             st->resize_log_pending = true;
                             st->last_resize_event_tp = std::chrono::steady_clock::now();
                         }
-                        UpdateStreamWindowTitle(st, host_ip);
+                        UpdateStreamWindowTitle(st, host_node_name, streams.size());
                         st->ui_dirty = true;
                         break;
                     }
@@ -3092,7 +3088,8 @@ int main(int argc, char* argv[]) {
                             SDL_GetWindowSize(st->window, &cur_w, &cur_h);
                             if (win_hwnd && GetCursorPos(&pt_scr) && ScreenToClient(win_hwnd, &pt_scr)) {
                                 auto lay = omni::common::ComputeSessionToolbarLayout(
-                                    cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, st->options_menu_open);
+                                    cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, st->options_menu_open,
+                                    st->frame_height > st->frame_width && st->frame_width > 0);
                                 auto opt_lay = omni::common::ComputeSessionOptionsMenuLayout(
                                     lay, st->gamepad_enabled, st->webcam_enabled, st->clipboard_enabled,
                                     st->printers_enabled, st->mic_enabled, st->audio_enabled);
@@ -3279,7 +3276,8 @@ int main(int argc, char* argv[]) {
                         st->options_menu_open = now_opt_open;
                         if (now_opt_open) {
                             auto tb_tmp = omni::common::ComputeSessionToolbarLayout(
-                                cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, true);
+                                cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, true,
+                                st->frame_height > st->frame_width && st->frame_width > 0);
                             auto opt_tmp = omni::common::ComputeSessionOptionsMenuLayout(
                                 tb_tmp, st->gamepad_enabled, st->webcam_enabled, st->clipboard_enabled,
                                 st->printers_enabled, st->mic_enabled, st->audio_enabled);
@@ -3469,7 +3467,8 @@ int main(int argc, char* argv[]) {
                         int cur_w = 1280, cur_h = 720;
                         SDL_GetWindowSize(st->window, &cur_w, &cur_h);
                         auto tb_lay = omni::common::ComputeSessionToolbarLayout(
-                            cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, st->options_menu_open);
+                            cur_w, st->is_fullscreen, show_fps_hud, st->input_locked, st->options_menu_open,
+                            st->frame_height > st->frame_width && st->frame_width > 0);
                         auto opt_lay = omni::common::ComputeSessionOptionsMenuLayout(
                             tb_lay, st->gamepad_enabled, st->webcam_enabled, st->clipboard_enabled,
                             st->printers_enabled, st->mic_enabled, st->audio_enabled);
@@ -3540,6 +3539,50 @@ int main(int argc, char* argv[]) {
                                 } else if (hit == Act::Border) {
                                     toggle_borderless_all();
                                     for (auto& s : streams) s->ui_dirty = true;
+                                } else if (hit == Act::Rotate) {
+                                    uint32_t cur_fw = (st->frame_width >= 480) ? st->frame_width : 1920u;
+                                    uint32_t cur_fh = (st->frame_height >= 480) ? st->frame_height : 1080u;
+                                    uint32_t req_w = cur_fh;
+                                    uint32_t req_h = cur_fw;
+                                    net_engine.SendResolutionRequest(static_cast<uint8_t>(st->stream_id), req_w, req_h);
+                                    if (!st->is_fullscreen && st->window) {
+                                        int work_w = GetSystemMetrics(SM_CXSCREEN);
+                                        int work_h = GetSystemMetrics(SM_CYSCREEN);
+                                        RECT work_rc = { 0, 0, work_w, work_h };
+                                        HWND win_hwnd = static_cast<HWND>(SDL_GetPointerProperty(
+                                            SDL_GetWindowProperties(st->window),
+                                            SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+                                        if (win_hwnd) {
+                                            HMONITOR hm = MonitorFromWindow(win_hwnd, MONITOR_DEFAULTTONEAREST);
+                                            MONITORINFO mi = { sizeof(mi) };
+                                            if (hm && GetMonitorInfoA(hm, &mi)) {
+                                                work_rc = mi.rcWork;
+                                                work_w = static_cast<int>(work_rc.right - work_rc.left);
+                                                work_h = static_cast<int>(work_rc.bottom - work_rc.top);
+                                            }
+                                        }
+                                        int new_w = cur_h;
+                                        int new_h = cur_w;
+                                        omni::common::ComputeRotatedWindowSize(cur_w, cur_h, work_w, work_h, new_w, new_h);
+                                        SDL_SetWindowSize(st->window, new_w, new_h);
+                                        int wx = 0, wy = 0;
+                                        SDL_GetWindowPosition(st->window, &wx, &wy);
+                                        int max_x = static_cast<int>(work_rc.right) - new_w;
+                                        int max_y = static_cast<int>(work_rc.bottom) - new_h;
+                                        int clamped_x = std::clamp(wx, static_cast<int>(work_rc.left), std::max(static_cast<int>(work_rc.left), max_x));
+                                        int clamped_y = std::clamp(wy, static_cast<int>(work_rc.top), std::max(static_cast<int>(work_rc.top), max_y));
+                                        SDL_SetWindowPosition(st->window, clamped_x, clamped_y);
+                                        st->saved_w = new_w;
+                                        st->saved_h = new_h;
+                                        st->last_known_w = new_w;
+                                        st->last_known_h = new_h;
+                                        st->resize_log_pending = false;
+                                    }
+                                    std::printf("[Client] Stream %d Rotate Display: requested %ux%u -> %ux%u\n",
+                                                stream_idx, cur_fw, cur_fh, req_w, req_h);
+                                    OMNI_LOG_ACT("DisplayRotateRequest: stream=%d from=%ux%u to=%ux%u fullscreen=%d",
+                                                  stream_idx, cur_fw, cur_fh, req_w, req_h, st->is_fullscreen ? 1 : 0);
+                                    st->ui_dirty = true;
                                 } else if (hit == Act::Stats) {
                                     show_fps_hud = !show_fps_hud;
                                     OMNI_LOG_ACT("StatsHud: %s (trigger=toolbar stream=%d)", show_fps_hud ? "ON" : "OFF", stream_idx);
@@ -3784,8 +3827,10 @@ int main(int argc, char* argv[]) {
                 bool got_frame = present_decoded_frame(s.get());
                 if (got_frame) {
                     rendered_any = true;
-                    if (s->rendered_count == 1) {
-                        UpdateStreamWindowTitle(s.get(), host_display_label);
+                    if (s->rendered_count == 1 ||
+                        s->frame_width != s->last_title_fw ||
+                        s->frame_height != s->last_title_fh) {
+                        UpdateStreamWindowTitle(s.get(), host_node_name, streams.size());
                     }
 
                     if (s->rendered_count <= 5 || s->rendered_count % 300 == 0) {
@@ -3864,11 +3909,10 @@ int main(int argc, char* argv[]) {
                 last_hello_time = now;
                 if (!streams.empty() && streams[0]->rendered_count == 0) {
                     for (size_t i = 0; i < streams.size(); ++i) {
-                        char wait_title[128];
-                        std::snprintf(wait_title, sizeof(wait_title),
-                                      "Omni RD v%s Monitor %zu - Waiting for Host (%s:%u)...",
-                                      OMNI_RD_VERSION_STR, i, host_ip.c_str(), input_port);
-                        SDL_SetWindowTitle(streams[i]->window, wait_title);
+                        std::string wait_title = omni::common::FormatStreamWindowTitle(
+                            host_node_name, static_cast<uint32_t>(i), streams.size(),
+                            OMNI_RD_VERSION_STR, 0, 0, 0, 0, true);
+                        SDL_SetWindowTitle(streams[i]->window, wait_title.c_str());
                         streams[i]->last_title_fw = 0;
                     }
                 }

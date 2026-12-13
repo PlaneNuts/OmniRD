@@ -28,6 +28,7 @@ enum class SessionToolbarAction {
     DragGrip,
     Fullscreen,
     Border,
+    Rotate,
     Stats,
     Options,
     InputLock,
@@ -70,8 +71,8 @@ struct SessionToolbarLayout {
     float grip_text_x = 0.0f;
     float grip_text_y = 0.0f;
     const char* grip_label = ":: DRAG WINDOW ::";
-    SessionToolbarButtonSpec buttons[6]{};
-    int button_count = 6;
+    SessionToolbarButtonSpec buttons[7]{};
+    int button_count = 7;
 };
 
 struct SessionOptionItemSpec {
@@ -112,44 +113,71 @@ inline SessionToolbarLayout ComputeSessionToolbarLayout(
     bool is_fullscreen,
     bool show_fps_hud,
     bool input_locked,
-    bool options_open = false) {
+    bool options_open = false,
+    bool is_portrait = false) {
     SessionToolbarLayout lay;
 
-    constexpr float kOuterPad = 6.0f;
-    constexpr float kGap = 6.0f;
-    constexpr float kGripW = 156.0f;      // ":: DRAG WINDOW ::" (17*8 = 136px + 20px)
-    constexpr float kFullscreenW = 104.0f; // "FULLSCREEN" / "EXIT FULL" (80px + 24px)
-    constexpr float kBorderW = 120.0f;     // "BORDER (F11)" (12*8 = 96px + 24px)
-    constexpr float kStatsW = 104.0f;      // "STATS (F7)" (10*8 = 80px + 24px)
-    constexpr float kOptionsW = 104.0f;    // "OPTIONS v" (9*8 = 72px + 32px)
-    constexpr float kInputW = 128.0f;      // "INPUT: ACTIVE"/"INPUT: LOCKED" (13*8 = 104px + 24px)
-    constexpr float kDisconnectW = 108.0f; // "DISCONNECT" (10*8 = 80px + 28px)
+    constexpr float kFullOuterPad = 6.0f;
+    constexpr float kFullGap = 6.0f;
+    constexpr float kFullGripW = 156.0f;      // ":: DRAG WINDOW ::" (17*8 = 136px + 20px)
+    constexpr float kFullFullscreenW = 104.0f;// "FULLSCREEN" / "EXIT FULL" (80px + 24px)
+    constexpr float kFullBorderW = 120.0f;    // "BORDER (F11)" (12*8 = 96px + 24px)
+    constexpr float kFullRotateW = 84.0f;     // "ROTATE" (6*8 = 48px + 36px)
+    constexpr float kFullStatsW = 104.0f;     // "STATS (F7)" (10*8 = 80px + 24px)
+    constexpr float kFullOptionsW = 104.0f;   // "OPTIONS v" (9*8 = 72px + 32px)
+    constexpr float kFullInputW = 128.0f;     // "INPUT: ACTIVE"/"INPUT: LOCKED" (13*8 = 104px + 24px)
+    constexpr float kFullDisconnectW = 108.0f;// "DISCONNECT" (10*8 = 80px + 28px)
 
-    constexpr float kTotalBarW =
-        kOuterPad + kGripW + kGap +
-        kFullscreenW + kGap +
-        kBorderW + kGap +
-        kStatsW + kGap +
-        kOptionsW + kGap +
-        kInputW + kGap +
-        kDisconnectW + kOuterPad;
+    constexpr float kFullTotalBarW =
+        kFullOuterPad + kFullGripW + kFullGap +
+        kFullFullscreenW + kFullGap +
+        kFullBorderW + kFullGap +
+        kFullRotateW + kFullGap +
+        kFullStatsW + kFullGap +
+        kFullOptionsW + kFullGap +
+        kFullInputW + kFullGap +
+        kFullDisconnectW + kFullOuterPad;
 
     float fw = static_cast<float>((win_w > 0) ? win_w : 1280);
-    float bar_x = (fw - kTotalBarW) * 0.5f;
+    const bool compact = (fw < kFullTotalBarW + 2.0f);
 
-    lay.bar_rect = { bar_x, 0.0f, kTotalBarW, SessionToolbarLayout::kBarHeight };
+    const float outer_pad = compact ? 4.0f : kFullOuterPad;
+    const float gap       = compact ? 4.0f : kFullGap;
+    const float grip_w    = compact ? 56.0f : kFullGripW;
+    const float full_w    = compact ? 56.0f : kFullFullscreenW;
+    const float border_w  = compact ? 68.0f : kFullBorderW;
+    const float rotate_w  = compact ? 68.0f : kFullRotateW;
+    const float stats_w   = compact ? 60.0f : kFullStatsW;
+    const float options_w = compact ? 64.0f : kFullOptionsW;
+    const float input_w   = compact ? 68.0f : kFullInputW;
+    const float disc_w    = compact ? 56.0f : kFullDisconnectW;
+
+    const float total_bar_w =
+        outer_pad + grip_w + gap +
+        full_w + gap +
+        border_w + gap +
+        rotate_w + gap +
+        stats_w + gap +
+        options_w + gap +
+        input_w + gap +
+        disc_w + outer_pad;
+
+    float bar_x = std::max(0.0f, (fw - total_bar_w) * 0.5f);
+
+    lay.bar_rect = { bar_x, 0.0f, total_bar_w, SessionToolbarLayout::kBarHeight };
     lay.pill_rect = {
-        (fw - SessionToolbarLayout::kPillWidth) * 0.5f,
+        std::max(0.0f, (fw - SessionToolbarLayout::kPillWidth) * 0.5f),
         0.0f,
         SessionToolbarLayout::kPillWidth,
         SessionToolbarLayout::kPillHeight
     };
 
-    float cx = bar_x + kOuterPad;
-    lay.grip_rect = { cx, SessionToolbarLayout::kButtonY, kGripW, SessionToolbarLayout::kButtonHeight };
+    lay.grip_label = compact ? "DRAG" : ":: DRAG WINDOW ::";
+    float cx = bar_x + outer_pad;
+    lay.grip_rect = { cx, SessionToolbarLayout::kButtonY, grip_w, SessionToolbarLayout::kButtonHeight };
     lay.grip_text_x = CenteredTextX(lay.grip_rect, lay.grip_label);
     lay.grip_text_y = CenteredTextY(lay.grip_rect);
-    cx += kGripW + kGap;
+    cx += grip_w + gap;
 
     auto make_btn = [&](int idx, SessionToolbarAction act, float w, const char* lbl, bool active, bool danger) {
         ToolbarRect r{ cx, SessionToolbarLayout::kButtonY, w, SessionToolbarLayout::kButtonHeight };
@@ -162,15 +190,25 @@ inline SessionToolbarLayout ComputeSessionToolbarLayout(
             active,
             danger
         };
-        cx += w + kGap;
+        cx += w + gap;
     };
 
-    make_btn(0, SessionToolbarAction::Fullscreen, kFullscreenW, is_fullscreen ? "EXIT FULL" : "FULLSCREEN", is_fullscreen, false);
-    make_btn(1, SessionToolbarAction::Border,     kBorderW,     "BORDER (F11)", false, false);
-    make_btn(2, SessionToolbarAction::Stats,      kStatsW,      "STATS (F7)",   show_fps_hud, false);
-    make_btn(3, SessionToolbarAction::Options,    kOptionsW,    "OPTIONS v",    options_open, false);
-    make_btn(4, SessionToolbarAction::InputLock,  kInputW,      input_locked ? "INPUT: LOCKED" : "INPUT: ACTIVE", !input_locked, input_locked);
-    make_btn(5, SessionToolbarAction::Disconnect, kDisconnectW, "DISCONNECT",   false, true);
+    make_btn(0, SessionToolbarAction::Fullscreen, full_w,
+             compact ? (is_fullscreen ? "EXIT" : "FULL") : (is_fullscreen ? "EXIT FULL" : "FULLSCREEN"),
+             is_fullscreen, false);
+    make_btn(1, SessionToolbarAction::Border, border_w,
+             compact ? "BORDER" : "BORDER (F11)", false, false);
+    make_btn(2, SessionToolbarAction::Rotate, rotate_w,
+             "ROTATE", is_portrait, false);
+    make_btn(3, SessionToolbarAction::Stats, stats_w,
+             compact ? "STATS" : "STATS (F7)", show_fps_hud, false);
+    make_btn(4, SessionToolbarAction::Options, options_w,
+             compact ? "OPT v" : "OPTIONS v", options_open, false);
+    make_btn(5, SessionToolbarAction::InputLock, input_w,
+             compact ? (input_locked ? "LOCKED" : "IN:ON") : (input_locked ? "INPUT: LOCKED" : "INPUT: ACTIVE"),
+             !input_locked, input_locked);
+    make_btn(6, SessionToolbarAction::Disconnect, disc_w,
+             compact ? "END" : "DISCONNECT", false, true);
 
     return lay;
 }
@@ -184,7 +222,7 @@ inline SessionOptionsMenuLayout ComputeSessionOptionsMenuLayout(
     bool mic_enabled,
     bool audio_enabled) {
     SessionOptionsMenuLayout out;
-    ToolbarRect trigger = tb_lay.buttons[3].rect;
+    ToolbarRect trigger = tb_lay.buttons[4].rect;
     for (int i = 0; i < tb_lay.button_count; ++i) {
         if (tb_lay.buttons[i].action == SessionToolbarAction::Options) {
             trigger = tb_lay.buttons[i].rect;
@@ -194,7 +232,9 @@ inline SessionOptionsMenuLayout ComputeSessionOptionsMenuLayout(
     out.trigger_rect = trigger;
     float menu_h = SessionOptionsMenuLayout::kPadY * 2.0f +
                    static_cast<float>(SessionOptionsMenuLayout::kItemCount) * SessionOptionsMenuLayout::kRowHeight;
-    float menu_x = std::max(4.0f, trigger.x);
+    float max_right = tb_lay.bar_rect.x + tb_lay.bar_rect.w;
+    float max_menu_x = std::max(4.0f, max_right - SessionOptionsMenuLayout::kMenuWidth);
+    float menu_x = std::clamp(trigger.x, 4.0f, max_menu_x);
     out.menu_rect = { menu_x, SessionToolbarLayout::kBarHeight, SessionOptionsMenuLayout::kMenuWidth, menu_h };
 
     struct ItemDef {
@@ -299,6 +339,60 @@ inline SessionToolbarAction HitTestSessionToolbarButton(
         }
     }
     return SessionToolbarAction::None;
+}
+
+inline void ComputeRotatedWindowSize(
+    int cur_w,
+    int cur_h,
+    int work_w,
+    int work_h,
+    int& out_w,
+    int& out_h) {
+    int target_w = std::max(480, cur_h);
+    int target_h = std::max(480, cur_w);
+    if (work_w > 0 && work_h > 0 && (target_w > work_w || target_h > work_h)) {
+        double sx = static_cast<double>(work_w) / static_cast<double>(target_w);
+        double sy = static_cast<double>(work_h) / static_cast<double>(target_h);
+        double sc = std::min(sx, sy);
+        target_w = std::max(360, static_cast<int>(std::lround(static_cast<double>(target_w) * sc)));
+        target_h = std::max(360, static_cast<int>(std::lround(static_cast<double>(target_h) * sc)));
+    }
+    out_w = target_w;
+    out_h = target_h;
+}
+
+// Formats active connection window titles with the remote Hostname FIRST so Windows taskbar
+// buttons immediately identify which computer each tab belongs to (even when truncated).
+inline std::string FormatStreamWindowTitle(
+    const std::string& host_name,
+    uint32_t stream_id,
+    size_t total_monitors,
+    const char* version_str,
+    uint32_t frame_w = 0,
+    uint32_t frame_h = 0,
+    int cur_w = 0,
+    int cur_h = 0,
+    bool connecting = false) {
+    const std::string label = host_name.empty() ? "Host" : host_name;
+    const char* ver = (version_str && version_str[0]) ? version_str : "4.0";
+    char mon_tag[24] = {};
+    if (total_monitors > 1) {
+        std::snprintf(mon_tag, sizeof(mon_tag), " (M%u)", static_cast<unsigned>(stream_id + 1));
+    }
+    char buf[224] = {};
+    if (connecting || frame_w == 0 || frame_h == 0) {
+        std::snprintf(buf, sizeof(buf), "%s%s - Connecting... | Omni RD v%s",
+                      label.c_str(), mon_tag, ver);
+    } else {
+        bool is_1to1 = (static_cast<uint32_t>(cur_w) == frame_w &&
+                        static_cast<uint32_t>(cur_h) == frame_h);
+        std::snprintf(buf, sizeof(buf), "%s%s - Omni RD v%s (%ux%u -> %s %dx%d)",
+                      label.c_str(), mon_tag, ver,
+                      frame_w, frame_h,
+                      is_1to1 ? "Native 1:1" : "Smart-Sized",
+                      cur_w, cur_h);
+    }
+    return std::string(buf);
 }
 
 inline std::string FormatDurationHhMmSs(int64_t total_seconds) {
