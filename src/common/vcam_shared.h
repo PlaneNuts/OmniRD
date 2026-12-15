@@ -31,6 +31,8 @@ inline constexpr char    kOmniVCamShmLocalName[]  = "Local\\OmniRD_VirtualWebcam
 inline constexpr uint32_t kOmniVCamShmMagic       = 0x4F43414Du; // "OCAM"
 inline constexpr uint32_t kOmniVCamMaxWidth       = 1920;
 inline constexpr uint32_t kOmniVCamMaxHeight      = 1080;
+inline constexpr uint32_t kOmniVCamWireMaxWidth   = 1280;
+inline constexpr uint32_t kOmniVCamWireMaxHeight  = 720;
 
 #pragma pack(push, 4)
 struct SharedWebcamFrameBuffer {
@@ -173,12 +175,22 @@ inline int ScoreWebcamCandidateSpec(
         case WebcamRawKind::Other:     fmt_penalty = 60000; break;
     }
     int fps = (fps_den > 0) ? (fps_num / fps_den) : 30;
-    // Prefer Full-HD 1080p / 720p >= 24fps over 640x480, while still strictly ranking
-    // raw RGB/NV12/YUY2 before MJPG at equal resolution and framerate.
-    int capped_w = (width > 1920) ? 1920 : width;
-    int capped_h = (height > 1080) ? 1080 : height;
-    int res_gap = (1920 - capped_w) + ((1080 - capped_h) / 2);
-    int over_1080 = (width > 1920) ? ((width - 1920) / 4) : 0;
+    // Prefer native 720p HD (1280x720 >= 24fps) to match the Virtual Webcam default output
+    // without saturating the remote desktop link or wasting CPU on 1080p JPEG encode/decode.
+    // 1080p still ranks well ahead of 640x480 when a camera does not expose a 720p mode,
+    // and raw RGB/NV12/YUY2 remain strictly ranked before MJPG at equal resolution & framerate.
+    int res_gap = 0;
+    if (width < static_cast<int>(kOmniVCamWireMaxWidth)) {
+        res_gap += (static_cast<int>(kOmniVCamWireMaxWidth) - width);
+    } else if (width > static_cast<int>(kOmniVCamWireMaxWidth)) {
+        res_gap += (width - static_cast<int>(kOmniVCamWireMaxWidth)) / 3;
+    }
+    if (height < static_cast<int>(kOmniVCamWireMaxHeight)) {
+        res_gap += (static_cast<int>(kOmniVCamWireMaxHeight) - height) / 2;
+    } else if (height > static_cast<int>(kOmniVCamWireMaxHeight)) {
+        res_gap += (height - static_cast<int>(kOmniVCamWireMaxHeight)) / 6;
+    }
+    int over_1080 = (width > 1920) ? ((width - 1920) / 2) : 0;
     int fps_pen = (fps < 15) ? 6000 : ((fps < 24) ? 2000 : 0);
     int tiny_pen = (width < 320 || height < 240) ? 10000 : 0;
     return fmt_penalty + res_gap + over_1080 + fps_pen + tiny_pen;

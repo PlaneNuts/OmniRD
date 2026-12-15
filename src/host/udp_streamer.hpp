@@ -703,7 +703,8 @@ public:
         uint16_t group_count = 0;
 
         LARGE_INTEGER qpc_freq = {}, burst_start = {};
-        bool pace_burst = (total_fragments > 40);
+        bool pace_burst = (total_fragments > 16);
+        int64_t pace_gap_us = (total_fragments > 60) ? 150 : 100;
         if (pace_burst) {
             QueryPerformanceFrequency(&qpc_freq);
             QueryPerformanceCounter(&burst_start);
@@ -790,13 +791,14 @@ public:
                 group_count = 0;
             }
 
-            // Sub-millisecond QPC pacing on large multi-packet IDR bursts (~25 us per 12 packets)
-            if (pace_burst && qpc_freq.QuadPart > 0 && ((frag % 12) == 11)) {
+            // Sub-millisecond QPC pacing on multi-packet frames (100-150 us per 8 packets, ~580-880 Mbps
+            // burst cap) prevents router/VPN egress queue overflows & cascading GapReset/IdrReq storms.
+            if (pace_burst && qpc_freq.QuadPart > 0 && (frag + 1 < total_fragments) && ((frag % 8) == 7)) {
                 LARGE_INTEGER now_qpc = {};
                 do {
                     YieldProcessor();
                     QueryPerformanceCounter(&now_qpc);
-                } while (((now_qpc.QuadPart - burst_start.QuadPart) * 1'000'000LL) / qpc_freq.QuadPart < 25);
+                } while (((now_qpc.QuadPart - burst_start.QuadPart) * 1'000'000LL) / qpc_freq.QuadPart < pace_gap_us);
                 burst_start = now_qpc;
             }
         }

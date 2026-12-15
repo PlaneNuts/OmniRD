@@ -15,6 +15,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -51,6 +53,7 @@ public:
                     bool enable_host_audio = true,
                     const std::string& preferred_webcam = "") {
         JoinAudioInitThread();
+        StopWebcamWorker();
         audio_shutting_down_.store(false, std::memory_order_release);
 
         host_audio_playback_enabled_.store(enable_host_audio, std::memory_order_release);
@@ -82,11 +85,13 @@ public:
         last_host_webcam_demand_ms_.store(0, std::memory_order_release);
         SendWebcamEnableSignal(enable_webcam);
         if (enable_webcam) {
+            EnsureCameraSubsystemInitialized();
             std::printf("[Peripherals] Webcam redirection armed on-demand (camera stays off until Host app requests it).\n");
             OMNI_LOG_INFO("[Webcam] Client webcam redirection armed on-demand (standby until Host consumer opens camera)");
         } else {
             OMNI_LOG_INFO("[Webcam] Client webcam redirection disabled at connect; notified Host to hide virtual camera");
         }
+        StartWebcamWorker();
         if (!usbip_bus_id.empty()) {
             SendUsbIpAttach(usbip_bus_id, true);
             active_usbip_bus_ = usbip_bus_id;
@@ -97,9 +102,15 @@ public:
     void OnWebcamControl(bool want_stream) {
         if (want_stream) {
             last_host_webcam_demand_ms_.store(GetTickCount64(), std::memory_order_release);
-            host_wants_webcam_.store(true, std::memory_order_release);
+            bool prev = host_wants_webcam_.exchange(true, std::memory_order_acq_rel);
+            if (!prev) {
+                webcam_cv_.notify_one();
+            }
         } else {
-            host_wants_webcam_.store(false, std::memory_order_release);
+            bool prev = host_wants_webcam_.exchange(false, std::memory_order_acq_rel);
+            if (prev) {
+                webcam_cv_.notify_one();
+            }
         }
     }
 
@@ -114,11 +125,12 @@ public:
         }
     }
 
-    // Polled in the main loop (~250Hz–1000Hz) to stream Gamepad state, Mic PCM, and Webcam frames
+    // Polled in the main loop (~250Hz–1000Hz) to stream Gamepad state and Mic PCM.
+    // Webcam capture, JPEG encoding, and paced UDP send run on a dedicated background worker
+    // thread so slow camera open/close (~270ms) and JPEG compression never stall video rendering.
     void PollAndTransmit() {
         PollGamepads();
         PollMicrophone();
-        PollWebcam();
     }
 
     // Render low-latency Host System Audio PCM packets via SDL3 AudioStream
@@ -184,10 +196,13 @@ public:
 
     void ToggleWebcam() {
         bool next_enabled = !webcam_redirect_enabled_.load(std::memory_order_acquire);
+        if (next_enabled) {
+            EnsureCameraSubsystemInitialized();
+        }
         webcam_redirect_enabled_.store(next_enabled, std::memory_order_release);
         SendWebcamEnableSignal(next_enabled);
+        webcam_cv_.notify_one();
         if (!next_enabled) {
-            CloseWebcam();
             std::printf("[Peripherals] Webcam redirection disabled.\n");
             OMNI_LOG_INFO("[Webcam] Client webcam redirection disabled; requested Host virtual camera removal");
         } else {
@@ -269,17 +284,12 @@ public:
 
     void Shutdown() {
         audio_shutting_down_.store(true, std::memory_order_release);
+        StopWebcamWorker();
         JoinAudioInitThread();
         if (!active_usbip_bus_.empty()) {
             SendUsbIpAttach(active_usbip_bus_, false);
             active_usbip_bus_.clear();
         }
-        if (camera_) {
-            SDL_CloseCamera(camera_);
-            camera_ = nullptr;
-            SendWebcamStopSignal();
-        }
-        wic_factory_.Reset();
         {
             std::lock_guard<std::mutex> mlk(mic_mutex_);
             if (mic_stream_) {
@@ -320,7 +330,7 @@ public:
         return (one_way > 0.0 || net_.GetRttMs() >= 0.0) ? (5.0 + one_way) : -1.0;
     }
     uint64_t GetGamepadPacketsSent() const { return gamepad_packets_sent_; }
-    uint64_t GetWebcamFramesSent() const { return webcam_frames_sent_; }
+    uint64_t GetWebcamFramesSent() const { return webcam_frames_sent_.load(std::memory_order_relaxed); }
 
 private:
     void JoinAudioInitThread() {
@@ -568,16 +578,16 @@ private:
         HRESULT hr = CoCreateInstance(
             CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_factory_));
         if (hr == CO_E_NOTINITIALIZED) {
-            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             hr = CoCreateInstance(
                 CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_factory_));
         }
         return SUCCEEDED(hr) && wic_factory_;
     }
 
-    bool EncodeBgraToJpeg(const uint8_t* bgra, uint32_t w, uint32_t h, std::vector<uint8_t>& out_jpeg) {
+    bool EncodeBgraToJpeg(const uint8_t* bgra, uint32_t w, uint32_t h, uint32_t src_pitch, std::vector<uint8_t>& out_jpeg) {
         out_jpeg.clear();
-        if (!bgra || w == 0 || h == 0 || !EnsureWicFactory()) return false;
+        if (!bgra || w == 0 || h == 0 || src_pitch < w * 4 || !EnsureWicFactory()) return false;
 
         Microsoft::WRL::ComPtr<IStream> mem_stream;
         if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &mem_stream)) || !mem_stream) return false;
@@ -595,7 +605,7 @@ private:
             VARIANT var;
             VariantInit(&var);
             var.vt = VT_R4;
-            var.fltVal = 0.88f;
+            var.fltVal = 0.78f;
             props->Write(1, &opt, &var);
         }
         if (FAILED(frame_enc->Initialize(props.Get()))) return false;
@@ -605,15 +615,17 @@ private:
         if (FAILED(frame_enc->SetPixelFormat(&pix_fmt)) || pix_fmt != GUID_WICPixelFormat24bppBGR) return false;
 
         UINT stride = w * 3;
-        static thread_local std::vector<uint8_t> bgr24;
-        bgr24.resize(static_cast<size_t>(stride) * h);
-        const size_t px_count = static_cast<size_t>(w) * h;
-        for (size_t i = 0; i < px_count; ++i) {
-            bgr24[i * 3 + 0] = bgra[i * 4 + 0];
-            bgr24[i * 3 + 1] = bgra[i * 4 + 1];
-            bgr24[i * 3 + 2] = bgra[i * 4 + 2];
+        webcam_bgr24_.resize(static_cast<size_t>(stride) * h);
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint8_t* src_row = bgra + static_cast<size_t>(y) * src_pitch;
+            uint8_t* dst_row = webcam_bgr24_.data() + static_cast<size_t>(y) * stride;
+            for (uint32_t x = 0; x < w; ++x) {
+                dst_row[x * 3 + 0] = src_row[x * 4 + 0];
+                dst_row[x * 3 + 1] = src_row[x * 4 + 1];
+                dst_row[x * 3 + 2] = src_row[x * 4 + 2];
+            }
         }
-        if (FAILED(frame_enc->WritePixels(h, stride, stride * h, bgr24.data()))) return false;
+        if (FAILED(frame_enc->WritePixels(h, stride, stride * h, webcam_bgr24_.data()))) return false;
         if (FAILED(frame_enc->Commit())) return false;
         if (FAILED(encoder->Commit())) return false;
 
@@ -711,10 +723,36 @@ private:
         return surf;
     }
 
-    void InitWebcam() {
+    // Called on the main SDL thread before webcam worker opens physical devices.
+    void EnsureCameraSubsystemInitialized() {
+        if (camera_subsystem_ready_.load(std::memory_order_acquire)) return;
         if (!SDL_InitSubSystem(SDL_INIT_CAMERA)) {
             std::printf("[Peripherals] SDL_INIT_CAMERA warning: %s\n", SDL_GetError());
             OMNI_LOG_WARN("[Webcam] SDL_INIT_CAMERA failed: %s", SDL_GetError());
+            return;
+        }
+        camera_subsystem_ready_.store(true, std::memory_order_release);
+    }
+
+    void StartWebcamWorker() {
+        StopWebcamWorker();
+        webcam_worker_stop_.store(false, std::memory_order_release);
+        webcam_worker_thread_ = std::thread([this]() {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            WebcamWorkerLoop();
+        });
+    }
+
+    void StopWebcamWorker() {
+        webcam_worker_stop_.store(true, std::memory_order_release);
+        webcam_cv_.notify_all();
+        if (webcam_worker_thread_.joinable()) {
+            webcam_worker_thread_.join();
+        }
+    }
+
+    void InitWebcam() {
+        if (!camera_subsystem_ready_.load(std::memory_order_acquire)) {
             return;
         }
 
@@ -824,35 +862,75 @@ private:
         }
     }
 
-    void PollWebcam() {
-        bool armed = webcam_redirect_enabled_.load(std::memory_order_acquire);
-        bool want  = host_wants_webcam_.load(std::memory_order_acquire);
-        if (want) {
-            uint64_t last_ms = last_host_webcam_demand_ms_.load(std::memory_order_acquire);
-            uint64_t now_ms = GetTickCount64();
-            if (last_ms == 0 || now_ms < last_ms || (now_ms - last_ms) > 2500) {
-                want = false;
-                host_wants_webcam_.store(false, std::memory_order_release);
+    void WebcamWorkerLoop() {
+        HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+        while (!webcam_worker_stop_.load(std::memory_order_acquire)) {
+            bool armed = webcam_redirect_enabled_.load(std::memory_order_acquire);
+            bool want  = host_wants_webcam_.load(std::memory_order_acquire);
+            if (want) {
+                uint64_t last_ms = last_host_webcam_demand_ms_.load(std::memory_order_acquire);
+                uint64_t now_ms = GetTickCount64();
+                if (last_ms == 0 || now_ms < last_ms || (now_ms - last_ms) > 2500) {
+                    want = false;
+                    host_wants_webcam_.store(false, std::memory_order_release);
+                }
+            }
+
+            if (!armed || !want) {
+                if (camera_) {
+                    CloseWebcam();
+                }
+                std::unique_lock<std::mutex> lk(webcam_cv_mutex_);
+                webcam_cv_.wait_for(lk, std::chrono::milliseconds(100), [this]() {
+                    return webcam_worker_stop_.load(std::memory_order_acquire) ||
+                           (webcam_redirect_enabled_.load(std::memory_order_acquire) &&
+                            host_wants_webcam_.load(std::memory_order_acquire));
+                });
+                continue;
+            }
+
+            if (!camera_) {
+                uint64_t now_ms = GetTickCount64();
+                if (now_ms >= last_open_attempt_ms_ && (now_ms - last_open_attempt_ms_) < 1500) {
+                    std::unique_lock<std::mutex> lk(webcam_cv_mutex_);
+                    webcam_cv_.wait_for(lk, std::chrono::milliseconds(100), [this]() {
+                        return webcam_worker_stop_.load(std::memory_order_acquire) ||
+                               !webcam_redirect_enabled_.load(std::memory_order_acquire) ||
+                               !host_wants_webcam_.load(std::memory_order_acquire);
+                    });
+                    continue;
+                }
+                last_open_attempt_ms_ = now_ms;
+                InitWebcam();
+                if (!camera_) {
+                    std::unique_lock<std::mutex> lk(webcam_cv_mutex_);
+                    webcam_cv_.wait_for(lk, std::chrono::milliseconds(100), [this]() {
+                        return webcam_worker_stop_.load(std::memory_order_acquire);
+                    });
+                    continue;
+                }
+            }
+
+            bool processed = PollWebcamFrameOnWorker();
+            if (!processed && !webcam_worker_stop_.load(std::memory_order_acquire)) {
+                std::unique_lock<std::mutex> lk(webcam_cv_mutex_);
+                webcam_cv_.wait_for(lk, std::chrono::milliseconds(5), [this]() {
+                    return webcam_worker_stop_.load(std::memory_order_acquire) ||
+                           !webcam_redirect_enabled_.load(std::memory_order_acquire) ||
+                           !host_wants_webcam_.load(std::memory_order_acquire);
+                });
             }
         }
 
-        if (!armed || !want) {
-            if (camera_) {
-                CloseWebcam();
-            }
-            return;
+        CloseWebcam();
+        wic_factory_.Reset();
+        if (SUCCEEDED(hr_co)) {
+            CoUninitialize();
         }
+    }
 
-        if (!camera_) {
-            uint64_t now_ms = GetTickCount64();
-            if (now_ms >= last_open_attempt_ms_ && (now_ms - last_open_attempt_ms_) < 1500) {
-                return;
-            }
-            last_open_attempt_ms_ = now_ms;
-            InitWebcam();
-            if (!camera_) return;
-        }
-
+    bool PollWebcamFrameOnWorker() {
         SDL_CameraPermissionState perm = SDL_GetCameraPermissionState(camera_);
         if (perm == SDL_CAMERA_PERMISSION_STATE_DENIED) {
             if (!webcam_perm_warned_) {
@@ -860,17 +938,18 @@ private:
                 std::printf("[Peripherals] Webcam permission denied by OS/user.\n");
                 OMNI_LOG_WARN("[Webcam] Client camera permission DENIED");
             }
-            return;
+            return false;
         }
 
         Uint64 timestamp_ns = 0;
         SDL_Surface* frame = SDL_AcquireCameraFrame(camera_, &timestamp_ns);
-        if (!frame) return;
+        if (!frame) return false;
 
         int64_t now_us = QpcClock::NowMicroseconds();
-        if (last_webcam_sent_us_ > 0 && (now_us - last_webcam_sent_us_) < 30'000) {
+        // ~25 fps (40ms interval) keeps remote video calls fluid while avoiding network saturation.
+        if (last_webcam_sent_us_ > 0 && (now_us - last_webcam_sent_us_) < 40'000) {
             SDL_ReleaseCameraFrame(camera_, frame);
-            return;
+            return false;
         }
 
         SDL_Surface* converted = nullptr;
@@ -885,14 +964,23 @@ private:
             converted = SDL_ConvertSurface(frame, SDL_PIXELFORMAT_BGRA32);
         }
 
+        // Release SDL's camera buffer as early as possible when we already converted into a separate surface.
+        bool frame_released = false;
+        if (converted && converted != frame) {
+            SDL_ReleaseCameraFrame(camera_, frame);
+            frame_released = true;
+        }
+
+        constexpr int kMaxWireW = static_cast<int>(omni::common::kOmniVCamWireMaxWidth);
+        constexpr int kMaxWireH = static_cast<int>(omni::common::kOmniVCamWireMaxHeight);
         int target_w = 0;
         int target_h = 0;
         if (converted && converted->pixels) {
             target_w = converted->w;
             target_h = converted->h;
-            if (target_w > 1920 || target_h > 1080) {
-                double sx = 1920.0 / static_cast<double>(target_w);
-                double sy = 1080.0 / static_cast<double>(target_h);
+            if (target_w > kMaxWireW || target_h > kMaxWireH) {
+                double sx = static_cast<double>(kMaxWireW) / static_cast<double>(target_w);
+                double sy = static_cast<double>(kMaxWireH) / static_cast<double>(target_h);
                 double sc = std::min(sx, sy);
                 target_w = std::max(160, static_cast<int>(target_w * sc)) & ~1;
                 target_h = std::max(120, static_cast<int>(target_h * sc)) & ~1;
@@ -918,35 +1006,43 @@ private:
         if (final_surf && final_surf->pixels && final_surf->w >= 64 && final_surf->h >= 64) {
             uint32_t fw = static_cast<uint32_t>(final_surf->w);
             uint32_t fh = static_cast<uint32_t>(final_surf->h);
-            size_t tight_bytes = static_cast<size_t>(fw) * fh * 4;
-            webcam_tight_bgra_.resize(tight_bytes);
+            uint32_t src_pitch = static_cast<uint32_t>(final_surf->pitch);
             const uint8_t* src_rows = static_cast<const uint8_t*>(final_surf->pixels);
-            for (uint32_t y = 0; y < fh; ++y) {
-                std::memcpy(webcam_tight_bgra_.data() + static_cast<size_t>(y) * fw * 4,
-                            src_rows + static_cast<size_t>(y) * final_surf->pitch,
-                            static_cast<size_t>(fw) * 4);
-            }
 
             uint8_t wire_fmt = 2; // JPEG compressed
             const uint8_t* send_ptr = nullptr;
             size_t total_bytes = 0;
-            if (EncodeBgraToJpeg(webcam_tight_bgra_.data(), fw, fh, webcam_jpeg_buf_) &&
+            if (EncodeBgraToJpeg(src_rows, fw, fh, src_pitch, webcam_jpeg_buf_) &&
                 !webcam_jpeg_buf_.empty() &&
                 webcam_jpeg_buf_.size() <= 2048u * MAX_UDP_PAYLOAD_SIZE) {
                 send_ptr = webcam_jpeg_buf_.data();
                 total_bytes = webcam_jpeg_buf_.size();
-            } else if (tight_bytes <= 2048u * MAX_UDP_PAYLOAD_SIZE) {
-                wire_fmt = 0; // Raw BGRA32 fallback
-                send_ptr = webcam_tight_bgra_.data();
-                total_bytes = tight_bytes;
+            } else {
+                size_t tight_bytes = static_cast<size_t>(fw) * fh * 4;
+                if (tight_bytes <= 2048u * MAX_UDP_PAYLOAD_SIZE) {
+                    webcam_tight_bgra_.resize(tight_bytes);
+                    for (uint32_t y = 0; y < fh; ++y) {
+                        std::memcpy(webcam_tight_bgra_.data() + static_cast<size_t>(y) * fw * 4,
+                                    src_rows + static_cast<size_t>(y) * src_pitch,
+                                    static_cast<size_t>(fw) * 4);
+                    }
+                    wire_fmt = 0; // Raw BGRA32 fallback
+                    send_ptr = webcam_tight_bgra_.data();
+                    total_bytes = tight_bytes;
+                }
             }
 
-            if (send_ptr && total_bytes > 0) {
+            if (send_ptr && total_bytes > 0 && !webcam_worker_stop_.load(std::memory_order_acquire)) {
                 uint16_t total_frags = static_cast<uint16_t>((total_bytes + MAX_UDP_PAYLOAD_SIZE - 1) / MAX_UDP_PAYLOAD_SIZE);
                 uint16_t fid = ++webcam_frame_id_;
                 uint8_t datagram[sizeof(WebcamFragmentHeader) + MAX_UDP_PAYLOAD_SIZE];
 
+                LARGE_INTEGER qpc_freq = {}, burst_start = {};
+                QueryPerformanceFrequency(&qpc_freq);
+                QueryPerformanceCounter(&burst_start);
+
                 for (uint16_t f = 0; f < total_frags; ++f) {
+                    if (webcam_worker_stop_.load(std::memory_order_acquire)) break;
                     size_t offset = static_cast<size_t>(f) * MAX_UDP_PAYLOAD_SIZE;
                     size_t chunk_len = std::min<size_t>(MAX_UDP_PAYLOAD_SIZE, total_bytes - offset);
 
@@ -962,9 +1058,20 @@ private:
 
                     std::memcpy(datagram + sizeof(WebcamFragmentHeader), send_ptr + offset, chunk_len);
                     net_.SendRawPeripheralPacket(datagram, sizeof(WebcamFragmentHeader) + chunk_len);
+
+                    // Gently pace webcam UDP bursts (~120 us per 6 packets) so webcam uploads
+                    // never overflow VPN/router queues or trigger remote desktop video packet loss.
+                    if (qpc_freq.QuadPart > 0 && (f + 1 < total_frags) && ((f % 6) == 5)) {
+                        LARGE_INTEGER now_qpc = {};
+                        do {
+                            YieldProcessor();
+                            QueryPerformanceCounter(&now_qpc);
+                        } while (((now_qpc.QuadPart - burst_start.QuadPart) * 1'000'000LL) / qpc_freq.QuadPart < 120);
+                        burst_start = now_qpc;
+                    }
                 }
                 last_webcam_sent_us_ = now_us;
-                webcam_frames_sent_++;
+                webcam_frames_sent_.fetch_add(1, std::memory_order_relaxed);
                 if (!webcam_logged_first_frame_) {
                     webcam_logged_first_frame_ = true;
                     OMNI_LOG_INFO("[Webcam] Sending live camera frames (%ux%u fmt=%u bytes=%zu frags=%u)",
@@ -975,7 +1082,8 @@ private:
 
         if (scaled) SDL_DestroySurface(scaled);
         if (converted && converted != frame) SDL_DestroySurface(converted);
-        SDL_ReleaseCameraFrame(camera_, frame);
+        if (!frame_released) SDL_ReleaseCameraFrame(camera_, frame);
+        return true;
     }
 
     ClientNetworkEngine& net_;
@@ -999,6 +1107,11 @@ private:
     std::atomic<int> audio_latency_ms_x10_{-1};
     std::atomic<int64_t> last_audio_pkt_ms_{0};
 
+    std::atomic<bool> camera_subsystem_ready_{false};
+    std::thread webcam_worker_thread_;
+    std::atomic<bool> webcam_worker_stop_{false};
+    std::mutex webcam_cv_mutex_;
+    std::condition_variable webcam_cv_;
     SDL_Camera* camera_ = nullptr;
     std::string preferred_webcam_name_;
     std::atomic<bool> webcam_redirect_enabled_{false};
@@ -1010,13 +1123,14 @@ private:
     bool webcam_perm_warned_ = false;
     bool webcam_logged_first_frame_ = false;
     Microsoft::WRL::ComPtr<IWICImagingFactory> wic_factory_;
+    std::vector<uint8_t> webcam_bgr24_;
     std::vector<uint8_t> webcam_tight_bgra_;
     std::vector<uint8_t> webcam_jpeg_buf_;
     std::string active_usbip_bus_;
 
     uint64_t mic_packets_sent_ = 0;
     uint64_t gamepad_packets_sent_ = 0;
-    uint64_t webcam_frames_sent_ = 0;
+    std::atomic<uint64_t> webcam_frames_sent_{0};
 };
 
 } // namespace omni::client

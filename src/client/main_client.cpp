@@ -3953,6 +3953,7 @@ int main(int argc, char* argv[]) {
         }
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
         tcp_res_client.Stop();
+        peripherals.Shutdown();
         net_engine.Shutdown();
 
         std::printf("\n====================================================================\n");

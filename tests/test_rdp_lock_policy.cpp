@@ -821,6 +821,7 @@ void TestVirtualWebcamAndProtocol() {
         hdr.client_time_us = 123456789ULL;
         mgr.OnWebcamFragment(hdr, jpeg_bytes.data() + off, len);
     }
+    OMNI_CHECK(mgr.WaitForWebcamDecodeIdle(1500), "Background Host webcam JPEG decode worker must finish promptly");
     OMNI_CHECK(mgr.GetWebcamFrames() == 1, "Out-of-order JPEG webcam fragments must decode & publish frame");
 
     HANDLE hFile = INVALID_HANDLE_VALUE;
@@ -1137,6 +1138,12 @@ void TestVirtualWebcamAndProtocol() {
         OMNI_CHECK(s_small_rgb < s_mjpg || s_small_rgb > 0,
                     "Small raw webcam modes (<320x240) remain selectable when no larger raw mode exists");
         int s_1080_mjpg = ScoreWebcamCandidateSpec(WebcamRawKind::Mjpg, 1920, 1080, 30, 1);
+        int s_720_nv12  = ScoreWebcamCandidateSpec(WebcamRawKind::PlanarYuv, 1280, 720, 30, 1);
+        int s_720_mjpg  = ScoreWebcamCandidateSpec(WebcamRawKind::Mjpg, 1280, 720, 30, 1);
+        OMNI_CHECK(s_720_nv12 < s_1080_nv12 && s_720_nv12 < s_720_mjpg,
+                    "Native 720p NV12 must beat 1080p NV12 and 720p MJPG to match Virtual Webcam default & prevent 60 Mbps saturation");
+        OMNI_CHECK(s_720_mjpg < s_1080_mjpg && s_720_mjpg < s_yuy2,
+                    "720p MJPG must beat 1080p MJPG and 480p YUY2");
         OMNI_CHECK(s_1080_mjpg < s_yuy2,
                     "Full-HD 1080p 30fps MJPG must beat capped 640x480 YUY2 so HD webcams use full resolution");
         OMNI_CHECK(s_1080_nv12 < s_1080_mjpg,

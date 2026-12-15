@@ -19,11 +19,14 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <ViGEm/Client.h>
@@ -91,6 +94,7 @@ public:
             InitWasapiVirtualMicSinkLocked();
         }
         InitSharedWebcamSink();
+        StartWebcamDecodeWorker();
         return true;
     }
 
@@ -253,12 +257,22 @@ public:
         }
     }
 
-    // 3. Reassemble Incoming Client Webcam Fragments & Write to Shared Memory Virtual Camera Sink
+    // 3. Reassemble Incoming Client Webcam Fragments & Dispatch Decode to Background Worker
+    //    (keeps the Host's high-priority UDP Input/Control loop completely free of CPU JPEG decode stalls).
     void OnWebcamFragment(const WebcamFragmentHeader& hdr, const uint8_t* payload, size_t payload_len) {
         std::lock_guard<std::mutex> lock(webcam_mutex_);
         if (hdr.pixel_format == 255) {
-            if (shared_webcam_view_) {
-                shared_webcam_view_->active = 0;
+            webcam_epoch_.fetch_add(1, std::memory_order_acq_rel);
+            {
+                std::lock_guard<std::mutex> dlk(webcam_decode_mutex_);
+                has_pending_webcam_frame_ = false;
+                pending_webcam_frame_.payload.clear();
+            }
+            {
+                std::lock_guard<std::mutex> slk(webcam_shm_mutex_);
+                if (shared_webcam_view_) {
+                    shared_webcam_view_->active = 0;
+                }
             }
             webcam_received_frags_ = 0;
             webcam_total_frags_ = 0;
@@ -294,52 +308,48 @@ public:
         if (webcam_received_frags_ == webcam_total_frags_ && shared_webcam_view_) {
             size_t total_payload_bytes =
                 static_cast<size_t>(webcam_total_frags_ - 1) * MAX_UDP_PAYLOAD_SIZE + webcam_last_frag_len_;
-
-            uint32_t out_w = 0, out_h = 0;
-            const uint8_t* src_bgra = nullptr;
-            size_t src_bytes = 0;
-
-            if (hdr.pixel_format == 2) {
-                if (DecodeJpegToBgra(webcam_accum_.data(), total_payload_bytes, webcam_decoded_bgra_, out_w, out_h) &&
-                    out_w >= 64 && out_h >= 64 &&
-                    out_w <= omni::common::kOmniVCamMaxWidth && out_h <= omni::common::kOmniVCamMaxHeight) {
-                    src_bgra = webcam_decoded_bgra_.data();
-                    src_bytes = static_cast<size_t>(out_w) * out_h * 4;
+            if (total_payload_bytes > 0 && total_payload_bytes <= webcam_accum_.size()) {
+                uint64_t cur_epoch = webcam_epoch_.load(std::memory_order_acquire);
+                {
+                    std::lock_guard<std::mutex> dlk(webcam_decode_mutex_);
+                    pending_webcam_frame_.pixel_format = hdr.pixel_format;
+                    pending_webcam_frame_.width = hdr.width;
+                    pending_webcam_frame_.height = hdr.height;
+                    pending_webcam_frame_.client_time_us = hdr.client_time_us;
+                    pending_webcam_frame_.epoch = cur_epoch;
+                    pending_webcam_frame_.payload.assign(
+                        webcam_accum_.data(), webcam_accum_.data() + total_payload_bytes);
+                    has_pending_webcam_frame_ = true;
                 }
-            } else if (hdr.pixel_format == 0 &&
-                       hdr.width >= 64 && hdr.height >= 64 &&
-                       hdr.width <= omni::common::kOmniVCamMaxWidth && hdr.height <= omni::common::kOmniVCamMaxHeight) {
-                size_t expected = static_cast<size_t>(hdr.width) * hdr.height * 4;
-                if (total_payload_bytes >= expected && expected <= sizeof(shared_webcam_view_->pixels)) {
-                    out_w = hdr.width;
-                    out_h = hdr.height;
-                    src_bgra = webcam_accum_.data();
-                    src_bytes = expected;
-                }
+                webcam_decode_cv_.notify_one();
             }
-
-            if (src_bgra && src_bytes > 0 && src_bytes <= sizeof(shared_webcam_view_->pixels)) {
-                shared_webcam_view_->width = out_w;
-                shared_webcam_view_->height = out_h;
-                shared_webcam_view_->stride = out_w * 4;
-                shared_webcam_view_->timestamp_us = hdr.client_time_us;
-                shared_webcam_view_->host_tick_ms = GetTickCount64();
-                shared_webcam_view_->active = 1;
-                std::memcpy(shared_webcam_view_->pixels, src_bgra, src_bytes);
-                InterlockedIncrement64(reinterpret_cast<volatile LONG64*>(&shared_webcam_view_->frame_id));
-                uint64_t cnt = ++webcam_frames_;
-                if (cnt == 1) {
-                    OMNI_LOG_INFO("[Webcam] Receiving remote client webcam stream (%ux%u, fmt=%u) -> Virtual Webcam active",
-                                   out_w, out_h, static_cast<unsigned>(hdr.pixel_format));
-                }
-            }
+            webcam_received_frags_ = 0;
+            webcam_total_frags_ = 0;
+            webcam_last_frag_len_ = 0;
+            webcam_frag_seen_.clear();
         }
+    }
+
+    bool WaitForWebcamDecodeIdle(uint32_t timeout_ms = 1000) {
+        std::unique_lock<std::mutex> lk(webcam_decode_mutex_);
+        return webcam_decode_done_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this]() {
+            return !has_pending_webcam_frame_ && !webcam_decode_busy_;
+        });
     }
 
     void ClearWebcamStream() {
         std::lock_guard<std::mutex> lock(webcam_mutex_);
-        if (shared_webcam_view_) {
-            shared_webcam_view_->active = 0;
+        webcam_epoch_.fetch_add(1, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> dlk(webcam_decode_mutex_);
+            has_pending_webcam_frame_ = false;
+            pending_webcam_frame_.payload.clear();
+        }
+        {
+            std::lock_guard<std::mutex> slk(webcam_shm_mutex_);
+            if (shared_webcam_view_) {
+                shared_webcam_view_->active = 0;
+            }
         }
         webcam_received_frags_ = 0;
         webcam_total_frags_ = 0;
@@ -414,14 +424,15 @@ public:
         }
 
         // Clean up Windows Virtual Camera & Shared Memory Webcam Sink
+        StopWebcamDecodeWorker();
         ShutdownVirtualCamera();
         if (mf_started_) {
             MFShutdown();
             mf_started_ = false;
         }
-        wic_factory_.Reset();
         {
             std::lock_guard<std::mutex> lock(webcam_mutex_);
+            std::lock_guard<std::mutex> slk(webcam_shm_mutex_);
             if (shared_webcam_view_) {
                 shared_webcam_view_->active = 0;
                 UnmapViewOfFile(shared_webcam_view_);
@@ -445,8 +456,15 @@ public:
     void SetVirtualCameraEnabled(bool enabled) {
         bool prev = webcam_enabled_.exchange(enabled, std::memory_order_acq_rel);
         if (!enabled) {
+            webcam_epoch_.fetch_add(1, std::memory_order_acq_rel);
+            {
+                std::lock_guard<std::mutex> dlk(webcam_decode_mutex_);
+                has_pending_webcam_frame_ = false;
+                pending_webcam_frame_.payload.clear();
+            }
             {
                 std::lock_guard<std::mutex> lock(webcam_mutex_);
+                std::lock_guard<std::mutex> slk(webcam_shm_mutex_);
                 if (shared_webcam_view_) {
                     shared_webcam_view_->active = 0;
                     shared_webcam_view_->frame_id = 0;
@@ -1046,6 +1064,114 @@ private:
         InitVirtualCamera();
     }
 
+    struct PendingWebcamFrame {
+        uint8_t pixel_format = 0;
+        uint16_t width = 0;
+        uint16_t height = 0;
+        uint64_t client_time_us = 0;
+        uint64_t epoch = 0;
+        std::vector<uint8_t> payload;
+    };
+
+    void StartWebcamDecodeWorker() {
+        StopWebcamDecodeWorker();
+        webcam_decode_running_.store(true, std::memory_order_release);
+        webcam_decode_thread_ = std::thread([this]() {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            WebcamDecodeLoop();
+        });
+    }
+
+    void StopWebcamDecodeWorker() {
+        webcam_decode_running_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> dlk(webcam_decode_mutex_);
+            has_pending_webcam_frame_ = false;
+            pending_webcam_frame_.payload.clear();
+        }
+        webcam_decode_cv_.notify_all();
+        if (webcam_decode_thread_.joinable()) {
+            webcam_decode_thread_.join();
+        }
+    }
+
+    void WebcamDecodeLoop() {
+        HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+        while (true) {
+            PendingWebcamFrame job;
+            {
+                std::unique_lock<std::mutex> lk(webcam_decode_mutex_);
+                webcam_decode_cv_.wait(lk, [this]() {
+                    return !webcam_decode_running_.load(std::memory_order_acquire) || has_pending_webcam_frame_;
+                });
+                if (!webcam_decode_running_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                job = std::move(pending_webcam_frame_);
+                has_pending_webcam_frame_ = false;
+                webcam_decode_busy_ = true;
+            }
+
+            if (job.epoch == webcam_epoch_.load(std::memory_order_acquire)) {
+                uint32_t out_w = 0, out_h = 0;
+                const uint8_t* src_bgra = nullptr;
+                size_t src_bytes = 0;
+
+                if (job.pixel_format == 2) {
+                    if (DecodeJpegToBgra(job.payload.data(), job.payload.size(), webcam_decoded_bgra_, out_w, out_h) &&
+                        out_w >= 64 && out_h >= 64 &&
+                        out_w <= omni::common::kOmniVCamMaxWidth && out_h <= omni::common::kOmniVCamMaxHeight) {
+                        src_bgra = webcam_decoded_bgra_.data();
+                        src_bytes = static_cast<size_t>(out_w) * out_h * 4;
+                    }
+                } else if (job.pixel_format == 0 &&
+                           job.width >= 64 && job.height >= 64 &&
+                           job.width <= omni::common::kOmniVCamMaxWidth && job.height <= omni::common::kOmniVCamMaxHeight) {
+                    size_t expected = static_cast<size_t>(job.width) * job.height * 4;
+                    if (job.payload.size() >= expected && expected <= sizeof(SharedWebcamFrameBuffer::pixels)) {
+                        out_w = job.width;
+                        out_h = job.height;
+                        src_bgra = job.payload.data();
+                        src_bytes = expected;
+                    }
+                }
+
+                if (src_bgra && src_bytes > 0) {
+                    std::lock_guard<std::mutex> slk(webcam_shm_mutex_);
+                    if (shared_webcam_view_ &&
+                        src_bytes <= sizeof(shared_webcam_view_->pixels) &&
+                        job.epoch == webcam_epoch_.load(std::memory_order_acquire)) {
+                        shared_webcam_view_->width = out_w;
+                        shared_webcam_view_->height = out_h;
+                        shared_webcam_view_->stride = out_w * 4;
+                        shared_webcam_view_->timestamp_us = job.client_time_us;
+                        shared_webcam_view_->host_tick_ms = GetTickCount64();
+                        shared_webcam_view_->active = 1;
+                        std::memcpy(shared_webcam_view_->pixels, src_bgra, src_bytes);
+                        InterlockedIncrement64(reinterpret_cast<volatile LONG64*>(&shared_webcam_view_->frame_id));
+                        uint64_t cnt = ++webcam_frames_;
+                        if (cnt == 1) {
+                            OMNI_LOG_INFO("[Webcam] Receiving remote client webcam stream (%ux%u, fmt=%u) -> Virtual Webcam active",
+                                           out_w, out_h, static_cast<unsigned>(job.pixel_format));
+                        }
+                    }
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(webcam_decode_mutex_);
+                webcam_decode_busy_ = false;
+            }
+            webcam_decode_done_cv_.notify_all();
+        }
+
+        wic_factory_.Reset();
+        if (SUCCEEDED(hr_co)) {
+            CoUninitialize();
+        }
+    }
+
     // ViGEmBus Statically Linked State
     std::mutex vigem_mutex_;
     PVIGEM_CLIENT vigem_client_ = nullptr;
@@ -1070,6 +1196,16 @@ private:
 
     // Shared Memory Webcam Sink + Windows 11 Virtual Camera State
     std::mutex webcam_mutex_;
+    std::mutex webcam_shm_mutex_;
+    std::mutex webcam_decode_mutex_;
+    std::condition_variable webcam_decode_cv_;
+    std::condition_variable webcam_decode_done_cv_;
+    std::thread webcam_decode_thread_;
+    std::atomic<bool> webcam_decode_running_{false};
+    std::atomic<uint64_t> webcam_epoch_{1};
+    bool has_pending_webcam_frame_ = false;
+    bool webcam_decode_busy_ = false;
+    PendingWebcamFrame pending_webcam_frame_;
     std::mutex vcam_lifecycle_mutex_;
     std::atomic<bool> webcam_enabled_{true};
     HANDLE shared_webcam_file_ = INVALID_HANDLE_VALUE;
