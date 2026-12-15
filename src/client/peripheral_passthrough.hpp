@@ -355,8 +355,12 @@ private:
                 }
                 playback_stream_ = opened;
             }
-            std::printf("[Audio] Remote Host Audio Playback active (48kHz Stereo 16-bit PCM).\n");
-            OMNI_LOG_INFO("[Audio] Client Host Audio Playback ready (48kHz Stereo 16-bit PCM -> Default Output)");
+            SDL_AudioDeviceID dev_id = SDL_GetAudioStreamDevice(opened);
+            const char* dev_name = dev_id ? SDL_GetAudioDeviceName(dev_id) : nullptr;
+            std::printf("[Audio] Remote Host Audio Playback active (48kHz Stereo 16-bit PCM -> %s).\n",
+                        (dev_name && dev_name[0]) ? dev_name : "Default Output");
+            OMNI_LOG_INFO("[Audio] Client Host Audio Playback ready (48kHz Stereo 16-bit PCM -> '%s')",
+                          (dev_name && dev_name[0]) ? dev_name : "Default Output");
         } else {
             std::printf("[Audio] Playback output unavailable (%s).\n", SDL_GetError());
             OMNI_LOG_WARN("[Audio] Failed to open default audio playback device: %s", SDL_GetError());

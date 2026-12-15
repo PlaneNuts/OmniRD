@@ -1558,11 +1558,31 @@ void TestRdpResourcesParityAndSingleInstance() {
                 ShouldLowLevelHookInterceptKey(VK_F12, true, false, false, false) &&
                 ShouldLowLevelHookInterceptKey(VK_F24, true, false, false, false),
                 "WH_KEYBOARD_LL must intercept all function keys (F1-F24) in remote full-key capture mode");
-    OMNI_CHECK(ShouldLowLevelHookInterceptKey(VK_VOLUME_UP, true, false, false, false) &&
-                ShouldLowLevelHookInterceptKey(VK_MEDIA_PLAY_PAUSE, true, false, false, false) &&
+    OMNI_CHECK(ShouldLowLevelHookInterceptKey(VK_MEDIA_PLAY_PAUSE, true, false, false, false) &&
                 ShouldLowLevelHookInterceptKey(VK_APPS, true, false, false, false) &&
                 ShouldLowLevelHookInterceptKey(VK_PAUSE, true, false, false, false),
                 "WH_KEYBOARD_LL must intercept special/media keys in remote full-key capture mode");
+    OMNI_CHECK(!ShouldLowLevelHookInterceptKey(VK_VOLUME_MUTE, true, false, false, false) &&
+                !ShouldLowLevelHookInterceptKey(VK_VOLUME_DOWN, true, false, false, false) &&
+                !ShouldLowLevelHookInterceptKey(VK_VOLUME_UP, true, false, false, false),
+                "Hardware volume keys (Mute/Down/Up) must stay local so headset/keyboard volume always works");
+    OMNI_CHECK(ComputeEndpointVolumeGain(true, 1.0f, true, 0.0f, -65.25f, 0.0f) == 0.0f &&
+                ComputeEndpointVolumeGain(false, 0.0f, true, -65.25f, -65.25f, 0.0f) == 0.0f,
+                "Muted or 0% Host endpoint must produce 0.0 loopback audio gain");
+    OMNI_CHECK(std::fabs(ComputeEndpointVolumeGain(false, 1.0f, true, 0.0f, -65.25f, 0.0f) - 1.0f) < 0.001f,
+                "100% unmuted Host endpoint must produce unity (1.0) loopback audio gain");
+    {
+        float g50 = ComputeEndpointVolumeGain(false, 0.5f, true, -10.3f, -65.25f, 0.0f);
+        float g10 = ComputeEndpointVolumeGain(false, 0.1f, true, -34.0f, -65.25f, 0.0f);
+        float g_posmax = ComputeEndpointVolumeGain(false, 0.5f, true, -4.3f, -40.0f, 6.0f);
+        float g_nodbrange = ComputeEndpointVolumeGain(false, 0.5f, true, 0.0f, 0.0f, 0.0f);
+        OMNI_CHECK(g50 > 0.25f && g50 < 0.35f && g10 > 0.01f && g10 < 0.03f,
+                   "Host loopback gain must follow real dB attenuation so 50% and 10% sound genuinely quieter");
+        OMNI_CHECK(std::fabs(g_posmax - g50) < 0.005f,
+                   "Endpoints with positive max_db must normalize attenuation relative to max_db without clipping");
+        OMNI_CHECK(std::fabs(g_nodbrange - 0.25f) < 0.005f,
+                   "Degenerate dB range endpoints must fall back to smooth perceptual scalar^2 attenuation");
+    }
     OMNI_CHECK(!ShouldLowLevelHookInterceptKey(VK_F8, true, false, false, true),
                 "F8 must stay local when Relative Mouse Mode is active so user can release cursor");
     OMNI_CHECK(!ShouldLowLevelHookInterceptKey(VK_SNAPSHOT, false, false, false, false),

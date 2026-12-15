@@ -11,6 +11,11 @@
 #include <mmreg.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+// Avoid Windows SDK devicetopology.h ConnectorType::Network colliding with ntsecapi.h SECURITY_LOGON_TYPE::Network
+#pragma push_macro("Network")
+#define Network OmniDevTopoNetwork_
+#include <endpointvolume.h>
+#pragma pop_macro("Network")
 #include <ksmedia.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <wrl/client.h>
@@ -26,6 +31,7 @@
 #include <thread>
 #include <vector>
 
+#include "input_routing.hpp"
 #include "logger.hpp"
 #include "protocol.h"
 
@@ -160,14 +166,47 @@ private:
         return name;
     }
 
-    bool InitWasapiLoopback(ComPtr<IAudioClient>& audio_client,
+    static std::wstring GetDeviceIdString(IMMDevice* dev) {
+        if (!dev) return {};
+        LPWSTR raw_id = nullptr;
+        std::wstring out;
+        if (SUCCEEDED(dev->GetId(&raw_id)) && raw_id) {
+            out = raw_id;
+            CoTaskMemFree(raw_id);
+        }
+        return out;
+    }
+
+    static std::wstring QueryDefaultRenderDeviceId(IMMDeviceEnumerator* enumerator) {
+        if (!enumerator) return {};
+        ComPtr<IMMDevice> dev;
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, dev.GetAddressOf())) || !dev) {
+            enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, dev.GetAddressOf());
+        }
+        return GetDeviceIdString(dev.Get());
+    }
+
+    bool InitWasapiLoopback(ComPtr<IMMDeviceEnumerator>& enumerator,
+                            ComPtr<IAudioClient>& audio_client,
                             ComPtr<IAudioCaptureClient>& capture_client,
+                            ComPtr<IAudioEndpointVolume>& endpoint_vol,
+                            std::wstring& out_device_id,
+                            bool& out_has_db_range,
+                            float& out_min_db,
+                            float& out_max_db,
                             MixInfo& out_mix) {
-        ComPtr<IMMDeviceEnumerator> enumerator;
-        HRESULT hr = CoCreateInstance(
-            __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-            __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.GetAddressOf()));
-        if (FAILED(hr) || !enumerator) return false;
+        out_device_id.clear();
+        endpoint_vol.Reset();
+        out_has_db_range = false;
+        out_min_db = -65.25f;
+        out_max_db = 0.0f;
+
+        if (!enumerator) {
+            HRESULT hr = CoCreateInstance(
+                __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(enumerator.GetAddressOf()));
+            if (FAILED(hr) || !enumerator) return false;
+        }
 
         ComPtr<IMMDevice> device;
         if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.GetAddressOf())) || !device) {
@@ -190,9 +229,19 @@ private:
             return false;
         }
 
-        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                              reinterpret_cast<void**>(audio_client.GetAddressOf()));
+        out_device_id = GetDeviceIdString(device.Get());
+
+        HRESULT hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                      reinterpret_cast<void**>(audio_client.GetAddressOf()));
         if (FAILED(hr) || !audio_client) return false;
+
+        if (SUCCEEDED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                       reinterpret_cast<void**>(endpoint_vol.GetAddressOf()))) && endpoint_vol) {
+            float inc_db = 0.0f;
+            if (SUCCEEDED(endpoint_vol->GetVolumeRange(&out_min_db, &out_max_db, &inc_db))) {
+                out_has_db_range = true;
+            }
+        }
 
         WAVEFORMATEX* mix_fmt = nullptr;
         hr = audio_client->GetMixFormat(&mix_fmt);
@@ -227,10 +276,19 @@ private:
         hr = audio_client->Start();
         if (FAILED(hr)) return false;
 
+        BOOL init_mute = FALSE;
+        float init_scalar = 1.0f;
+        if (endpoint_vol) {
+            endpoint_vol->GetMute(&init_mute);
+            endpoint_vol->GetMasterVolumeLevelScalar(&init_scalar);
+        }
+
         logged_no_device_.store(false);
         std::string dev_name = GetEndpointFriendlyName(device.Get());
-        OMNI_LOG_INFO("[Audio] Host WASAPI Loopback active on '%s' (%u Hz, %u ch -> 48kHz Stereo PCM)",
-                       dev_name.c_str(), out_mix.sample_rate, out_mix.channels);
+        OMNI_LOG_INFO("[Audio] Host WASAPI Loopback active on '%s' (%u Hz, %u ch -> 48kHz Stereo PCM, vol=%d%%, mute=%d, db_range=[%.1f, %.1f])",
+                       dev_name.c_str(), out_mix.sample_rate, out_mix.channels,
+                       static_cast<int>(std::lround(init_scalar * 100.0f)),
+                       init_mute ? 1 : 0, out_min_db, out_max_db);
         return true;
     }
 
@@ -241,8 +299,14 @@ private:
     void RunLoop(std::atomic<bool>& running_flag) {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
+        ComPtr<IMMDeviceEnumerator> enumerator;
         ComPtr<IAudioClient> audio_client;
         ComPtr<IAudioCaptureClient> capture_client;
+        ComPtr<IAudioEndpointVolume> endpoint_vol;
+        std::wstring active_device_id;
+        bool has_db_range = false;
+        float min_db = -65.25f;
+        float max_db = 0.0f;
         MixInfo mix;
 
         std::vector<int16_t> pcm_ring;
@@ -251,6 +315,31 @@ private:
         double resample_pos = 0.0;
         float prev_l = 0.0f, prev_r = 0.0f;
         bool has_prev = false;
+
+        float target_gain = 1.0f;
+        float cur_gain = 1.0f;
+        auto last_vol_poll = std::chrono::steady_clock::time_point{};
+        auto last_dev_poll = std::chrono::steady_clock::time_point{};
+
+        auto refresh_endpoint_gain = [&]() {
+            if (!endpoint_vol) {
+                target_gain = 1.0f;
+                return;
+            }
+            BOOL muted = FALSE;
+            float scalar = 1.0f;
+            float level_db = 0.0f;
+            bool ok_mute = SUCCEEDED(endpoint_vol->GetMute(&muted));
+            bool ok_scalar = SUCCEEDED(endpoint_vol->GetMasterVolumeLevelScalar(&scalar));
+            bool ok_db = has_db_range && SUCCEEDED(endpoint_vol->GetMasterVolumeLevel(&level_db));
+            target_gain = omni::common::ComputeEndpointVolumeGain(
+                ok_mute && (muted != FALSE),
+                ok_scalar ? scalar : 1.0f,
+                ok_db,
+                level_db,
+                min_db,
+                max_db);
+        };
 
         int silence_hangover = 0;
         auto last_init_attempt = std::chrono::steady_clock::time_point{};
@@ -272,13 +361,40 @@ private:
                     last_init_attempt = now;
                     audio_client.Reset();
                     capture_client.Reset();
-                    InitWasapiLoopback(audio_client, capture_client, mix);
+                    endpoint_vol.Reset();
+                    if (InitWasapiLoopback(enumerator, audio_client, capture_client, endpoint_vol,
+                                           active_device_id, has_db_range, min_db, max_db, mix)) {
+                        refresh_endpoint_gain();
+                        cur_gain = target_gain;
+                        last_vol_poll = now;
+                        last_dev_poll = now;
+                    }
                     pcm_ring.clear();
                     has_prev = false;
                     resample_pos = 0.0;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 continue;
+            }
+
+            auto loop_now = std::chrono::steady_clock::now();
+            if (last_vol_poll.time_since_epoch().count() == 0 ||
+                std::chrono::duration_cast<std::chrono::milliseconds>(loop_now - last_vol_poll).count() >= 40) {
+                last_vol_poll = loop_now;
+                refresh_endpoint_gain();
+            }
+            if (enumerator && !active_device_id.empty() &&
+                std::chrono::duration_cast<std::chrono::milliseconds>(loop_now - last_dev_poll).count() >= 1500) {
+                last_dev_poll = loop_now;
+                std::wstring def_id = QueryDefaultRenderDeviceId(enumerator.Get());
+                if (!def_id.empty() && def_id != active_device_id) {
+                    OMNI_LOG_INFO("[Audio] Host default playback endpoint switched; re-acquiring WASAPI Loopback...");
+                    audio_client->Stop();
+                    audio_client.Reset();
+                    capture_client.Reset();
+                    endpoint_vol.Reset();
+                    continue;
+                }
             }
 
             UINT32 packet_frames = 0;
@@ -288,11 +404,13 @@ private:
                 audio_client->Stop();
                 audio_client.Reset();
                 capture_client.Reset();
+                endpoint_vol.Reset();
                 continue;
             }
             if (FAILED(hr)) {
                 audio_client.Reset();
                 capture_client.Reset();
+                endpoint_vol.Reset();
                 continue;
             }
 
@@ -310,28 +428,42 @@ private:
                     audio_client->Stop();
                     audio_client.Reset();
                     capture_client.Reset();
+                    endpoint_vol.Reset();
                     break;
                 }
                 if (FAILED(hr)) break;
 
-                bool silent = ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0) || !data;
+                bool muted_out = (target_gain <= 0.00001f && cur_gain <= 0.00001f);
+                bool silent = ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0) || !data || muted_out;
                 if (silent && silence_hangover <= 0) {
-                    // Nothing playing and hangover tail already sent -> discard pure silence cleanly
+                    // Nothing playing / endpoint muted and hangover tail already sent -> discard cleanly
+                    cur_gain = target_gain;
                     capture_client->ReleaseBuffer(num_frames);
                 } else {
                     size_t stride_bytes = mix.block_align;
                     size_t sample_bytes = mix.bits_per_sample / 8;
                     if (sample_bytes == 0) sample_bytes = 4;
 
+                    // Smooth gain ramp (~4ms time constant at 48kHz) prevents clicks/pops during volume drags & mute
+                    constexpr float kGainRampAlpha = 0.005f;
+                    auto step_gain = [&]() -> float {
+                        cur_gain += (target_gain - cur_gain) * kGainRampAlpha;
+                        if (std::fabs(target_gain - cur_gain) < 0.0001f) cur_gain = target_gain;
+                        return cur_gain;
+                    };
+
                     if (mix.sample_rate == HOST_AUDIO_SAMPLE_RATE) {
                         for (UINT32 f = 0; f < num_frames; ++f) {
+                            float g = step_gain();
                             float l = 0.0f, r = 0.0f;
                             if (!silent) {
                                 const uint8_t* frame_ptr = data + static_cast<size_t>(f) * stride_bytes;
-                                l = ReadSampleNormalized(frame_ptr, mix.kind);
-                                r = (mix.channels >= 2)
-                                        ? ReadSampleNormalized(frame_ptr + sample_bytes, mix.kind)
-                                        : l;
+                                float raw_l = ReadSampleNormalized(frame_ptr, mix.kind);
+                                float raw_r = (mix.channels >= 2)
+                                                  ? ReadSampleNormalized(frame_ptr + sample_bytes, mix.kind)
+                                                  : raw_l;
+                                l = raw_l * g;
+                                r = raw_r * g;
                             }
                             pcm_ring.push_back(static_cast<int16_t>(std::lrintf(std::clamp(l, -1.0f, 1.0f) * 32767.0f)));
                             pcm_ring.push_back(static_cast<int16_t>(std::lrintf(std::clamp(r, -1.0f, 1.0f) * 32767.0f)));
@@ -354,9 +486,10 @@ private:
                                 has_prev = true;
                             }
                             while (resample_pos < 1.0) {
+                                float g = step_gain();
                                 float alpha = static_cast<float>(resample_pos);
-                                float out_l = prev_l + (cur_l - prev_l) * alpha;
-                                float out_r = prev_r + (cur_r - prev_r) * alpha;
+                                float out_l = (prev_l + (cur_l - prev_l) * alpha) * g;
+                                float out_r = (prev_r + (cur_r - prev_r) * alpha) * g;
                                 pcm_ring.push_back(static_cast<int16_t>(std::lrintf(std::clamp(out_l, -1.0f, 1.0f) * 32767.0f)));
                                 pcm_ring.push_back(static_cast<int16_t>(std::lrintf(std::clamp(out_r, -1.0f, 1.0f) * 32767.0f)));
                                 resample_pos += step;

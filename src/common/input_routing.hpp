@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <dxgiformat.h>
@@ -334,8 +335,10 @@ inline bool ShouldCaptureAllKeysForRemote(
 }
 
 // Decides whether WH_KEYBOARD_LL should intercept and forward a physical key directly
-// to the remote Host. Preserves F8 only as an escape hatch when Relative Mouse Mode is
-// already active (so the user cannot be trapped without access to the top toolbar pill).
+// to the remote Host. Preserves:
+// - F8 as an escape hatch when Relative Mouse Mode is active (so user can always unlock cursor)
+// - Hardware volume keys (VK_VOLUME_MUTE/DOWN/UP) on the local PC so local headset/keyboard
+//   volume controls always adjust the user's speakers/headset immediately (matching Windows RDP).
 inline bool ShouldLowLevelHookInterceptKey(
     uint32_t vk,
     bool capture_all_remote,
@@ -347,7 +350,28 @@ inline bool ShouldLowLevelHookInterceptKey(
     if (vk == 0 || vk >= 256 || vk == VK_PACKET) return false;
     if (!capture_all_remote) return false;
     if (relative_mouse_mode && vk == VK_F8) return false;
+    if (vk == VK_VOLUME_MUTE || vk == VK_VOLUME_DOWN || vk == VK_VOLUME_UP) return false;
     return true;
+}
+
+// Converts Windows Core Audio IAudioEndpointVolume state (mute, 0..1 slider scalar, and dB level)
+// into a linear PCM amplitude multiplier in [0.0, 1.0] for pre-volume WASAPI Loopback capture.
+inline float ComputeEndpointVolumeGain(
+    bool muted,
+    float scalar,
+    bool has_db_range,
+    float level_db,
+    float min_db,
+    float max_db) {
+    if (muted || scalar <= 0.0001f) return 0.0f;
+    if (scalar >= 0.9999f) return 1.0f;
+    if (has_db_range && (max_db - min_db) >= 6.0f) {
+        float atten_db = std::min(0.0f, level_db - max_db);
+        float gain = std::pow(10.0f, atten_db / 20.0f);
+        return std::clamp(gain, 0.0f, 1.0f);
+    }
+    float clamped = std::clamp(scalar, 0.0f, 1.0f);
+    return clamped * clamped;
 }
 
 // Encodes KBDLLHOOKSTRUCT scanCode + LLKHF_EXTENDED into Omni's wire scan_code format
