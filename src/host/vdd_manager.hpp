@@ -31,6 +31,7 @@
 #include "startup_manager.hpp"
 #include "../common/display_migration.hpp"
 #include "../common/window_layout_ledger.hpp"
+#include "../common/window_diag_format.hpp"
 #include "../common/logger.hpp"
 #include "../common/protocol.h"
 
@@ -797,7 +798,14 @@ public:
     // right BEFORE tscon/session handover so collapsing RDP displays does not erase Monitor 1+ state.
     void CapturePreHandoverSnapshot() {
         std::lock_guard<std::mutex> lock(vdd_mutex_);
-        auto active_mons = GetAttachedMonitorAreas(false, false);
+        std::vector<AttachedMonitorArea> active_mons;
+        RunOnInteractiveDesktop([&]() {
+            active_mons = GetAttachedMonitorAreas(false, false);
+        });
+        if (active_mons.empty()) {
+            active_mons = GetAttachedMonitorAreas(false, false);
+        }
+        LogDesktopInventorySnapshot("PreHandover", active_mons, true);
         if (active_mons.empty()) return;
         std::vector<NativeDisplayRect> specs;
         CaptureMonitorTaskbarGeometry(active_mons, specs);
@@ -887,15 +895,18 @@ public:
         return (until > 0 && SteadyNowMs() < until);
     }
 
-    static bool IsDefaultDesktopActiveNow() {
+    static std::string GetActiveInputDesktopName() {
         HDESK hIn = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
-        if (!hIn) return false;
+        if (!hIn) return "<unavailable>";
         char name[64] = {};
         DWORD needed = 0;
-        bool ok = (GetUserObjectInformationA(hIn, UOI_NAME, name, sizeof(name), &needed) != FALSE) &&
-                  (_stricmp(name, "Default") == 0);
+        bool ok = (GetUserObjectInformationA(hIn, UOI_NAME, name, sizeof(name), &needed) != FALSE);
         CloseDesktop(hIn);
-        return ok;
+        return (ok && name[0] != '\0') ? std::string(name) : std::string("<unknown>");
+    }
+
+    static bool IsDefaultDesktopActiveNow() {
+        return _stricmp(GetActiveInputDesktopName().c_str(), "Default") == 0;
     }
 
     bool RestorePhysicalDisplays(bool remove_virtual_after = true, bool skip_window_migration = false) {
@@ -917,6 +928,9 @@ public:
         // (even when skip_window_migration=true on disconnect-lock, this ~5ms read-only capture ensures
         // reconnecting later via Windows RDP or Physical multi-monitor restores every window accurately).
         auto pre_restore_virtual = GetAttachedMonitorAreas(true, false);
+        if (!pre_restore_virtual.empty()) {
+            LogDesktopInventorySnapshot("PreRestorePhysical", pre_restore_virtual, true);
+        }
         auto virtual_win_snaps = (!pre_restore_virtual.empty() && (!skip_window_migration || pre_restore_virtual.size() >= 2))
             ? CaptureOpenWindowsOnMonitors(pre_restore_virtual, true)
             : std::vector<OpenWindowSnapshot>{};
@@ -1006,7 +1020,7 @@ public:
 
         // Synchronously move open windows back onto the restored physical monitor(s) BEFORE unplugging virtual displays
         if (!skip_window_migration && !virtual_win_snaps.empty() && !restored_native_monitors.empty()) {
-            MigrateSnapshotsToMonitors(virtual_win_snaps, restored_native_monitors, false);
+            MigrateSnapshotsToMonitors(virtual_win_snaps, restored_native_monitors, false, "PhysicalRestore");
             std::this_thread::sleep_for(120ms);
         }
 
@@ -2530,6 +2544,278 @@ private:
         return omni::common::WindowLayoutLedger::BuildAppKey(exe_base, cls);
     }
 
+    static std::string GetWindowTitleSafe(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return {};
+        char buf[160] = {};
+        int len = GetWindowTextA(hwnd, buf, static_cast<int>(sizeof(buf)));
+        if (len <= 0) return {};
+        return omni::common::SanitizeDiagTitle(std::string(buf, static_cast<size_t>(len)), 48);
+    }
+
+    static bool IsWindowDwmCloaked(HWND hwnd) {
+        using PfnDwmGetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+        static PfnDwmGetWindowAttribute pfn_dwm = []() -> PfnDwmGetWindowAttribute {
+            HMODULE mod = GetModuleHandleA("dwmapi.dll");
+            if (!mod) mod = LoadLibraryA("dwmapi.dll");
+            return mod ? reinterpret_cast<PfnDwmGetWindowAttribute>(GetProcAddress(mod, "DwmGetWindowAttribute")) : nullptr;
+        }();
+        if (!pfn_dwm || !hwnd) return false;
+        DWORD cloaked = 0;
+        return SUCCEEDED(pfn_dwm(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && (cloaked != 0);
+    }
+
+    static bool IsSkipSystemWindowClass(const char* cls) {
+        if (!cls || cls[0] == '\0') return false;
+        static const char* const kSkipClasses[] = {
+            "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+            "OmniRDLocalPrivacyCurtainWnd", "OmniRDHostDashboard",
+            "Windows.UI.Core.CoreWindow", "IME", "MSCTFIME UI",
+            "EdgeUiInputTopWndClass", "EdgeUiInputWndClass", "NotifyIconOverflowWindow",
+            "TopLevelWindowForOverflowXamlIsland", "Shell_InputSwitchTopLevelWindow",
+            "Xaml_WindowedPopupClass", "ForegroundStaging",
+            "ApplicationManager_DesktopShellWindow", "SearchHost",
+            "DummyDWMListenerWindow", "StartMenuExperienceHost", "ShellExperienceHost"
+        };
+        for (const char* skip : kSkipClasses) {
+            if (_stricmp(cls, skip) == 0) return true;
+        }
+        return false;
+    }
+
+    static const char* ClassifyWindowExclusionReason(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return "invalid";
+        if (!IsWindowVisible(hwnd)) return "not_visible";
+        LONG_PTR style = GetWindowLongPtrA(hwnd, GWL_STYLE);
+        LONG_PTR ex_style = GetWindowLongPtrA(hwnd, GWL_EXSTYLE);
+        // Honor official Windows Shell taskbar rule: owned windows with WS_EX_APPWINDOW (e.g. ShareX editors) DO appear on taskbar.
+        if (GetWindow(hwnd, GW_OWNER) != nullptr && (ex_style & WS_EX_APPWINDOW) == 0) return "owned_no_appwindow";
+        if ((style & WS_CHILD) != 0) return "child";
+        if ((ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) return "tool_or_noactivate";
+        if ((ex_style & WS_EX_LAYERED) != 0) {
+            BYTE alpha = 255;
+            DWORD lwa_flags = 0;
+            if (GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &lwa_flags) &&
+                (lwa_flags & LWA_ALPHA) != 0 && alpha < 8) {
+                return "transparent_alpha";
+            }
+        }
+
+        char cls[128] = {};
+        if (GetClassNameA(hwnd, cls, sizeof(cls)) > 0 && IsSkipSystemWindowClass(cls)) {
+            return "skip_class";
+        }
+
+        if (!IsIconic(hwnd) &&
+            (style & WS_POPUP) != 0 &&
+            (style & (WS_CAPTION | WS_THICKFRAME)) == 0 &&
+            GetWindowTextLengthA(hwnd) == 0) {
+            return "untitled_popup";
+        }
+
+        if (IsWindowDwmCloaked(hwnd)) {
+            return "cloaked";
+        }
+
+        if (!IsIconic(hwnd)) {
+            RECT r = {};
+            if (!GetWindowRect(hwnd, &r) || (r.right - r.left) < 60 || (r.bottom - r.top) < 40) {
+                return "tiny";
+            }
+        }
+        return nullptr;
+    }
+
+    static int ResolveMonitorOrdinalForRect(const std::vector<AttachedMonitorArea>& mons, const RECT& ref_rect) {
+        if (mons.empty()) return -1;
+        HMONITOR hm = MonitorFromRect(&ref_rect, MONITOR_DEFAULTTONULL);
+        if (hm) {
+            for (size_t i = 0; i < mons.size(); ++i) {
+                if (mons[i].hmon == hm) return static_cast<int>(i);
+            }
+        }
+        LONG cx = (ref_rect.left + ref_rect.right) / 2;
+        LONG cy = (ref_rect.top + ref_rect.bottom) / 2;
+        for (size_t i = 0; i < mons.size(); ++i) {
+            const RECT& mr = mons[i].rc_monitor;
+            if (cx >= mr.left && cx < mr.right && cy >= mr.top && cy < mr.bottom) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    }
+
+    static omni::common::WindowDiagEntry BuildWindowDiagEntry(
+        HWND hwnd,
+        const std::vector<AttachedMonitorArea>& mons,
+        const std::vector<omni::common::DisplayWorkRect>& mon_rects,
+        const char* exclude_reason) {
+        omni::common::WindowDiagEntry e;
+        e.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        e.pid = static_cast<uint32_t>(pid);
+        e.app_key = BuildWindowAppKey(hwnd);
+        e.title = GetWindowTitleSafe(hwnd);
+        e.visible = IsWindowVisible(hwnd) != FALSE;
+        e.iconic = IsIconic(hwnd) != FALSE;
+        e.zoomed = IsZoomed(hwnd) != FALSE;
+        e.cloaked = IsWindowDwmCloaked(hwnd);
+        e.excluded = (exclude_reason != nullptr);
+        if (exclude_reason) e.exclude_reason = exclude_reason;
+
+        RECT wr = {};
+        if (GetWindowRect(hwnd, &wr)) {
+            e.rect = { wr.left, wr.top, wr.right, wr.bottom };
+        }
+        WINDOWPLACEMENT wp = {};
+        wp.length = sizeof(WINDOWPLACEMENT);
+        if (GetWindowPlacement(hwnd, &wp)) {
+            e.show_cmd = static_cast<uint32_t>(wp.showCmd);
+            if (!mons.empty()) {
+                const RECT& pw = mons[0].rc_work;
+                e.normal_rect = omni::common::ConvertWorkspaceRectToScreenRect(
+                    { wp.rcNormalPosition.left, wp.rcNormalPosition.top,
+                      wp.rcNormalPosition.right, wp.rcNormalPosition.bottom },
+                    { pw.left, pw.top, pw.right, pw.bottom });
+            } else {
+                e.normal_rect = { wp.rcNormalPosition.left, wp.rcNormalPosition.top,
+                                  wp.rcNormalPosition.right, wp.rcNormalPosition.bottom };
+            }
+        }
+
+        RECT ref_rect = wr;
+        if (e.iconic && (e.normal_rect.right - e.normal_rect.left) >= 60 &&
+            (e.normal_rect.bottom - e.normal_rect.top) >= 40) {
+            ref_rect = { e.normal_rect.left, e.normal_rect.top, e.normal_rect.right, e.normal_rect.bottom };
+        }
+        e.live_mon = ResolveMonitorOrdinalForRect(mons, ref_rect);
+        e.offscreen = omni::common::IsWindowOffscreenFromMonitors(
+            e.rect, e.visible, e.iconic, e.cloaked,
+            mon_rects.empty() ? nullptr : mon_rects.data(), mon_rects.size());
+
+        omni::common::WindowPlacementRecord lrec{};
+        if (LayoutLedger().LookupByHwnd(e.hwnd, lrec)) {
+            e.ledger_hwnd_mon = static_cast<int>(lrec.monitor_ordinal);
+        }
+        if (LayoutLedger().LookupByAppKey(e.app_key, lrec)) {
+            e.ledger_app_mon = static_cast<int>(lrec.monitor_ordinal);
+        }
+        return e;
+    }
+
+    static std::vector<omni::common::WindowDiagEntry> CaptureWindowDiagInventory(
+        const std::vector<AttachedMonitorArea>& mons,
+        bool include_notable_excluded = true) {
+        std::vector<omni::common::WindowDiagEntry> out;
+        std::vector<omni::common::DisplayWorkRect> mon_rects;
+        mon_rects.reserve(mons.size());
+        for (const auto& m : mons) {
+            mon_rects.push_back({ m.rc_monitor.left, m.rc_monitor.top, m.rc_monitor.right, m.rc_monitor.bottom });
+        }
+
+        std::thread worker([&]() {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            HDESK hDesk = OpenDesktopA("Default", 0, FALSE,
+                                       DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE);
+            if (hDesk) SetThreadDesktop(hDesk);
+
+            struct Ctx {
+                const std::vector<AttachedMonitorArea>* mons;
+                const std::vector<omni::common::DisplayWorkRect>* mon_rects;
+                std::vector<omni::common::WindowDiagEntry>* out;
+                bool include_notable_excluded;
+            } ctx{ &mons, &mon_rects, &out, include_notable_excluded };
+
+            auto cb = [](HWND hwnd, LPARAM lp) -> BOOL {
+                auto* c = reinterpret_cast<Ctx*>(lp);
+                const char* excl = ClassifyWindowExclusionReason(hwnd);
+                if (excl == nullptr) {
+                    c->out->push_back(BuildWindowDiagEntry(hwnd, *c->mons, *c->mon_rects, nullptr));
+                    return TRUE;
+                }
+                if (!c->include_notable_excluded) return TRUE;
+                // Only record excluded windows that are potentially real user apps (skip invisible shell noise)
+                if (std::strcmp(excl, "child") == 0 ||
+                    std::strcmp(excl, "skip_class") == 0 ||
+                    std::strcmp(excl, "untitled_popup") == 0 ||
+                    std::strcmp(excl, "transparent_alpha") == 0 ||
+                    std::strcmp(excl, "invalid") == 0) {
+                    return TRUE;
+                }
+                char cls[128] = {};
+                if (GetClassNameA(hwnd, cls, sizeof(cls)) > 0 && IsSkipSystemWindowClass(cls)) {
+                    return TRUE;
+                }
+                bool is_vis = IsWindowVisible(hwnd) != FALSE;
+                int title_len = GetWindowTextLengthA(hwnd);
+                // Record excluded windows that have a title AND are visible (e.g. cloaked, owned, tiny, toolwindow),
+                // OR are cloaked with a non-empty title so hidden UWP/Teams/Edge windows show up in diagnostics!
+                bool notable = (title_len > 0) && (is_vis || std::strcmp(excl, "cloaked") == 0);
+                if (notable) {
+                    c->out->push_back(BuildWindowDiagEntry(hwnd, *c->mons, *c->mon_rects, excl));
+                }
+                return TRUE;
+            };
+            EnumWindows(cb, reinterpret_cast<LPARAM>(&ctx));
+            if (hDesk) CloseDesktop(hDesk);
+        });
+        if (worker.joinable()) worker.join();
+        return out;
+    }
+
+    static void LogDesktopInventorySnapshot(
+        const char* tag,
+        const std::vector<AttachedMonitorArea>& mons,
+        bool include_notable_excluded = true) {
+        DWORD proc_sid = 0;
+        ProcessIdToSessionId(GetCurrentProcessId(), &proc_sid);
+        DWORD console_sid = WTSGetActiveConsoleSessionId();
+        std::string desk_name = GetActiveInputDesktopName();
+
+        std::vector<NativeDisplayRect> tb_specs;
+        if (!mons.empty()) {
+            CaptureMonitorTaskbarGeometry(mons, tb_specs, false, false);
+        }
+        auto entries = CaptureWindowDiagInventory(mons, include_notable_excluded);
+
+        size_t eligible_cnt = 0, excluded_cnt = 0, offscreen_cnt = 0;
+        for (const auto& e : entries) {
+            if (e.excluded) ++excluded_cnt;
+            else ++eligible_cnt;
+            if (e.offscreen) ++offscreen_cnt;
+        }
+        size_t lh = 0, la = 0, lt = 0;
+        LayoutLedger().GetCounts(lh, la, lt);
+
+        std::string full_tag = std::string("WIN-SNAP:") + (tag ? tag : "Snapshot");
+        OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                      "[%s] proc_sid=%lu console_sid=%lu desktop=%s monitors=%zu eligible=%zu notable_excl=%zu offscreen=%zu ledger=(hwnds=%zu,apps=%zu,tb=%zu)",
+                      full_tag.c_str(), proc_sid, console_sid, desk_name.c_str(),
+                      mons.size(), eligible_cnt, excluded_cnt, offscreen_cnt, lh, la, lt);
+
+        for (size_t i = 0; i < mons.size(); ++i) {
+            uint32_t tb_edge = omni::common::kTaskbarEdgeBottom;
+            long tb_thick = 0;
+            uint32_t dpi = 96;
+            if (i < tb_specs.size()) {
+                tb_edge = tb_specs[i].taskbar_edge;
+                tb_thick = tb_specs[i].taskbar_thickness;
+                dpi = tb_specs[i].dpi;
+            }
+            std::string mline = omni::common::FormatMonitorInventoryLine(
+                full_tag.c_str(), i, mons[i].device_name, mons[i].is_primary, mons[i].is_parsec,
+                { mons[i].rc_monitor.left, mons[i].rc_monitor.top, mons[i].rc_monitor.right, mons[i].rc_monitor.bottom },
+                { mons[i].rc_work.left, mons[i].rc_work.top, mons[i].rc_work.right, mons[i].rc_work.bottom },
+                tb_edge, tb_thick, dpi);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "%s", mline.c_str());
+        }
+
+        for (const auto& e : entries) {
+            std::string wline = omni::common::FormatWindowDiagLine(full_tag.c_str(), e);
+            OMNI_LOG_VDD(LOG_LEVEL_INFO, "%s", wline.c_str());
+        }
+    }
+
     // Real-time lightweight SetWinEventHook tracker that continuously records every user window move/resize
     // into WindowLayoutLedger and immediately corrects minimized taskbar-restore jumps from Monitor 2 -> Monitor 1.
     class WindowPlacementEventTracker {
@@ -2576,7 +2862,23 @@ private:
             auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
             std::string app_key = ParsecVddManager::BuildWindowAppKey(hwnd);
+            std::string title = ParsecVddManager::GetWindowTitleSafe(hwnd);
             uint64_t hid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+
+            if (event == EVENT_SYSTEM_MINIMIZESTART) {
+                RECT wr{};
+                GetWindowRect(hwnd, &wr);
+                HMONITOR cur_hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                size_t cur_ord = 0;
+                for (size_t i = 0; i < mons.size(); ++i) {
+                    if (mons[i].hmon == cur_hm) { cur_ord = i; break; }
+                }
+                OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                              "[WIN-TRACK:MinStart] hwnd=0x%llX app=%s mon=%zu rc=(%ld,%ld..%ld,%ld) title=\"%s\"",
+                              static_cast<unsigned long long>(hid), app_key.c_str(), cur_ord,
+                              wr.left, wr.top, wr.right, wr.bottom, title.c_str());
+                return;
+            }
 
             if (event == EVENT_SYSTEM_MINIMIZEEND) {
                 // Per-HWND 2-second cooldown prevents fighting apps (like Excel) that emit bursts of MinimizeEnd events
@@ -2620,8 +2922,15 @@ private:
                                    pt_in_tray_cls("Shell_SecondaryTrayWnd");
                 }
 
+                omni::common::WindowPlacementRecord lrec_h{}, lrec_a{};
+                int lh_mon = LayoutLedger().LookupByHwnd(hid, lrec_h) ? static_cast<int>(lrec_h.monitor_ordinal) : -1;
+                int la_mon = LayoutLedger().LookupByAppKey(app_key, lrec_a) ? static_cast<int>(lrec_a.monitor_ordinal) : -1;
                 size_t desired_ord = LayoutLedger().ResolveTargetMonitorOrdinal(
                     hid, app_key, cur_ord, mons.size(), true, has_cur, cur_mon_ord, true, cursor_in_tb);
+                OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                              "[WIN-TRACK:MinEnd] hwnd=0x%llX app=%s cur_mon=%zu -> desired_mon=%zu cursor_mon=%zu(in_tb=%d) ledger=(h:%d,a:%d) title=\"%s\"",
+                              static_cast<unsigned long long>(hid), app_key.c_str(), cur_ord, desired_ord,
+                              cur_mon_ord, cursor_in_tb ? 1 : 0, lh_mon, la_mon, title.c_str());
                 if (desired_ord != cur_ord && desired_ord < mons.size()) {
                     s_min_cooldown[hid] = now_ms;
                     const auto& dst_mon = mons[desired_ord];
@@ -2670,6 +2979,13 @@ private:
                     false,
                     now_ms);
                 LayoutLedger().RecordWindow(hid, app_key, rec);
+                if (event == EVENT_SYSTEM_MOVESIZEEND) {
+                    OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                                  "[WIN-TRACK:MoveEnd] hwnd=0x%llX app=%s mon=%zu state=%s rc=(%ld,%ld..%ld,%ld) title=\"%s\"",
+                                  static_cast<unsigned long long>(hid), app_key.c_str(), ord,
+                                  rec.is_maximized ? "MAX" : "NORM",
+                                  wr.left, wr.top, wr.right, wr.bottom, title.c_str());
+                }
             }
         }
 
@@ -2686,9 +3002,91 @@ private:
             HWINEVENTHOOK hMove = SetWinEventHook(
                 EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND,
                 nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            HWINEVENTHOOK hMinStart = SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART,
+                nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
             HWINEVENTHOOK hMin = SetWinEventHook(
                 EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND,
                 nullptr, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
+            // Ongoing diff-based diagnostic window placement tracker (zero noise when stationary,
+            // full visibility into every monitor/window/taskbar transition before & during connections).
+            std::unordered_map<uint64_t, std::string> last_diag_fp;
+            std::unordered_map<uint64_t, omni::common::WindowDiagEntry> last_diag_entry;
+            std::string last_diag_desktop = ParsecVddManager::GetActiveInputDesktopName();
+            size_t last_diag_mon_cnt = SIZE_MAX;
+            bool last_diag_any_parsec = false;
+
+            auto sync_diag_tracker = [&](const std::vector<AttachedMonitorArea>& cur_mons,
+                                         bool cur_any_parsec,
+                                         const char* force_full_tag) {
+                std::string cur_desk = ParsecVddManager::GetActiveInputDesktopName();
+                bool topo_changed = (force_full_tag != nullptr) ||
+                                    (cur_mons.size() != last_diag_mon_cnt) ||
+                                    (cur_any_parsec != last_diag_any_parsec) ||
+                                    (_stricmp(cur_desk.c_str(), last_diag_desktop.c_str()) != 0);
+                if (topo_changed) {
+                    const char* snap_tag = force_full_tag ? force_full_tag : "TopologyChange";
+                    ParsecVddManager::LogDesktopInventorySnapshot(snap_tag, cur_mons, true);
+                    auto entries = ParsecVddManager::CaptureWindowDiagInventory(cur_mons, true);
+                    last_diag_fp.clear();
+                    last_diag_entry.clear();
+                    for (const auto& e : entries) {
+                        last_diag_fp[e.hwnd] = omni::common::ComputeWindowDiagFingerprint(e);
+                        last_diag_entry[e.hwnd] = e;
+                    }
+                    last_diag_mon_cnt = cur_mons.size();
+                    last_diag_any_parsec = cur_any_parsec;
+                    last_diag_desktop = cur_desk;
+                    return;
+                }
+
+                auto entries = ParsecVddManager::CaptureWindowDiagInventory(cur_mons, true);
+                std::unordered_map<uint64_t, std::string> next_fp;
+                std::unordered_map<uint64_t, omni::common::WindowDiagEntry> next_entry;
+                next_fp.reserve(entries.size());
+                next_entry.reserve(entries.size());
+
+                for (const auto& e : entries) {
+                    std::string fp = omni::common::ComputeWindowDiagFingerprint(e);
+                    auto it = last_diag_fp.find(e.hwnd);
+                    if (it == last_diag_fp.end()) {
+                        std::string line = omni::common::FormatWindowDiagLine("WIN-TRACK:Opened", e);
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO, "%s", line.c_str());
+                    } else if (it->second != fp) {
+                        const auto& prev = last_diag_entry[e.hwnd];
+                        std::string line = omni::common::FormatWindowDiagLine("WIN-TRACK:Changed", e);
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO, "%s (prev_mon=%d prev_state=%s prev_off=%d)",
+                                      line.c_str(), prev.live_mon,
+                                      omni::common::WindowDiagStateLabel(prev.iconic, prev.zoomed),
+                                      prev.offscreen ? 1 : 0);
+                    }
+                    if (e.offscreen && !e.excluded) {
+                        auto it_prev = last_diag_entry.find(e.hwnd);
+                        if (it_prev == last_diag_entry.end() || !it_prev->second.offscreen) {
+                            std::string oline = omni::common::FormatWindowDiagLine("WIN-TRACK:OFFSCREEN", e);
+                            OMNI_LOG_VDD(LOG_LEVEL_WARN, "%s", oline.c_str());
+                        }
+                    }
+                    next_fp[e.hwnd] = std::move(fp);
+                    next_entry[e.hwnd] = e;
+                }
+                for (const auto& kv : last_diag_entry) {
+                    if (next_entry.find(kv.first) == next_entry.end()) {
+                        const auto& prev = kv.second;
+                        OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                                      "[WIN-TRACK:Closed] hwnd=0x%llX app=%s last_mon=%d last_state=%s excl=%d title=\"%s\"",
+                                      static_cast<unsigned long long>(prev.hwnd),
+                                      prev.app_key.empty() ? "?" : prev.app_key.c_str(),
+                                      prev.live_mon,
+                                      omni::common::WindowDiagStateLabel(prev.iconic, prev.zoomed),
+                                      prev.excluded ? 1 : 0,
+                                      omni::common::SanitizeDiagTitle(prev.title).c_str());
+                    }
+                }
+                last_diag_fp = std::move(next_fp);
+                last_diag_entry = std::move(next_entry);
+            };
 
             // Immediately snapshot current multi-monitor windows & taskbars on startup so no manual wait
             // is needed after installing or logging into Windows RDP / Physical sessions!
@@ -2714,6 +3112,7 @@ private:
                 auto init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
                 last_mon_count = init_mons.size();
                 for (const auto& m : init_mons) { if (m.is_parsec) { last_any_parsec = true; break; } }
+                sync_diag_tracker(init_mons, last_any_parsec, "HostStartup");
                 if (init_mons.size() >= 2 && ParsecVddManager::IsDefaultDesktopActiveNow()) {
                     std::vector<NativeDisplayRect> init_specs;
                     ParsecVddManager::CaptureMonitorTaskbarGeometry(init_mons, init_specs, true, false);
@@ -2728,13 +3127,13 @@ private:
                         init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
                         auto snaps = ParsecVddManager::CaptureOpenWindowsOnMonitors(init_mons, false);
                         if (!snaps.empty() && init_mons.size() >= 2) {
-                            ParsecVddManager::MigrateSnapshotsToMonitors(snaps, init_mons, true);
+                            ParsecVddManager::MigrateSnapshotsToMonitors(snaps, init_mons, true, "StartupRestore1");
                             std::this_thread::sleep_for(500ms);
                             init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
                             if (init_mons.size() >= 2) {
                                 ParsecVddManager::ApplyMonitorTaskbarDimensions(init_mons, empty_specs);
                                 init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
-                                ParsecVddManager::MigrateSnapshotsToMonitors(snaps, init_mons, true);
+                                ParsecVddManager::MigrateSnapshotsToMonitors(snaps, init_mons, true, "StartupRestore2");
                             }
                         }
                         OMNI_LOG_VDD(LOG_LEVEL_INFO,
@@ -2789,18 +3188,19 @@ private:
                                 mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
                                 auto snaps = ParsecVddManager::CaptureOpenWindowsOnMonitors(mons, false);
                                 if (!snaps.empty() && mons.size() >= 2) {
-                                    ParsecVddManager::MigrateSnapshotsToMonitors(snaps, mons, false);
+                                    ParsecVddManager::MigrateSnapshotsToMonitors(snaps, mons, false, "ExternalMulti1");
                                     std::this_thread::sleep_for(750ms);
                                     mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
                                     if (mons.size() >= 2) {
                                         ParsecVddManager::ApplyMonitorTaskbarDimensions(mons, empty_specs);
                                         mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
-                                        ParsecVddManager::MigrateSnapshotsToMonitors(snaps, mons, true);
+                                        ParsecVddManager::MigrateSnapshotsToMonitors(snaps, mons, true, "ExternalMulti2");
                                     }
                                 }
                                 OMNI_LOG_VDD(LOG_LEVEL_INFO,
                                               "Detected external multi-monitor reconnect (%zu -> %zu, virtual=%d->%d); restored %zu window(s) & taskbars from ledger.",
                                               last_mon_count, mons.size(), last_any_parsec ? 1 : 0, any_parsec ? 1 : 0, snaps.size());
+                                sync_diag_tracker(mons, any_parsec, "PostExternalMultiRestore");
                             }
                             last_mon_count = mons.size();
                             last_any_parsec = any_parsec;
@@ -2810,20 +3210,24 @@ private:
                             last_any_parsec = any_parsec;
                             // Continuously snapshot multi-monitor window & taskbar layouts (~10.5-12s cadence)
                             // so disconnecting RDP or Omni RD into a 1-monitor fallback never loses Monitor 2 state.
-                            if (ParsecVddManager::ShouldRunWatchdogLedgerSweep(tick_count, any_parsec) && mons.size() >= 2) {
-                                std::vector<NativeDisplayRect> sweep_specs;
-                                ParsecVddManager::CaptureMonitorTaskbarGeometry(mons, sweep_specs, true, false);
-                                auto live_sweep_tb = specs_to_tb(sweep_specs);
-                                if (LayoutLedger().ShouldRestorePersistedTaskbars(
-                                        live_sweep_tb.data(), live_sweep_tb.size(), true)) {
-                                    std::vector<NativeDisplayRect> empty_specs;
-                                    ParsecVddManager::PushSweepSuppress();
-                                    ParsecVddManager::ApplyMonitorTaskbarDimensions(mons, empty_specs);
-                                    ParsecVddManager::PopSweepSuppress(1500);
-                                } else {
-                                    ParsecVddManager::CaptureMonitorTaskbarGeometry(mons, sweep_specs, true, true);
-                                    ParsecVddManager::CaptureOpenWindowsOnMonitors(mons, true);
+                            if (ParsecVddManager::ShouldRunWatchdogLedgerSweep(tick_count, any_parsec)) {
+                                if (mons.size() >= 2) {
+                                    std::vector<NativeDisplayRect> sweep_specs;
+                                    ParsecVddManager::CaptureMonitorTaskbarGeometry(mons, sweep_specs, true, false);
+                                    auto live_sweep_tb = specs_to_tb(sweep_specs);
+                                    if (LayoutLedger().ShouldRestorePersistedTaskbars(
+                                            live_sweep_tb.data(), live_sweep_tb.size(), true)) {
+                                        std::vector<NativeDisplayRect> empty_specs;
+                                        ParsecVddManager::PushSweepSuppress();
+                                        ParsecVddManager::ApplyMonitorTaskbarDimensions(mons, empty_specs);
+                                        ParsecVddManager::PopSweepSuppress(1500);
+                                    } else {
+                                        ParsecVddManager::CaptureMonitorTaskbarGeometry(mons, sweep_specs, true, true);
+                                        ParsecVddManager::CaptureOpenWindowsOnMonitors(mons, true);
+                                    }
                                 }
+                                // Continuously record ongoing window placement deltas & topology shifts (1+ monitors)
+                                sync_diag_tracker(mons, any_parsec, nullptr);
                             }
                         }
                     } else if (!ParsecVddManager::IsDefaultDesktopActiveNow()) {
@@ -2831,6 +3235,10 @@ private:
                         auto mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
                         bool any_parsec = false;
                         for (const auto& m : mons) { if (m.is_parsec) { any_parsec = true; break; } }
+                        if (ParsecVddManager::ShouldRunWatchdogLedgerSweep(tick_count, any_parsec) ||
+                            mons.size() != last_mon_count || any_parsec != last_any_parsec) {
+                            sync_diag_tracker(mons, any_parsec, nullptr);
+                        }
                         last_mon_count = mons.size();
                         last_any_parsec = any_parsec;
                     }
@@ -2843,6 +3251,7 @@ private:
             }
             if (save_timer) KillTimer(nullptr, save_timer);
             if (hMove) UnhookWinEvent(hMove);
+            if (hMinStart) UnhookWinEvent(hMinStart);
             if (hMin) UnhookWinEvent(hMin);
             if (hDesk) CloseDesktop(hDesk);
         }
@@ -2899,67 +3308,7 @@ private:
     }
 
     static bool ShouldMigrateWindow(HWND hwnd) {
-        if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
-        LONG_PTR style = GetWindowLongPtrA(hwnd, GWL_STYLE);
-        LONG_PTR ex_style = GetWindowLongPtrA(hwnd, GWL_EXSTYLE);
-        // Honor official Windows Shell taskbar rule: owned windows with WS_EX_APPWINDOW (e.g. ShareX editors) DO appear on taskbar.
-        if (GetWindow(hwnd, GW_OWNER) != nullptr && (ex_style & WS_EX_APPWINDOW) == 0) return false;
-        if ((style & WS_CHILD) != 0) return false;
-        if ((ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) return false;
-        if ((ex_style & WS_EX_LAYERED) != 0) {
-            BYTE alpha = 255;
-            DWORD lwa_flags = 0;
-            if (GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &lwa_flags) &&
-                (lwa_flags & LWA_ALPHA) != 0 && alpha < 8) {
-                return false;
-            }
-        }
-
-        char cls[128] = {};
-        if (GetClassNameA(hwnd, cls, sizeof(cls)) > 0) {
-            static const char* const kSkipClasses[] = {
-                "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
-                "OmniRDLocalPrivacyCurtainWnd", "OmniRDHostDashboard",
-                "Windows.UI.Core.CoreWindow", "IME", "MSCTFIME UI",
-                "EdgeUiInputTopWndClass", "EdgeUiInputWndClass", "NotifyIconOverflowWindow",
-                "TopLevelWindowForOverflowXamlIsland", "Shell_InputSwitchTopLevelWindow",
-                "Xaml_WindowedPopupClass", "ForegroundStaging",
-                "ApplicationManager_DesktopShellWindow", "SearchHost",
-                "DummyDWMListenerWindow", "StartMenuExperienceHost", "ShellExperienceHost"
-            };
-            for (const char* skip : kSkipClasses) {
-                if (_stricmp(cls, skip) == 0) return false;
-            }
-        }
-
-        if (!IsIconic(hwnd) &&
-            (style & WS_POPUP) != 0 &&
-            (style & (WS_CAPTION | WS_THICKFRAME)) == 0 &&
-            GetWindowTextLengthA(hwnd) == 0) {
-            return false;
-        }
-
-        // Skip cloaked UWP/virtual-desktop hidden windows cleanly via dynamic dwmapi load
-        using PfnDwmGetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
-        static PfnDwmGetWindowAttribute pfn_dwm = []() -> PfnDwmGetWindowAttribute {
-            HMODULE mod = GetModuleHandleA("dwmapi.dll");
-            if (!mod) mod = LoadLibraryA("dwmapi.dll");
-            return mod ? reinterpret_cast<PfnDwmGetWindowAttribute>(GetProcAddress(mod, "DwmGetWindowAttribute")) : nullptr;
-        }();
-        if (pfn_dwm) {
-            BOOL cloaked = FALSE;
-            if (SUCCEEDED(pfn_dwm(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && cloaked) {
-                return false;
-            }
-        }
-
-        if (!IsIconic(hwnd)) {
-            RECT r = {};
-            if (!GetWindowRect(hwnd, &r) || (r.right - r.left) < 60 || (r.bottom - r.top) < 40) {
-                return false;
-            }
-        }
-        return true;
+        return ClassifyWindowExclusionReason(hwnd) == nullptr;
     }
 
     static std::vector<OpenWindowSnapshot> CaptureOpenWindowsOnMonitors(
@@ -3072,8 +3421,10 @@ private:
 
     static void MigrateSnapshotsToMonitors(const std::vector<OpenWindowSnapshot>& snaps,
                                            const std::vector<AttachedMonitorArea>& dst_monitors,
-                                           bool only_drifted = false) {
+                                           bool only_drifted = false,
+                                           const char* phase_label = nullptr) {
         if (snaps.empty() || dst_monitors.empty()) return;
+        const char* phase = phase_label ? phase_label : (only_drifted ? "reconcile" : "primary");
 
         std::thread worker([&]() {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -3091,17 +3442,83 @@ private:
                 dst_monitors[0].rc_work.left, dst_monitors[0].rc_work.top,
                 dst_monitors[0].rc_work.right, dst_monitors[0].rc_work.bottom
             };
+            std::vector<omni::common::DisplayWorkRect> dst_mon_rects;
+            dst_mon_rects.reserve(dst_monitors.size());
+            for (const auto& dm : dst_monitors) {
+                dst_mon_rects.push_back({ dm.rc_monitor.left, dm.rc_monitor.top, dm.rc_monitor.right, dm.rc_monitor.bottom });
+            }
+            auto hmon_to_ord = [&](HMONITOR hm) -> int {
+                if (!hm) return -1;
+                for (size_t i = 0; i < dst_monitors.size(); ++i) {
+                    if (dst_monitors[i].hmon == hm) return static_cast<int>(i);
+                }
+                return -1;
+            };
+            auto log_post_mig = [&](HWND hwnd,
+                                    const OpenWindowSnapshot& snap,
+                                    const std::string& win_title,
+                                    int live_before_mon,
+                                    int lh_mon,
+                                    int la_mon,
+                                    size_t dst_idx,
+                                    const char* state_str,
+                                    const char* act_str,
+                                    const omni::common::MigratedWindowRect& target_rc) {
+                RECT pr = {};
+                if (IsWindow(hwnd)) GetWindowRect(hwnd, &pr);
+                omni::common::DisplayWorkRect post_rc{ pr.left, pr.top, pr.right, pr.bottom };
+                omni::common::DisplayWorkRect post_norm{};
+                WINDOWPLACEMENT pwp = {};
+                pwp.length = sizeof(WINDOWPLACEMENT);
+                if (IsWindow(hwnd) && GetWindowPlacement(hwnd, &pwp)) {
+                    post_norm = omni::common::ConvertWorkspaceRectToScreenRect(
+                        { pwp.rcNormalPosition.left, pwp.rcNormalPosition.top,
+                          pwp.rcNormalPosition.right, pwp.rcNormalPosition.bottom },
+                        primary_work);
+                }
+                bool post_vis = IsWindow(hwnd) && (IsWindowVisible(hwnd) != FALSE);
+                bool post_iconic = IsWindow(hwnd) && (IsIconic(hwnd) != FALSE);
+                bool post_clk = IsWindow(hwnd) && IsWindowDwmCloaked(hwnd);
+                int post_mon = -1;
+                if (IsWindow(hwnd)) {
+                    if (post_iconic && (post_norm.right - post_norm.left) >= 60 && (post_norm.bottom - post_norm.top) >= 40) {
+                        RECT nr_scr{ post_norm.left, post_norm.top, post_norm.right, post_norm.bottom };
+                        post_mon = ResolveMonitorOrdinalForRect(dst_monitors, nr_scr);
+                    } else {
+                        post_mon = hmon_to_ord(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL));
+                    }
+                }
+                bool post_off = omni::common::IsWindowOffscreenFromMonitors(
+                    post_rc, post_vis, post_iconic, post_clk,
+                    dst_mon_rects.data(), dst_mon_rects.size());
+                bool ok = (post_mon == static_cast<int>(dst_idx)) && !post_off;
+                std::string mline = omni::common::FormatWindowMigrationLine(
+                    phase,
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd)),
+                    snap.app_key, win_title, snap.src_ordinal, live_before_mon,
+                    lh_mon, la_mon, dst_idx, state_str, act_str, target_rc,
+                    post_mon, post_rc, post_norm, post_vis, post_clk, post_off, ok);
+                OMNI_LOG_VDD(ok ? LOG_LEVEL_INFO : LOG_LEVEL_WARN, "%s", mline.c_str());
+            };
+
             for (const auto& s : snaps) {
+                uint64_t hid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s.hwnd));
                 if (!IsWindow(s.hwnd)) {
                     ++skipped_hung_count;
+                    OMNI_LOG_VDD(LOG_LEVEL_INFO, "[WIN-MIG:%s] hwnd=0x%llX app=%s snap_mon=%zu act=gone",
+                                  phase, static_cast<unsigned long long>(hid), s.app_key.c_str(), s.src_ordinal);
                     continue;
                 }
+                std::string win_title = GetWindowTitleSafe(s.hwnd);
                 DWORD_PTR ping_res = 0;
                 bool is_responsive = !IsHungAppWindow(s.hwnd) &&
                     (SendMessageTimeoutA(s.hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 120, &ping_res) != 0);
 
+                omni::common::WindowPlacementRecord lrec_h{}, lrec_a{};
+                int lh_mon = LayoutLedger().LookupByHwnd(hid, lrec_h) ? static_cast<int>(lrec_h.monitor_ordinal) : -1;
+                int la_mon = LayoutLedger().LookupByAppKey(s.app_key, lrec_a) ? static_cast<int>(lrec_a.monitor_ordinal) : -1;
                 size_t dst_idx = LayoutLedger().ResolveTargetMonitorOrdinal(
-                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s.hwnd)),
+                    hid,
                     s.app_key,
                     s.src_ordinal,
                     dst_monitors.size(),
@@ -3127,9 +3544,12 @@ private:
 
                 HMONITOR live_hm = is_min ? get_live_minimized_hmon()
                                           : MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONULL);
+                int live_before_mon = hmon_to_ord(live_hm);
                 bool already_on_target = (dst_mon.hmon != nullptr && live_hm == dst_mon.hmon);
                 if (omni::common::ShouldSkipDriftedMigration(only_drifted, already_on_target)) {
                     ++already_ok_count;
+                    log_post_mig(s.hwnd, s, win_title, live_before_mon, lh_mon, la_mon, dst_idx,
+                                 is_min ? "MIN" : (is_max ? "MAX" : "NORM"), "already_ok", {});
                     continue;
                 }
 
@@ -3156,8 +3576,12 @@ private:
                                      static_cast<int>(m.w), static_cast<int>(m.h),
                                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
                         ++moved_count;
+                        log_post_mig(s.hwnd, s, win_title, live_before_mon, lh_mon, la_mon, dst_idx,
+                                     is_max ? "MAX" : "NORM", "async_hung", m);
                     } else {
                         ++skipped_hung_count;
+                        log_post_mig(s.hwnd, s, win_title, live_before_mon, lh_mon, la_mon, dst_idx,
+                                     "MIN", "skipped_hung", m);
                     }
                     continue;
                 }
@@ -3189,6 +3613,8 @@ private:
                     }
                     SetWindowPlacement(s.hwnd, &wp);
                     ++moved_count;
+                    log_post_mig(s.hwnd, s, win_title, live_before_mon, lh_mon, la_mon, dst_idx,
+                                 need_taskbar_bounce ? "MIN+BOUNCE" : "MIN", "moved", m);
                     continue;
                 }
 
@@ -3229,6 +3655,8 @@ private:
                     if (dst_mon.hmon && MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONEAREST) != dst_mon.hmon) {
                         ++still_wrong_count;
                     }
+                    log_post_mig(s.hwnd, s, win_title, live_before_mon, lh_mon, la_mon, dst_idx,
+                                 "MAX", "moved", m);
                 } else {
                     SetWindowPos(s.hwnd, nullptr, static_cast<int>(m.x), static_cast<int>(m.y),
                                  static_cast<int>(m.w), static_cast<int>(m.h),
@@ -3242,12 +3670,14 @@ private:
                     if (dst_mon.hmon && MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONEAREST) != dst_mon.hmon) {
                         ++still_wrong_count;
                     }
+                    log_post_mig(s.hwnd, s, win_title, live_before_mon, lh_mon, la_mon, dst_idx,
+                                 "NORM", "moved", m);
                 }
                 ++moved_count;
             }
             OMNI_LOG_VDD(LOG_LEVEL_INFO,
                           "Migrated(%s) %zu/%zu open window(s) onto %zu target monitor(s) (already_ok=%zu, skipped_hung=%zu, still_wrong_mon=%zu).",
-                          only_drifted ? "reconcile" : "primary", moved_count, snaps.size(), dst_monitors.size(),
+                          phase, moved_count, snaps.size(), dst_monitors.size(),
                           already_ok_count, skipped_hung_count, still_wrong_count);
             if (hDesk) CloseDesktop(hDesk);
         });
@@ -3440,6 +3870,13 @@ public:
                                  static_cast<int>(target.w), static_cast<int>(target.h),
                                  SWP_NOZORDER | SWP_NOACTIVATE);
                 }
+                OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                              "[WIN-OFFSTREAM] hwnd=0x%llX app=%s old_rc=(%ld,%ld..%ld,%ld) -> stream_mon=%zu target=(%ld,%ld %ldx%ld) was_max=%d title=\"%s\"",
+                              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd)),
+                              BuildWindowAppKey(hwnd).c_str(),
+                              wr.left, wr.top, wr.right, wr.bottom,
+                              target_idx, target.x, target.y, target.w, target.h,
+                              was_max ? 1 : 0, GetWindowTitleSafe(hwnd).c_str());
                 c->moved++;
                 return TRUE;
             };
@@ -3457,9 +3894,19 @@ private:
         auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - pre_handover_tp_).count();
         if (age_ms < 0 || age_ms > 30000) {
+            if (!pre_handover_specs_.empty() || !pre_handover_snaps_.empty()) {
+                OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                              "[WIN-SNAP:PreHandover] Discarded stale pre-handover snapshot (age=%lldms, specs=%zu, snaps=%zu).",
+                              static_cast<long long>(age_ms), pre_handover_specs_.size(), pre_handover_snaps_.size());
+            }
             pre_handover_specs_.clear();
             pre_handover_snaps_.clear();
             return;
+        }
+        if (!pre_handover_specs_.empty() || !pre_handover_snaps_.empty()) {
+            OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                          "[WIN-SNAP:PreHandover] Consuming fresh pre-handover snapshot (age=%lldms, specs=%zu, snaps=%zu).",
+                          static_cast<long long>(age_ms), pre_handover_specs_.size(), pre_handover_snaps_.size());
         }
         if (!pre_handover_specs_.empty()) {
             saved_virtual_specs_ = pre_handover_specs_;
@@ -3565,9 +4012,10 @@ private:
                 cur_virtual = GetAttachedMonitorAreas(true, false);
                 if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
                 if (!cur_virtual.empty()) {
+                    LogDesktopInventorySnapshot("BeforeSettlePass1", cur_virtual, true);
                     combined_snaps = MergeLiveWindowsIntoSnapshots(combined_snaps, cur_virtual);
                     if (!combined_snaps.empty()) {
-                        MigrateSnapshotsToMonitors(combined_snaps, cur_virtual, false);
+                        MigrateSnapshotsToMonitors(combined_snaps, cur_virtual, false, "SettlePass1");
                     }
                 }
             }
@@ -3582,7 +4030,7 @@ private:
             if (cur_virtual.empty()) cur_virtual = GetAttachedMonitorAreas(false, false);
             combined_snaps = MergeLiveWindowsIntoSnapshots(combined_snaps, cur_virtual);
             if (!combined_snaps.empty() && !cur_virtual.empty()) {
-                MigrateSnapshotsToMonitors(combined_snaps, cur_virtual, true);
+                MigrateSnapshotsToMonitors(combined_snaps, cur_virtual, true, "SettlePass2");
             }
 
             // Reveal Client desktop cleanly right after Pass 2, then run one quiet Pass 3 safety sweep
@@ -3598,8 +4046,9 @@ private:
                 if (!cur_virtual.empty()) {
                     combined_snaps = MergeLiveWindowsIntoSnapshots(combined_snaps, cur_virtual);
                     if (!combined_snaps.empty()) {
-                        MigrateSnapshotsToMonitors(combined_snaps, cur_virtual, true);
+                        MigrateSnapshotsToMonitors(combined_snaps, cur_virtual, true, "SettlePass3");
                     }
+                    LogDesktopInventorySnapshot("PostSettlePass3", cur_virtual, true);
                 }
             }
         });
@@ -3628,6 +4077,8 @@ private:
 
         // Capture open windows, per-monitor geometry, DPI & taskbar dimensions BEFORE detaching physical displays
         // Only overwrite LayoutLedger when we actually see >= 2 live monitors on unlocked Default desktop!
+        auto pre_all_monitors = GetAttachedMonitorAreas(false, false);
+        LogDesktopInventorySnapshot("PreDetach", pre_all_monitors, true);
         auto pre_native_monitors = GetAttachedMonitorAreas(false, true);
         bool authoritative_pre_multi = (pre_native_monitors.size() >= 2) && IsDefaultDesktopActiveNow();
         std::vector<NativeDisplayRect> captured_specs;
@@ -3661,7 +4112,7 @@ private:
                 if (dst_virtual.empty()) dst_virtual = GetAttachedMonitorAreas(false, false);
             }
             if (!pre_snaps.empty() && !dst_virtual.empty()) {
-                MigrateSnapshotsToMonitors(pre_snaps, dst_virtual, false);
+                MigrateSnapshotsToMonitors(pre_snaps, dst_virtual, false, "PreDetachVirtualOnly");
             }
             local_curtain_.Clear();
             physical_displays_detached_.store(true, std::memory_order_release);

@@ -426,6 +426,13 @@ public:
         return true;
     }
 
+    void GetCounts(size_t& out_hwnds, size_t& out_apps, size_t& out_taskbars) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        out_hwnds = by_hwnd_.size();
+        out_apps = by_app_key_.size();
+        out_taskbars = taskbars_.size();
+    }
+
     void Clear() {
         std::lock_guard<std::mutex> lk(mu_);
         by_hwnd_.clear();

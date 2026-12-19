@@ -27,6 +27,7 @@
 #include "toolbar_and_metrics.hpp"
 #include "vcam_shared.h"
 #include "vdd_manager.hpp"
+#include "window_diag_format.hpp"
 #include <credentialprovider.h>
 #include <mfreadwrite.h>
 #pragma comment(lib, "mfreadwrite.lib")
@@ -3416,6 +3417,89 @@ void TestDisplayRotationGpuShaderAndTaskbarTitles() {
     }
 }
 
+void TestWindowDiagnosticLoggingHelpers() {
+    using namespace omni::common;
+
+    // 1. Title sanitization: strips newlines/non-ASCII, converts double quotes to single, clamps length
+    std::string clean = SanitizeDiagTitle("  \"Teams\"\tMeeting\r\nChat \xE2\x80\x94 Active   ", 24);
+    OMNI_CHECK(clean == "'Teams' Meeting Chat Act", "SanitizeDiagTitle must strip control/non-ASCII and normalize quotes");
+
+    // 2. Off-screen detection for visible non-minimized windows vs minimized/cloaked windows
+    DisplayWorkRect mons[2] = {
+        { 0, 0, 1920, 1080 },
+        { 1920, 0, 3840, 1080 }
+    };
+    OMNI_CHECK(!IsWindowOffscreenFromMonitors({ 1950, 50, 3000, 800 }, true, false, false, mons, 2),
+               "Window inside Monitor 2 must not be flagged off-screen");
+    OMNI_CHECK(IsWindowOffscreenFromMonitors({ 4200, 100, 5000, 700 }, true, false, false, mons, 2),
+               "Visible window completely beyond Monitor 2 must be flagged off-screen");
+    OMNI_CHECK(!IsWindowOffscreenFromMonitors({ -32000, -32000, -31840, -31972 }, true, true, false, mons, 2),
+               "Minimized window at (-32000,-32000) must not be flagged off-screen");
+    OMNI_CHECK(!IsWindowOffscreenFromMonitors({ 4200, 100, 5000, 700 }, true, false, true, mons, 2),
+               "Cloaked window must not trigger visible off-screen alarm");
+
+    // 3. Fingerprint diffing: tiny <=4px jitter ignored, monitor or state change detected immediately
+    WindowDiagEntry e1;
+    e1.hwnd = 0x123456;
+    e1.pid = 999;
+    e1.app_key = "msedge.exe|chrome_widgetwin_1";
+    e1.title = "GLPI - Edge";
+    e1.visible = true;
+    e1.live_mon = 1;
+    e1.rect = { 1924, 4, 3836, 1036 };
+    e1.normal_rect = { 1960, 40, 3600, 960 };
+    e1.ledger_hwnd_mon = 1;
+    e1.ledger_app_mon = 1;
+
+    WindowDiagEntry e2 = e1;
+    e2.rect = { 1926, 6, 3838, 1038 };
+    OMNI_CHECK(ComputeWindowDiagFingerprint(e1) == ComputeWindowDiagFingerprint(e2),
+               "Sub-16px jitter should keep diagnostic fingerprint stable to avoid log spam");
+
+    e2.live_mon = 0;
+    OMNI_CHECK(ComputeWindowDiagFingerprint(e1) != ComputeWindowDiagFingerprint(e2),
+               "Monitor switch must change diagnostic fingerprint immediately");
+
+    // 4. Structured formatting lines for monitor, eligible/excluded windows, and migration audit
+    std::string mline = FormatMonitorInventoryLine(
+        "WIN-SNAP:PreHandover", 1, "\\\\.\\DISPLAY2", false, true,
+        { 1920, 0, 3840, 1080 }, { 1920, 0, 3840, 1040 }, kTaskbarEdgeBottom, 40, 96);
+    OMNI_CHECK(mline.find("[WIN-SNAP:PreHandover] mon=1") != std::string::npos &&
+               mline.find("tb=(edge:3,thick:40)") != std::string::npos,
+               "FormatMonitorInventoryLine must include tag, ordinal, and taskbar geometry");
+
+    std::string wline = FormatWindowDiagLine("WIN-SNAP:PreHandover", e1);
+    OMNI_CHECK(wline.find("hwnd=0x123456") != std::string::npos &&
+               wline.find("mon=1") != std::string::npos &&
+               wline.find("ledger=(h:1,a:1)") != std::string::npos,
+               "FormatWindowDiagLine must include hwnd, live monitor, and ledger hints");
+
+    e2.excluded = true;
+    e2.exclude_reason = "cloaked";
+    std::string xline = FormatWindowDiagLine("WIN-SNAP:PreHandover", e2);
+    OMNI_CHECK(xline.find("EXCLUDED(cloaked)") != std::string::npos,
+               "FormatWindowDiagLine must explicitly mark excluded windows and their reason");
+
+    std::string mig = FormatWindowMigrationLine(
+        "SettlePass1", 0x123456, e1.app_key, e1.title, 0, 0, 1, 1, 1,
+        "MIN+BOUNCE", "moved", { 1960, 40, 1600, 900 },
+        1, { -32000, -32000, -31840, -31972 }, { 1960, 40, 3560, 940 },
+        true, false, false, true);
+    OMNI_CHECK(mig.find("[WIN-MIG:SettlePass1]") != std::string::npos &&
+               mig.find("-> dst_mon=1") != std::string::npos &&
+               mig.find("post_mon=1") != std::string::npos &&
+               mig.find("ok=1") != std::string::npos,
+               "FormatWindowMigrationLine must log source, destination, post-move monitor, and verification status");
+
+    // 5. WindowLayoutLedger::GetCounts accuracy
+    WindowLayoutLedger ledger;
+    ledger.RecordWindow(101, "app1|cls", WindowPlacementRecord{ 1, 0.1, 0.1, 0.5, 0.5, false, false, 100 });
+    ledger.RecordTaskbarSpecs({ PersistedTaskbarSpec{ 0, kTaskbarEdgeBottom, 40, 1920, 1080 } });
+    size_t ch = 0, ca = 0, ct = 0;
+    ledger.GetCounts(ch, ca, ct);
+    OMNI_CHECK(ch == 1 && ca == 1 && ct == 1, "WindowLayoutLedger::GetCounts must report exact hwnd/app/taskbar counts");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     TestComputeRdpConnectPolicy();
@@ -3455,6 +3539,7 @@ int main() {
     TestSavedHostKeyBadgeAndTrustedFilter();
     TestBt709FullRangeBgraToNv12Accuracy();
     TestDisplayRotationGpuShaderAndTaskbarTitles();
+    TestWindowDiagnosticLoggingHelpers();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;
