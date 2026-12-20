@@ -3512,6 +3512,20 @@ void TestWindowDiagnosticLoggingHelpers() {
     //    Empty window set -> do not falsely trigger
     OMNI_CHECK(!ShouldBlockCollapsedLedgerOverwrite(0, 0, 0),
                "Empty window capture must not trigger collapse overwrite guard");
+    //    Partial-collapse regression (exact 15:56:45 HostStartup incident):
+    //    6 of 8 remembered Monitor 2 windows collapsed onto Monitor 0 while 1 minimized (WinSCP)
+    //    and 1 visible (Outlook) stayed on Monitor 1 -> MUST BLOCK overwrite!
+    OMNI_CHECK(ShouldBlockCollapsedLedgerOverwrite(1, 8, 16, 6),
+               "Must block ledger overwrite on partial collapse (6/8 Monitor 1+ windows dropped to Monitor 0)");
+    //    Only a minimized window left on Monitor 1 (live_non_min=0), 1 visible window collapsed -> MUST BLOCK!
+    OMNI_CHECK(ShouldBlockCollapsedLedgerOverwrite(0, 2, 10, 1),
+               "Must block ledger overwrite when 0 non-minimized windows remain on Monitor 1+ and >=1 dropped");
+    //    Single Win+Shift+Left move while other visible windows remain on Monitor 1 -> allow update
+    OMNI_CHECK(!ShouldBlockCollapsedLedgerOverwrite(3, 4, 10, 1),
+               "Must allow single-window move when other non-minimized windows remain on Monitor 1+");
+    //    Normal steady state (0 dropped from Monitor 1+) -> allow update
+    OMNI_CHECK(!ShouldBlockCollapsedLedgerOverwrite(0, 2, 10, 0),
+               "Must allow update when 0 remembered Monitor 1+ windows dropped to Monitor 0");
 }
 
 void TestHostDeadlockAndRdpTakeoverGuards() {

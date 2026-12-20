@@ -495,20 +495,36 @@ inline size_t SelectTrayTargetMonitorIndex(
     return SIZE_MAX;
 }
 
-// Guards against poisoning WindowLayoutLedger when Windows collapses every open window
-// onto Monitor 0 during an RDP->Console, Winlogon->Default, or PnP display-switch transition.
-// Genuine user drags update individual HWNDs via EVENT_SYSTEM_MOVESIZEEND (so
-// remembered_hwnd_on_secondary drops to 0 naturally when the user actually moves all windows
-// back to Monitor 0). When 0 live windows are on Monitor 1+ YET the ledger still remembers
-// >= 1 of those exact live HWNDs on Monitor 1+, the desktop is in a collapsed transition state
-// and must NOT overwrite the ledger with Monitor 0.
+// Guards against poisoning WindowLayoutLedger when Windows collapses some or all open
+// Monitor 1+ windows onto Monitor 0 during an RDP<->Omni RD, Winlogon->Default, or PnP
+// display-switch transition.
+// Genuine user drags update each HWND immediately via EVENT_SYSTEM_MOVESIZEEND (so
+// dropped_from_secondary stays 0). Minimized windows keep their old rcNormalPosition
+// during a display collapse, so `live_non_min_on_secondary` excludes minimized windows.
+// Trigger when EITHER:
+//   1. No non-minimized windows remain on Monitor 1+ while >=1 remembered Monitor 1+ HWND
+//      now sits on Monitor 0 (full collapse, even if minimized apps like WinSCP still report
+//      Monitor 1), OR
+//   2. >=2 remembered Monitor 1+ HWNDs simultaneously dropped to Monitor 0 without a
+//      MoveEnd event (partial collapse, e.g. 6/8 Monitor 2 windows collapsed on RDP reconnect).
 inline bool ShouldBlockCollapsedLedgerOverwrite(
-    size_t live_on_secondary,
+    size_t live_non_min_on_secondary,
     size_t remembered_hwnd_on_secondary,
-    size_t total_eligible) {
-    return (total_eligible > 0) &&
-           (live_on_secondary == 0) &&
-           (remembered_hwnd_on_secondary > 0);
+    size_t total_eligible,
+    size_t dropped_from_secondary = SIZE_MAX) {
+    if (total_eligible == 0 || remembered_hwnd_on_secondary == 0) {
+        return false;
+    }
+    if (dropped_from_secondary == SIZE_MAX) {
+        return (live_non_min_on_secondary == 0);
+    }
+    if (dropped_from_secondary == 0) {
+        return false;
+    }
+    if (live_non_min_on_secondary == 0) {
+        return true;
+    }
+    return dropped_from_secondary >= 2;
 }
 
 } // namespace omni::common

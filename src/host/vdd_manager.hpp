@@ -3170,13 +3170,21 @@ private:
                         ParsecVddManager::CaptureMonitorTaskbarGeometry(init_mons, init_specs, true, false);
                         auto live_init_tb = specs_to_tb(init_specs);
                         auto probe_entries = ParsecVddManager::CaptureWindowDiagInventory(init_mons, false);
-                        size_t live_sec = 0, rem_sec = 0;
+                        size_t live_non_min_sec = 0, rem_sec = 0, dropped_sec = 0;
                         for (const auto& pe : probe_entries) {
-                            if (pe.live_mon > 0) ++live_sec;
-                            if (pe.ledger_hwnd_mon > 0) ++rem_sec;
+                            if (pe.live_mon > 0 && !pe.iconic) ++live_non_min_sec;
+                            if (pe.ledger_hwnd_mon > 0) {
+                                ++rem_sec;
+                                if (pe.live_mon == 0) ++dropped_sec;
+                            }
                         }
                         bool collapsed_wins = omni::common::ShouldBlockCollapsedLedgerOverwrite(
-                            live_sec, rem_sec, probe_entries.size());
+                            live_non_min_sec, rem_sec, probe_entries.size(), dropped_sec);
+                        if (collapsed_wins) {
+                            OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                                          "[WIN-SNAP:HostStartup] Detected collapsed Monitor 1+ windows (live_non_min_sec=%zu, dropped_sec=%zu/%zu, total=%zu); restoring from ledger.",
+                                          live_non_min_sec, dropped_sec, rem_sec, probe_entries.size());
+                        }
                         if (LayoutLedger().ShouldRestorePersistedTaskbars(live_init_tb.data(), live_init_tb.size(), false) ||
                             collapsed_wins) {
                             // A new external RDP/Console launch started with collapsed Windows taskbars or
@@ -3456,24 +3464,29 @@ private:
             };
             EnumWindows(cb, reinterpret_cast<LPARAM>(&ctx));
 
-            size_t live_on_secondary = 0;
+            size_t live_non_min_on_secondary = 0;
             size_t remembered_hwnd_on_secondary = 0;
+            size_t dropped_from_secondary = 0;
             for (const auto& it : items) {
-                if (it.snap.src_ordinal > 0) ++live_on_secondary;
+                if (it.snap.src_ordinal > 0 && !it.snap.is_minimized) ++live_non_min_on_secondary;
                 omni::common::WindowPlacementRecord prev_hwnd_rec{};
                 if (LayoutLedger().LookupByHwnd(
                         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(it.snap.hwnd)), prev_hwnd_rec) &&
                     prev_hwnd_rec.monitor_ordinal > 0) {
                     ++remembered_hwnd_on_secondary;
+                    if (it.snap.src_ordinal == 0) {
+                        ++dropped_from_secondary;
+                    }
                 }
             }
             bool blocked_collapse = (update_ledger && src_monitors.size() > 1) &&
                 omni::common::ShouldBlockCollapsedLedgerOverwrite(
-                    live_on_secondary, remembered_hwnd_on_secondary, items.size());
+                    live_non_min_on_secondary, remembered_hwnd_on_secondary, items.size(), dropped_from_secondary);
             if (blocked_collapse) {
                 OMNI_LOG_VDD(LOG_LEVEL_INFO,
-                              "[WIN-SNAP:CollapseGuard] Blocked ledger overwrite on %zu-monitor topology: 0/%zu live windows on Monitor 1+, while ledger remembers %zu live HWND(s) on Monitor 1+.",
-                              src_monitors.size(), items.size(), remembered_hwnd_on_secondary);
+                              "[WIN-SNAP:CollapseGuard] Blocked ledger overwrite on %zu-monitor topology: live_non_min_sec=%zu, dropped_sec=%zu/%zu (total=%zu).",
+                              src_monitors.size(), live_non_min_on_secondary, dropped_from_secondary,
+                              remembered_hwnd_on_secondary, items.size());
             }
 
             auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(

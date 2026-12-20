@@ -2085,7 +2085,9 @@ int main(int argc, char* argv[]) {
         }
         prev_desktop_was_winlogon = desktop_winlogon;
         prev_session_locked = cur_locked;
-        if (!pipeline.IsVirtualOnlyActive() && !ParsecVddManager::IsRemoteRdpSessionActive()) {
+        if (!pipeline.IsVirtualOnlyActive() &&
+            !ParsecVddManager::IsRemoteRdpSessionActive() &&
+            !net_engine.IsDeferredWinlogonPending()) {
             auto now_tp = std::chrono::steady_clock::now();
             if (!pipeline.IsEnsureWorkerActive() &&
                 (desktop_default || last_vonly_retry_tp.time_since_epoch().count() == 0 ||
