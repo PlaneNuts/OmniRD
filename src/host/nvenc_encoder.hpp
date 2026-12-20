@@ -599,10 +599,9 @@ public:
         pic_params.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         pic_params.inputTimeStamp = capture_qpc_us;
 
-        // Force IDR on Frame #1, Frame #30 settle, or on-demand (topology/client IDR request).
-        // Avoid back-to-back IDRs on Frames 1..4 and unsolicited 5-10s IDR bursts when 0 packets are lost.
+        // Force IDR on first frame after (re-)initialization, Frame #1, Frame #30 settle, or on-demand (topology/client IDR request).
         bool forced_now = force_idr_.exchange(false, std::memory_order_acq_rel);
-        if (frame_id == 1 || frame_id == 30 || (forced_now && frame_id > 2)) {
+        if (session_encoded_frames_ == 0 || frame_id == 1 || frame_id == 30 || forced_now) {
             pic_params.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         }
 
@@ -624,6 +623,7 @@ public:
                 }
 
                 encoded_frames_++;
+                session_encoded_frames_++;
                 total_bytes_ += lock_bs.bitstreamSizeInBytes;
                 perf_enc_frames_.fetch_add(1, std::memory_order_relaxed);
                 perf_enc_bytes_.fetch_add(lock_bs.bitstreamSizeInBytes, std::memory_order_relaxed);
@@ -1003,6 +1003,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
 
     void ShutdownLocked() {
         initialized_ = false;
+        session_encoded_frames_ = 0;
         use_mf_fallback_ = false;
         input_is_fp16_ = false;
         is_hevc_.store(false, std::memory_order_release);
@@ -1960,6 +1961,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     NV_ENC_OUTPUT_PTR bitstream_buffer_ = nullptr;
 
     std::atomic<uint64_t> encoded_frames_{0};
+    uint64_t session_encoded_frames_ = 0;
     uint64_t mf_frames_fed_ = 0;
     std::atomic<uint64_t> total_bytes_{0};
     std::atomic<uint64_t> perf_enc_frames_{0};

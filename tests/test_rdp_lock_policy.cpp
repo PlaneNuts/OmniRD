@@ -12,6 +12,7 @@
 #include "connection_dialog.hpp"
 #include "credprov_shared.h"
 #include "display_migration.hpp"
+#include "h264_sps_parser.hpp"
 #include "dxgi_capturer.hpp"
 #include "host_state.hpp"
 #include "input_routing.hpp"
@@ -3563,6 +3564,151 @@ void TestHostDeadlockAndRdpTakeoverGuards() {
                "No saved session -> false");
 }
 
+void Test4KResolutionPresetsAndSpsParser() {
+    using namespace omni::common;
+
+    // 1. Resolution presets include QHD (2560x1440) and 4K (3840x2160) and survive INI persistence
+    SavedHostProfile p_qhd{};
+    p_qhd.id = "qhd_host";
+    p_qhd.custom_name = "QHD Host";
+    p_qhd.host_ip = "192.168.1.50";
+    ApplyResPresetToProfile(p_qhd, kResPreset2560x1440);
+    OMNI_CHECK(p_qhd.res_preset == kResPreset2560x1440 && p_qhd.win_width == 2560 && p_qhd.win_height == 1440 &&
+               !p_qhd.start_fullscreen && !p_qhd.match_host_native,
+               "kResPreset2560x1440 must map cleanly to 2560x1440");
+
+    SavedHostProfile p_4k{};
+    p_4k.id = "4k_host";
+    p_4k.custom_name = "4K Host";
+    p_4k.host_ip = "192.168.1.51";
+    ApplyResPresetToProfile(p_4k, kResPreset3840x2160);
+    OMNI_CHECK(p_4k.res_preset == kResPreset3840x2160 && p_4k.win_width == 3840 && p_4k.win_height == 2160 &&
+               !p_4k.start_fullscreen && !p_4k.match_host_native,
+               "kResPreset3840x2160 must map cleanly to 3840x2160");
+
+    char tmp_dir[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, tmp_dir);
+    std::string ini_path = std::string(tmp_dir) + "omni_rd_test_4k_presets.ini";
+    ClientProfileStore st{};
+    st.app_settings.default_res_preset = kResPreset3840x2160;
+    st.hosts.push_back(p_qhd);
+    st.hosts.push_back(p_4k);
+    OMNI_CHECK(SaveClientProfilesToPath(st, ini_path), "Saving 4K/QHD profile presets must succeed");
+    ClientProfileStore loaded = LoadClientProfilesFromPath(ini_path);
+    DeleteFileA(ini_path.c_str());
+    OMNI_CHECK(loaded.app_settings.default_res_preset == kResPreset3840x2160,
+               "Default 4K preset must survive INI round-trip without clamping to 1080p");
+    OMNI_CHECK(loaded.hosts.size() == 2 &&
+               loaded.hosts[0].res_preset == kResPreset2560x1440 && loaded.hosts[0].win_width == 2560 &&
+               loaded.hosts[1].res_preset == kResPreset3840x2160 && loaded.hosts[1].win_width == 3840 &&
+               loaded.hosts[1].win_height == 2160,
+               "Saved QHD & 4K host presets must survive INI round-trip cleanly");
+
+    // 2. PendingClientResolutionTracker defers connect-time 4K requests until MttVDD finishes setup
+    PendingClientResolutionTracker tracker;
+    tracker.Record(0, 3840, 2160);
+    OMNI_CHECK(tracker.ShouldDeferImmediateApply(/*is_rdp=*/true, /*vonly_detached=*/false),
+               "Must defer 4K resolution request while RDP_LOGON physical monitors are still attached");
+    tracker.SetVirtualSetupInProgress(true);
+    OMNI_CHECK(tracker.ShouldDeferImmediateApply(/*is_rdp=*/false, /*vonly_detached=*/true),
+               "Must defer resolution request whenever EnsureDisplays virtual setup is actively running");
+    tracker.SetVirtualSetupInProgress(false);
+    OMNI_CHECK(!tracker.ShouldDeferImmediateApply(/*is_rdp=*/true, /*vonly_detached=*/true),
+               "Must allow immediate resolution apply once MttVDD virtual-only mode is active");
+    auto snap = tracker.SnapshotAll();
+    OMNI_CHECK(snap.size() == 1 && snap[0].first == 0 && snap[0].second.first == 3840 && snap[0].second.second == 2160,
+               "Deferred 3840x2160 request must be preserved for post-VDD replay");
+    tracker.Clear();
+    OMNI_CHECK(tracker.SnapshotAll().empty(), "Clear() on client disconnect must discard prior session requests");
+
+    // 3. H.264 Annex-B SPS parser: construct synthetic High-profile SPS bitstreams (1920x1080 cropped, 3840x2160, 1080x1920)
+    auto build_sps_au = [](uint32_t w, uint32_t h) -> std::vector<uint8_t> {
+        std::vector<uint8_t> bits;
+        auto push_bits = [&](uint32_t v, int n) {
+            for (int i = n - 1; i >= 0; --i) bits.push_back(static_cast<uint8_t>((v >> i) & 1u));
+        };
+        auto push_ue = [&](uint32_t v) {
+            uint32_t code = v + 1u;
+            int len = 0;
+            for (uint32_t t = code; t > 0; t >>= 1) ++len;
+            for (int i = 0; i < len - 1; ++i) bits.push_back(0);
+            push_bits(code, len);
+        };
+        uint32_t mb_w = (w + 15u) / 16u;
+        uint32_t mb_h = (h + 15u) / 16u;
+        uint32_t crop_r = (mb_w * 16u - w) / 2u;
+        uint32_t crop_b = (mb_h * 16u - h) / 2u;
+
+        push_bits(100, 8); // High profile
+        push_bits(0, 8);   // constraints
+        push_bits(52, 8);  // level 5.2
+        push_ue(0);        // sps_id
+        push_ue(1);        // chroma_format_idc = 4:2:0
+        push_ue(0);        // bit_depth_luma_minus8
+        push_ue(0);        // bit_depth_chroma_minus8
+        push_bits(0, 1);   // qpprime_y_zero_transform_bypass
+        push_bits(0, 1);   // seq_scaling_matrix_present
+        push_ue(0);        // log2_max_frame_num_minus4
+        push_ue(0);        // pic_order_cnt_type
+        push_ue(0);        // log2_max_poc_lsb_minus4
+        push_ue(1);        // max_num_ref_frames
+        push_bits(0, 1);   // gaps_in_frame_num_allowed
+        push_ue(mb_w - 1u);
+        push_ue(mb_h - 1u);
+        push_bits(1, 1);   // frame_mbs_only_flag
+        push_bits(1, 1);   // direct_8x8_inference_flag
+        bool has_crop = (crop_r > 0 || crop_b > 0);
+        push_bits(has_crop ? 1u : 0u, 1);
+        if (has_crop) {
+            push_ue(0);
+            push_ue(crop_r);
+            push_ue(0);
+            push_ue(crop_b);
+        }
+        push_bits(0, 1);   // vui_parameters_present_flag
+        push_bits(1, 1);   // rbsp stop bit
+        while (bits.size() % 8 != 0) bits.push_back(0);
+
+        std::vector<uint8_t> rbsp(bits.size() / 8, 0);
+        for (size_t i = 0; i < bits.size(); ++i) {
+            rbsp[i / 8] |= static_cast<uint8_t>(bits[i] << (7 - (i % 8)));
+        }
+        std::vector<uint8_t> au = { 0x00, 0x00, 0x00, 0x01, 0x67 };
+        int zero_run = 0;
+        for (uint8_t b : rbsp) {
+            if (zero_run == 2 && b <= 3) {
+                au.push_back(0x03); // Emulation prevention byte
+                zero_run = 0;
+            }
+            au.push_back(b);
+            zero_run = (b == 0) ? (zero_run + 1) : 0;
+        }
+        // Append dummy PPS + IDR
+        au.insert(au.end(), { 0x00, 0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0x80,
+                              0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84 });
+        return au;
+    };
+
+    uint32_t pw = 0, ph = 0;
+    auto sps_1080 = build_sps_au(1920, 1080);
+    OMNI_CHECK(ParseH264SpsDimensions(sps_1080.data(), sps_1080.size(), pw, ph) && pw == 1920 && ph == 1080,
+               "ParseH264SpsDimensions must decode cropped 1920x1080 SPS accurately");
+
+    auto sps_4k = build_sps_au(3840, 2160);
+    OMNI_CHECK(ParseH264SpsDimensions(sps_4k.data(), sps_4k.size(), pw, ph) && pw == 3840 && ph == 2160,
+               "ParseH264SpsDimensions must decode 3840x2160 4K SPS accurately");
+
+    auto sps_port = build_sps_au(1080, 1920);
+    OMNI_CHECK(ParseH264SpsDimensions(sps_port.data(), sps_port.size(), pw, ph) && pw == 1080 && ph == 1920,
+               "ParseH264SpsDimensions must decode rotated 1080x1920 portrait SPS accurately");
+
+    const uint8_t non_sps[] = { 0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x24, 0x00 };
+    OMNI_CHECK(!ParseH264SpsDimensions(non_sps, sizeof(non_sps), pw, ph),
+               "ParseH264SpsDimensions must return false on non-SPS P-frame NALU");
+    OMNI_CHECK(!ParseH264SpsDimensions(nullptr, 0, pw, ph),
+               "ParseH264SpsDimensions must handle null/empty input safely");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     TestComputeRdpConnectPolicy();
@@ -3604,6 +3750,7 @@ int main() {
     TestDisplayRotationGpuShaderAndTaskbarTitles();
     TestWindowDiagnosticLoggingHelpers();
     TestHostDeadlockAndRdpTakeoverGuards();
+    Test4KResolutionPresetsAndSpsParser();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

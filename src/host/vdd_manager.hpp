@@ -32,6 +32,7 @@
 #include "../common/display_migration.hpp"
 #include "../common/window_layout_ledger.hpp"
 #include "../common/window_diag_format.hpp"
+#include "../common/h264_sps_parser.hpp"
 #include "../common/logger.hpp"
 #include "../common/protocol.h"
 
@@ -1204,6 +1205,11 @@ public:
         if (width >= 640 && height >= 480) {
             extra_res.emplace_back(width, height);
         }
+        for (const auto& req : client_res_tracker_.SnapshotAll()) {
+            if (req.second.first >= 640 && req.second.second >= 480) {
+                extra_res.emplace_back(static_cast<int>(req.second.first), static_cast<int>(req.second.second));
+            }
+        }
         for (const auto& nr : native_rects) {
             int nw = static_cast<int>(nr.rect.right - nr.rect.left);
             int nh = static_cast<int>(nr.rect.bottom - nr.rect.top);
@@ -1887,6 +1893,37 @@ public:
 
     void StartWindowLayoutTracker() {
         win_event_tracker_.Start();
+    }
+
+    void RecordClientResolutionRequest(uint8_t stream_id, uint32_t width, uint32_t height) {
+        client_res_tracker_.Record(stream_id, width, height);
+    }
+
+    void ClearClientResolutionRequests() {
+        client_res_tracker_.Clear();
+    }
+
+    void SetVirtualSetupInProgress(bool active) {
+        client_res_tracker_.SetVirtualSetupInProgress(active);
+    }
+
+    bool ShouldDeferResolutionApply(bool is_rdp_session_active) const {
+        return client_res_tracker_.ShouldDeferImmediateApply(
+            is_rdp_session_active,
+            physical_displays_detached_.load(std::memory_order_acquire));
+    }
+
+    bool ApplyPendingClientResolutions() {
+        auto pending = client_res_tracker_.SnapshotAll();
+        bool any_applied = false;
+        for (const auto& item : pending) {
+            OMNI_LOG_ACT("ApplyingDeferredClientResolution: stream=%u target=%ux%u",
+                          item.first, item.second.first, item.second.second);
+            if (SetDisplayResolution(item.first, item.second.first, item.second.second)) {
+                any_applied = true;
+            }
+        }
+        return any_applied;
     }
 
     // Dynamically switches the target streamed monitor's resolution & orientation (Landscape/Portrait)
@@ -5138,6 +5175,7 @@ private:
     uint32_t saved_primary_dpi_ = 96;
     LocalPrivacyCurtain local_curtain_;
     WindowPlacementEventTracker win_event_tracker_;
+    omni::common::PendingClientResolutionTracker client_res_tracker_;
     std::mutex layout_cb_mutex_;
     LayoutStatusCallback layout_status_cb_;
 };

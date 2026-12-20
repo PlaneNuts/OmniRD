@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "../common/logger.hpp"
+#include "../common/h264_sps_parser.hpp"
 #include "../common/protocol.h"
 
 #pragma comment(lib, "mfplat.lib")
@@ -242,6 +243,8 @@ public:
     bool IsHardwareAccelerated() const { return hardware_accelerated_.load(std::memory_order_relaxed); }
     bool IsHevc() const { return hevc_mode_; }
     bool IsHdr10() const { return hdr10_mode_; }
+    uint32_t GetWidth() const { return width_; }
+    uint32_t GetHeight() const { return height_; }
     std::string GetDecoderName() const { return decoder_name_; }
     std::string GetAdapterName() const { return adapter_name_; }
     uint64_t GetDecodedFrames() const { return decoded_frames_.load(std::memory_order_relaxed); }
@@ -927,15 +930,20 @@ private:
                         d3d_ctx_->CopySubresourceRegion(staging_tex_.Get(), 0, 0, 0, 0, gpu_tex.Get(), subresource_idx, nullptr);
                         D3D11_MAPPED_SUBRESOURCE mapped = {};
                         if (SUCCEEDED(d3d_ctx_->Map(staging_tex_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-                            uint32_t plane_h = std::max<uint32_t>(gdesc.Height, height_);
-                            const uint8_t* y_plane = static_cast<const uint8_t*>(mapped.pData);
-                            const uint8_t* uv_plane = y_plane + static_cast<size_t>(mapped.RowPitch) * plane_h;
-                            decoded_frames_.fetch_add(1, std::memory_order_relaxed);
-                            if (frame_cb_) {
-                                frame_cb_(stream_id_, y_plane, static_cast<int>(mapped.RowPitch),
-                                          uv_plane, static_cast<int>(mapped.RowPitch), width_, height_, qpc_us,
-                                          output_is_p010_ || (gdesc.Format == DXGI_FORMAT_P010),
-                                          current_au_idle_, current_au_color_flags_);
+                            const bool is_p010 = output_is_p010_ || (gdesc.Format == DXGI_FORMAT_P010);
+                            const uint32_t out_w = (gdesc.Width > 0) ? std::min<uint32_t>(width_, gdesc.Width) : width_;
+                            const uint32_t out_h = (gdesc.Height > 0) ? std::min<uint32_t>(height_, gdesc.Height) : height_;
+                            const uint32_t min_pitch = is_p010 ? (out_w * 2u) : out_w;
+                            if (out_w >= 64 && out_h >= 64 && mapped.RowPitch >= min_pitch) {
+                                uint32_t plane_h = std::max<uint32_t>(gdesc.Height, out_h);
+                                const uint8_t* y_plane = static_cast<const uint8_t*>(mapped.pData);
+                                const uint8_t* uv_plane = y_plane + static_cast<size_t>(mapped.RowPitch) * plane_h;
+                                decoded_frames_.fetch_add(1, std::memory_order_relaxed);
+                                if (frame_cb_) {
+                                    frame_cb_(stream_id_, y_plane, static_cast<int>(mapped.RowPitch),
+                                              uv_plane, static_cast<int>(mapped.RowPitch), out_w, out_h, qpc_us,
+                                              is_p010, current_au_idle_, current_au_color_flags_);
+                                }
                             }
                             d3d_ctx_->Unmap(staging_tex_.Get(), 0);
                             return;
@@ -1275,10 +1283,27 @@ private:
             if (!pf.data.empty()) {
                 bool want_hevc  = (pf.codec_flags & omni::FLAG_CODEC_HEVC) != 0;
                 bool want_hdr10 = (pf.codec_flags & omni::FLAG_HDR10_PQ) != 0;
-                if (want_hevc != decoder_.IsHevc() || want_hdr10 != decoder_.IsHdr10()) {
-                    OMNI_LOG_DEC(LOG_LEVEL_INFO, "[Decoder %u] Switching codec/HDR mode -> hevc=%d hdr10=%d",
-                                  stream_id_, want_hevc ? 1 : 0, want_hdr10 ? 1 : 0);
-                    decoder_.Initialize(1920, 1080, want_hevc, want_hdr10);
+                uint32_t target_w = decoder_.GetWidth();
+                uint32_t target_h = decoder_.GetHeight();
+                bool res_changed = false;
+                if (!want_hevc && IsIdrFrame(pf.data, false)) {
+                    uint32_t sps_w = 0, sps_h = 0;
+                    if (omni::common::ParseH264SpsDimensions(pf.data.data(), pf.data.size(), sps_w, sps_h) &&
+                        sps_w >= 320 && sps_h >= 240 &&
+                        (sps_w != decoder_.GetWidth() || sps_h != decoder_.GetHeight())) {
+                        target_w = sps_w;
+                        target_h = sps_h;
+                        res_changed = true;
+                    }
+                }
+                if (want_hevc != decoder_.IsHevc() || want_hdr10 != decoder_.IsHdr10() || res_changed) {
+                    OMNI_LOG_DEC(LOG_LEVEL_INFO,
+                                  "[Decoder %u] Re-initializing decoder -> %ux%u (prev %ux%u, hevc=%d, hdr10=%d)",
+                                  stream_id_, target_w, target_h, decoder_.GetWidth(), decoder_.GetHeight(),
+                                  want_hevc ? 1 : 0, want_hdr10 ? 1 : 0);
+                    decoder_.Initialize(target_w > 0 ? target_w : 1920,
+                                        target_h > 0 ? target_h : 1080,
+                                        want_hevc, want_hdr10);
                 }
                 bool is_idle_hb = (pf.codec_flags & omni::FLAG_IDLE_HEARTBEAT) != 0;
                 uint8_t color_flags = pf.codec_flags & (omni::FLAG_COLOR_FULL_709 | omni::FLAG_COLOR_LIMITED_709);

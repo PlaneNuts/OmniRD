@@ -67,6 +67,10 @@ struct StreamRenderState {
 
     bool is_fullscreen = false;
     bool native_sized_once = false;
+    uint32_t desired_host_w = 0;
+    uint32_t desired_host_h = 0;
+    bool res_sync_retried = false;
+    std::chrono::steady_clock::time_point res_req_sent_tp{};
     int saved_x = 60;
     int saved_y = 80;
     int saved_w = 1366;
@@ -319,9 +323,13 @@ static void ToggleStreamFullscreen(StreamRenderState* s, bool global_borderless,
         }
 
         // Request Host to match our native fullscreen monitor resolution for 1:1 crispness
+        s->desired_host_w = static_cast<uint32_t>(mon_w);
+        s->desired_host_h = static_cast<uint32_t>(mon_h);
+        s->res_sync_retried = false;
+        s->res_req_sent_tp = std::chrono::steady_clock::now();
         net_engine.SendResolutionRequest(static_cast<uint8_t>(s->stream_id),
-                                         static_cast<uint32_t>(mon_w),
-                                         static_cast<uint32_t>(mon_h));
+                                         s->desired_host_w,
+                                         s->desired_host_h);
         s->last_known_w = mon_w;
         s->last_known_h = mon_h;
         s->resize_log_pending = false;
@@ -331,6 +339,9 @@ static void ToggleStreamFullscreen(StreamRenderState* s, bool global_borderless,
                       s->stream_id, mon_x, mon_y, mon_w, mon_h, s->saved_w, s->saved_h, mon_w, mon_h);
     } else {
         s->is_fullscreen = false;
+        s->desired_host_w = 0;
+        s->desired_host_h = 0;
+        s->res_sync_retried = false;
         SDL_SetWindowBordered(s->window, !global_borderless);
         SDL_SetWindowSize(s->window, s->saved_w, s->saved_h);
         SDL_SetWindowPosition(s->window, s->saved_x, s->saved_y);
@@ -2255,7 +2266,22 @@ int main(int argc, char* argv[]) {
                 flags |= SDL_WINDOW_BORDERLESS;
             }
 
-            state->window = SDL_CreateWindow(init_title.c_str(), win_width, win_height, flags);
+            int init_win_w = win_width;
+            int init_win_h = win_height;
+            if (!start_fullscreen) {
+                RECT wa = {};
+                if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) {
+                    int wa_w = std::max(640, static_cast<int>(wa.right - wa.left));
+                    int wa_h = std::max(480, static_cast<int>(wa.bottom - wa.top));
+                    if (init_win_w > wa_w || init_win_h > wa_h) {
+                        double scale = std::min(static_cast<double>(wa_w - 24) / static_cast<double>(init_win_w),
+                                                static_cast<double>(wa_h - 48) / static_cast<double>(init_win_h));
+                        init_win_w = std::max(640, static_cast<int>(init_win_w * scale));
+                        init_win_h = std::max(480, static_cast<int>(init_win_h * scale));
+                    }
+                }
+            }
+            state->window = SDL_CreateWindow(init_title.c_str(), init_win_w, init_win_h, flags);
             if (!state->window) {
                 std::printf("[Client] SDL_CreateWindow failed for stream %d: %s\n", i, SDL_GetError());
                 SDL_Quit();
@@ -2321,6 +2347,17 @@ int main(int argc, char* argv[]) {
 
             if (start_fullscreen) {
                 ToggleStreamFullscreen(state.get(), borderless, net_engine);
+            } else if (!match_host_native && win_width >= 2560 && win_height >= 1440) {
+                // Explicit high-resolution preset (e.g. 2560x1440 QHD or 3840x2160 4K): request Host virtual display match
+                state->desired_host_w = static_cast<uint32_t>(win_width);
+                state->desired_host_h = static_cast<uint32_t>(win_height);
+                state->res_sync_retried = false;
+                state->res_req_sent_tp = std::chrono::steady_clock::now();
+                net_engine.SendResolutionRequest(static_cast<uint8_t>(state->stream_id),
+                                                 state->desired_host_w,
+                                                 state->desired_host_h);
+                OMNI_LOG_ACT("PresetResolutionRequest: stream=%u requested_host_res=%ux%u (window=%dx%d)",
+                              state->stream_id, state->desired_host_w, state->desired_host_h, init_win_w, init_win_h);
             }
 
             RenderStreamWindow(state.get(), host_display_label, show_fps_hud, session_palette, host_node_name, client_node_name);
@@ -2704,6 +2741,25 @@ int main(int argc, char* argv[]) {
                     yp,
                     s->render_uv.data(),
                     uvp);
+            }
+
+            // Self-healing post-settle resolution sync: if a connect-time resolution request (e.g. 4K Fullscreen
+            // or 4K Preset) arrived while an older Host was still attaching virtual displays, re-send it once
+            // after the stream settles so the remote display matches 1:1 automatically.
+            if (s->desired_host_w >= 640 && s->desired_host_h >= 480 &&
+                !s->res_sync_retried && !s->host_layout_settling && s->rendered_count >= 2 &&
+                (fw != s->desired_host_w || fh != s->desired_host_h)) {
+                auto sync_now = std::chrono::steady_clock::now();
+                if (s->res_req_sent_tp.time_since_epoch().count() == 0 ||
+                    std::chrono::duration_cast<std::chrono::milliseconds>(sync_now - s->res_req_sent_tp).count() >= 1200) {
+                    s->res_sync_retried = true;
+                    s->res_req_sent_tp = sync_now;
+                    net_engine.SendResolutionRequest(static_cast<uint8_t>(s->stream_id),
+                                                     s->desired_host_w,
+                                                     s->desired_host_h);
+                    OMNI_LOG_ACT("PostSettleResolutionResync: stream=%u host_actual=%ux%u -> re-requested=%ux%u",
+                                  s->stream_id, fw, fh, s->desired_host_w, s->desired_host_h);
+                }
             }
 
             if (match_host_native && !s->is_fullscreen && !s->native_sized_once &&
@@ -3544,6 +3600,9 @@ int main(int argc, char* argv[]) {
                                     uint32_t cur_fh = (st->frame_height >= 480) ? st->frame_height : 1080u;
                                     uint32_t req_w = cur_fh;
                                     uint32_t req_h = cur_fw;
+                                    st->desired_host_w = req_w;
+                                    st->desired_host_h = req_h;
+                                    st->res_sync_retried = true;
                                     net_engine.SendResolutionRequest(static_cast<uint8_t>(st->stream_id), req_w, req_h);
                                     if (!st->is_fullscreen && st->window) {
                                         int work_w = GetSystemMetrics(SM_CXSCREEN);

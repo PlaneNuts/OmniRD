@@ -35,6 +35,9 @@ constexpr int kResPreset1366x768    = 2;
 constexpr int kResPreset1280x720    = 3;
 constexpr int kResPreset1600x900    = 4;
 constexpr int kResPreset1920x1080   = 5;
+constexpr int kResPreset2560x1440   = 6;
+constexpr int kResPreset3840x2160   = 7;
+constexpr int kResPresetMax         = kResPreset3840x2160;
 
 struct SavedHostProfile {
     std::string id;
@@ -152,7 +155,7 @@ struct ClientProfileStore {
 };
 
 inline void ApplyResPresetToProfile(SavedHostProfile& p, int preset_idx) {
-    p.res_preset = std::clamp(preset_idx, 0, 5);
+    p.res_preset = std::clamp(preset_idx, 0, kResPresetMax);
     p.match_host_native = (p.res_preset == kResPresetMatchNative);
     p.start_fullscreen  = (p.res_preset == kResPresetFullscreen);
     switch (p.res_preset) {
@@ -164,6 +167,10 @@ inline void ApplyResPresetToProfile(SavedHostProfile& p, int preset_idx) {
             p.win_width = 1600; p.win_height = 900; break;
         case kResPreset1920x1080:
             p.win_width = 1920; p.win_height = 1080; break;
+        case kResPreset2560x1440:
+            p.win_width = 2560; p.win_height = 1440; break;
+        case kResPreset3840x2160:
+            p.win_width = 3840; p.win_height = 2160; break;
         default:
             p.win_width = 1366; p.win_height = 768; break;
     }
@@ -341,7 +348,7 @@ inline ClientProfileStore LoadClientProfilesFromPath(const std::string& ini_path
             else if (k == "enhanced_log")  store.app_settings.enhanced_logging = to_bool(v);
             else if (k == "minimize_tray") store.app_settings.minimize_to_tray = to_bool(v);
             else if (k == "def_monitors")  store.app_settings.default_monitors = std::clamp(std::atoi(v.c_str()), 1, 4);
-            else if (k == "def_preset")    store.app_settings.default_res_preset = std::clamp(std::atoi(v.c_str()), 0, 5);
+            else if (k == "def_preset")    store.app_settings.default_res_preset = std::clamp(std::atoi(v.c_str()), 0, kResPresetMax);
             else if (k == "def_borderless") store.app_settings.default_borderless = to_bool(v);
             else if (k == "def_mic")       store.app_settings.default_enable_mic = to_bool(v);
             else if (k == "def_webcam")    store.app_settings.default_enable_webcam = to_bool(v);
@@ -419,7 +426,7 @@ inline bool SaveClientProfilesToPath(const ClientProfileStore& store, const std:
     out << "enhanced_log=" << (s.enhanced_logging ? 1 : 0) << "\n";
     out << "minimize_tray=" << (s.minimize_to_tray ? 1 : 0) << "\n";
     out << "def_monitors=" << std::clamp(s.default_monitors, 1, 4) << "\n";
-    out << "def_preset=" << std::clamp(s.default_res_preset, 0, 5) << "\n";
+    out << "def_preset=" << std::clamp(s.default_res_preset, 0, kResPresetMax) << "\n";
     out << "def_borderless=" << (s.default_borderless ? 1 : 0) << "\n";
     out << "def_mic=" << (s.default_enable_mic ? 1 : 0) << "\n";
     out << "def_webcam=" << (s.default_enable_webcam ? 1 : 0) << "\n";
@@ -448,7 +455,7 @@ inline bool SaveClientProfilesToPath(const ClientProfileStore& store, const std:
         out << "key_one_time=" << (h.key_one_time ? 1 : 0) << "\n";
         out << "key_expires_epoch=" << h.key_expires_epoch << "\n";
         out << "num_monitors=" << std::clamp(h.num_monitors, 1, 4) << "\n";
-        out << "res_preset=" << std::clamp(h.res_preset, 0, 5) << "\n";
+        out << "res_preset=" << std::clamp(h.res_preset, 0, kResPresetMax) << "\n";
         out << "win_width=" << h.win_width << "\n";
         out << "win_height=" << h.win_height << "\n";
         out << "match_native=" << (h.match_host_native ? 1 : 0) << "\n";

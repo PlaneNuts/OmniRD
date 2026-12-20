@@ -169,6 +169,7 @@ public:
         has_active_client_.store(false, std::memory_order_release);
         bool was_rdp = is_rdp_session_active_.exchange(false);
         ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
+        ParsecVddManager::Instance().ClearClientResolutionRequests();
         HostStartupManager::ClearActiveClientSession();
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
         if (tcp_res_bridge_) {
@@ -233,6 +234,7 @@ public:
         bool was_rdp = is_rdp_session_active_.exchange(false);
         rdp_session_started_us_.store(0, std::memory_order_release);
         ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
+        ParsecVddManager::Instance().ClearClientResolutionRequests();
         HostStartupManager::ClearActiveClientSession();
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
         if (peripheral_mgr_) {
@@ -287,6 +289,7 @@ public:
             client_uses_symmetric_udp_ = false;
         }
         ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
+        ParsecVddManager::Instance().ClearClientResolutionRequests();
         HostStartupManager::ClearActiveClientSession();
         HostSessionManager::SetLocalLockScreenCurtain(false, "");
         if (peripheral_mgr_) {
@@ -1106,6 +1109,7 @@ private:
                 }
                 HostStartupManager::ClearActiveClientSession();
                 ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
+                ParsecVddManager::Instance().ClearClientResolutionRequests();
                 if (peripheral_mgr_) {
                     peripheral_mgr_->ClearWebcamStream();
                     peripheral_mgr_->SetMicrophoneEnabled(false);
@@ -1593,6 +1597,7 @@ private:
                                       req.username, auth_msg.c_str(), req_mons);
 
                         int64_t auth_now_us = QpcClock::NowMicroseconds();
+                        ParsecVddManager::Instance().ClearClientResolutionRequests();
                         is_rdp_session_active_.store(true, std::memory_order_release);
                         rdp_session_started_us_.store(auth_now_us, std::memory_order_release);
                         last_winlogon_remote_input_us_.store(auth_now_us, std::memory_order_release);
@@ -1763,6 +1768,14 @@ private:
             if (msg_type == INPUT_MSG_SET_RESOLUTION) {
                 if (recvd >= static_cast<int>(sizeof(ResolutionChangePacket))) {
                     const ResolutionChangePacket res_pkt = *reinterpret_cast<const ResolutionChangePacket*>(buf);
+                    ParsecVddManager::Instance().RecordClientResolutionRequest(
+                        res_pkt.stream_id, res_pkt.width, res_pkt.height);
+                    if (ParsecVddManager::Instance().ShouldDeferResolutionApply(
+                            is_rdp_session_active_.load(std::memory_order_acquire))) {
+                        OMNI_LOG_ACT("ClientResolutionRequest: stream=%u requested=%ux%u (deferred until virtual display setup finishes)",
+                                      res_pkt.stream_id, res_pkt.width, res_pkt.height);
+                        continue;
+                    }
                     OMNI_LOG_ACT("ClientResolutionRequest: stream=%u requested=%ux%u",
                                   res_pkt.stream_id, res_pkt.width, res_pkt.height);
                     auto alive = alive_token_;
@@ -1810,6 +1823,7 @@ private:
                 }
                 HostStartupManager::ClearActiveClientSession();
                 ParsecVddManager::Instance().SetPrivacyInputBlocked(false);
+                ParsecVddManager::Instance().ClearClientResolutionRequests();
                 if (peripheral_mgr_) {
                     peripheral_mgr_->ClearWebcamStream();
                     peripheral_mgr_->SetMicrophoneEnabled(false);

@@ -430,16 +430,24 @@ struct HostStreamPipeline {
                        requested_count, virtual_only ? 1 : 0, cur_count);
         std::printf("[Pipeline] Client requested %zu monitor(s) (%s). Ensuring dedicated Parsec Virtual Displays...\n",
                     target_count, virtual_only ? "Virtual-Only" : "Mirror+Extend");
-        bool displays_changed = ParsecVddManager::Instance().EnsureDisplays(
-            static_cast<int>(target_count), 1920, 1080, 60, virtual_only);
-        if (displays_changed) {
+        bool displays_changed = false;
+        {
+            struct VddSetupGuard {
+                VddSetupGuard() { ParsecVddManager::Instance().SetVirtualSetupInProgress(true); }
+                ~VddSetupGuard() { ParsecVddManager::Instance().SetVirtualSetupInProgress(false); }
+            } vdd_setup_guard;
+            displays_changed = ParsecVddManager::Instance().EnsureDisplays(
+                static_cast<int>(target_count), 1920, 1080, 60, virtual_only);
+        }
+        bool pending_res_applied = ParsecVddManager::Instance().ApplyPendingClientResolutions();
+        if (displays_changed || pending_res_applied) {
             auto ready_deadline = std::chrono::steady_clock::now() + 2000ms;
             while (std::chrono::steady_clock::now() < ready_deadline) {
                 auto probe = EnumerateActiveOutputs(nullptr, virtual_only);
                 if (probe.size() >= target_count) break;
                 std::this_thread::sleep_for(50ms);
             }
-            // Brief settle after MttVDD/detach commit so DXGI Desktop Duplication opens without 0x887A0026 reset
+            // Brief settle after MttVDD/detach/resolution commit so DXGI Desktop Duplication opens without 0x887A0026 reset
             std::this_thread::sleep_for(150ms);
         }
         bool vonly_achieved = !virtual_only ||

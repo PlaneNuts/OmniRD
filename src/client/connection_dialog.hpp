@@ -920,7 +920,9 @@ private:
         SendMessageA(cmb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("1280 x 720"));
         SendMessageA(cmb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("1600 x 900"));
         SendMessageA(cmb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("1920 x 1080"));
-        SendMessageA(cmb, CB_SETCURSEL, std::clamp(sel_idx, 0, 5), 0);
+        SendMessageA(cmb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("2560 x 1440 (QHD)"));
+        SendMessageA(cmb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("3840 x 2160 (4K)"));
+        SendMessageA(cmb, CB_SETCURSEL, std::clamp(sel_idx, 0, omni::common::kResPresetMax), 0);
     }
 
     static void PopulateMonitorsCombo(HWND cmb, int count) {
@@ -1274,7 +1276,7 @@ private:
         EnableWindow(s_edit_user_, effective_rdp ? TRUE : FALSE);
         EnableWindow(s_edit_pass_, effective_rdp ? TRUE : FALSE);
         SendMessageA(s_cmb_mons_, CB_SETCURSEL, std::clamp(p.num_monitors - 1, 0, 3), 0);
-        SendMessageA(s_cmb_res_, CB_SETCURSEL, std::clamp(p.res_preset, 0, 5), 0);
+        SendMessageA(s_cmb_res_, CB_SETCURSEL, std::clamp(p.res_preset, 0, omni::common::kResPresetMax), 0);
         SendMessageA(s_chk_border_, BM_SETCHECK, p.borderless ? BST_CHECKED : BST_UNCHECKED, 0);
         s_cur_enable_mic_         = p.enable_mic;
         s_cur_enable_webcam_      = p.enable_webcam;
@@ -2328,7 +2330,7 @@ private:
         else                                                                          s.theme = omni::common::ThemePreference::System;
 
         s.default_monitors      = std::clamp(static_cast<int>(SendMessageA(s_cmb_def_mons_, CB_GETCURSEL, 0, 0)) + 1, 1, 4);
-        s.default_res_preset    = std::clamp(static_cast<int>(SendMessageA(s_cmb_def_res_, CB_GETCURSEL, 0, 0)), 0, 5);
+        s.default_res_preset    = std::clamp(static_cast<int>(SendMessageA(s_cmb_def_res_, CB_GETCURSEL, 0, 0)), 0, omni::common::kResPresetMax);
         s.default_borderless    = (SendMessageA(s_chk_def_border_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         s.default_enable_mic    = (SendMessageA(s_chk_def_mic_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         s.default_enable_webcam = (SendMessageA(s_chk_def_webcam_, BM_GETCHECK, 0, 0) == BST_CHECKED);
