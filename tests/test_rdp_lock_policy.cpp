@@ -3514,6 +3514,41 @@ void TestWindowDiagnosticLoggingHelpers() {
                "Empty window capture must not trigger collapse overwrite guard");
 }
 
+void TestHostDeadlockAndRdpTakeoverGuards() {
+    using omni::common::ShouldSkipWindowForDiagAndMigration;
+    using omni::host::ParsecVddManager;
+
+    // 1. Own-process window skip guard (prevents AB-BA deadlock when EnumWindows calls
+    //    GetWindowTextLengthA/GetWindowTextA on OmniRDHostDashboardV2 while GUI thread waits on pipeline)
+    OMNI_CHECK(ShouldSkipWindowForDiagAndMigration(43588, 43588, "CabinetWClass"),
+               "Must always skip any window owned by the current omni_host process");
+    OMNI_CHECK(ShouldSkipWindowForDiagAndMigration(1234, 43588, "OmniRDHostDashboardV2"),
+               "Must skip OmniRDHostDashboardV2 window class regardless of PID");
+    OMNI_CHECK(ShouldSkipWindowForDiagAndMigration(1234, 43588, "OmniRDLocalPrivacyCurtainWnd"),
+               "Must skip OmniRDLocalPrivacyCurtainWnd class");
+    OMNI_CHECK(ShouldSkipWindowForDiagAndMigration(1234, 43588, "omnirdhostpowermonitor"),
+               "Class match must be case-insensitive");
+    OMNI_CHECK(!ShouldSkipWindowForDiagAndMigration(20336, 43588, "Chrome_WidgetWin_1"),
+               "External user application windows must NOT be skipped");
+    OMNI_CHECK(!ShouldSkipWindowForDiagAndMigration(39696, 43588, nullptr),
+               "External window with null class must NOT be skipped");
+
+    // 2. Saved RDP_LOGON session must abort cleanly when Windows RDP (mstsc) took over a non-console session
+    //    so LocalPrivacyCurtain never locks out the user's own Windows RDP session.
+    OMNI_CHECK(ParsecVddManager::ShouldAbortSavedRdpSessionOnRdpTakeover(
+                   true, omni::SESSION_MODE_RDP_LOGON, true, 2, 7),
+               "Must abort stale saved RDP_LOGON session when host boots under Windows RDP (proc_sid=2 != console_sid=7)");
+    OMNI_CHECK(!ParsecVddManager::ShouldAbortSavedRdpSessionOnRdpTakeover(
+                   true, omni::SESSION_MODE_RDP_LOGON, false, 2, 2),
+               "Normal console Winlogon->User handoff must NOT be aborted");
+    OMNI_CHECK(!ParsecVddManager::ShouldAbortSavedRdpSessionOnRdpTakeover(
+                   true, omni::SESSION_MODE_MIRROR, true, 2, 7),
+               "Mirror mode sessions must NOT be aborted by RDP_LOGON takeover guard");
+    OMNI_CHECK(!ParsecVddManager::ShouldAbortSavedRdpSessionOnRdpTakeover(
+                   false, omni::SESSION_MODE_RDP_LOGON, true, 2, 7),
+               "No saved session -> false");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     TestComputeRdpConnectPolicy();
@@ -3554,6 +3589,7 @@ int main() {
     TestBt709FullRangeBgraToNv12Accuracy();
     TestDisplayRotationGpuShaderAndTaskbarTitles();
     TestWindowDiagnosticLoggingHelpers();
+    TestHostDeadlockAndRdpTakeoverGuards();
 
     if (g_failures > 0) {
         std::cerr << "[RESULT] FAILED with " << g_failures << " assertion failure(s)." << std::endl;

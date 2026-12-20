@@ -683,8 +683,23 @@ public:
         return true;
     }
 
+    static bool ShouldAbortSavedRdpSessionOnRdpTakeover(bool has_saved_session,
+                                                        uint8_t saved_session_mode,
+                                                        bool is_remote_rdp_session,
+                                                        DWORD process_session_id,
+                                                        DWORD active_console_session_id) {
+        if (!has_saved_session) return false;
+        if (saved_session_mode != SESSION_MODE_RDP_LOGON) return false;
+        if (!is_remote_rdp_session) return false;
+        if (active_console_session_id != 0xFFFFFFFF && process_session_id == active_console_session_id) {
+            return false;
+        }
+        return true;
+    }
+
     void SetPrivacyInputBlocked(bool blocked) {
-        std::lock_guard<std::mutex> lock(vdd_mutex_);
+        // Lock-free w.r.t. vdd_mutex_: LocalPrivacyCurtain uses its own atomic + message queue,
+        // so UDP auth/input threads never stall behind display topology or MttVDD work.
         local_curtain_.SetLocalInputBlocked(blocked);
     }
 
@@ -826,7 +841,10 @@ public:
     }
 
     void RefreshPrivacyCurtain() {
-        std::lock_guard<std::mutex> lock(vdd_mutex_);
+        // Never block the Host GUI thread (WM_DISPLAYCHANGE) on vdd_mutex_: if another thread
+        // already holds vdd_mutex_, that display transition will sync the curtain when done.
+        std::unique_lock<std::mutex> lock(vdd_mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return;
         if (!physical_displays_detached_.load(std::memory_order_acquire)) return;
         auto remaining_native = FindNativeAttachedDisplayRects();
         ApplyPrivacyCurtainForNativeRectsLocked(remaining_native);
@@ -2263,16 +2281,16 @@ private:
                     HGDIOBJ old_f = SelectObject(hdc, hTitleFont);
                     SetTextColor(hdc, RGB(236, 253, 245));
                     RECT r1 = { card.left + 20, card.top + 26, card.right - 20, card.top + 62 };
-                    DrawTextA(hdc, "Host Display Locked - Remote Session Active", -1, &r1, DT_CENTER | DT_SINGLELINE);
+                    DrawTextA(hdc, "Host Display Locked - Remote Session Active", -1, &r1, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                     SelectObject(hdc, hBodyFont);
                     SetTextColor(hdc, RGB(156, 175, 165));
                     RECT r2 = { card.left + 20, card.top + 72, card.right - 20, card.top + 100 };
-                    DrawTextA(hdc, "Local display & input are locked for privacy during a remote session.", -1, &r2, DT_CENTER | DT_SINGLELINE);
+                    DrawTextA(hdc, "Local display & input are locked for privacy during a remote session.", -1, &r2, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                     SetTextColor(hdc, RGB(74, 222, 128));
                     RECT r3 = { card.left + 20, card.top + 106, card.right - 20, card.top + 134 };
-                    DrawTextA(hdc, "Press Ctrl+Alt+Del (or Ctrl+Alt+End) to Sign In Locally.", -1, &r3, DT_CENTER | DT_SINGLELINE);
+                    DrawTextA(hdc, "Press Ctrl+Alt+Del (or Ctrl+Alt+End) to Sign In Locally.", -1, &r3, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                     SelectObject(hdc, old_f);
                     DeleteObject(hTitleFont);
@@ -2286,11 +2304,14 @@ private:
         }
 
         void EnsureThreadStarted() {
-            if (started_.exchange(true)) return;
-            ready_ = false;
-            worker_ = std::thread([this]() { ThreadMain(); });
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [this]() { return ready_; });
+            if (!started_.exchange(true, std::memory_order_acq_rel)) {
+                ready_ = false;
+                worker_ = std::thread([this]() { ThreadMain(); });
+            }
+            if (!ready_) {
+                cv_.wait_for(lk, 2000ms, [this]() { return ready_; });
+            }
         }
 
         void ThreadMain() {
@@ -2555,6 +2576,11 @@ private:
 
     static std::string GetWindowTitleSafe(HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd)) return {};
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (omni::common::ShouldSkipWindowForDiagAndMigration(pid, GetCurrentProcessId(), nullptr)) {
+            return {};
+        }
         char buf[160] = {};
         int len = GetWindowTextA(hwnd, buf, static_cast<int>(sizeof(buf)));
         if (len <= 0) return {};
@@ -2577,7 +2603,8 @@ private:
         if (!cls || cls[0] == '\0') return false;
         static const char* const kSkipClasses[] = {
             "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
-            "OmniRDLocalPrivacyCurtainWnd", "OmniRDHostDashboard",
+            "OmniRDLocalPrivacyCurtainWnd", "OmniRDHostDashboard", "OmniRDHostDashboardV2",
+            "OmniRDHostPowerMonitor", "OmniRDHostTrayWnd",
             "Windows.UI.Core.CoreWindow", "IME", "MSCTFIME UI",
             "EdgeUiInputTopWndClass", "EdgeUiInputWndClass", "NotifyIconOverflowWindow",
             "TopLevelWindowForOverflowXamlIsland", "Shell_InputSwitchTopLevelWindow",
@@ -2593,6 +2620,11 @@ private:
 
     static const char* ClassifyWindowExclusionReason(HWND hwnd) {
         if (!hwnd || !IsWindow(hwnd)) return "invalid";
+        DWORD win_pid = 0;
+        GetWindowThreadProcessId(hwnd, &win_pid);
+        if (omni::common::ShouldSkipWindowForDiagAndMigration(win_pid, GetCurrentProcessId(), nullptr)) {
+            return "own_process";
+        }
         if (!IsWindowVisible(hwnd)) return "not_visible";
         LONG_PTR style = GetWindowLongPtrA(hwnd, GWL_STYLE);
         LONG_PTR ex_style = GetWindowLongPtrA(hwnd, GWL_EXSTYLE);
@@ -2743,24 +2775,27 @@ private:
                     return TRUE;
                 }
                 if (!c->include_notable_excluded) return TRUE;
-                // Only record excluded windows that are potentially real user apps (skip invisible shell noise)
-                if (std::strcmp(excl, "child") == 0 ||
+                // Only record excluded windows that are potentially real user apps (skip own process & shell noise)
+                if (std::strcmp(excl, "own_process") == 0 ||
+                    std::strcmp(excl, "child") == 0 ||
                     std::strcmp(excl, "skip_class") == 0 ||
                     std::strcmp(excl, "untitled_popup") == 0 ||
                     std::strcmp(excl, "transparent_alpha") == 0 ||
                     std::strcmp(excl, "invalid") == 0) {
                     return TRUE;
                 }
+                bool is_vis = IsWindowVisible(hwnd) != FALSE;
+                if (!is_vis && std::strcmp(excl, "cloaked") != 0) {
+                    return TRUE;
+                }
                 char cls[128] = {};
                 if (GetClassNameA(hwnd, cls, sizeof(cls)) > 0 && IsSkipSystemWindowClass(cls)) {
                     return TRUE;
                 }
-                bool is_vis = IsWindowVisible(hwnd) != FALSE;
                 int title_len = GetWindowTextLengthA(hwnd);
                 // Record excluded windows that have a title AND are visible (e.g. cloaked, owned, tiny, toolwindow),
                 // OR are cloaked with a non-empty title so hidden UWP/Teams/Edge windows show up in diagnostics!
-                bool notable = (title_len > 0) && (is_vis || std::strcmp(excl, "cloaked") == 0);
-                if (notable) {
+                if (title_len > 0) {
                     c->out->push_back(BuildWindowDiagEntry(hwnd, *c->mons, *c->mon_rects, excl));
                 }
                 return TRUE;

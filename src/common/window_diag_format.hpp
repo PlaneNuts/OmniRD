@@ -2,12 +2,48 @@
 
 #include "display_migration.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
 namespace omni::common {
+
+// Prevents AB-BA self-deadlocks during EnumWindows scans: calling GetWindowTextA /
+// GetWindowTextLengthA on a window owned by the current process sends a synchronous
+// WM_GETTEXT/WM_GETTEXTLENGTH message to that window's UI thread. Always skip own-process
+// and internal Omni RD host windows before querying window text or attributes.
+inline bool ShouldSkipWindowForDiagAndMigration(
+    uint32_t window_pid,
+    uint32_t current_pid,
+    const char* class_name) {
+    if (current_pid != 0 && window_pid == current_pid) {
+        return true;
+    }
+    if (class_name && class_name[0] != '\0') {
+        auto ieq = [](const char* a, const char* b) -> bool {
+            while (*a && *b) {
+                if (std::tolower(static_cast<unsigned char>(*a)) !=
+                    std::tolower(static_cast<unsigned char>(*b))) {
+                    return false;
+                }
+                ++a;
+                ++b;
+            }
+            return *a == '\0' && *b == '\0';
+        };
+        if (ieq(class_name, "OmniRDLocalPrivacyCurtainWnd") ||
+            ieq(class_name, "OmniRDHostDashboard") ||
+            ieq(class_name, "OmniRDHostDashboardV2") ||
+            ieq(class_name, "OmniRDHostPowerMonitor") ||
+            ieq(class_name, "OmniRDHostTrayWnd")) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct WindowDiagEntry {
     uint64_t hwnd = 0;

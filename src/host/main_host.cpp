@@ -1860,9 +1860,23 @@ int main(int argc, char* argv[]) {
 
     bool start_virtual_only = false;
     if (has_saved_session && saved_session_mode == SESSION_MODE_RDP_LOGON) {
-        if (!saved_session_user.empty()) {
-            std::string actual_user = HostStartupManager::GetActiveConsoleUsername(
-                HostStartupManager::GetCurrentSessionId());
+        DWORD proc_sid = HostStartupManager::GetCurrentSessionId();
+        DWORD console_sid = WTSGetActiveConsoleSessionId();
+        if (ParsecVddManager::ShouldAbortSavedRdpSessionOnRdpTakeover(
+                has_saved_session, saved_session_mode,
+                ParsecVddManager::IsRemoteRdpSessionActive(), proc_sid, console_sid)) {
+            std::string reason = "A Windows RDP session took over the Host desktop. Your remote session was disconnected.";
+            OMNI_LOG_WARN("[Security] %s (proc_sid=%lu console_sid=%lu)",
+                          reason.c_str(),
+                          static_cast<unsigned long>(proc_sid),
+                          static_cast<unsigned long>(console_sid));
+            net_engine.SendSessionNoticeTo(saved_client_ip, saved_video_port,
+                                           SESSION_NOTICE_DISCONNECTED_OTHER_USER, reason);
+            HostStartupManager::ClearActiveClientSession();
+            has_saved_session = false;
+        }
+        if (has_saved_session && !saved_session_user.empty()) {
+            std::string actual_user = HostStartupManager::GetActiveConsoleUsername(proc_sid);
             if (!actual_user.empty() && !HostSessionManager::UsersMatch(actual_user, saved_session_user)) {
                 std::string reason = "Another user (" + actual_user +
                                      ") logged in to the Host session. Your remote session was disconnected.";
@@ -2217,16 +2231,19 @@ int main(int argc, char* argv[]) {
             log_periodic_perf();
             poll_ui_ipc_and_publish_state(false);
             g_high_res_timer.SetActive(net_engine.HasActiveClient() && g_host_displays_awake.load(std::memory_order_acquire));
-            if (pipeline.GetActiveStreamsCount() == 0 && g_host_displays_awake.load(std::memory_order_acquire)) {
-                pipeline.EnsureStreams(pipeline.GetDesiredMonitors(), net_engine.IsRdpSessionActive());
-                size_t cur_mon = pipeline.GetActiveStreamsCount();
-                if (cur_mon > 0) {
-                    g_dash_info.monitor_count = cur_mon;
-                    g_dash_info.gpu_name = pipeline.GetGpuName();
-                    net_engine.SetBeaconDetails(
-                        g_dash_info.hostname, g_dash_info.lan_ip, g_dash_info.access_code,
-                        g_dash_info.gpu_name, static_cast<uint8_t>(cur_mon), input_port, video_port);
-                }
+            if (pipeline.GetActiveStreamsCount() == 0 &&
+                !pipeline.IsEnsureWorkerActive() &&
+                g_host_displays_awake.load(std::memory_order_acquire) &&
+                (!is_agent_mode || net_engine.HasActiveClient())) {
+                pipeline.RequestModeAndMonitorsAsync(pipeline.GetDesiredMonitors(), net_engine.IsRdpSessionActive());
+            }
+            size_t cur_mon = pipeline.GetActiveStreamsCount();
+            if (cur_mon > 0 && cur_mon != g_dash_info.monitor_count) {
+                g_dash_info.monitor_count = cur_mon;
+                g_dash_info.gpu_name = pipeline.GetGpuName();
+                net_engine.SetBeaconDetails(
+                    g_dash_info.hostname, g_dash_info.lan_ip, g_dash_info.access_code,
+                    g_dash_info.gpu_name, static_cast<uint8_t>(cur_mon), input_port, video_port);
             }
             std::string cur_ip = GetLocalLanIp();
             if (cur_ip != "127.0.0.1" && cur_ip != g_dash_info.lan_ip) {
@@ -2311,10 +2328,13 @@ int main(int argc, char* argv[]) {
                         RestoreHostFromTray(g_host_hwnd);
                     }
 
-                    // 2. Re-check physical displays if 0 were active at early boot (only while displays are awake)
-                    if (pipeline.GetActiveStreamsCount() == 0 && g_host_displays_awake.load(std::memory_order_acquire)) {
+                    // 2. Re-check physical displays if 0 were active (NEVER block the Win32 GUI message loop on lifecycle_mutex_!)
+                    if (pipeline.GetActiveStreamsCount() == 0 &&
+                        !pipeline.IsEnsureWorkerActive() &&
+                        g_host_displays_awake.load(std::memory_order_acquire) &&
+                        (!is_agent_mode || net_engine.HasActiveClient())) {
                         bool want_vonly = net_engine.IsRdpSessionActive();
-                        pipeline.EnsureStreams(pipeline.GetDesiredMonitors(), want_vonly);
+                        pipeline.RequestModeAndMonitorsAsync(pipeline.GetDesiredMonitors(), want_vonly);
                     }
 
                     // 3. Refresh LAN IP if DHCP finished after boot (throttled to every 5s so we never churn UDP sockets at 6.7 Hz)
