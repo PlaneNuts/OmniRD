@@ -1104,6 +1104,15 @@ public:
 
     bool EnsureDisplays(int target_total, int width = 1920, int height = 1080, int hz = 60, bool virtual_only = false) {
         std::lock_guard<std::mutex> lock(vdd_mutex_);
+        struct VirtualSweepGuard {
+            bool active;
+            explicit VirtualSweepGuard(bool en) : active(en) {
+                if (active) PushSweepSuppress();
+            }
+            ~VirtualSweepGuard() {
+                if (active) PopSweepSuppress(2000);
+            }
+        } virtual_sweep_guard(virtual_only);
         int needed_total = std::clamp(target_total, 1, 4);
         if (!virtual_only && (physical_displays_detached_.load() || HasDetachedPhysicalDisplaysInRegistry())) {
             local_curtain_.SetLocalInputBlocked(false);
@@ -3114,37 +3123,54 @@ private:
                 for (const auto& m : init_mons) { if (m.is_parsec) { last_any_parsec = true; break; } }
                 sync_diag_tracker(init_mons, last_any_parsec, "HostStartup");
                 if (init_mons.size() >= 2 && ParsecVddManager::IsDefaultDesktopActiveNow()) {
-                    std::vector<NativeDisplayRect> init_specs;
-                    ParsecVddManager::CaptureMonitorTaskbarGeometry(init_mons, init_specs, true, false);
-                    auto live_init_tb = specs_to_tb(init_specs);
-                    if (!last_any_parsec &&
-                        LayoutLedger().ShouldRestorePersistedTaskbars(live_init_tb.data(), live_init_tb.size(), false)) {
-                        // A new external RDP/Console launch started with collapsed Windows taskbars;
-                        // restore remembered taskbar dimensions & monitor assignments instead of overwriting the ledger!
-                        ParsecVddManager::PushSweepSuppress();
-                        std::vector<NativeDisplayRect> empty_specs;
-                        ParsecVddManager::ApplyMonitorTaskbarDimensions(init_mons, empty_specs);
-                        init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
-                        auto snaps = ParsecVddManager::CaptureOpenWindowsOnMonitors(init_mons, false);
-                        if (!snaps.empty() && init_mons.size() >= 2) {
-                            ParsecVddManager::MigrateSnapshotsToMonitors(snaps, init_mons, true, "StartupRestore1");
-                            std::this_thread::sleep_for(500ms);
-                            init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
-                            if (init_mons.size() >= 2) {
-                                ParsecVddManager::ApplyMonitorTaskbarDimensions(init_mons, empty_specs);
-                                init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
-                                ParsecVddManager::MigrateSnapshotsToMonitors(snaps, init_mons, true, "StartupRestore2");
-                            }
-                        }
+                    // Never overwrite the persistent ledger during HostStartup when MttVDD virtual
+                    // displays are already present (e.g. Winlogon -> User session handoff with a
+                    // temporary virtual display before EnsureStreams/SettlePass1 runs).
+                    if (last_any_parsec) {
                         OMNI_LOG_VDD(LOG_LEVEL_INFO,
-                                      "Preserved persisted multi-row taskbars on startup (%zu monitor(s), restored %zu window(s)).",
-                                      init_mons.size(), snaps.size());
-                        ParsecVddManager::PopSweepSuppress(2000);
+                                      "[WIN-SNAP:HostStartup] Virtual display(s) already active on startup (%zu monitor(s)); preserving persisted ledger for settle pass.",
+                                      init_mons.size());
                     } else {
-                        ParsecVddManager::CaptureMonitorTaskbarGeometry(init_mons, init_specs, true, true);
-                        ParsecVddManager::CaptureOpenWindowsOnMonitors(init_mons, true);
-                        if (LayoutLedger().IsDirty()) {
-                            LayoutLedger().SaveToFile(GetWindowLayoutLedgerPath());
+                        std::vector<NativeDisplayRect> init_specs;
+                        ParsecVddManager::CaptureMonitorTaskbarGeometry(init_mons, init_specs, true, false);
+                        auto live_init_tb = specs_to_tb(init_specs);
+                        auto probe_entries = ParsecVddManager::CaptureWindowDiagInventory(init_mons, false);
+                        size_t live_sec = 0, rem_sec = 0;
+                        for (const auto& pe : probe_entries) {
+                            if (pe.live_mon > 0) ++live_sec;
+                            if (pe.ledger_hwnd_mon > 0) ++rem_sec;
+                        }
+                        bool collapsed_wins = omni::common::ShouldBlockCollapsedLedgerOverwrite(
+                            live_sec, rem_sec, probe_entries.size());
+                        if (LayoutLedger().ShouldRestorePersistedTaskbars(live_init_tb.data(), live_init_tb.size(), false) ||
+                            collapsed_wins) {
+                            // A new external RDP/Console launch started with collapsed Windows taskbars or
+                            // collapsed Monitor 2+ windows; restore remembered layout instead of overwriting ledger!
+                            ParsecVddManager::PushSweepSuppress();
+                            std::vector<NativeDisplayRect> empty_specs;
+                            ParsecVddManager::ApplyMonitorTaskbarDimensions(init_mons, empty_specs);
+                            init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
+                            auto snaps = ParsecVddManager::CaptureOpenWindowsOnMonitors(init_mons, false);
+                            if (!snaps.empty() && init_mons.size() >= 2) {
+                                ParsecVddManager::MigrateSnapshotsToMonitors(snaps, init_mons, !collapsed_wins, "StartupRestore1");
+                                std::this_thread::sleep_for(500ms);
+                                init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
+                                if (init_mons.size() >= 2) {
+                                    ParsecVddManager::ApplyMonitorTaskbarDimensions(init_mons, empty_specs);
+                                    init_mons = ParsecVddManager::GetAttachedMonitorAreas(false, false);
+                                    ParsecVddManager::MigrateSnapshotsToMonitors(snaps, init_mons, true, "StartupRestore2");
+                                }
+                            }
+                            OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                                          "Preserved persisted multi-row taskbars/windows on startup (%zu monitor(s), restored %zu window(s), collapsed_wins=%d).",
+                                          init_mons.size(), snaps.size(), collapsed_wins ? 1 : 0);
+                            ParsecVddManager::PopSweepSuppress(2000);
+                        } else {
+                            ParsecVddManager::CaptureMonitorTaskbarGeometry(init_mons, init_specs, true, true);
+                            ParsecVddManager::CaptureOpenWindowsOnMonitors(init_mons, true);
+                            if (LayoutLedger().IsDirty()) {
+                                LayoutLedger().SaveToFile(GetWindowLayoutLedgerPath());
+                            }
                         }
                     }
                 }
@@ -3325,11 +3351,16 @@ private:
                 SetThreadDesktop(hDesk);
             }
 
+            struct CapturedItem {
+                OpenWindowSnapshot snap;
+                RECT ref_rect{};
+            };
             struct EnumCtx {
                 const std::vector<AttachedMonitorArea>* mons;
-                std::vector<OpenWindowSnapshot>* snaps;
-                bool update_ledger;
-            } ctx{ &src_monitors, &snaps, update_ledger };
+                std::vector<CapturedItem>* items;
+            } ctx{ &src_monitors, nullptr };
+            std::vector<CapturedItem> items;
+            ctx.items = &items;
 
             auto cb = [](HWND hwnd, LPARAM lp) -> BOOL {
                 auto* c = reinterpret_cast<EnumCtx*>(lp);
@@ -3385,31 +3416,57 @@ private:
                 s.src_ordinal = ord;
                 s.src_work = (*c->mons)[ord].rc_work;
                 s.app_key = BuildWindowAppKey(hwnd);
-                auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count();
-                if (c->update_ledger && c->mons->size() > 1) {
-                    // Multi-monitor layout is authoritative: record into persistent ledger!
-                    auto rec = omni::common::WindowLayoutLedger::MakeRecordFromRects(
-                        ord,
-                        { s.src_work.left, s.src_work.top, s.src_work.right, s.src_work.bottom },
-                        { ref_rect.left, ref_rect.top, ref_rect.right, ref_rect.bottom },
-                        s.is_maximized,
-                        s.is_minimized,
-                        now_ms);
-                    LayoutLedger().RecordWindow(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd)), s.app_key, rec);
-                } else {
-                    // Single-monitor capture OR external multi-monitor reconnect (e.g. Windows RDP after 1-mon collapse):
-                    // recover the remembered monitor ordinal from the persistent ledger so apps return to Monitor 2!
-                    omni::common::WindowPlacementRecord remembered{};
-                    if (LayoutLedger().LookupBest(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd)), s.app_key, remembered) &&
-                        remembered.monitor_ordinal > 0) {
-                        s.src_ordinal = remembered.monitor_ordinal;
-                    }
-                }
-                c->snaps->push_back(s);
+                c->items->push_back({ std::move(s), ref_rect });
                 return TRUE;
             };
             EnumWindows(cb, reinterpret_cast<LPARAM>(&ctx));
+
+            size_t live_on_secondary = 0;
+            size_t remembered_hwnd_on_secondary = 0;
+            for (const auto& it : items) {
+                if (it.snap.src_ordinal > 0) ++live_on_secondary;
+                omni::common::WindowPlacementRecord prev_hwnd_rec{};
+                if (LayoutLedger().LookupByHwnd(
+                        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(it.snap.hwnd)), prev_hwnd_rec) &&
+                    prev_hwnd_rec.monitor_ordinal > 0) {
+                    ++remembered_hwnd_on_secondary;
+                }
+            }
+            bool blocked_collapse = (update_ledger && src_monitors.size() > 1) &&
+                omni::common::ShouldBlockCollapsedLedgerOverwrite(
+                    live_on_secondary, remembered_hwnd_on_secondary, items.size());
+            if (blocked_collapse) {
+                OMNI_LOG_VDD(LOG_LEVEL_INFO,
+                              "[WIN-SNAP:CollapseGuard] Blocked ledger overwrite on %zu-monitor topology: 0/%zu live windows on Monitor 1+, while ledger remembers %zu live HWND(s) on Monitor 1+.",
+                              src_monitors.size(), items.size(), remembered_hwnd_on_secondary);
+            }
+
+            auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            snaps.reserve(items.size());
+            for (auto& it : items) {
+                uint64_t hid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(it.snap.hwnd));
+                if (update_ledger && src_monitors.size() > 1 && !blocked_collapse) {
+                    // Multi-monitor layout is authoritative: record into persistent ledger!
+                    auto rec = omni::common::WindowLayoutLedger::MakeRecordFromRects(
+                        it.snap.src_ordinal,
+                        { it.snap.src_work.left, it.snap.src_work.top, it.snap.src_work.right, it.snap.src_work.bottom },
+                        { it.ref_rect.left, it.ref_rect.top, it.ref_rect.right, it.ref_rect.bottom },
+                        it.snap.is_maximized,
+                        it.snap.is_minimized,
+                        now_ms);
+                    LayoutLedger().RecordWindow(hid, it.snap.app_key, rec);
+                } else {
+                    // Single-monitor capture, external multi-monitor reconnect, or collapsed desktop guard:
+                    // recover the remembered monitor ordinal from the persistent ledger so apps return to Monitor 2!
+                    omni::common::WindowPlacementRecord remembered{};
+                    if (LayoutLedger().LookupBest(hid, it.snap.app_key, remembered) &&
+                        remembered.monitor_ordinal > 0) {
+                        it.snap.src_ordinal = remembered.monitor_ordinal;
+                    }
+                }
+                snaps.push_back(std::move(it.snap));
+            }
             if (LayoutLedger().IsDirty()) {
                 LayoutLedger().SaveToFile(GetWindowLayoutLedgerPath());
             }

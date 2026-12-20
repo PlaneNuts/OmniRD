@@ -495,4 +495,20 @@ inline size_t SelectTrayTargetMonitorIndex(
     return SIZE_MAX;
 }
 
+// Guards against poisoning WindowLayoutLedger when Windows collapses every open window
+// onto Monitor 0 during an RDP->Console, Winlogon->Default, or PnP display-switch transition.
+// Genuine user drags update individual HWNDs via EVENT_SYSTEM_MOVESIZEEND (so
+// remembered_hwnd_on_secondary drops to 0 naturally when the user actually moves all windows
+// back to Monitor 0). When 0 live windows are on Monitor 1+ YET the ledger still remembers
+// >= 1 of those exact live HWNDs on Monitor 1+, the desktop is in a collapsed transition state
+// and must NOT overwrite the ledger with Monitor 0.
+inline bool ShouldBlockCollapsedLedgerOverwrite(
+    size_t live_on_secondary,
+    size_t remembered_hwnd_on_secondary,
+    size_t total_eligible) {
+    return (total_eligible > 0) &&
+           (live_on_secondary == 0) &&
+           (remembered_hwnd_on_secondary > 0);
+}
+
 } // namespace omni::common

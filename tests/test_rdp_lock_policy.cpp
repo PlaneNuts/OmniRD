@@ -3498,6 +3498,20 @@ void TestWindowDiagnosticLoggingHelpers() {
     size_t ch = 0, ca = 0, ct = 0;
     ledger.GetCounts(ch, ca, ct);
     OMNI_CHECK(ch == 1 && ca == 1 && ct == 1, "WindowLayoutLedger::GetCounts must report exact hwnd/app/taskbar counts");
+
+    // 6. Collapse-overwrite guard (exact RDP->Winlogon->Omni RD handoff regression):
+    //    8 live windows all collapsed onto Monitor 0 while ledger remembers 3 live HWNDs on Monitor 1 -> MUST BLOCK overwrite!
+    OMNI_CHECK(ShouldBlockCollapsedLedgerOverwrite(0, 3, 8),
+               "Must block ledger overwrite when 0/8 live windows are on Monitor 1+ while ledger remembers 3 live HWNDs on Monitor 1+");
+    //    When >=1 live window is genuinely on Monitor 1+, normal multi-monitor tracking is active -> allow update
+    OMNI_CHECK(!ShouldBlockCollapsedLedgerOverwrite(1, 3, 8),
+               "Must allow ledger update when at least one live window is actively on Monitor 1+");
+    //    When user genuinely dragged all windows back to Monitor 0 via MoveEnd, remembered_hwnd_on_secondary == 0 -> allow update
+    OMNI_CHECK(!ShouldBlockCollapsedLedgerOverwrite(0, 0, 8),
+               "Must allow ledger update when user intentionally moved all windows to Monitor 0");
+    //    Empty window set -> do not falsely trigger
+    OMNI_CHECK(!ShouldBlockCollapsedLedgerOverwrite(0, 0, 0),
+               "Empty window capture must not trigger collapse overwrite guard");
 }
 
 int main() {

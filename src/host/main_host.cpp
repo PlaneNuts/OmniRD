@@ -1905,12 +1905,11 @@ int main(int argc, char* argv[]) {
         pipeline.pending_virtual_only_.store(true, std::memory_order_release);
     }
 
-    // Start continuous window placement ledger & taskbar-restore WinEvent tracker
-    ParsecVddManager::Instance().StartWindowLayoutTracker();
-
     // Initialize displays immediately ONLY when resuming a persisted session or running interactive/CLI tests.
     // When running idle as a background agent with no connected client, defer DXGI/NVENC allocation until
     // a Client actually connects so Client-only machines incur zero idle capture/VRAM overhead.
+    // Run EnsureStreams BEFORE StartWindowLayoutTracker so resuming a Winlogon->User virtual session
+    // holds SweepSuppress and restores taskbars/windows from WindowLayoutLedger before HostStartup runs.
     if (has_saved_session || !is_agent_mode || duration_seconds > 0) {
         size_t boot_monitors = start_virtual_only
             ? std::clamp<size_t>(saved_monitors, 1, 3)
@@ -1919,6 +1918,9 @@ int main(int argc, char* argv[]) {
     } else {
         OMNI_LOG_INFO("[Host] Idle agent mode with no active session; deferring DXGI/NVENC stream startup until Client connects.");
     }
+
+    // Start continuous window placement ledger & taskbar-restore WinEvent tracker
+    ParsecVddManager::Instance().StartWindowLayoutTracker();
 
     if (pipeline.GetActiveStreamsCount() == 0) {
         std::printf("[Host] Waiting for display output initialization; keeping UDP & LAN discovery beacon active on :%u/:%u\n",
